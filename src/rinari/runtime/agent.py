@@ -1385,11 +1385,12 @@ class AgentLoop:
                         if (message.origin or {}).get("source")
                         else {}
                     ),
-                    # A child's report read mid-turn: which children, and what each said (#100).
+                    # A child's report read mid-turn: which children, and what each said (#100);
+                    # an errand's: which errands, what each said and where it was done (E6a).
                     **{
                         key: (message.origin or {})[key]
                         # `via`: the window it was written from («desde Telegram»).
-                        for key in ("children", "reports", "via")
+                        for key in ("children", "errands", "reports", "environments", "via")
                         if (message.origin or {}).get(key)
                     },
                     # «Enviar ahora» (#31): the bubble says it cut the step.

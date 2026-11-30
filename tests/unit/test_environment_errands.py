@@ -542,6 +542,37 @@ def test_a_report_that_arrives_while_the_conversation_works_joins_its_turn(serve
     )
 
 
+def test_a_report_read_mid_turn_says_which_errands_it_was():
+    """steer.applied carries the errands, so the Engine marks them read (E6a)."""
+    from types import SimpleNamespace
+
+    from rinari.models.types import ChatMessage
+    from rinari.runtime.agent import AgentLoop
+
+    seen: list[tuple[str, dict]] = []
+    loop = AgentLoop.__new__(AgentLoop)
+    loop._activity_sink = lambda name, payload: seen.append((name, payload))
+    message = ChatMessage(
+        role="user",
+        content="[report]",
+        display_content="«PC de casa»",
+        origin={
+            "kind": "user",
+            "steer_id": "st-1",
+            "source": "errand_report",
+            "errands": ["err-1"],
+            "reports": {"err-1": "Está en D:/Informes"},
+            "environments": {"err-1": "PC de casa"},
+        },
+    )
+    loop._append_steering(SimpleNamespace(history=[]), [message])
+    name, payload = seen[0]
+    assert name == "steer.applied" and payload["source"] == "errand_report"
+    assert payload["errands"] == ["err-1"]
+    assert payload["reports"] == {"err-1": "Está en D:/Informes"}
+    assert payload["environments"] == {"err-1": "PC de casa"}
+
+
 def test_the_owner_writing_resets_the_chain_and_gives_the_errand_their_words(server, tmp_path):
     sid = _chat(server, tmp_path)
     turn = _live_turn(server, sid, errand_chain=5, owner_text="")
