@@ -5265,6 +5265,58 @@ another PC. Conversations live in one; devices and chats are only windows.
   the binding `owner`, and the host picks the owner's private chat. When it
   cannot, the result says why: no server linked, the server is offline, no
   chat set up, or the asked chat is missing (with the ones there are).
+- **Errands between environments** (`environment_errand_v1`, plan «Entornos»
+  E6a): a conversation asks another of the owner's environments to do a step
+  there. The Engines never talk to each other; the host of the one that asks
+  routes it.
+  - `host.declare` takes `environments: [{id, name, online}]`, the owner's
+    other environments the host reaches (`id` is that environment's own id).
+    With at least one, a turn may call `environment.errand {environment,
+    instruction}` (on demand: a runtime fact lists them and the conversation
+    announces its exact `tool.call`).
+  - The Engine keeps the errand (`errands_out`) and asks its host with
+    `channel.requested`, binding `environment`, tool `environment.errand`.
+    The arguments are `{errand_id, environment: {id, name}, instruction,
+    owner_message, from: {session_id, title?, environment?}, via?}`;
+    `owner_message` is what the owner wrote in the turn that asked, set by
+    the Engine (null when the owner did not write it). The host answers
+    with `channel.resolve` as soon as it has started it there (`{ok: true,
+    data: {session_id?}}`), or with an error that the model reads (offline,
+    refused): the turn does not wait for the result.
+  - In the environment asked, the host calls `environment.errand.start
+    {errand_id, from: {environment: {id, name}, session_id, title?},
+    instruction, owner_message?, reply?: {channel, chat?}, via?}`. It runs in
+    the errand conversation of that asking conversation (one per asking
+    conversation, `lineage_kind` `errand` with the source in `brief`, made
+    again if it was closed or deleted). An errand that arrives while another
+    works there waits in its queue. The same `errand_id` twice is one errand.
+  - That turn has origin `{kind: environment, errand_id, environment,
+    session_id, request, owner_message?, reply?}` and `memory_origin`
+    `automation`. It counts as the owner for what it can do and takes the
+    permissions of the conversation it runs in. What needs the owner's own
+    words (a memory saved without asking, a skill authorized by a quote)
+    reads `owner_message`, never the instruction. It cannot send an errand of
+    its own, nor can a child it opens. `owner.deliver` from it carries
+    `reply_to`, the chat the errand was asked from.
+  - When that turn ends the Engine emits `environment.errand.finished
+    {errand}` with `state` done, failed or interrupted and `report {text,
+    summary, files, session_id, turn_id, terminal, error?}`. The host passes
+    it to the Engine that asked with `environment.errand.report {errand_id,
+    state, report}` (`recorded`; `already` after the first, `unknown` for an
+    errand it does not have).
+  - The report wakes the conversation that asked: it joins its running turn,
+    or a new turn starts with origin `{kind: automation, source:
+    errand_report, errands, reports, environments, errand_chain}` and the `via` of the turn
+    that asked, so it answers in the same window or chat. Errands sent one
+    after another from reports stop at 8 without a message from the owner; a
+    message of the owner resets the count.
+  - Open errands live in the Engine that asked. `environment.errand.list
+    {direction?: out | in, open?: true}` and `environment.errand.get
+    {errand_id}` let a host that restarts or reconnects ask how they ended,
+    instead of making a report up. Errands that were queued or running when
+    an Engine stopped are interrupted when it starts again.
+  - Every change of an errand emits `environment.errand.updated {errand}` for
+    every window. Errand views never show `owner_message` nor `via`.
 - **Connectors that hold the owner's own content** (`mcp_content_trust_v1`):
   `mcp.content_trust.set {name, own_content}`; such a server's results do not
   raise the guard of external content. MCP views carry `own_content`.

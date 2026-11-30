@@ -261,6 +261,7 @@ def test_the_host_declares_what_it_has_and_the_engine_keeps_the_last_declaration
         "channels": [],
         "server": {"name": "Mi servidor", "online": True, "channels": ["telegram"]},
         "browser": True,
+        "environments": [],
     }
     assert declared["environment"]["id"]
     assert declared["delivery"]["available"] is True

@@ -269,6 +269,10 @@ def test_a_turn_that_only_compacts_leaves_nothing_to_read(server, tmp_path, monk
     seq = events.done(sid)["payload"]["seq"]
     _ok(server, "session.read", {"items": [{"session_id": sid, "seq": seq}]})
     events.clear()
+    # Its end event comes a moment before the turn lets go of the conversation.
+    deadline = time.time() + 10
+    while server.has_active_turns() and time.time() < deadline:
+        time.sleep(0.02)
     _ok(server, "context.compact", {"session_id": sid})
     assert events.done(sid)["payload"]["kind"] == "compaction"
     assert events.unread() == []

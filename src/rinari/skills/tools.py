@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from rinari.skills.manifest import SkillError
+from rinari.skills.service import quotes_owner
 
 #: Turn commands that are the owner asking for a skill change: `/learn`,
 #: `/lesson` (save what a turn taught) and `/merge-skills`.
@@ -268,6 +269,15 @@ def skill_tools(host: SkillToolHost):
             message_id = service.owner_message_quoting(_sid(ctx), quote)
             if message_id:
                 authorization = {"source": "owner_request", "message_id": message_id}
+        elif (
+            save
+            and isinstance(quote, str)
+            and getattr(ctx, "origin_kind", "") == "environment"
+            # An errand: the owner's words are the message they wrote in the
+            # environment that asked, never the instruction Rinari wrote (D17).
+            and quotes_owner(getattr(ctx, "owner_text", ""), quote)
+        ):
+            authorization = {"source": "owner_request", "errand": True}
         owner_asked = authorization is not None
         try:
             method = service.propose if save else service.validate_draft

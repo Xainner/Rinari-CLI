@@ -393,6 +393,15 @@ CAPABILITIES: dict[str, bool] = {
     # reads what it had. Every change: session.unread.changed {items:
     # [{session_id, read_seq, result_seq, unread}]}, for every window.
     "session_read_v1": True,
+    # Plan «Entornos» E6a (D16-D20): errands between environments. host.declare
+    # takes `environments` [{id, name, online}], and then a turn may call
+    # environment.errand (on demand): the Engine keeps it and asks its host with
+    # channel.requested (binding `environment`). In the environment asked the
+    # host calls environment.errand.start; its turn has origin `environment`,
+    # and its end is environment.errand.finished. The host passes the report
+    # back with environment.errand.report, which wakes the conversation.
+    # environment.errand.list / .get let a host that restarts catch up.
+    "environment_errand_v1": True,
 }
 
 

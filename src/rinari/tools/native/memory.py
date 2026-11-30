@@ -402,10 +402,13 @@ def memory_propose(input: dict, ctx: ToolContext) -> ToolResult:
     turn_state = getattr(ctx, "turn_state", None)
     trusted = True
     untrusted_reason = ""
-    if getattr(ctx, "origin_kind", "user") != "user":
+    origin_kind = getattr(ctx, "origin_kind", "user")
+    # An errand that the owner's own message asked for in another environment (D17).
+    errand_by_owner = origin_kind == "environment" and bool(getattr(ctx, "owner_text", ""))
+    if origin_kind != "user" and not errand_by_owner:
         trusted = False
         untrusted_reason = "learned in a turn the owner did not start"
-    elif turn_state is not None and getattr(turn_state, "external_content", False):
+    if trusted and turn_state is not None and getattr(turn_state, "external_content", False):
         # Text read from the web or an MCP server may be steering the model:
         # what it learned after that waits for the owner even in auto mode.
         trusted = False

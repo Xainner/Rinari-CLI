@@ -1014,6 +1014,15 @@ class PolicyEngine:
                 risk=risk,
                 risk_class=risk_class,
             )
+        if capability == "environment.errand":
+            # The errand runs with the permissions of the conversation that does it.
+            return PolicyDecision(
+                action=PolicyAction.ALLOW if not read_only else PolicyAction.DENY,
+                capability=capability,
+                reason="Host-routed errand to another of the owner's environments",
+                risk=risk,
+                risk_class=risk_class,
+            )
         if capability == "owner.deliver":
             # Only ever the owner's own private chat, chosen by the host.
             return PolicyDecision(

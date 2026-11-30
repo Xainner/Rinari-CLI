@@ -63,6 +63,14 @@ MAX_STREAM_CHARS = 64_000
 _TOOL_ENDS = frozenset({"tool.completed", "tool.failed", "tool.cancelled"})
 
 
+def _errand_owner_text(origin: dict[str, Any] | None) -> str:
+    """The owner's words behind an errand's turn, as the asking Engine sent them (D17)."""
+    origin = origin or {}
+    if origin.get("kind") != "environment":
+        return ""
+    return str(origin.get("owner_message") or "")
+
+
 def _origin_kind(origin: dict[str, Any] | None) -> str:
     """Who a turn's message comes from, for the tools that only trust the owner.
 
@@ -168,6 +176,11 @@ class _ActiveTurn:
     # It wrote a final text or changed files: its end leaves something to read
     # (plan «Entornos», D13).
     wrote_result: bool = False
+    # The owner's last own words in this turn (the message that started it or one
+    # sent while it runs): an errand carries them as they are (D17).
+    owner_text: str = ""
+    # Errands sent in a row without a message from the owner (D18).
+    errand_chain: int = 0
     # What the goal runner needs from a finished turn (plan 0.4.0 #23).
     goal_result: Any = None
     goal_error: tuple[str, str] = ("", "")
@@ -329,6 +342,10 @@ class TurnManager:
         from rinari.engine_protocol.children import ChildSessions
 
         self.children = ChildSessions(self)
+        from rinari.engine_protocol.errands import Errands
+
+        # Errands between environments (plan «Entornos», E6a).
+        self.errands = Errands(self)
         # Nor leaves its turns open: one that died mid-turn is closed now.
         self.reconcile_orphan_turns()
         try:
@@ -969,6 +986,10 @@ class TurnManager:
             read_only=read_only,
             activate_tools=tuple(activate_tools),
         )
+        if memory_origin in ("interactive", "owner_channel") and _origin_kind(origin) == "user":
+            turn.owner_text = (display_message or message or "").strip()
+        chain = (origin or {}).get("errand_chain")
+        turn.errand_chain = chain if isinstance(chain, int) and chain > 0 else 0
         with self._lock:
             record = self._services.sessions.show(session_id)
             for active in self._turns.values():
@@ -993,6 +1014,7 @@ class TurnManager:
             },
         )
         self.children.before_turn(turn)
+        self.errands.started(origin, turn_id)
         thread = threading.Thread(
             target=self._run_turn,
             args=(turn_id, record, message, reasoning_effort),
@@ -1470,6 +1492,7 @@ class TurnManager:
             self._start_next_queued(turn.session_id)
             self._goal_after_turn(turn)
             self.children.after_turn(turn)
+            self.errands.after_turn(turn)
 
     def _watch_processes(self, turn: _ActiveTurn, context: Any, processes: Any) -> None:
         """Tell the model what it has running, and what ends during the turn (#90)."""
@@ -1604,6 +1627,12 @@ class TurnManager:
                         if not turn.remote_target
                         else {}
                     ),
+                    **(
+                        {"errand_host": lambda args, ctx: self.errands.request(turn, args, ctx)}
+                        if not turn.remote_target and self.errands.announce(turn)
+                        else {}
+                    ),
+                    owner_text=_errand_owner_text(turn.origin),
                 )
                 session.next_turn_command = turn.command
                 # A child born after its mother read external content keeps the
@@ -1737,6 +1766,11 @@ class TurnManager:
                         f"Too many unread messages ({MAX_QUEUE_DEPTH}).",
                     )
                 turn.steer_count += 1
+                if source is None:
+                    # The owner wrote: an errand from here carries these words, and
+                    # the count of errands in a row starts again (D17, D18).
+                    turn.owner_text = text
+                    turn.errand_chain = 0
                 steer_id = f"{turn.turn_id}:steer_{turn.steer_count}"
                 body = (
                     f"{attachment_context}\n\nUser request:\n{text}" if attachment_context else text
@@ -1948,7 +1982,11 @@ class TurnManager:
     def _settle_steering(self, turn: _ActiveTurn, leftover: list[ChatMessage]) -> None:
         # A child's report the mother did not read stays unreported: her turn's
         # end wakes her with it (#100).
-        leftover = [m for m in leftover if (m.origin or {}).get("source") != "child_report"]
+        leftover = [
+            m
+            for m in leftover
+            if (m.origin or {}).get("source") not in ("child_report", "errand_report")
+        ]
         if not leftover:
             return
         texts = [item.display_content or item.content for item in leftover]
@@ -2305,6 +2343,8 @@ class TurnManager:
             if event_name == "steer.applied" and payload.get("source") == "child_report":
                 # The mother read the reports inside her turn (#100).
                 self.children.reports_read(turn.session_id, payload.get("children") or [])
+            if event_name == "steer.applied" and payload.get("source") == "errand_report":
+                self.errands.reports_read(turn.session_id, payload.get("errands") or [])
             effective = (
                 payload.get("child_event", event_name)
                 if event_name == "agent.activity"
@@ -2920,6 +2960,10 @@ class TurnManager:
         arguments: dict[str, Any] = {"channel": channel, "files": uris}
         if isinstance(text, str) and text.strip():
             arguments["text"] = text
+        reply = (turn.origin or {}).get("reply")
+        if (turn.origin or {}).get("kind") == "environment" and isinstance(reply, dict):
+            # An errand asked from a chat: what it sends goes to that chat (D20).
+            arguments["reply_to"] = dict(reply)
         bound = SimpleNamespace(
             channel={"binding_id": OWNER_BINDING, "capabilities": ["owner.deliver"]},
             # The broker names a call by operation and tool call: a turn the owner

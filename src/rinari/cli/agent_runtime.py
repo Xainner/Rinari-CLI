@@ -281,6 +281,24 @@ def _owner_delivery_fact(services: ServiceContainer) -> str | None:
     )
 
 
+def _environments_fact(services: ServiceContainer) -> str | None:
+    """The owner's other environments this one reaches, in one line (plan «Entornos», E6a)."""
+    host = getattr(services, "host", None)
+    if host is None or host.get() is None:
+        return None
+    environments = host.environments()
+    if not environments:
+        return None
+    listed = ", ".join(
+        f"{item['name']} ({'online' if item['online'] else 'offline'})" for item in environments
+    )
+    return (
+        f"the owner's other environments reachable from here: {listed}. What needs one of "
+        "them (files or programs on that computer) goes as an errand with environment.errand "
+        "(run it through tool.call as announced in the conversation); its report wakes you here"
+    )
+
+
 def _host_tools(services: ServiceContainer, tool_ctx: object) -> tuple[str, ...]:
     """The host's on-demand tools this turn can use, announced with their exact call.
 
@@ -299,6 +317,8 @@ def _host_tools(services: ServiceContainer, tool_ctx: object) -> tuple[str, ...]
     )
     if getattr(tool_ctx, "owner_host", None) is not None and _owner_delivery_fact(services):
         names.append("owner.deliver")
+    if getattr(tool_ctx, "errand_host", None) is not None:
+        names.append("environment.errand")
     return tuple(names)
 
 
@@ -1364,6 +1384,8 @@ def build_agent_session(
     origin_kind: str = "user",
     session_grants: list | None = None,
     owner_host=None,
+    errand_host=None,
+    owner_text: str = "",
 ) -> AgentSession:
     def preparing(stage: str) -> None:
         if activity_sink is not None:
@@ -1452,6 +1474,8 @@ def build_agent_session(
         exposure=_exposure_for(services, record, root),
         channel_host=channel_host,
         owner_host=owner_host,
+        errand_host=errand_host,
+        owner_text=owner_text,
         host=getattr(services, "host", None),
         origin_kind=origin_kind,
     )
@@ -1462,7 +1486,7 @@ def build_agent_session(
         root,
         token,
         # Subagents never inherit the owner's channel binding nor their chats.
-        replace(tool_ctx, channel_host=None, owner_host=None),
+        replace(tool_ctx, channel_host=None, owner_host=None, errand_host=None),
         policy,
         gateway,
         activity_sink,
@@ -3079,6 +3103,12 @@ def _run_turn_unlocked(
     # The date, the model (it can be switched mid-session) and the rest of
     # the runtime facts follow the turn, not the session's creation.
     environment = {**(base.environment or {}), **_runtime_facts(services, session.record)}
+    # The owner's other environments, when this turn may send them an errand.
+    environment.pop("environments", None)
+    if getattr(session.context.tool_ctx, "errand_host", None) is not None:
+        errands = _environments_fact(services)
+        if errands:
+            environment["environments"] = errands
     if environment != base.environment:
         base = replace(base, environment=environment)
         session.context.assembler_base = base
