@@ -161,6 +161,22 @@ def test_untrusted_turns_propose_instead_of_saving(app_ctx, tmp_path) -> None:
     assert any("did not start" in reason for reason in reasons)
 
 
+def test_an_errand_counts_as_the_owner_only_with_their_own_message(app_ctx, tmp_path) -> None:
+    """Plan «Entornos», D17: an errand's turn trusts the owner's words, not Rinari's instruction."""
+    memory, ctx, _ = _tool_ctx(app_ctx, tmp_path)
+    memory.set_learned_facts_mode("auto")
+    asked = memory_propose(
+        {"topic": "pc", "text": "The reports live in D:/Informes"},
+        replace(ctx, origin_kind="environment", owner_text="Guarda dónde están los informes"),
+    )
+    assert asked.data["status"] == "saved"
+    unasked = memory_propose(
+        {"topic": "pc2", "text": "The backups live in E:/Copias"},
+        replace(ctx, origin_kind="environment", owner_text=""),
+    )
+    assert unasked.data["status"] == "pending"
+
+
 def test_secrets_are_refused_including_redactor_shapes(app_ctx, tmp_path) -> None:
     memory, ctx, _ = _tool_ctx(app_ctx, tmp_path)
     memory.set_learned_facts_mode("auto")

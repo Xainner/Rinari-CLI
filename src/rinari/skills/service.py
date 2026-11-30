@@ -88,6 +88,12 @@ def _normalized_quote(text: str) -> str:
     return " ".join(text.split()).strip(_QUOTE_MARKS).casefold()
 
 
+def quotes_owner(owner_text: str, quote: str) -> bool:
+    """Whether `quote` is in words the owner wrote (an errand's owner message)."""
+    needle = _normalized_quote(quote or "")
+    return len(needle) >= MIN_OWNER_QUOTE and needle in _normalized_quote(owner_text or "")
+
+
 # Injected in front of a standard skill's body: it was written for another
 # agent, so its tool names and "run this script" steps need Rinari's mapping.
 _STANDARD_PREAMBLE = """\

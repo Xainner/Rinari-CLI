@@ -27,6 +27,7 @@ __all__ = ["all_native_tools"]
 def all_native_tools() -> list[ToolDefinition]:
     from rinari.tools.native.audio import audio_tools
     from rinari.tools.native.checklist import checklist_tools
+    from rinari.tools.native.environment import environment_tools
     from rinari.tools.native.followup import followup_tools
     from rinari.tools.native.goal import goal_tools
     from rinari.tools.native.instructions import instructions_tools
@@ -43,6 +44,7 @@ def all_native_tools() -> list[ToolDefinition]:
         *instructions_tools(),
         *audio_tools(),
         *owner_tools(),
+        *environment_tools(),
         *artifact_tools(),
         *filesystem_tools(),
         *image_tools(),
