@@ -25,6 +25,11 @@ HOME_ID_FILE = "home-id"
 #: Lock que serializa la publicación del identificador entre procesos.
 HOME_ID_LOCK_FILE = "home-id.lock"
 
+#: Los identificadores que el home tuvo antes de renovarlo, uno por línea. Las
+#: credenciales del sistema guardadas bajo ellos se siguen leyendo (plan
+#: «Entornos», D1).
+HOME_ID_PREVIOUS_FILE = "home-id.previous"
+
 #: Segundos de espera si otro proceso está publicando el identificador.
 HOME_ID_LOCK_TIMEOUT = 5.0
 
@@ -100,6 +105,53 @@ def home_identifier(root: Path) -> str:
     except OSError:
         # Home sin permiso de escritura: identificador determinista y estable.
         return _fallback_identifier(root)
+
+
+def previous_home_identifiers(root: Path) -> tuple[str, ...]:
+    """Los identificadores anteriores del home, del más viejo al más reciente."""
+    seen: list[str] = []
+    with contextlib.suppress(OSError):
+        text = (Path(root) / HOME_ID_PREVIOUS_FILE).read_text(encoding="utf-8")
+        for line in text.splitlines():
+            value = line.strip()
+            if value and value not in seen:
+                seen.append(value)
+    return tuple(seen)
+
+
+def renew_home_identifier(root: Path) -> tuple[str, str]:
+    """Da al home un identificador nuevo y devuelve ``(anterior, nuevo)``.
+
+    Lo pide un Gateway que ve el mismo entorno desde dos máquinas (una carpeta
+    de datos clonada). El anterior queda primero en ``home-id.previous``, para
+    que las credenciales del sistema guardadas bajo él se sigan resolviendo; el
+    nuevo se publica al final, con el mismo reemplazo atómico de siempre.
+    """
+    root = Path(root)
+    path = root / HOME_ID_FILE
+    try:
+        with file_lock(root / HOME_ID_LOCK_FILE, timeout=HOME_ID_LOCK_TIMEOUT):
+            previous = _read_home_id(path) or _fallback_identifier(root)
+            known = list(previous_home_identifiers(root))
+            if previous not in known:
+                known.append(previous)
+                listing = root / f"{HOME_ID_PREVIOUS_FILE}.{uuid4().hex}.tmp"
+                try:
+                    listing.write_text("".join(f"{value}\n" for value in known), encoding="utf-8")
+                    os.replace(listing, root / HOME_ID_PREVIOUS_FILE)
+                except OSError:
+                    with contextlib.suppress(OSError):
+                        listing.unlink()
+                    raise
+            fresh = uuid4().hex[:16]
+            if not _publish_home_id(root, path, fresh):
+                raise OSError(f"could not publish {HOME_ID_FILE} in {root}")
+            return previous, fresh
+    except LockTimeoutError:
+        raise HomeIdUnavailableError(
+            f"Another process is publishing {HOME_ID_FILE} for {root}",
+            hint="Retry in a moment; the identifier must be the same for every process.",
+        ) from None
 
 
 _STANDARD_DIRS = (

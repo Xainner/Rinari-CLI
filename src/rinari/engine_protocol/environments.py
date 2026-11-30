@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import Any
 
 from rinari.engine_protocol.errors import INVALID_PARAMS, EngineProtocolError
-from rinari.shared.paths import home_identifier
+from rinari.shared.paths import home_identifier, previous_home_identifiers, renew_home_identifier
 
 #: Non-secret file with the environment's name and public key.
 ENVIRONMENT_FILE = "environment.json"
@@ -148,6 +148,25 @@ class EnvironmentIdentity:
                 "name_set": _clean_name(data.get("name")) is not None,
                 "public_key": public_key,
             }
+
+    def renew(self) -> dict[str, Any]:
+        """A new id and key pair for this environment; the name and secrets stay.
+
+        A Gateway asks for it when the same id reaches it from two machines (a
+        copied data folder, plan «Entornos» D1). The old id is put on record
+        before the new one is published, so the OS credential store keeps
+        resolving what was saved under it.
+        """
+        with self._lock:
+            renew_home_identifier(self._home)
+            rescope = getattr(self._credentials, "rescope", None)
+            if callable(rescope):
+                rescope(home_identifier(self._home), previous_home_identifiers(self._home))
+            data = self._read()
+            data.pop("public_key", None)
+            data.pop("key_ref", None)
+            self._write(data)
+        return self.describe()
 
     def rename(self, name: Any) -> dict[str, Any]:
         """A new name, or ``None`` to go back to the machine's name."""
