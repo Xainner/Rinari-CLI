@@ -153,6 +153,13 @@ def _collect_until(server, session_id, timeout=30.0):
     return seen
 
 
+def _idle(server, timeout=10.0) -> None:
+    """Its end event comes a moment before the turn lets go of the conversation."""
+    deadline = time.time() + timeout
+    while server.has_active_turns() and time.time() < deadline:
+        time.sleep(0.02)
+
+
 def _answer() -> ModelResponse:
     return ModelResponse(content="hola", stop_reason=StopReason.END_TURN)
 
@@ -1898,6 +1905,7 @@ def test_compact_and_continue_runs_the_message_in_the_same_turn(
         _req("t1", "session.turn.start", {"session_id": session_id, "message": "hi"})
     )
     assert _collect_until(server, session_id)[-1]["event"] == "turn.completed"
+    _idle(server)
 
     bad = server.handle_line(
         _req("c0", "context.compact", {"session_id": session_id, "continue_with": " "})
@@ -1926,6 +1934,7 @@ def test_plain_compaction_does_not_continue(server, tmp_path, monkeypatch) -> No
         _req("t1", "session.turn.start", {"session_id": session_id, "message": "hi"})
     )
     _collect_until(server, session_id)
+    _idle(server)
     server.handle_line(_req("c1", "context.compact", {"session_id": session_id}))
     completed = _collect_until(server, session_id)[-1]
     assert completed["payload"]["kind"] == "compaction"
