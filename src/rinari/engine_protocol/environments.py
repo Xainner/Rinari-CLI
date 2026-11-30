@@ -90,8 +90,8 @@ class EnvironmentIdentity:
         temporary.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         os.replace(temporary, self._file)
 
-    def _new_key_pair(self) -> str:
-        """Create the pair, keep the private half as a secret, return the public one."""
+    def _new_key_pair(self) -> tuple[str, str]:
+        """Create the pair, keep the private half as a secret; return (public key, secret ref)."""
         from cryptography.hazmat.primitives import serialization
         from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
@@ -104,23 +104,42 @@ class EnvironmentIdentity:
         public = key.public_key().public_bytes(
             serialization.Encoding.Raw, serialization.PublicFormat.Raw
         )
-        self._credentials.store_secret(
+        ref = self._credentials.store_secret(
             PRIVATE_KEY_SECRET, base64.b64encode(private).decode("ascii")
         )
-        return f"{KEY_ALGORITHM}:{base64.urlsafe_b64encode(public).decode('ascii').rstrip('=')}"
+        encoded = base64.urlsafe_b64encode(public).decode("ascii").rstrip("=")
+        return f"{KEY_ALGORITHM}:{encoded}", ref
+
+    def _has_private_half(self, data: dict[str, Any]) -> bool:
+        """Whether this machine holds the private half of the stored public key.
+
+        A data folder copied to another machine brings environment.json but
+        not the OS credential store: it would present the same id and public
+        key without being able to open anything. Then the pair is created
+        again (the id stays), and a Gateway sees a different key for that id.
+        """
+        ref = data.get("key_ref")
+        if not isinstance(ref, str) or not ref:
+            return False
+        try:
+            return bool(self._credentials.exists(ref))
+        except Exception:  # the backend that held it is not available here
+            return False
 
     def describe(self) -> dict[str, Any]:
         """``{id, name, public_key}``; the pair is created the first time."""
         with self._lock:
             data = self._read()
             public_key = data.get("public_key")
-            if not isinstance(public_key, str) or not public_key.startswith(f"{KEY_ALGORITHM}:"):
+            stored = isinstance(public_key, str) and public_key.startswith(f"{KEY_ALGORITHM}:")
+            if not stored or not self._has_private_half(data):
                 try:
-                    public_key = self._new_key_pair()
+                    public_key, ref = self._new_key_pair()
                 except Exception:  # a home without a usable credential store
                     public_key = None
                 else:
                     data["public_key"] = public_key
+                    data["key_ref"] = ref
                     with contextlib.suppress(OSError):
                         self._write(data)
             return {

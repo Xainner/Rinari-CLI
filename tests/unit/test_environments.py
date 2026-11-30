@@ -128,7 +128,9 @@ def test_the_hello_names_the_environment_by_its_random_id_not_its_path(server, s
     # The private half is a secret of this environment, never in the hello or the file.
     assert services.credentials.exists(f"file://{PRIVATE_KEY_SECRET}")
     stored = (home / "environment.json").read_text(encoding="utf-8")
-    assert "private" not in stored
+    # The file points at the secret; the private half itself is not in it.
+    assert services.credentials.resolve(f"file://{PRIVATE_KEY_SECRET}") not in stored
+    assert json.loads(stored)["key_ref"] == f"file://{PRIVATE_KEY_SECRET}"
     # The same key on every greeting.
     assert server.hello()["environment"]["public_key"] == environment["public_key"]
     assert greeting["capabilities"]["environment_identity_v1"] is True
@@ -148,6 +150,19 @@ def test_the_public_key_matches_the_private_half_kept_as_a_secret(server, servic
         .public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
     )
     assert base64.urlsafe_b64encode(derived).decode().rstrip("=") == public
+
+
+def test_a_copied_data_folder_gets_a_new_key_pair_and_keeps_its_id(server, services):
+    """environment.json travels with a copied folder; the private half does not."""
+    first = server.hello()["environment"]
+    # The copy lands on a machine whose credential store never held the key.
+    assert services.credentials.delete(f"file://{PRIVATE_KEY_SECRET}")
+    again = server.hello()["environment"]
+    assert again["id"] == first["id"]
+    assert again["public_key"] and again["public_key"] != first["public_key"]
+    assert services.credentials.exists(f"file://{PRIVATE_KEY_SECRET}")
+    # From then on the new pair is stable.
+    assert server.hello()["environment"]["public_key"] == again["public_key"]
 
 
 def test_an_environment_is_renamed_and_goes_back_to_the_machine_name(server):
