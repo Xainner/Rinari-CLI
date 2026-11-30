@@ -471,6 +471,12 @@ class ToolContext:
     # Public web snapshots only, bounded and scoped to the runtime session.
     web_snapshots: dict[str, Any] = field(default_factory=dict)
     channel_host: Any = None
+    # `owner.deliver`: the turn's way to the owner's own chat through its host
+    # (owner_delivery_v1). None outside an Engine turn (CLI, subagents).
+    owner_host: Any = None
+    # What the Engine's host declared (environments.HostState): tools say from it
+    # where something missing here can be had. None outside an Engine.
+    host: Any = None
     # Provenance ceiling of the running turn: `user` (owner request),
     # `peer` (started by a message from another agent) or `automation`.
     # A peer-originated turn cannot mutate files, run shell, drive the

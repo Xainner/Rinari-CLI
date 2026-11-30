@@ -101,7 +101,11 @@
     "mcpImportCandidate",
     "mcpImportSource",
     "mcpImportResult",
-    "mcpProjectOffers"
+    "mcpProjectOffers",
+    "messageVia",
+    "environmentIdentity",
+    "hostDeclaration",
+    "sessionWaiting"
   ],
   "$defs": {
     "webPreview": {
@@ -713,7 +717,14 @@
         "mcp.import.scan",
         "mcp.import.apply",
         "mcp.project_offers.list",
-        "mcp.project_offers.decide"
+        "mcp.project_offers.decide",
+        "environment.get",
+        "environment.update",
+        "host.declare",
+        "host.get",
+        "approval.list",
+        "channel.delivery.report",
+        "mcp.content_trust.set"
       ]
     },
     "event": {
@@ -839,7 +850,11 @@
         "steer.updated",
         "steer.cancelled",
         "mcp.auth.progress",
-        "mcp.auth.finished"
+        "mcp.auth.finished",
+        "session.created",
+        "environment.changed",
+        "channel.delivery.failed",
+        "channel.delivery.updated"
       ]
     },
     "attachment": {
@@ -1154,6 +1169,14 @@
             "object",
             "null"
           ]
+        },
+        "running": {
+          "type": "boolean",
+          "description": "session.list only: a turn is running in it now."
+        },
+        "waiting": {
+          "$ref": "#/$defs/sessionWaiting",
+          "description": "session.list only: approvals and questions waiting for the owner."
         }
       },
       "additionalProperties": true
@@ -2543,6 +2566,17 @@
             "null"
           ],
           "description": "A scheduled run in its conversation: the task's name, to show with the message."
+        },
+        "via": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/messageVia"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The window the owner wrote from («desde Telegram»), when the host said it."
         }
       }
     },
@@ -6837,6 +6871,157 @@
         "offers",
         "answered"
       ]
+    },
+    "messageVia": {
+      "type": "object",
+      "description": "The window a message was written from, set by the host (plan «Entornos»).",
+      "required": [
+        "window"
+      ],
+      "properties": {
+        "window": {
+          "enum": [
+            "desktop",
+            "mobile",
+            "web",
+            "telegram",
+            "whatsapp",
+            "discord"
+          ]
+        },
+        "device": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "label": {
+          "type": "string",
+          "maxLength": 128
+        }
+      },
+      "additionalProperties": false
+    },
+    "environmentIdentity": {
+      "type": "object",
+      "description": "Where an Engine lives: the random id of <home>/home-id, its name and the public half of its X25519 key (x25519:<base64url>). Sent in the hello.",
+      "required": [
+        "id",
+        "name",
+        "name_set",
+        "public_key"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "name_set": {
+          "type": "boolean",
+          "description": "False: the machine name is used."
+        },
+        "public_key": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "hostDeclaration": {
+      "type": "object",
+      "description": "What the host that started the Engine is and has at hand (host.declare). A desktop linked to a Rinari server names it with whether it is reachable and its chats; a Gateway declares its own channels.",
+      "required": [
+        "kind",
+        "name",
+        "channels",
+        "server",
+        "browser"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "desktop",
+            "gateway",
+            "cli"
+          ]
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "channels": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "telegram",
+              "whatsapp",
+              "discord"
+            ]
+          }
+        },
+        "server": {
+          "anyOf": [
+            {
+              "type": "object",
+              "required": [
+                "name",
+                "online",
+                "channels"
+              ],
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "online": {
+                  "type": "boolean"
+                },
+                "channels": {
+                  "type": "array",
+                  "items": {
+                    "enum": [
+                      "telegram",
+                      "whatsapp",
+                      "discord"
+                    ]
+                  }
+                }
+              },
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "browser": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "sessionWaiting": {
+      "type": "object",
+      "description": "What waits for the owner in a conversation now.",
+      "required": [
+        "approvals",
+        "questions"
+      ],
+      "properties": {
+        "approvals": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "questions": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
     }
   }
 }

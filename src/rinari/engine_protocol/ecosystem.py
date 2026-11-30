@@ -34,10 +34,19 @@ def mcp_row_view(
         "enabled": bool(row.get("enabled")),
         "connected": connected,
         "updated_at": row.get("updated_at"),
+        # Its results are the owner's own content (mcp_content_trust_v1).
+        "own_content": _own_content(row),
     }
     if details:
         view.update(details)
     return view
+
+
+def _own_content(row: dict) -> bool:
+    from rinari.mcp.config import stored_config
+    from rinari.mcp.service import OWN_CONTENT_KEY
+
+    return stored_config(row).get(OWN_CONTENT_KEY) is True
 
 
 def plugin_row_view(row: dict, diagnostics: list[dict] | None = None) -> dict[str, Any]:

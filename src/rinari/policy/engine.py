@@ -779,6 +779,21 @@ def classify_shell_risk(command: str, scope: SessionScope) -> ShellRisk:
 NO_EXTRA_COST = frozenset({"included", "local"})
 
 
+#: What a channel binding can grant (tools.native.channel.CAPABILITIES).
+_CHANNEL_CAPABILITIES = frozenset(
+    {
+        "channel.send_attachment",
+        "channel.reply",
+        "channel.delivery_get",
+        "channel.info",
+        "channel.send",
+        "channel.edit",
+        "channel.react",
+        "channel.poll",
+    }
+)
+
+
 class PolicyEngine:
     def __init__(self, *, network: NetworkPolicy | None = None) -> None:
         from rinari.policy.network import NetworkPolicy  # local: avoid import cycle
@@ -989,13 +1004,22 @@ class PolicyEngine:
             return self._allow(
                 capability, "presenting a result to the owner has no side effects", risk, risk_class
             )
-        if capability in {"channel.send_attachment", "channel.reply", "channel.delivery_get"}:
+        if capability in _CHANNEL_CAPABILITIES:
             return PolicyDecision(
                 action=PolicyAction.ALLOW
-                if not read_only or capability == "channel.delivery_get"
+                if not read_only or capability in {"channel.delivery_get", "channel.info"}
                 else PolicyAction.DENY,
                 capability=capability,
                 reason="Host-bound reply to the originating owner conversation",
+                risk=risk,
+                risk_class=risk_class,
+            )
+        if capability == "owner.deliver":
+            # Only ever the owner's own private chat, chosen by the host.
+            return PolicyDecision(
+                action=PolicyAction.ALLOW if not read_only else PolicyAction.DENY,
+                capability=capability,
+                reason="Host-bound delivery to the owner's own chat",
                 risk=risk,
                 risk_class=risk_class,
             )

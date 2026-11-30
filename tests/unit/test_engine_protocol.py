@@ -342,8 +342,13 @@ def test_stdio_end_to_end(server, tmp_path) -> None:
     assert code == 0
     lines = [json.loads(line) for line in stdout.getvalue().splitlines()]
     assert lines[0]["type"] == "hello"
+    # The new conversation is announced (session.created) between the responses.
+    created = [line for line in lines if line.get("event") == "session.created"]
+    assert len(created) == 1
+    lines = [line for line in lines if line.get("type") != "event"]
     assert lines[1]["id"] == "t1" and lines[1]["ok"] is True
     assert lines[2]["id"] == "t2" and lines[2]["ok"] is True
+    assert created[0]["payload"]["session"]["id"] == lines[2]["result"]["session"]["id"]
     assert lines[3]["ok"] is False and lines[3]["error"]["code"] == "BROKEN_FRAME"
     assert stderr.getvalue() == ""
 

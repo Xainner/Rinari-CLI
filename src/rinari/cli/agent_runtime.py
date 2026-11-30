@@ -230,6 +230,9 @@ def _runtime_facts(services: ServiceContainer, record: SessionRecord) -> dict[st
             "schedule.propose (in_this_conversation repeats it here; load it with "
             "capability.search); never wait for time inside a turn"
         )
+    delivery = _owner_delivery_fact(services)
+    if delivery:
+        facts["owner_chat"] = delivery
     # Long work: launch it, end the turn, be woken (Ideas-2, 23-oct).
     facts["long_work"] = (
         "work that takes minutes need not hold your turn: process.start (or a background "
@@ -247,6 +250,56 @@ def _runtime_facts(services: ServiceContainer, record: SessionRecord) -> dict[st
         "this is the model answering now"
     )
     return facts
+
+
+def _native_channel_line(channel_host) -> str:
+    """One line on the chat's native tools when the binding grants them (on demand)."""
+    granted = set(getattr(channel_host, "capabilities", None) or ())
+    native = sorted(granted & {"channel.send", "channel.poll", "channel.react", "channel.edit"})
+    if not native:
+        return ""
+    return (
+        " The owner's chat app shows native buttons, polls, reactions and edits: "
+        f"{', '.join(native)} and channel.info, run through tool.call as announced in the "
+        "conversation; a button's value or a vote comes back as the owner's next message, "
+        "so offer quick choices that way."
+    )
+
+
+def _owner_delivery_fact(services: ServiceContainer) -> str | None:
+    """What owner.deliver can reach from here, said in one line (it is on demand)."""
+    host = getattr(services, "host", None)
+    if host is None or host.get() is None:
+        return None
+    delivery = host.delivery()
+    if not delivery.get("available"):
+        return None
+    return (
+        "owner.deliver sends text and files to the owner's own chat on "
+        f"{', '.join(delivery['channels'])} when they ask to leave something there "
+        "(run it through tool.call as announced in the conversation)"
+    )
+
+
+def _host_tools(services: ServiceContainer, tool_ctx: object) -> tuple[str, ...]:
+    """The host's on-demand tools this turn can use, announced with their exact call.
+
+    The chat's native tools its binding grants, and owner.deliver when the host
+    can deliver to the owner's chat. They stay out of the core (and of the fixed
+    list): `_tools_note` names each once per conversation with its `tool.call`.
+    """
+    names: list[str] = []
+    channel_host = getattr(tool_ctx, "channel_host", None)
+    granted = set(getattr(channel_host, "capabilities", None) or ())
+    names.extend(
+        sorted(
+            granted
+            & {"channel.info", "channel.send", "channel.poll", "channel.react", "channel.edit"}
+        )
+    )
+    if getattr(tool_ctx, "owner_host", None) is not None and _owner_delivery_fact(services):
+        names.append("owner.deliver")
+    return tuple(names)
 
 
 def _ask_new_destinations(services: ServiceContainer, record: SessionRecord) -> bool:
@@ -1310,6 +1363,7 @@ def build_agent_session(
     children_host=None,
     origin_kind: str = "user",
     session_grants: list | None = None,
+    owner_host=None,
 ) -> AgentSession:
     def preparing(stage: str) -> None:
         if activity_sink is not None:
@@ -1397,6 +1451,8 @@ def build_agent_session(
         mcp=services.mcp,
         exposure=_exposure_for(services, record, root),
         channel_host=channel_host,
+        owner_host=owner_host,
+        host=getattr(services, "host", None),
         origin_kind=origin_kind,
     )
     parent_runtime = []
@@ -1405,8 +1461,8 @@ def build_agent_session(
         record,
         root,
         token,
-        # Subagents never inherit the owner's channel binding.
-        replace(tool_ctx, channel_host=None),
+        # Subagents never inherit the owner's channel binding nor their chats.
+        replace(tool_ctx, channel_host=None, owner_host=None),
         policy,
         gateway,
         activity_sink,
@@ -1543,7 +1599,7 @@ def build_agent_session(
             "conversation about it, not unrequested video generation. Original attachment "
             "URIs may be used as references; ask when the intended image is ambiguous. "
             "Narrate meaningful progress naturally. The host delivers the final answer; "
-            "do not duplicate it with channel.reply.",
+            "do not duplicate it with channel.reply." + _native_channel_line(channel_host),
         )
     services.context.restore_compact_state(context)
     preparing("context")
@@ -1848,7 +1904,9 @@ def _build_tools(
         from rinari.tools.native.artifact_import import artifact_import_tools
         from rinari.tools.native.channel import channel_tools
 
-        registry.register_all(channel_tools(channel_host))
+        registry.register_all(
+            channel_tools(channel_host, getattr(channel_host, "capabilities", None))
+        )
         registry.register_all(
             artifact_import_tools(services.artifacts, remote_target=remote_target)
         )
@@ -2969,7 +3027,11 @@ def _run_turn_unlocked(
     session.next_turn_command = ""
     session.next_turn_external = False
     session.next_turn_external_source = ""
-    wanted_tools = (*session.next_turn_tools, *_pinned_skill_tools(services, session.record))
+    wanted_tools = (
+        *session.next_turn_tools,
+        *_pinned_skill_tools(services, session.record),
+        *_host_tools(services, session.context.tool_ctx),
+    )
     session.next_turn_tools = ()
     notes = [_clock_note(services)]
     with contextlib.suppress(Exception):

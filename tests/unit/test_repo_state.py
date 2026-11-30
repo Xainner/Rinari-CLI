@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -147,5 +148,20 @@ def test_a_new_entry_at_the_root_refreshes_the_summary(tmp_path) -> None:
     first = state.analyze_repository(tmp_path)
     (tmp_path / "web").mkdir()
     (tmp_path / "web" / "m.ts").write_text("", encoding="utf-8")
+    again = state.analyze_repository(tmp_path)
+    assert again is not first and "typescript" in again.languages
+
+
+def test_a_new_entry_counts_even_when_the_folder_time_does_not_move(tmp_path) -> None:
+    # On Windows the folder's mtime moves in clock ticks: a module created in
+    # the same tick as the last look leaves it equal.
+    from rinari.repo import state
+
+    (tmp_path / "a.py").write_text("", encoding="utf-8")
+    first = state.analyze_repository(tmp_path)
+    stamp = tmp_path.stat().st_mtime_ns
+    (tmp_path / "web").mkdir()
+    (tmp_path / "web" / "m.ts").write_text("", encoding="utf-8")
+    os.utime(tmp_path, ns=(stamp, stamp))
     again = state.analyze_repository(tmp_path)
     assert again is not first and "typescript" in again.languages

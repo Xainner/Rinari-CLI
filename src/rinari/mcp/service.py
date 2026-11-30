@@ -66,6 +66,8 @@ from .transport import InProcessTransport, McpTransport, StdioTransport
 TRANSPORT_STDLIO = TRANSPORT_STDIO
 #: Upper bound for one `test`/`probe` exchange, whatever the server timeout.
 TEST_TIMEOUT_CAP_S = 30.0
+#: config_json key: the server's results are the owner's own content.
+OWN_CONTENT_KEY = "own_content"
 
 
 def _now(ctx: AppContext) -> str:
@@ -364,6 +366,9 @@ class McpService:
                 kept = stored_config(existing).get(tool_permissions.PERMISSIONS_KEY)
                 if kept:
                     config[tool_permissions.PERMISSIONS_KEY] = kept
+                # So does whether its results are the owner's own content.
+                if stored_config(existing).get(OWN_CONTENT_KEY) is True:
+                    config[OWN_CONTENT_KEY] = True
             row = self._ctx.mcp_server_repo.add(
                 server_id,
                 name=name,
@@ -1322,6 +1327,31 @@ class McpService:
             tool_permissions.stored_permissions(stored_config(row)), decision
         )
         return self._save_permissions(row, updated)
+
+    # -- the owner's own content (mcp_content_trust_v1) ------------------------
+
+    def owns_content(self, name: str) -> bool:
+        """Whether this server's results are the owner's own content.
+
+        A server the owner marks as theirs (their notes, their own vault)
+        does not count as outside content: reading from it does not raise
+        the guard of external content for the rest of the turn.
+        """
+        row = self._find_row(name)
+        return bool(row is not None and stored_config(row).get(OWN_CONTENT_KEY) is True)
+
+    def set_own_content(self, name: str, value: bool, *, scope: str | None = None) -> dict:
+        row = self._permission_row(name, scope)
+        config = stored_config(row)
+        if value:
+            config[OWN_CONTENT_KEY] = True
+        else:
+            config.pop(OWN_CONTENT_KEY, None)
+        # Same row, same id, folder and secrets: only config_json changes.
+        self._ctx.mcp_server_repo.set_config(
+            row["id"], json.dumps(config, sort_keys=True), _now(self._ctx)
+        )
+        return self._ctx.mcp_server_repo.find(row["name"], row["scope"]) or row
 
     def _permission_row(self, name: str, scope: str | None) -> dict:
         row = self._find_row(name) if scope is None else self._ctx.mcp_server_repo.find(name, scope)

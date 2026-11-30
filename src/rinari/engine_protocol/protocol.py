@@ -340,6 +340,47 @@ CAPABILITIES: dict[str, bool] = {
     # / .resolve keep its «To get started» list. Routines of kind "flow" start
     # a flow with no model.
     "agency_team_builder_v1": True,
+    # Plan «Entornos» (E1). The hello's `environment` {id, name, name_set,
+    # public_key}: the random id of <home>/home-id (home_id stays the digest of
+    # the path), a name (environment.update, environment.changed) and the public
+    # half of the environment's X25519 key, created with it.
+    "environment_identity_v1": True,
+    # host.declare {kind: desktop | gateway | cli, name?, channels?, server?:
+    # {name, online, channels?}, browser?} and host.get: what the host has at
+    # hand, declared again when it changes. The Engine says from it what it
+    # cannot do here and where it can.
+    "host_declaration_v1": True,
+    # `via` {window: desktop | mobile | web | telegram | whatsapp | discord,
+    # device?, label?} on session.turn.start, operation.start and
+    # session.turn.steer: kept in the message's origin and in turn.started.
+    "message_via_v1": True,
+    # Live events that are stored carry their `seq` in the session, so a window
+    # asks session.events from the last one it saw after a cut.
+    "live_event_seq_v1": True,
+    # session.created {session}: every conversation, whoever created it.
+    "session_created_v1": True,
+    # session.list: each session's `running` and `waiting` {approvals,
+    # questions}, `cursor` / `next_cursor` pages and `changed_since`.
+    "session_list_status_v1": True,
+    # approval.list {session_id?}: the approvals waiting now with their card;
+    # approval.requested carries requested_at / expires_at (an hour, like a
+    # question); an answer after one closed gets the decision that won.
+    "approval_list_v1": True,
+    # The chat's native tools in channel turns, when the binding grants them:
+    # channel.info / send / edit / react / poll (on demand, named in the prompt).
+    "channel_native_tools_v1": True,
+    # operation.start takes `command` like session.turn.start (`/learn`, a skill).
+    "operation_command_v1": True,
+    # mcp.content_trust.set {name, own_content}: a server whose results are the
+    # owner's own content does not raise the guard of external content.
+    "mcp_content_trust_v1": True,
+    # owner.deliver in every conversation, through the ChannelBroker with the
+    # binding "owner"; when the host cannot reach a chat it says why.
+    "owner_delivery_v1": True,
+    # channel.resolve may answer {accepted: true, delivery_id}; the host then
+    # reports channel.delivery.report {delivery_id, status: delivered | failed,
+    # reason?}; a failure leaves channel.delivery.failed in the conversation.
+    "channel_delivery_report_v1": True,
 }
 
 
