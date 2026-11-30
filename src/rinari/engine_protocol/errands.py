@@ -595,6 +595,15 @@ class Errands:
             ids = [e["errand_id"] for e in pending]
             # Where each one was done, for the line the chat shows.
             places = {e["errand_id"]: e["environment"]["name"] for e in pending}
+            # The files each one changed there, for the window to list (D20).
+            files = {
+                e["errand_id"]: list((e.get("report") or {}).get("files") or [])
+                for e in pending
+                if (e.get("report") or {}).get("files")
+            }
+            shown = {"errands": ids, "reports": reports, "environments": places}
+            if files:
+                shown["report_files"] = files
             blocks = "\n\n".join(_report_block(e) for e in pending)
             if self._busy(session_id):
                 message = (
@@ -611,7 +620,7 @@ class Errands:
                         prefix="",
                         source=REPORT_SOURCE,
                         display=names,
-                        origin_extra={"errands": ids, "reports": reports, "environments": places},
+                        origin_extra=shown,
                         queue_if_idle=False,
                     )
                 except EngineProtocolError:
@@ -637,9 +646,7 @@ class Errands:
                     origin={
                         "kind": "automation",
                         "source": REPORT_SOURCE,
-                        "errands": ids,
-                        "reports": reports,
-                        "environments": places,
+                        **shown,
                         "errand_chain": chain,
                     },
                     memory_origin="automation",

@@ -504,6 +504,8 @@ def test_the_report_wakes_the_conversation_in_the_window_that_asked(server, tmp_
     assert woke["origin"]["source"] == "errand_report" and woke["origin"]["errand_chain"] == 3
     assert woke["origin"]["errands"] == [errand_id]
     assert woke["origin"]["environments"] == {errand_id: "PC de casa"}
+    # The window lists the files it changed there (D20).
+    assert woke["origin"]["report_files"] == {errand_id: ["C:/Docs/informe.pdf"]}
     assert woke["via"] == {"window": "telegram"} and woke["message"] == "«PC de casa»"
     events.done(sid)
     said = "\n".join(str(m.content or "") for m in fake.requests[0].messages)
@@ -563,6 +565,7 @@ def test_a_report_read_mid_turn_says_which_errands_it_was():
             "errands": ["err-1"],
             "reports": {"err-1": "Está en D:/Informes"},
             "environments": {"err-1": "PC de casa"},
+            "report_files": {"err-1": ["D:/Informes/octubre.pdf"]},
         },
     )
     loop._append_steering(SimpleNamespace(history=[]), [message])
@@ -571,6 +574,7 @@ def test_a_report_read_mid_turn_says_which_errands_it_was():
     assert payload["errands"] == ["err-1"]
     assert payload["reports"] == {"err-1": "Está en D:/Informes"}
     assert payload["environments"] == {"err-1": "PC de casa"}
+    assert payload["report_files"] == {"err-1": ["D:/Informes/octubre.pdf"]}
 
 
 def test_the_owner_writing_resets_the_chain_and_gives_the_errand_their_words(server, tmp_path):

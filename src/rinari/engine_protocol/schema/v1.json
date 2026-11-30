@@ -2701,6 +2701,18 @@
             "null"
           ],
           "minimum": 0
+        },
+        "report_files": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
         }
       }
     },

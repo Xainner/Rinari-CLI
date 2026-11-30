@@ -1390,7 +1390,14 @@ class AgentLoop:
                     **{
                         key: (message.origin or {})[key]
                         # `via`: the window it was written from («desde Telegram»).
-                        for key in ("children", "errands", "reports", "environments", "via")
+                        for key in (
+                            "children",
+                            "errands",
+                            "reports",
+                            "environments",
+                            "report_files",
+                            "via",
+                        )
                         if (message.origin or {}).get(key)
                     },
                     # «Enviar ahora» (#31): the bubble says it cut the step.
