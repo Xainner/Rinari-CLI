@@ -5237,7 +5237,9 @@ another PC. Conversations live in one; devices and chats are only windows.
     read_seq, result_seq, unread}]}` for every window, watching that
     conversation or not. Session views (`session.list`, `session.get`,
     `session.created`) carry `read_seq`, `result_seq` and `unread`, and
-    `changed_since` also returns a conversation read elsewhere.
+    `changed_since` also returns a conversation read elsewhere. Each turn of
+    `session.timeline` carries `terminal_seq`, the seq a window reads that
+    result up to.
   - Updating to this version counts everything finished before as read
     (migration 0074).
 - **Approvals** (`approval_list_v1`): they wait an hour, like questions, and

@@ -2107,6 +2107,8 @@ class EngineServer:
                 turn["status"] = event_name.removeprefix("turn.")
                 turn["completed_at"] = payload.get("occurred_at") or row.created_at
                 turn["terminal"] = payload
+                # What a window passes to session.read for this result (D13).
+                turn["terminal_seq"] = row.seq
                 continue
             payload["event"] = event_name
             payload["activity_seq"] = row.activity_seq or payload.get("activity_seq")

@@ -306,3 +306,14 @@ def test_a_conversation_read_elsewhere_counts_as_changed_for_a_window_that_was_a
 )
 def test_which_ends_leave_something_to_read(event_name, payload, wrote, expected):
     assert is_result(event_name, payload, wrote) is expected
+
+
+def test_the_timeline_says_the_seq_a_window_reads_each_result_up_to(server, tmp_path, monkeypatch):
+    monkeypatch.setattr(agent_runtime, "_caller_for", lambda s, r: _answers("hola"))
+    sid = _chat(server, tmp_path)
+    events = Events(server)
+    _ok(server, "session.turn.start", {"session_id": sid, "message": "hola"})
+    completed = events.done(sid)["payload"]
+    turns = _ok(server, "session.timeline", {"ref": sid})["turns"]
+    turn = next(t for t in turns if t["turn_id"] == completed["turn_id"])
+    assert turn["terminal_seq"] == completed["seq"]
