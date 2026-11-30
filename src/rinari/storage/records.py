@@ -116,6 +116,11 @@ class SessionRecord:
     agent_id: str | None = None
     # Rinari Agency A2: the team of a post (agent_id + team_id); None otherwise.
     team_id: str | None = None
+    # «No leído» (plan «Entornos», D13): the seq of its last result and how far
+    # the owner read. Read-only here: SessionRepository.raise_result and
+    # mark_read write them, never update().
+    result_seq: int = 0
+    read_seq: int = 0
 
 
 @dataclass(slots=True)

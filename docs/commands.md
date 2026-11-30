@@ -5217,6 +5217,29 @@ another PC. Conversations live in one; devices and chats are only windows.
   `session.list` rows carry `running` and `waiting {approvals, questions}`, and
   the list pages with `cursor` / `next_cursor` and filters with
   `changed_since` (`session_list_status_v1`).
+- **Unread** (`session_read_v1`, E5): «no leído» lives in the Engine, so a
+  result read in one window is read in all of them. Each conversation has
+  `result_seq`, the `seq` of the event that ended its last turn with a result,
+  and `read_seq`, how far the owner read. It is unread while `result_seq >
+  read_seq`; both only rise.
+  - A turn leaves a result when it fails, writes a final text or changes
+    files, whoever started it (the owner, a goal, a routine). A turn that only
+    compacted, or that stopped or was cancelled before writing, does not.
+  - `session.read {items: [{session_id, seq}]}` (up to 500) moves `read_seq`
+    forward to each `seq`, never past the conversation's last event. It
+    returns each conversation's marks; one that no longer exists is skipped.
+  - A message of the owner reads what its conversation had when it arrived,
+    from any window or chat: `session.turn.start`, `session.turn.steer`,
+    `session.turn.steer_now` and `operation.start` with `memory_origin`
+    `interactive` or `owner_channel`. An automation's `operation.start` does
+    not.
+  - Every change emits one `session.unread.changed {items: [{session_id,
+    read_seq, result_seq, unread}]}` for every window, watching that
+    conversation or not. Session views (`session.list`, `session.get`,
+    `session.created`) carry `read_seq`, `result_seq` and `unread`, and
+    `changed_since` also returns a conversation read elsewhere.
+  - Updating to this version counts everything finished before as read
+    (migration 0074).
 - **Approvals** (`approval_list_v1`): they wait an hour, like questions, and
   `approval.requested` carries `requested_at` and `expires_at`.
   `approval.list {session_id?}` returns the ones waiting now with the same

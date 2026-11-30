@@ -105,7 +105,8 @@
     "messageVia",
     "environmentIdentity",
     "hostDeclaration",
-    "sessionWaiting"
+    "sessionWaiting",
+    "sessionUnread"
   ],
   "$defs": {
     "webPreview": {
@@ -725,7 +726,8 @@
         "host.get",
         "approval.list",
         "channel.delivery.report",
-        "mcp.content_trust.set"
+        "mcp.content_trust.set",
+        "session.read"
       ]
     },
     "event": {
@@ -855,7 +857,8 @@
         "session.created",
         "environment.changed",
         "channel.delivery.failed",
-        "channel.delivery.updated"
+        "channel.delivery.updated",
+        "session.unread.changed"
       ]
     },
     "attachment": {
@@ -1178,6 +1181,20 @@
         "waiting": {
           "$ref": "#/$defs/sessionWaiting",
           "description": "session.list only: approvals and questions waiting for the owner."
+        },
+        "read_seq": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "How far the owner read: the seq of the last event read (plan «Entornos», D13)."
+        },
+        "result_seq": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The seq of the event that ended its last turn with a result."
+        },
+        "unread": {
+          "type": "boolean",
+          "description": "result_seq > read_seq: a result the owner has not read."
         }
       },
       "additionalProperties": true
@@ -7020,6 +7037,33 @@
         "questions": {
           "type": "integer",
           "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "sessionUnread": {
+      "type": "object",
+      "description": "A conversation's read marks (session.read, session.unread.changed).",
+      "required": [
+        "session_id",
+        "read_seq",
+        "result_seq",
+        "unread"
+      ],
+      "properties": {
+        "session_id": {
+          "type": "string"
+        },
+        "read_seq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "result_seq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "unread": {
+          "type": "boolean"
         }
       },
       "additionalProperties": false

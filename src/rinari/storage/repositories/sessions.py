@@ -126,8 +126,9 @@ class SessionRepository:
         sql = "SELECT * FROM sessions WHERE 1=1"
         params: list[object] = []
         if changed_since is not None:
-            sql += " AND (updated_at > ? OR last_active_at > ?)"
-            params.extend((changed_since, changed_since))
+            # Read in another window counts as a change too (plan «Entornos», D13).
+            sql += " AND (updated_at > ? OR last_active_at > ? OR read_at > ?)"
+            params.extend((changed_since, changed_since, changed_since))
         if before is not None:
             sql += " AND (last_active_at < ? OR (last_active_at = ? AND id < ?))"
             params.extend((before[0], before[0], before[1]))
@@ -156,6 +157,37 @@ class SessionRepository:
             sql += " LIMIT ?"
             params.append(limit)
         return [_session_to_record(r) for r in self._db.query(sql, params)]
+
+    def read_state(self, session_id: str) -> tuple[int, int] | None:
+        """(read_seq, result_seq) of a conversation; None if it does not exist."""
+        row = self._db.query_one(
+            "SELECT read_seq, result_seq FROM sessions WHERE id = ?", (session_id,)
+        )
+        return (int(row["read_seq"]), int(row["result_seq"])) if row else None
+
+    def raise_result(self, session_id: str, seq: int) -> bool:
+        """Its last result is at `seq`; it only rises. True if it moved."""
+        cursor = self._db.execute(
+            "UPDATE sessions SET result_seq = ? WHERE id = ? AND result_seq < ?",
+            (seq, session_id, seq),
+        )
+        return cursor.rowcount > 0
+
+    def mark_read(self, session_id: str, seq: int, at: str) -> bool:
+        """Read up to `seq`, never past its last event and never back. True if it moved."""
+        last = "(SELECT COALESCE(MAX(seq), 0) FROM session_events WHERE session_id = sessions.id)"
+        cursor = self._db.execute(
+            f"UPDATE sessions SET read_seq = MIN(?, {last}), read_at = ? "
+            f"WHERE id = ? AND read_seq < MIN(?, {last})",
+            (seq, at, session_id, seq),
+        )
+        return cursor.rowcount > 0
+
+    def reset_read(self, session_id: str) -> None:
+        """Its events were cleared: the seqs start over, and so do the marks."""
+        self._db.execute(
+            "UPDATE sessions SET read_seq = 0, result_seq = 0 WHERE id = ?", (session_id,)
+        )
 
     def set_lineage(
         self,
@@ -236,6 +268,8 @@ def _session_to_record(row: dict) -> SessionRecord:
         brief=_brief(_column(row, "brief_json")),
         agent_id=_column(row, "agent_id"),
         team_id=_column(row, "team_id"),
+        result_seq=int(_column(row, "result_seq") or 0),
+        read_seq=int(_column(row, "read_seq") or 0),
     )
 
 

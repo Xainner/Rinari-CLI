@@ -87,6 +87,10 @@ def session_dict(record: SessionRecord) -> dict[str, Any]:
         "created_at": record.created_at,
         "updated_at": record.updated_at,
         "last_active_at": record.last_active_at,
+        # «No leído» (plan «Entornos», D13): unread while result_seq > read_seq.
+        "read_seq": record.read_seq,
+        "result_seq": record.result_seq,
+        "unread": record.result_seq > record.read_seq,
     }
 
 

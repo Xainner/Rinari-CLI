@@ -385,6 +385,14 @@ CAPABILITIES: dict[str, bool] = {
     # reports channel.delivery.report {delivery_id, status: delivered | failed,
     # reason?}; a failure leaves channel.delivery.failed in the conversation.
     "channel_delivery_report_v1": True,
+    # «No leído» in the Engine (plan «Entornos», D13). Each conversation has
+    # read_seq and result_seq (in session.list / get / created, with `unread`).
+    # session.read {items: [{session_id, seq}]} only moves read_seq forward,
+    # never past the conversation's last event. A message of the owner
+    # (session.turn.start, steer, operation.start interactive | owner_channel)
+    # reads what it had. Every change: session.unread.changed {items:
+    # [{session_id, read_seq, result_seq, unread}]}, for every window.
+    "session_read_v1": True,
 }
 
 

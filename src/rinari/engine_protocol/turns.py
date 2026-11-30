@@ -31,7 +31,7 @@ from rinari.application.session_service import (
     profile_for_session,
 )
 from rinari.cli.agent_runtime import build_agent_session, run_turn
-from rinari.engine_protocol import errors
+from rinari.engine_protocol import errors, reading
 from rinari.engine_protocol.channels import BoundChannel
 from rinari.engine_protocol.environments import with_via
 from rinari.engine_protocol.errors import EngineProtocolError
@@ -165,6 +165,9 @@ class _ActiveTurn:
     steering_open: bool = True
     steer_count: int = 0
     terminal_event: str | None = None
+    # It wrote a final text or changed files: its end leaves something to read
+    # (plan «Entornos», D13).
+    wrote_result: bool = False
     # What the goal runner needs from a finished turn (plan 0.4.0 #23).
     goal_result: Any = None
     goal_error: tuple[str, str] = ("", "")
@@ -305,6 +308,8 @@ class TurnManager:
         self._closed_approvals: dict[str, dict[str, Any]] = {}
         # What the host declared it has at hand (environments.HostState).
         self.host: Any = None
+        # (session_id, seq) of a turn's end that leaves something to read (D13).
+        self.on_result: Any = None
         # session_id -> when the Engine woke it for finished work (a cap per hour).
         self._wakes: dict[str, collections.deque[float]] = {}
         self._queue: dict[str, collections.deque[_QueuedPrompt]] = {}
@@ -2428,6 +2433,7 @@ class TurnManager:
                 turn.activities[activity_key] = {**current, **safe, "event": event_name}
             if event_name in {"turn.completed", "turn.failed", "turn.cancelled", "turn.stopped"}:
                 self.operations.finish(turn.turn_id, event_name.removeprefix("turn."))
+            seq = None
             if effective_event != "model.content.delta" and (
                 event_name != "usage.updated" or persist_usage
             ):
@@ -2435,6 +2441,19 @@ class TurnManager:
                 if seq is not None:
                     safe = {**safe, "seq": seq}
             self._emit(event(event_name, safe))
+            if (
+                event_name == "model.content.completed"
+                and safe.get("output_kind") in (None, "final")
+                and str(safe.get("content") or "").strip()
+            ) or (event_name == "turn.changes.completed" and safe.get("files")):
+                turn.wrote_result = True
+            if (
+                event_name in {"turn.completed", "turn.failed", "turn.cancelled", "turn.stopped"}
+                and seq is not None
+                and self.on_result is not None
+                and reading.is_result(event_name, safe, turn.wrote_result)
+            ):
+                self.on_result(turn.session_id, seq)
             if (
                 event_name == "model.content.completed"
                 and not turn.model_notice_checked
