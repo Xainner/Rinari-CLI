@@ -48,6 +48,7 @@ from rinari.engine_protocol.observability import (
     usage_from_events,
 )
 from rinari.engine_protocol.pty import EnginePtyService
+from rinari.engine_protocol.reading import OWNER_ORIGINS
 from rinari.engine_protocol.snapshots import (
     build_snapshot,
     message_to_dict,
@@ -300,6 +301,11 @@ class EngineServer:
         self._environment = EnvironmentIdentity(services.ctx.home, services.credentials)
         self._host = services.host
         self._turns.host = self._host
+        from rinari.engine_protocol.reading import ReadMarks
+
+        # «No leído» lives here and is shared by every window (D13).
+        self._reading = ReadMarks(services, self._turns.emit_external)
+        self._turns.on_result = self._reading.result
         # Every window lists a conversation as soon as it exists, whoever made it.
         services.sessions.created_listeners.append(
             lambda record: self._turns.emit_external(
@@ -514,14 +520,23 @@ class EngineServer:
         self._dispatcher.register("models.roles.set", self._models_roles_set)
         self._dispatcher.register("resume.settings.set", self._resume_settings_set)
         self._dispatcher.register("session.permission.set", self._session_permission_set)
-        self._dispatcher.register("session.turn.start", self._turn_start)
+        self._dispatcher.register("session.turn.start", self._owner_message(self._turn_start))
+        self._dispatcher.register("session.read", self._reading.handle)
         self._dispatcher.register("command.list", self._command_list)
-        self._dispatcher.register("operation.start", self._operation_start)
+        self._dispatcher.register(
+            "operation.start",
+            self._owner_message(
+                self._operation_start,
+                lambda params: params.get("memory_origin") in OWNER_ORIGINS,
+            ),
+        )
         self._dispatcher.register("operation.get", self._operation_get)
         self._dispatcher.register("operation.cancel", self._operation_cancel)
         self._dispatcher.register("session.turn.cancel", self._turn_cancel)
-        self._dispatcher.register("session.turn.steer", self._turn_steer)
-        self._dispatcher.register("session.turn.steer_now", self._turn_steer_now)
+        self._dispatcher.register("session.turn.steer", self._owner_message(self._turn_steer))
+        self._dispatcher.register(
+            "session.turn.steer_now", self._owner_message(self._turn_steer_now)
+        )
         self._dispatcher.register("session.turn.steer.update", self._turn_steer_update)
         self._dispatcher.register("session.turn.steer.cancel", self._turn_steer_cancel)
         self._dispatcher.register("session.turn.steer.promote", self._turn_steer_promote)
@@ -2092,6 +2107,8 @@ class EngineServer:
                 turn["status"] = event_name.removeprefix("turn.")
                 turn["completed_at"] = payload.get("occurred_at") or row.created_at
                 turn["terminal"] = payload
+                # What a window passes to session.read for this result (D13).
+                turn["terminal_seq"] = row.seq
                 continue
             payload["event"] = event_name
             payload["activity_seq"] = row.activity_seq or payload.get("activity_seq")
@@ -4565,6 +4582,21 @@ class EngineServer:
         return {"applied": {"profile_id": bundle.id, "previous_id": previous}}
 
     # -- turns ------------------------------------------------------------
+
+    def _owner_message(self, handler: Any, owner: Any = None) -> Any:
+        """A message of the owner reads what its conversation had (D14), from any
+        window or chat: once it is accepted, read_seq reaches the result_seq it
+        found, so a result that lands meanwhile stays unread."""
+
+        def run(params: dict[str, Any]) -> dict[str, Any]:
+            session_id = params.get("session_id")
+            upto = self._reading.result_of(session_id)
+            reply = handler(params)
+            if upto is not None and (owner is None or owner(params)):
+                self._reading.owner_wrote(session_id, upto)
+            return reply
+
+        return run
 
     def _turn_start(self, params: dict[str, Any]) -> dict[str, Any]:
         session_id = params.get("session_id")

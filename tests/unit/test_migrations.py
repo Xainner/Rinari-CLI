@@ -171,6 +171,7 @@ def test_migrate_fresh_database_applies_all(db):
         71,
         72,
         73,
+        74,
     ]
     assert _table_names(db) == TABLES_AFTER_MIGRATIONS
 
@@ -179,7 +180,7 @@ def test_migrate_is_idempotent(db):
     runner = MigrationRunner(db, FakeClock())
     runner.migrate()
     assert runner.migrate() == []
-    assert runner.current_version() == 73
+    assert runner.current_version() == 74
 
 
 def _previous_home_migrations(tmp_path: Path, upto: int) -> Path:
@@ -369,6 +370,7 @@ def test_a_home_migrated_by_the_voice_branch_gets_the_missing_migrations(db, tmp
         71,
         72,
         73,
+        74,
     ]
     columns = {row["name"] for row in db.query("PRAGMA table_info(sessions)")}
     assert "pinned_at" in columns
@@ -421,6 +423,7 @@ def test_a_home_that_applied_the_old_numbers_is_not_migrated_twice(db, tmp_path)
         71,
         72,
         73,
+        74,
     ]
     recorded = {row["version"]: row["name"] for row in db.query("SELECT * FROM schema_migrations")}
     assert recorded[38] == "0038_session_pins" and recorded[40] == "0040_scheduled_tasks"
@@ -495,6 +498,7 @@ def test_stored_runtime_notes_are_marked_as_harness_not_as_the_owner(db, tmp_pat
         71,
         72,
         73,
+        74,
     ]
     origins = {m.id: m.origin for m in SessionMessageRepository(db).list("ses_h")}
     assert origins == {
@@ -658,7 +662,7 @@ def test_lineage_is_filled_for_forks_notes_and_scheduled_runs(db, tmp_path):
         "VALUES ('run_1', 'tsk_1', 'done', 'schedule', 'ses_run')"
     )
 
-    assert MigrationRunner(db, FakeClock()).migrate() == list(range(53, 74))
+    assert MigrationRunner(db, FakeClock()).migrate() == list(range(53, 75))
     repo = SessionRepository(db)
     fork, note, run, plain = (repo.get(i) for i in ("ses_fork", "ses_note", "ses_run", "ses_plain"))
     assert (fork.parent_session_id, fork.lineage_kind) == ("ses_mother", "fork")
@@ -695,3 +699,27 @@ def test_0057_drops_the_chunks_of_ended_tools_only(db, tmp_path):
     MigrationRunner(db, FakeClock()).migrate()
     left = [row["id"] for row in db.query("SELECT id FROM session_events ORDER BY seq")]
     assert left == ["e3", "e4"]
+
+
+def test_what_finished_before_the_read_marks_counts_as_read(db, tmp_path):
+    """0074 (plan «Entornos», D13): every conversation is born read, once."""
+    previous = _previous_home_migrations(tmp_path, upto=73)
+    MigrationRunner(db, FakeClock(), directory=previous).migrate()
+    for sid in ("ses_events", "ses_empty"):
+        db.execute(
+            "INSERT INTO sessions (id, kind, created_cwd, current_cwd, provider_id, model_id, "
+            "state, created_at, updated_at, last_active_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (sid, "CHAT", "/w", "/w", "prov", "mdl", "active", "t0", "t0", "t0"),
+        )
+    for seq, kind in ((1, "turn.started"), (2, "turn.completed"), (3, "usage.updated")):
+        db.execute(
+            "INSERT INTO session_events (id, session_id, seq, type, payload_json, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (f"evt_{seq}", "ses_events", seq, kind, "{}", "t0"),
+        )
+    assert MigrationRunner(db, FakeClock()).migrate() == [74]
+    rows = {
+        row["id"]: (row["read_seq"], row["result_seq"], row["read_at"])
+        for row in db.query("SELECT id, read_seq, result_seq, read_at FROM sessions")
+    }
+    assert rows == {"ses_events": (3, 3, None), "ses_empty": (0, 0, None)}
