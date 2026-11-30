@@ -165,6 +165,70 @@ def test_a_copied_data_folder_gets_a_new_key_pair_and_keeps_its_id(server, servi
     assert server.hello()["environment"]["public_key"] == again["public_key"]
 
 
+def test_renewing_gives_a_new_id_and_key_and_keeps_name_and_secrets(server, services):
+    """D1: the Gateway saw this id from two machines; the copy renews itself."""
+    _ok(server, "environment.update", {"name": "PC de casa"})
+    _events(server, "environment.changed")  # the rename's own notice
+    services.credentials.store_secret("providers/openai", "sk-test-kept")
+    before = server.hello()["environment"]
+
+    renewed = _ok(server, "environment.renew")["environment"]
+    assert renewed["id"] != before["id"]
+    assert renewed["public_key"] and renewed["public_key"] != before["public_key"]
+    assert renewed["name"] == "PC de casa" and renewed["name_set"] is True
+    assert _events(server, "environment.changed")["payload"]["environment"]["id"] == renewed["id"]
+    assert server.hello()["environment"] == renewed
+    home = services.ctx.home
+    assert (home / "home-id").read_text(encoding="utf-8").strip() == renewed["id"]
+    assert before["id"] in (home / "home-id.previous").read_text(encoding="utf-8").split()
+    # Secrets saved before stay resolvable.
+    assert services.credentials.resolve("file://providers/openai") == "sk-test-kept"
+    assert server.hello()["capabilities"]["environment_renew_v1"] is True
+
+
+def test_the_os_store_keeps_reading_secrets_saved_under_the_old_id(tmp_path):
+    from rinari.application.credentials import CredentialStore
+    from rinari.shared.paths import HomeLayout, renew_home_identifier
+
+    class Vault:
+        def __init__(self):
+            self.entries = {}
+
+        def get_password(self, service, key):
+            return self.entries.get((service, key))
+
+        def set_password(self, service, key, value):
+            self.entries[(service, key)] = value
+
+        def delete_password(self, service, key):
+            if (service, key) not in self.entries:
+                raise KeyError(key)
+            del self.entries[(service, key)]
+
+    vault = Vault()
+    layout = HomeLayout(tmp_path / "home")
+    first = CredentialStore(layout, keyring_backend=vault)
+    old_scope = first.scope
+    ref = first.store_secret("providers/openai", "sk-under-old-id")
+    assert ref.startswith("keyring://")
+
+    _old, new_scope = renew_home_identifier(layout.root)
+    first.rescope(new_scope, (old_scope,))
+    after = CredentialStore(layout, keyring_backend=vault)
+    for store in (first, after):
+        assert store.scope == new_scope
+        assert store.resolve(ref) == "sk-under-old-id"
+        assert store.exists(ref)
+    # New writes land under the new id; deleting clears every copy.
+    after.store_secret("providers/openai", "sk-new")
+    stored = vault.get_password(f"rinari/{new_scope}/providers/openai", "providers/openai")
+    assert stored == "sk-new"
+    assert after.resolve(ref) == "sk-new"
+    assert after.delete(ref)
+    assert not after.exists(ref)
+    assert not any(key == "providers/openai" for (_service, key) in vault.entries)
+
+
 def test_an_environment_is_renamed_and_goes_back_to_the_machine_name(server):
     machine = server.hello()["environment"]["name"]
     renamed = _ok(server, "environment.update", {"name": "  PC   de casa "})["environment"]

@@ -366,6 +366,10 @@ CAPABILITIES: dict[str, bool] = {
     # approval.requested carries requested_at / expires_at (an hour, like a
     # question); an answer after one closed gets the decision that won.
     "approval_list_v1": True,
+    # environment.renew: a new id and key pair for this environment, keeping
+    # its name and its secrets (the OS store still reads the old id's
+    # entries). A Gateway asks for it when one id reaches it from two machines.
+    "environment_renew_v1": True,
     # The chat's native tools in channel turns, when the binding grants them:
     # channel.info / send / edit / react / poll (on demand, named in the prompt).
     "channel_native_tools_v1": True,

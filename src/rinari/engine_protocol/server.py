@@ -332,6 +332,7 @@ class EngineServer:
         self._dispatcher.register("engine.info", self._engine_info)
         self._dispatcher.register("environment.get", self._environment_get)
         self._dispatcher.register("environment.update", self._environment_update)
+        self._dispatcher.register("environment.renew", self._environment_renew)
         self._dispatcher.register("host.declare", self._host_declare)
         self._dispatcher.register(
             "host.get",
@@ -804,6 +805,13 @@ class EngineServer:
         if "name" not in params:
             raise EngineProtocolError(INVALID_PARAMS, "Param 'name' is required (null resets it).")
         environment = self._environment.rename(params.get("name"))
+        self._turns.emit_external(event("environment.changed", {"environment": environment}))
+        return {"environment": environment}
+
+    def _environment_renew(self, params: dict[str, Any]) -> dict[str, Any]:
+        """A new id and key pair, keeping the name and the secrets (D1)."""
+        _ = params
+        environment = self._environment.renew()
         self._turns.emit_external(event("environment.changed", {"environment": environment}))
         return {"environment": environment}
 

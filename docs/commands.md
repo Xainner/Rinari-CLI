@@ -5187,6 +5187,14 @@ another PC. Conversations live in one; devices and chats are only windows.
   created with the environment, the private half is a secret in the
   credential store (`environment/private-key`) and never leaves the Engine.
   `environment.get` returns it with the declared host.
+- **Renewing** (`environment_renew_v1`): `environment.renew` gives the
+  environment a new id and key pair and returns `{environment}` (also emits
+  `environment.changed`). The name and the secrets stay: the old id goes to
+  `<home>/home-id.previous` before the new one is published, and the OS
+  credential store keeps reading what was saved under it. A host calls it
+  when its Gateway reports the same id from two machines (a copied data
+  folder); a folder copied without the OS store already gets a new key pair
+  on its own (the file points at the private half with `key_ref`).
 - **Host** (`host_declaration_v1`): `host.declare {kind: desktop | gateway |
   cli, name?, channels?, server?: {name, online, channels?}, browser?}` says
   what the program that started the Engine has at hand; the host declares it

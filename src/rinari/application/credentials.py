@@ -23,7 +23,7 @@ from rinari.shared.errors import (
     InvalidUsageError,
 )
 from rinari.shared.locking import file_lock
-from rinari.shared.paths import HomeLayout, home_identifier
+from rinari.shared.paths import HomeLayout, home_identifier, previous_home_identifiers
 
 ENV_SCHEME = "env://"
 FILE_SCHEME = "file://"
@@ -220,10 +220,17 @@ class KeyringCredentialStore:
         *,
         scope: str | None = None,
         lock_path: Path | None = None,
+        previous_scopes: tuple[str, ...] = (),
     ) -> None:
         self._backend = backend
         self._scope = scope
+        self._previous_scopes = tuple(item for item in previous_scopes if item and item != scope)
         self._lock_path = Path(lock_path) if lock_path is not None else None
+
+    def rescope(self, scope: str, previous_scopes: tuple[str, ...]) -> None:
+        """The home got a new identifier: new writes go under it."""
+        self._scope = scope
+        self._previous_scopes = tuple(item for item in previous_scopes if item and item != scope)
 
     def _locked(self) -> Any:
         """Serializa mutaciones del vault entre procesos, si hay lock configurado."""
@@ -255,6 +262,11 @@ class KeyringCredentialStore:
         se interrumpió una rotación antes del reemplazo definitivo).
         """
         services = [self._service(key), self._previous_service(key)]
+        # The home's earlier identifiers (a renewed environment, plan
+        # «Entornos» D1): what was stored under them is still this home's.
+        services.extend(
+            f"{self.SERVICE}/{scope}/{key}" for scope in reversed(self._previous_scopes)
+        )
         if self._scope:
             services.append(self._unscoped_service(key))
         services.extend([self.SERVICE, self._staging_service(key)])
@@ -470,20 +482,37 @@ class CredentialStore:
         self.files = FileCredentialStore(layout.credentials_dir)
         self._env: Mapping[str, str] = env if env is not None else os.environ
         self.scope = home_identifier(layout.root) if scope is None else scope
+        self.previous_scopes = previous_home_identifiers(layout.root) if scope is None else ()
         self.lock_path = layout.credentials_lock
         if keyring_backend is None:
             self.keyring: KeyringCredentialStore | None = None
         elif isinstance(keyring_backend, str) and keyring_backend == "auto":
             detected = _keyring_backend()
             self.keyring = (
-                KeyringCredentialStore(detected, scope=self.scope, lock_path=self.lock_path)
+                KeyringCredentialStore(
+                    detected,
+                    scope=self.scope,
+                    lock_path=self.lock_path,
+                    previous_scopes=self.previous_scopes,
+                )
                 if detected is not None
                 else None
             )
         else:
             self.keyring = KeyringCredentialStore(
-                keyring_backend, scope=self.scope, lock_path=self.lock_path
+                keyring_backend,
+                scope=self.scope,
+                lock_path=self.lock_path,
+                previous_scopes=self.previous_scopes,
             )
+
+    def rescope(self, scope: str, previous_scopes: tuple[str, ...]) -> None:
+        """The home was renewed (plan «Entornos», D1): new writes go under ``scope``;
+        what was stored under ``previous_scopes`` keeps resolving."""
+        self.scope = scope
+        self.previous_scopes = previous_scopes
+        if self.keyring is not None:
+            self.keyring.rescope(scope, previous_scopes)
 
     def provider_secret_ref(self, provider_id: str) -> str:
         return f"{FILE_SCHEME}providers/{provider_id}"
