@@ -185,9 +185,19 @@ class SessionService:
         self._projects = projects
         self._trust = trust
         self._user_home = user_home
+        # Told about every conversation created here, after it is stored: the
+        # Engine announces it (`session.created`) so every window lists it.
+        self.created_listeners: list[Any] = []
         # Called after a rename is stored: the protocol server publishes it
         # as `session.renamed` so every client shows the new title live.
         self.on_renamed = None
+
+    def _announce_created(self, record: SessionRecord) -> None:
+        for listener in list(self.created_listeners):
+            try:
+                listener(record)
+            except Exception:
+                logger.exception("session created listener failed")
 
     def _now(self) -> str:
         return now_iso(self._ctx.clock)
@@ -301,6 +311,7 @@ class SessionService:
                     {"kind": kind, "project_id": project_id, "marker": detection.marker},
                 )
             created = True
+            self._announce_created(record)
             if project_root_snapshot is not None:
                 warning = (
                     trust_warning(self._trust, Path(project_root_snapshot)) if self._trust else None
@@ -411,6 +422,7 @@ class SessionService:
                 EVENT_SESSION_STARTED,
                 {"kind": kind, "project_id": project_id, "marker": detection.marker},
             )
+        self._announce_created(record)
         return record
 
     # -- fork -------------------------------------------------------------------
@@ -503,6 +515,7 @@ class SessionService:
                 self._ctx.message_repo.append_many(record.id, messages)
             self._append_event(record.id, EVENT_SESSION_FORKED, {"from": source.id})
             inherit_agency(self._ctx, source, record)
+        self._announce_created(record)
         return StartedSession(session=record, created=True)
 
     # -- promotion ----------------------------------------------------------
@@ -688,6 +701,8 @@ class SessionService:
         agent_id: str | None = None,
         exclude_agents: bool = False,
         exclude_lineage: str | None = None,
+        changed_since: str | None = None,
+        before: tuple[str, str] | None = None,
     ) -> list[SessionRecord]:
         records = self._ctx.session_repo.list(
             kind=kind,
@@ -698,6 +713,8 @@ class SessionService:
             agent_id=agent_id,
             exclude_agents=exclude_agents,
             exclude_lineage=exclude_lineage,
+            changed_since=changed_since,
+            before=before,
         )
         # Older Windows transports decoded UTF-8 titles with the ANSI locale.
         # Repair only the known generated title; never guess at user-authored text.

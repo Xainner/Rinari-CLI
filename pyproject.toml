@@ -29,6 +29,8 @@ dependencies = [
     "pywinpty>=2.0.14; sys_platform == 'win32'",
     # Red (plan 0.4.0 #96): los certificados del sistema (Windows) para HTTPS.
     "truststore>=0.10.5,<1",
+    # Entornos (plan E1): the environment's X25519 key pair, to receive secrets.
+    "cryptography>=43",
 ]
 
 [project.scripts]

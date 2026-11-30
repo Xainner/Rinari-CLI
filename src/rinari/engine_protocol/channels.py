@@ -18,17 +18,36 @@ def validate_channel(value):
         raise EngineProtocolError(INVALID_PARAMS, "Invalid channel binding")
     if not isinstance(value["binding_id"], str) or not 1 <= len(value["binding_id"]) <= 128:
         raise EngineProtocolError(INVALID_PARAMS, "Invalid channel binding identity")
-    allowed = {"channel.send_attachment", "channel.reply", "channel.delivery_get"}
+    from rinari.tools.native.channel import CAPABILITIES as allowed
+
     caps = value["capabilities"]
     if not isinstance(caps, list) or any(not isinstance(c, str) or c not in allowed for c in caps):
         raise EngineProtocolError(INVALID_PARAMS, "Invalid channel capabilities")
     return {"binding_id": value["binding_id"], "capabilities": sorted(set(caps))}
 
 
+#: The binding of owner.deliver: the host picks the owner's own private chat.
+OWNER_BINDING = "owner"
+
+
+class BoundChannel:
+    """A turn's way to its host's chat: the call, plus what the binding grants."""
+
+    def __init__(self, call, capabilities):
+        self._call = call
+        self.capabilities = tuple(capabilities or ())
+
+    def __call__(self, tool, arguments, ctx):
+        return self._call(tool, arguments, ctx)
+
+
 class ChannelBroker:
     def __init__(self):
         self.lock = threading.RLock()
         self.pending = {}
+        # delivery_id -> where an accepted delivery was asked for, until the
+        # host reports how it ended (channel.delivery.report).
+        self.accepted = {}
 
     def call(self, turn, emit, tool, arguments, ctx):
         binding = turn.channel
@@ -78,7 +97,23 @@ class ChannelBroker:
                     )
             result = entry["result"]
             if result.get("ok") is True:
-                return ToolResult(ok=True, data=result.get("data", {}))
+                data = result.get("data", {})
+                if isinstance(data, dict) and data.get("accepted") is True:
+                    # A long send (a big file through a relay): the host took it
+                    # and says later how it ended.
+                    delivery_id = str(data.get("delivery_id") or identity)
+                    with self.lock:
+                        self.accepted[delivery_id] = {
+                            "delivery_id": delivery_id,
+                            "session_id": turn.session_id,
+                            "turn_id": turn.turn_id,
+                            "binding_id": binding["binding_id"],
+                            "tool": tool,
+                        }
+                        while len(self.accepted) > 500:
+                            self.accepted.pop(next(iter(self.accepted)))
+                    data = {**data, "delivery_id": delivery_id}
+                return ToolResult(ok=True, data=data)
             return ToolResult(
                 ok=False,
                 data=result.get("data"),
@@ -115,3 +150,17 @@ class ChannelBroker:
     def list(self):
         with self.lock:
             return {"requests": [e["payload"] for e in self.pending.values()]}
+
+    def report(self, params):
+        """How an accepted delivery ended; returns where it was asked for (or None)."""
+        delivery_id = params.get("delivery_id")
+        status = params.get("status")
+        if not isinstance(delivery_id, str) or not delivery_id:
+            raise EngineProtocolError(INVALID_PARAMS, "Param 'delivery_id' is required")
+        if status not in ("delivered", "failed"):
+            raise EngineProtocolError(INVALID_PARAMS, "Param 'status' must be delivered or failed")
+        reason = params.get("reason")
+        if reason is not None and (not isinstance(reason, str) or len(reason) > 2000):
+            raise EngineProtocolError(INVALID_PARAMS, "Param 'reason' must be a short string")
+        with self.lock:
+            return self.accepted.pop(delivery_id, None)

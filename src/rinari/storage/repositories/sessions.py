@@ -118,9 +118,19 @@ class SessionRepository:
         agent_id: str | None = None,
         exclude_agents: bool = False,
         exclude_lineage: str | None = None,
+        changed_since: str | None = None,
+        before: tuple[str, str] | None = None,
     ) -> list[SessionRecord]:
+        """Newest activity first. `before` = (last_active_at, id) of the last row of
+        the previous page; `changed_since` keeps what changed after that moment."""
         sql = "SELECT * FROM sessions WHERE 1=1"
         params: list[object] = []
+        if changed_since is not None:
+            sql += " AND (updated_at > ? OR last_active_at > ?)"
+            params.extend((changed_since, changed_since))
+        if before is not None:
+            sql += " AND (last_active_at < ? OR (last_active_at = ? AND id < ?))"
+            params.extend((before[0], before[0], before[1]))
         if rinari_profile_id is not None:
             sql += " AND rinari_profile_id = ?"
             params.append(rinari_profile_id)
@@ -141,7 +151,7 @@ class SessionRepository:
         if state is not None:
             sql += " AND state = ?"
             params.append(state)
-        sql += " ORDER BY last_active_at DESC"
+        sql += " ORDER BY last_active_at DESC, id DESC"
         if limit is not None:
             sql += " LIMIT ?"
             params.append(limit)
@@ -258,10 +268,13 @@ class SessionEventRepository:
         )
         return int(row["n"]) if row else 1
 
-    def insert(self, rec: SessionEventRecord) -> None:
-        # seq is assigned under an IMMEDIATE transaction when no outer one is
-        # open, so concurrent writers (subagent worker threads) cannot collide
-        # on the (session_id, seq) unique key; rec.seq is the fallback.
+    def insert(self, rec: SessionEventRecord) -> int:
+        """Store the event and return the `seq` it was given.
+
+        seq is assigned under an IMMEDIATE transaction when no outer one is
+        open, so concurrent writers (subagent worker threads) cannot collide
+        on the (session_id, seq) unique key; rec.seq is the fallback.
+        """
         if self._db.in_transaction():
             seq = self._next_seq_locked(rec.session_id, rec.seq)
             self._execute_insert(rec, seq)
@@ -269,6 +282,7 @@ class SessionEventRepository:
             with self._db.transaction():
                 seq = self._next_seq_locked(rec.session_id, rec.seq)
                 self._execute_insert(rec, seq)
+        return seq
 
     def _next_seq_locked(self, session_id: str, fallback: int) -> int:
         row = self._db.query_one(

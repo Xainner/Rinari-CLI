@@ -76,9 +76,11 @@ def _transcribe(arguments: dict, ctx: ToolContext) -> ToolResult:
                         "speech.setup_needed",
                         {"reason": exc.code, "tool": "audio.transcribe", "file": path.name},
                     )
+            from rinari.engine_protocol.environments import place_hint
+
             return _fail(
                 ToolErrorCode.DEPENDENCY_ERROR,
-                f"{exc.message}. The owner can install it in Settings → Dictation; tell them.",
+                f"{exc.message}. {place_hint(getattr(ctx, 'host', None), 'speech')}",
                 {"speech_error": exc.code},
             )
         return _fail(ToolErrorCode.INVALID_ARGUMENT, exc.message, {"speech_error": exc.code})

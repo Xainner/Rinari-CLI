@@ -98,11 +98,14 @@ def _cancelled_fn(ctx: ToolContext) -> Callable[[], bool] | None:
 def _need_manager(ctx: ToolContext) -> tuple[BrowserManager | None, ToolResult | None]:
     manager = _manager(ctx)
     if manager is None:
+        from rinari.engine_protocol.environments import place_hint
+
         return None, ToolResult(
             ok=False,
             error=ToolErrorInfo(
                 code=ToolErrorCode.DEPENDENCY_ERROR,
-                message="browser runtime is not available in this session",
+                message="browser runtime is not available in this session"
+                + place_hint(getattr(ctx, "host", None), "browser"),
             ),
         )
     return manager, None

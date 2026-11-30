@@ -5172,3 +5172,66 @@ belongs to one project only.
 - Opening one of a project's folders opens that project; a CLI session started
   inside an extra folder binds to the project (its primary root, cwd kept).
   Checkpoints, LSP and the index stay on the primary folder.
+
+## Environments (plan «Entornos», E1)
+
+An environment is an Engine with its data folder: this computer, a server,
+another PC. Conversations live in one; devices and chats are only windows.
+
+- **Identity** (`environment_identity_v1`): the hello carries `environment`
+  `{id, name, name_set, public_key}`. `id` is the random identifier of
+  `<home>/home-id` (`home_id` stays the digest of the folder's path, which two
+  servers with the same path share). `name` is the machine's name until
+  `environment.update {name}` sets one (`null` goes back; emits
+  `environment.changed`). `public_key` is `x25519:<base64url>`: the pair is
+  created with the environment, the private half is a secret in the
+  credential store (`environment/private-key`) and never leaves the Engine.
+  `environment.get` returns it with the declared host.
+- **Host** (`host_declaration_v1`): `host.declare {kind: desktop | gateway |
+  cli, name?, channels?, server?: {name, online, channels?}, browser?}` says
+  what the program that started the Engine has at hand; the host declares it
+  again when that changes. `host.get` returns the last declaration and
+  `delivery {available, channels, reason?: no_server | server_offline |
+  no_channels, server?}`, what `owner.deliver` can reach from here. The
+  Engine uses it to say what it cannot do here and where it can: a voice note
+  without the speech model on a server tells the owner to install it there,
+  not in the app's Settings; the integrated browser exists only on a computer
+  with the app.
+- **Where a message came from** (`message_via_v1`): `session.turn.start`,
+  `operation.start` and `session.turn.steer` take `via {window: desktop |
+  mobile | web | telegram | whatsapp | discord, device?, label?}`, set by the
+  host. It is kept in the message's `origin.via`, in `turn.started.via` and in
+  `steer.applied.via`.
+- **Keeping windows in sync**: stored live events carry their `seq` in the
+  session (`live_event_seq_v1`), so a window that missed some asks
+  `session.events` from the last one it saw. `session.created {session}`
+  announces every conversation, whoever created it (`session_created_v1`).
+  `session.list` rows carry `running` and `waiting {approvals, questions}`, and
+  the list pages with `cursor` / `next_cursor` and filters with
+  `changed_since` (`session_list_status_v1`).
+- **Approvals** (`approval_list_v1`): they wait an hour, like questions, and
+  `approval.requested` carries `requested_at` and `expires_at`.
+  `approval.list {session_id?}` returns the ones waiting now with the same
+  card. The first answer wins: an `approval.resolve` that arrives after the
+  approval closed returns the decision that was taken (`deny` when it expired).
+- **Channels**: a binding may grant the chat's native tools
+  (`channel_native_tools_v1`): `channel.info`, `channel.send` (buttons),
+  `channel.edit`, `channel.react` and `channel.poll`, on demand: out of the
+  fixed tool list, announced once in the conversation with their exact
+  `tool.call`; read-only keeps only `channel.info` and
+  `channel.delivery_get`. `operation.start` takes `command` like
+  `session.turn.start` (`operation_command_v1`). `channel.resolve` may answer
+  `{accepted: true, delivery_id}` for a long send; the host then calls
+  `channel.delivery.report {delivery_id, status: delivered | failed, reason?}`,
+  and a failure leaves `channel.delivery.failed` in the conversation
+  (`channel_delivery_report_v1`).
+- **The owner's own chat** (`owner_delivery_v1`): `owner.deliver {channel?,
+  text?, files?}` exists in every conversation (on demand; when the host can
+  reach a chat, a runtime fact names it and the conversation announces its
+  exact `tool.call`). It goes through the ChannelBroker with
+  the binding `owner`, and the host picks the owner's private chat. When it
+  cannot, the result says why: no server linked, the server is offline, no
+  chat set up, or the asked chat is missing (with the ones there are).
+- **Connectors that hold the owner's own content** (`mcp_content_trust_v1`):
+  `mcp.content_trust.set {name, own_content}`; such a server's results do not
+  raise the guard of external content. MCP views carry `own_content`.

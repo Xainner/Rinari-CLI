@@ -910,6 +910,9 @@ def test_stdio_flushes_async_events(server, tmp_path, monkeypatch) -> None:
     import io
 
     session_id = _create_chat(server, tmp_path, tag="e")
+    # Created before the stdio loop: its session.created must not race the hello
+    # through this test's own pump (run_stdio itself always greets first).
+    server.drain_events()
     monkeypatch.setattr(
         agent_runtime, "_caller_for", lambda services, rec: FakeModel(scripted=[_answer()])
     )

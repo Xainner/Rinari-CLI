@@ -117,9 +117,12 @@ def scope_from_context(ctx: ToolContext) -> SessionScope:
     )
 
 
-def _external_source(action, tool) -> tuple[str, str] | None:
+def _external_source(action, tool, ctx=None) -> tuple[str, str] | None:
     """What makes this action's result untrusted outside content, if anything:
-    `(source, origin)`, where an MCP result's origin is its server (C5)."""
+    `(source, origin)`, where an MCP result's origin is its server (C5).
+
+    A server the owner marked as their own content (mcp_content_trust_v1)
+    is not outside content."""
     from rinari.policy.engine import CAPABILITY_MCP_READ, CAPABILITY_MCP_WRITE, is_local_host
     from rinari.policy.mcp_tools import mcp_origin
     from rinari.policy.network import normalize_host
@@ -131,6 +134,13 @@ def _external_source(action, tool) -> tuple[str, str] | None:
             if facts is not None
             else (action.target or (tool.manifest or {}).get("server") or "*")
         )
+        owns = getattr(getattr(ctx, "mcp", None), "owns_content", None)
+        if owns is not None and server != "*":
+            try:
+                if owns(str(server)):
+                    return None
+            except Exception:  # unreadable setting: outside content, as before
+                pass
         return f"mcp:{tool.name}", mcp_origin(str(server))
     if action.capability == CAPABILITY_NETWORK:
         host = normalize_host(action.target)
@@ -503,7 +513,7 @@ class ToolRuntime:
             result = self._execute_authorized(tool, arguments, ctx, tool_call_id)
             return self._with_notes(result, approval_notes) if approval_notes else result
 
-        sources = [s for s in (_external_source(a, tool) for a in actions) if s]
+        sources = [s for s in (_external_source(a, tool, ctx) for a in actions) if s]
         if not sources or ctx.turn_state is None:
             return run
 
