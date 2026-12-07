@@ -118,6 +118,7 @@ FIELDS = {
     "goal.update": "state:s iteration:i note:s",
     "file.present": "presented:i items:a",
     "owner.deliver": "delivered:b? channel:s? accepted:b? delivery_id:s?",
+    "environment.errand": "errand_id:s environment:s state:s note:s",
     "process.logs": (
         "handle:s name:s? pid:i running:b exit_code:i? port:i? "
         "ready:b? persist:b last_line:s? age_s:n lines:a older_dropped:b"

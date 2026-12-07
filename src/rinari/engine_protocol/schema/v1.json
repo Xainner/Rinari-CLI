@@ -106,7 +106,8 @@
     "environmentIdentity",
     "hostDeclaration",
     "sessionWaiting",
-    "sessionUnread"
+    "sessionUnread",
+    "environmentErrand"
   ],
   "$defs": {
     "webPreview": {
@@ -727,7 +728,11 @@
         "approval.list",
         "channel.delivery.report",
         "mcp.content_trust.set",
-        "session.read"
+        "session.read",
+        "environment.errand.start",
+        "environment.errand.report",
+        "environment.errand.list",
+        "environment.errand.get"
       ]
     },
     "event": {
@@ -858,7 +863,9 @@
         "environment.changed",
         "channel.delivery.failed",
         "channel.delivery.updated",
-        "session.unread.changed"
+        "session.unread.changed",
+        "environment.errand.updated",
+        "environment.errand.finished"
       ]
     },
     "attachment": {
@@ -1165,6 +1172,7 @@
             "fork",
             "schedule",
             "presence",
+            "errand",
             null
           ]
         },
@@ -2376,7 +2384,8 @@
             "harness",
             "agency_office",
             "agency_errand",
-            "agency_delivery"
+            "agency_delivery",
+            "environment"
           ]
         },
         "message_id": {
@@ -2595,6 +2604,115 @@
             }
           ],
           "description": "The window the owner wrote from («desde Telegram»), when the host said it."
+        },
+        "environment": {
+          "anyOf": [
+            {
+              "type": "object",
+              "required": [
+                "id",
+                "name"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "session_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "request": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "owner_message": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reply": {
+          "anyOf": [
+            {
+              "type": "object",
+              "required": [
+                "channel"
+              ],
+              "properties": {
+                "channel": {
+                  "type": "string"
+                },
+                "chat": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "errands": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "reports": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "environments": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "errand_chain": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "report_files": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
         }
       }
     },
@@ -6950,13 +7068,14 @@
     },
     "hostDeclaration": {
       "type": "object",
-      "description": "What the host that started the Engine is and has at hand (host.declare). A desktop linked to a Rinari server names it with whether it is reachable and its chats; a Gateway declares its own channels.",
+      "description": "What the host that started the Engine is and has at hand (host.declare). A desktop linked to a Rinari server names it with whether it is reachable and its chats; a Gateway declares its own channels. `environments` are the owner's other environments the host reaches for an errand (plan «Entornos», E6a).",
       "required": [
         "kind",
         "name",
         "channels",
         "server",
-        "browser"
+        "browser",
+        "environments"
       ],
       "properties": {
         "kind": {
@@ -7018,6 +7137,29 @@
         },
         "browser": {
           "type": "boolean"
+        },
+        "environments": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "name",
+              "online"
+            ],
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "online": {
+                "type": "boolean"
+              }
+            },
+            "additionalProperties": false
+          }
         }
       },
       "additionalProperties": false
@@ -7064,6 +7206,155 @@
         },
         "unread": {
           "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "environmentErrand": {
+      "type": "object",
+      "description": "An errand between environments (plan «Entornos», E6a): `out` when this Engine asked it, `in` when it does it (environment.errand.*).",
+      "required": [
+        "errand_id",
+        "direction",
+        "session_id",
+        "turn_id",
+        "state",
+        "report",
+        "created_at",
+        "updated_at"
+      ],
+      "properties": {
+        "errand_id": {
+          "type": "string"
+        },
+        "direction": {
+          "enum": [
+            "out",
+            "in"
+          ]
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "turn_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "enum": [
+            "requested",
+            "queued",
+            "running",
+            "done",
+            "failed",
+            "interrupted"
+          ]
+        },
+        "report": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "text": {
+                  "type": "string"
+                },
+                "summary": {
+                  "type": "string"
+                },
+                "files": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "session_id": {
+                  "type": "string"
+                },
+                "turn_id": {
+                  "type": "string"
+                },
+                "terminal": {
+                  "type": "string"
+                },
+                "error": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "environment": {
+          "type": "object",
+          "required": [
+            "id",
+            "name"
+          ],
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        "instruction": {
+          "type": "string"
+        },
+        "chain": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "target_session_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reported": {
+          "type": "boolean"
+        },
+        "source": {
+          "type": "object",
+          "required": [
+            "environment",
+            "session_id"
+          ],
+          "properties": {
+            "environment": {
+              "type": "object",
+              "required": [
+                "id",
+                "name"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false
+            },
+            "session_id": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        "created_at": {
+          "type": "string"
+        },
+        "updated_at": {
+          "type": "string"
         }
       },
       "additionalProperties": false

@@ -14,6 +14,8 @@ HOSTS = {
     "process": "processes",
     "pty": "pty",
     "channel": "channel_host",
+    # environment.errand exists only when the host declares other environments.
+    "environment": "errand_host",
     # goal.update exists only in a conversation whose goal is pursued.
     "goal": "goals",
 }

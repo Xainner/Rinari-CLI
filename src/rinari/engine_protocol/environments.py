@@ -48,6 +48,8 @@ WINDOWS = ("desktop", "mobile", "web", "telegram", "whatsapp", "discord")
 #: The chats a host can deliver to.
 CHANNELS = ("telegram", "whatsapp", "discord")
 MAX_LABEL = 128
+#: Other environments a host can reach for an errand (plan «Entornos», E6a).
+MAX_ENVIRONMENTS = 32
 
 
 def _clean_name(value: Any) -> str | None:
@@ -239,7 +241,34 @@ def parse_host(params: dict[str, Any]) -> dict[str, Any]:
         "channels": _channel_list(params.get("channels"), "channels"),
         "server": server,
         "browser": browser,
+        "environments": _environment_list(params.get("environments")),
     }
+
+
+def _environment_list(value: Any) -> list[dict[str, Any]]:
+    """The other environments the host reaches: ``[{id, name, online}]``.
+
+    ``id`` is the environment's own id (its ``environment.id``); the host
+    routes an errand by it. This Engine is never in the list.
+    """
+    if value is None:
+        return []
+    shape = "Param 'environments' must be a list of {id, name, online}."
+    if not isinstance(value, list) or len(value) > MAX_ENVIRONMENTS:
+        raise EngineProtocolError(INVALID_PARAMS, shape)
+    seen: set[str] = set()
+    environments: list[dict[str, Any]] = []
+    for item in value:
+        if not isinstance(item, dict) or set(item) - {"id", "name", "online"}:
+            raise EngineProtocolError(INVALID_PARAMS, shape)
+        env_id, name = item.get("id"), _clean_name(item.get("name"))
+        if not isinstance(env_id, str) or not 1 <= len(env_id) <= MAX_LABEL or name is None:
+            raise EngineProtocolError(INVALID_PARAMS, shape)
+        if not isinstance(item.get("online"), bool) or env_id in seen:
+            raise EngineProtocolError(INVALID_PARAMS, shape)
+        seen.add(env_id)
+        environments.append({"id": env_id, "name": name, "online": item["online"]})
+    return environments
 
 
 class HostState:
@@ -263,6 +292,21 @@ class HostState:
     def kind(self) -> str | None:
         host = self.get()
         return host["kind"] if host else None
+
+    def environments(self) -> list[dict[str, Any]]:
+        """The other environments the host reaches for an errand, as declared."""
+        host = self.get()
+        return [dict(item) for item in (host or {}).get("environments") or []]
+
+    def environment(self, ref: str) -> dict[str, Any] | None:
+        """One of them by id or by name (names compare without case)."""
+        wanted = " ".join(str(ref or "").split()).casefold()
+        if not wanted:
+            return None
+        for item in self.environments():
+            if item["id"].casefold() == wanted or item["name"].casefold() == wanted:
+                return item
+        return None
 
     def delivery(self) -> dict[str, Any]:
         """Whether a conversation can reach the owner's chats, and which.

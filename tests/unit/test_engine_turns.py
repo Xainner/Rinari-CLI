@@ -2302,3 +2302,41 @@ def test_a_scheduled_run_alone_still_cannot_write_personal_memory(
     assert kept["event"] == "tool.failed"
     assert "memory.propose" in kept["payload"]["error"]["message"]
     assert services.memory.list_user() == []
+
+
+def test_a_turn_that_sent_its_end_lets_go_before_anyone_finds_it_running(server) -> None:
+    """turn.completed comes a moment before the turn lets go of the conversation:
+    a request in between waits for that instead of getting TURN_RUNNING."""
+    import threading
+    from types import SimpleNamespace
+
+    turns = server.turns
+    ending = SimpleNamespace(
+        turn_id="turn-ending",
+        session_id="ses-ending",
+        terminal_emitted=True,
+        done=threading.Event(),
+    )
+    turns._turns[ending.turn_id] = ending
+    try:
+        threading.Timer(0.2, ending.done.set).start()
+        started = time.monotonic()
+        assert turns.has_active_turn("ses-ending") is False
+        assert time.monotonic() - started >= 0.15
+        # Its own thread, sending that event, is never kept waiting.
+        ending.done.clear()
+        turns._local.turn_id = ending.turn_id
+        try:
+            started = time.monotonic()
+            assert turns.has_active_turn("ses-ending") is True
+            assert time.monotonic() - started < 0.1
+        finally:
+            turns._local.turn_id = None
+        # A turn still working is busy at once: nothing to wait for.
+        ending.terminal_emitted = False
+        started = time.monotonic()
+        assert turns.has_active_turn("ses-ending") is True
+        assert time.monotonic() - started < 0.1
+    finally:
+        ending.done.set()
+        turns._turns.pop(ending.turn_id, None)

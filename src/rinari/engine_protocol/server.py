@@ -306,6 +306,10 @@ class EngineServer:
         # «No leído» lives here and is shared by every window (D13).
         self._reading = ReadMarks(services, self._turns.emit_external)
         self._turns.on_result = self._reading.result
+        # Errands between environments (E6a): what died with the last process
+        # is interrupted, and the host learns it with environment.errand.get.
+        self._turns.errands.here = self._errand_here
+        self._turns.errands.recover()
         # Every window lists a conversation as soon as it exists, whoever made it.
         services.sessions.created_listeners.append(
             lambda record: self._turns.emit_external(
@@ -522,6 +526,10 @@ class EngineServer:
         self._dispatcher.register("session.permission.set", self._session_permission_set)
         self._dispatcher.register("session.turn.start", self._owner_message(self._turn_start))
         self._dispatcher.register("session.read", self._reading.handle)
+        self._dispatcher.register("environment.errand.start", self._turns.errands.start)
+        self._dispatcher.register("environment.errand.report", self._turns.errands.report)
+        self._dispatcher.register("environment.errand.list", self._turns.errands.list)
+        self._dispatcher.register("environment.errand.get", self._turns.errands.get)
         self._dispatcher.register("command.list", self._command_list)
         self._dispatcher.register(
             "operation.start",
@@ -811,6 +819,11 @@ class EngineServer:
         except Exception:  # never keeps the Engine from greeting
             logger.exception("environment identity unavailable")
             return None
+
+    def _errand_here(self) -> dict[str, Any] | None:
+        """This environment as an errand's report names it: {id, name}."""
+        info = self._environment_info()
+        return {"id": info["id"], "name": info["name"]} if info else None
 
     def _environment_get(self, params: dict[str, Any]) -> dict[str, Any]:
         _ = params
