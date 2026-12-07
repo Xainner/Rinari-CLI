@@ -115,6 +115,11 @@ class _QueuedPrompt:
     memory_origin: str = "interactive"
 
 
+#: How long a request waits for a turn that sent its end event to let go of
+#: its conversation (it takes milliseconds; a busy machine may take more).
+_SETTLE_WAIT_S = 2.0
+
+
 @dataclass
 class _ActiveTurn:
     turn_id: str
@@ -393,7 +398,28 @@ class TurnManager:
 
     # -- state ------------------------------------------------------------
 
+    def _settle(self, session_id: str | None = None) -> None:
+        """A turn that already sent its end event lets go of its conversation a
+        moment later. A request that arrives in between (close, compact, a new
+        turn right after `turn.completed`) waits for that, briefly, instead of
+        finding the conversation still busy. Never on the turn's own thread,
+        which may ask while it sends that event."""
+        here = getattr(self._local, "turn_id", None)
+        with self._lock:
+            settling = [
+                turn
+                for turn in self._turns.values()
+                if turn.terminal_emitted
+                and not turn.done.is_set()
+                and turn.turn_id != here
+                and (session_id is None or turn.session_id == session_id)
+            ]
+        deadline = time.monotonic() + _SETTLE_WAIT_S
+        for turn in settling:
+            turn.done.wait(max(0.0, deadline - time.monotonic()))
+
     def has_active_turns(self) -> bool:
+        self._settle()
         with self._lock:
             return any(not turn.done.is_set() for turn in self._turns.values())
 
@@ -474,6 +500,7 @@ class TurnManager:
         )
 
     def has_active_turn(self, session_id: str) -> bool:
+        self._settle(session_id)
         with self._lock:
             return any(
                 not turn.done.is_set() and turn.session_id == session_id
@@ -990,6 +1017,7 @@ class TurnManager:
             turn.owner_text = (display_message or message or "").strip()
         chain = (origin or {}).get("errand_chain")
         turn.errand_chain = chain if isinstance(chain, int) and chain > 0 else 0
+        self._settle(session_id)
         with self._lock:
             record = self._services.sessions.show(session_id)
             for active in self._turns.values():
@@ -2515,15 +2543,26 @@ class TurnManager:
             with turn.activity_lock:
                 if turn.terminal_emitted:
                     return
-                _on_activity(event_name, payload)
-                if event_name in {
+                terminal = event_name in {
                     "turn.completed",
                     "turn.failed",
                     "turn.cancelled",
                     "turn.stopped",
-                }:
-                    turn.terminal_emitted = True
-                    turn.terminal_event = event_name
+                }
+                if not terminal:
+                    _on_activity(event_name, payload)
+                    return
+                # Marked before it goes out: whoever reads the end event and asks
+                # at once (close, compact, a new turn) must find the turn ending,
+                # so it waits for it to let go instead of finding it running.
+                turn.terminal_emitted = True
+                turn.terminal_event = event_name
+                try:
+                    _on_activity(event_name, payload)
+                except BaseException:
+                    turn.terminal_emitted = False
+                    turn.terminal_event = None
+                    raise
 
         return _serialized
 

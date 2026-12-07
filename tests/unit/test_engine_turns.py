@@ -153,13 +153,6 @@ def _collect_until(server, session_id, timeout=30.0):
     return seen
 
 
-def _idle(server, timeout=10.0) -> None:
-    """Its end event comes a moment before the turn lets go of the conversation."""
-    deadline = time.time() + timeout
-    while server.has_active_turns() and time.time() < deadline:
-        time.sleep(0.02)
-
-
 def _answer() -> ModelResponse:
     return ModelResponse(content="hola", stop_reason=StopReason.END_TURN)
 
@@ -1905,7 +1898,6 @@ def test_compact_and_continue_runs_the_message_in_the_same_turn(
         _req("t1", "session.turn.start", {"session_id": session_id, "message": "hi"})
     )
     assert _collect_until(server, session_id)[-1]["event"] == "turn.completed"
-    _idle(server)
 
     bad = server.handle_line(
         _req("c0", "context.compact", {"session_id": session_id, "continue_with": " "})
@@ -1934,7 +1926,6 @@ def test_plain_compaction_does_not_continue(server, tmp_path, monkeypatch) -> No
         _req("t1", "session.turn.start", {"session_id": session_id, "message": "hi"})
     )
     _collect_until(server, session_id)
-    _idle(server)
     server.handle_line(_req("c1", "context.compact", {"session_id": session_id}))
     completed = _collect_until(server, session_id)[-1]
     assert completed["payload"]["kind"] == "compaction"
@@ -2311,3 +2302,41 @@ def test_a_scheduled_run_alone_still_cannot_write_personal_memory(
     assert kept["event"] == "tool.failed"
     assert "memory.propose" in kept["payload"]["error"]["message"]
     assert services.memory.list_user() == []
+
+
+def test_a_turn_that_sent_its_end_lets_go_before_anyone_finds_it_running(server) -> None:
+    """turn.completed comes a moment before the turn lets go of the conversation:
+    a request in between waits for that instead of getting TURN_RUNNING."""
+    import threading
+    from types import SimpleNamespace
+
+    turns = server.turns
+    ending = SimpleNamespace(
+        turn_id="turn-ending",
+        session_id="ses-ending",
+        terminal_emitted=True,
+        done=threading.Event(),
+    )
+    turns._turns[ending.turn_id] = ending
+    try:
+        threading.Timer(0.2, ending.done.set).start()
+        started = time.monotonic()
+        assert turns.has_active_turn("ses-ending") is False
+        assert time.monotonic() - started >= 0.15
+        # Its own thread, sending that event, is never kept waiting.
+        ending.done.clear()
+        turns._local.turn_id = ending.turn_id
+        try:
+            started = time.monotonic()
+            assert turns.has_active_turn("ses-ending") is True
+            assert time.monotonic() - started < 0.1
+        finally:
+            turns._local.turn_id = None
+        # A turn still working is busy at once: nothing to wait for.
+        ending.terminal_emitted = False
+        started = time.monotonic()
+        assert turns.has_active_turn("ses-ending") is True
+        assert time.monotonic() - started < 0.1
+    finally:
+        ending.done.set()
+        turns._turns.pop(ending.turn_id, None)
