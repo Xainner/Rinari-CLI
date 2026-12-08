@@ -491,3 +491,23 @@ def test_library_changed_is_said_after_a_write(envs):
     pc.skill("new-one")
     pc.server._library._look("write")
     assert "library.changed" in seen
+
+
+def test_the_windows_hear_when_a_cycle_brought_or_sent_something(envs):
+    pc, hub = envs("PC de casa"), envs("Servidor")
+    frames: list = []
+    pc.server.turns.add_observer(lambda frame: frames.append(frame))
+    pc.skill("cut-video")
+    sync(pc, hub)
+    synced = [f["payload"] for f in frames if f.get("event") == "library.synced"]
+    assert synced and all(p["hub"] == hub.place["id"] for p in synced)
+    assert sum(p["sent"] for p in synced) >= 1
+    # A cycle with nothing to do still says it ended, once the whole cycle ran.
+    frames.clear()
+    sync(pc, hub)
+    assert all(
+        f["payload"]["sent"] == 0 and f["payload"]["received"] == 0
+        for f in frames
+        if f.get("event") == "library.synced"
+    )
+    assert not [f for f in frames if f.get("event") == "library.changed"]

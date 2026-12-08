@@ -5472,6 +5472,9 @@ another PC. Conversations live in one; devices and chats are only windows.
     method that writes a piece, after a turn (a cheap check of sizes and dates,
     never contents) and after the hub took changes (`from`). The Gateway groups
     them and syncs every 15 minutes too, which picks up edits made by hand.
+  - `library.synced {hub, sent, received}` tells the windows that a cycle
+    with that hub recorded or wrote something, so «Tu biblioteca» reads again.
+    It is not a change of this environment's own: the Gateway ignores it.
   - `library.view` is «Tu biblioteca»: `{version, environment, hub, hubs [{id,
     name, synced_at, pending}], items [{kind, key, label, pending, too_big?,
     size?, connected?, needs_secret?, conflict?}], trash [{id, name,

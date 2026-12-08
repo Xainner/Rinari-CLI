@@ -759,6 +759,7 @@
       "type": "string",
       "enum": [
         "library.changed",
+        "library.synced",
         "turn.started",
         "turn.completed",
         "turn.failed",

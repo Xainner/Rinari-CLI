@@ -291,10 +291,14 @@ class LibraryMethods:
     def acknowledge(self, params: dict[str, Any]) -> dict[str, Any]:
         params = params or {}
         results = _list(params, "results")
+        hub = _place(params, "hub")
         try:
-            return self.sync.acknowledge(_place(params, "hub"), results)
+            result = self.sync.acknowledge(hub, results)
         except LibraryError as exc:
             raise _error(exc) from exc
+        if result.get("recorded"):
+            self._synced(hub, sent=int(result["recorded"]))
+        return result
 
     def changes(self, params: dict[str, Any]) -> dict[str, Any]:
         params = params or {}
@@ -318,14 +322,25 @@ class LibraryMethods:
         complete = params.get("complete", False)
         if not isinstance(complete, bool):
             raise EngineProtocolError(INVALID_PARAMS, "Param 'complete' must be a boolean.")
+        hub = _place(params, "hub")
         try:
-            result = self.sync.apply(
-                _place(params, "hub"), revision, self._changes(params), _kinds(params), complete
-            )
+            result = self.sync.apply(hub, revision, self._changes(params), _kinds(params), complete)
         except LibraryError as exc:
             raise _error(exc) from exc
         self._settle()
+        if result.get("applied") or result.get("synced"):
+            self._synced(hub, received=int(result.get("applied") or 0))
         return result
+
+    def _synced(self, hub: dict[str, str], sent: int = 0, received: int = 0) -> None:
+        """For the windows: «Tu biblioteca» reads again. Not a change of this
+        environment's own, so the Gateway does not sync for it."""
+        self._emit(
+            event(
+                "library.synced",
+                {"hub": hub["id"], "sent": sent, "received": received},
+            )
+        )
 
     @staticmethod
     def _changes(params: dict[str, Any]) -> list[dict[str, Any]]:
