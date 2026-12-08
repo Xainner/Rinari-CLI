@@ -142,6 +142,7 @@ def test_the_router_records_which_provider_failed(monkeypatch) -> None:
     invalidated = []
     router._providers = SimpleNamespace(
         resolve_secret=lambda provider: "secret",
+        secret_for_call=lambda provider: "secret",
         _ctx=SimpleNamespace(
             config_repo=SimpleNamespace(set_json=lambda key, *_a, **_k: invalidated.append(key)),
             clock=None,

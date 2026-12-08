@@ -13,6 +13,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import httpx
 import pytest
 
 from rinari.application.context import build_app_context
@@ -414,6 +415,27 @@ def test_definitions_travel_without_secrets_and_what_is_local_stays(envs, monkey
     servers = {row["name"] for row in hub.ctx.mcp_server_repo.list()}
     assert "docs" in servers and "local-docs" not in servers and "files" not in servers
     _quiet(pc, hub)
+
+
+def test_a_provider_that_came_without_its_key_says_so_and_calls_nobody(envs, monkeypatch):
+    hub, pc = envs("Servidor"), envs("PC de casa")
+    pc.services.providers.add(
+        AddProviderInput(alias="anthropic", provider_type="anthropic", secret="dummy-not-real")
+    )
+    sync(pc, hub)
+    sent: list[str] = []
+
+    def refuse(self, request, **_):
+        sent.append(str(request.url))
+        raise AssertionError(f"no request without the key: {request.url}")
+
+    monkeypatch.setattr(httpx.Client, "send", refuse)
+    health = hub.call("provider.test", {"ref": "anthropic"})
+    assert health["connected"] is False
+    assert health["detail"] == "anthropic has no API key in this environment"
+    assert sent == []
+    view = {i["label"]: i for i in hub.call("library.view")["items"]}
+    assert view["anthropic"]["connected"] is False  # «Falta conectar en Servidor»
 
 
 def test_a_provider_alias_taken_here_gets_a_suffix_and_the_profile_finds_its_model(envs):

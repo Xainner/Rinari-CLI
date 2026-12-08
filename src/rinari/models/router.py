@@ -648,7 +648,7 @@ class ModelRouter:
         from rinari.providers.errors import ProviderError, ProviderErrorCode
         from rinari.shared.errors import NetworkError, ProviderModelError
 
-        secret = self._providers.resolve_secret(provider)
+        secret = self._providers.secret_for_call(provider)
         try:
             return call(secret)
         except NetworkError as exc:
