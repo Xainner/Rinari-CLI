@@ -418,6 +418,11 @@ CAPABILITIES: dict[str, bool] = {
     # «Tu biblioteca»; instructions.global.get / .set edit ~/.rinari/RINARI.md.
     # One capability per library version: an older hub refuses kinds it lacks.
     "library_sync_v1": True,
+    # Plan «Entornos», E7c (D30, D31): secret.export / secret.import copy a typed
+    # key sealed for another environment; mcp.auth.callback takes a sign-in's
+    # callback that the host heard on its own computer.
+    "secret_copy_v1": True,
+    "oauth_relay_v1": True,
 }
 
 

@@ -752,7 +752,10 @@
         "library.conflict.resolve",
         "library.trash.restore",
         "instructions.global.get",
-        "instructions.global.set"
+        "instructions.global.set",
+        "secret.export",
+        "secret.import",
+        "mcp.auth.callback"
       ]
     },
     "event": {

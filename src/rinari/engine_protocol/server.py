@@ -825,6 +825,10 @@ class EngineServer:
         )
         self._library.register(self._dispatcher)
         self._library.watch(self._dispatcher, self._turns)
+        # Plan «Entornos», E7c: a typed key copied, sealed, to another environment.
+        from rinari.engine_protocol.secret_copy import SecretCopyMethods
+
+        SecretCopyMethods(self._services, self._environment).register(self._dispatcher)
 
     @property
     def turns(self) -> TurnManager:

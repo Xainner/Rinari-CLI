@@ -5487,6 +5487,36 @@ another PC. Conversations live in one; devices and chats are only windows.
     `~/.rinari/RINARI.md` (`content` null without one);
     `instructions.global.set {content}` writes the whole file, or removes it
     with null or empty text.
+- **Copy a key to another environment** (`secret_copy_v1`, plan «Entornos»
+  E7c, D30). The library carries a provider or a connector without its key;
+  instead of typing it again, the key travels sealed for that environment.
+  - `secret.export {kind: provider | mcp_remote, key, to: {id, public_key}}` →
+    `{envelope, fields}`. `key` is the provider's library key (R31) or the
+    connector's name. The caller takes `public_key` from the destination's own
+    hello, never from a window: the desktop app's main process does it, and
+    neither the key nor the envelope reaches a window. A destination without
+    a key is refused before anything is read (`NO_PUBLIC_KEY`).
+  - Only what the owner typed is exported: a provider's API key, a remote
+    connector's token, secret headers, secret URL and own OAuth client
+    secret. Never an OAuth token, the environment's private key or a link's
+    token (`NOT_COPYABLE` for a subscription sign-in); an `env://NAME`
+    reference already travels (`NOTHING_TO_COPY`, saying which variable).
+  - The envelope (`v`, `alg` x25519-hkdf-sha256-chacha20poly1305, `from`,
+    `to`, `slot`, `epk`, `nonce`, `data`) authenticates its origin,
+    destination and slot: `secret.import {envelope}` in another environment
+    fails with `WRONG_ENVIRONMENT`, and a changed header with
+    `SEAL_MISMATCH`. It returns `{kind, key, filled, from}`; the provider or
+    connector must have arrived there first (`NOT_FOUND`). A connector's
+    `env://` references stay as they are.
+- **Sign in for another computer's Engine** (`oauth_relay_v1`, D31). When this
+  Engine is on a server and the owner's browser on a PC, the app starts with
+  `mcp.auth.start {name, open_browser: false}`, opens the address in the
+  system browser, listens on the port of `redirect_uri` on its own computer
+  and passes what comes back: `mcp.auth.callback {name, flow_id, query}` →
+  `{name, status, text}` (the page for the browser). The state and the PKCE
+  verifier are checked here exactly as for the local listener; a query for
+  another flow or with another state is refused (400) and the sign-in keeps
+  waiting. A busy port on the PC is said; the port is never changed.
 - **Connectors that hold the owner's own content** (`mcp_content_trust_v1`):
   `mcp.content_trust.set {name, own_content}`; such a server's results do not
   raise the guard of external content. MCP views carry `own_content`.
