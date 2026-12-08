@@ -751,6 +751,7 @@
         "library.apply",
         "library.conflict.resolve",
         "library.trash.restore",
+        "library.peer.forget",
         "instructions.global.get",
         "instructions.global.set",
         "secret.export",

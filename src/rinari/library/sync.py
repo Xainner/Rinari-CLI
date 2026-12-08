@@ -119,6 +119,20 @@ class LibraryState:
     def scopes(self) -> list[dict[str, Any]]:
         return [dict(row) for row in self._db.query("SELECT * FROM library_scopes ORDER BY scope")]
 
+    def peers(self, but: str | None = None) -> int:
+        """The environments linked to this hub now (R17), but ``but``."""
+        row = self._db.query_one(
+            "SELECT COUNT(*) AS n FROM library_scopes WHERE scope LIKE ? AND scope != ?",
+            (f"{PEER_PREFIX}%", but or ""),
+        )
+        return int(row["n"]) if row else 0
+
+    def drop(self, scope: str) -> bool:
+        if self.scope(scope) is None:
+            return False
+        self._db.execute("DELETE FROM library_scopes WHERE scope = ?", (scope,))
+        return True
+
     def ensure(self, scope: str, name: str | None = None) -> dict[str, Any]:
         self._db.execute(
             "INSERT OR IGNORE INTO library_scopes (scope, revision, peers, name) "
@@ -292,11 +306,7 @@ class LibrarySync:
             # Environments that linked before this one (R17): a first sync that
             # comes in several batches is still the same first link.
             peer = f"{PEER_PREFIX}{source['id']}"
-            row = self._ctx_db().query_one(
-                "SELECT COUNT(*) AS n FROM library_scopes WHERE scope LIKE ? AND scope != ?",
-                (f"{PEER_PREFIX}%", peer),
-            )
-            peers = int(row["n"]) if row else 0
+            peers = self._state.peers(but=peer)
             here = self._env.here()["id"]
             now = self._env.now()
             for kind in self._kinds.values():
@@ -345,11 +355,26 @@ class LibrarySync:
                 else:
                     entry["revision"] = int(row["revision"]) if row else 0
                 results.append(entry)
-            if first:
-                self._state.ensure(peer, source.get("name"))
-                self._state.update(HUB, peers=peers + 1)
+            # Every environment that sends is linked now (R17): one the owner
+            # removed and that came back counts again.
+            self._state.ensure(peer, source.get("name"))
+            self._state.update(HUB, peers=self._state.peers())
             meta = self._state.scope(HUB) or {}
             return {"revision": int(meta.get("revision") or 0), "results": results}
+
+    def forget_peer(self, environment_id: str) -> dict[str, Any]:
+        """The owner removed an environment: it is no longer linked (R17).
+
+        «First link» looks at the environments there are now, not at the
+        history: with none left, the next one to link is the first again. What
+        it brought stays in the hub's library."""
+        if not environment_id:
+            raise LibraryError("INVALID_PARAMS", "Param 'environment' needs the environment's id.")
+        with self._lock:
+            forgotten = self._state.drop(f"{PEER_PREFIX}{environment_id}")
+            left = self._state.peers()
+            self._state.update(HUB, peers=left)
+            return {"forgotten": forgotten, "peers": left}
 
     @staticmethod
     def _result(change: dict[str, Any]) -> dict[str, Any]:
@@ -466,6 +491,11 @@ class LibrarySync:
     ) -> dict[str, Any]:
         """What the hub has after what ``for_env`` saw, kind by kind."""
         with self._lock:
+            if for_env and self._state.scope(f"{PEER_PREFIX}{for_env}") is None:
+                # An environment the owner removed and linked again: it is
+                # linked now (R17), even before it sends anything.
+                self._state.ensure(f"{PEER_PREFIX}{for_env}")
+                self._state.update(HUB, peers=self._state.peers())
             snap = self._reconcile_hub()
             meta = self._state.scope(HUB) or {}
             head = int(meta.get("revision") or 0)

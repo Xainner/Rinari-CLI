@@ -5483,6 +5483,12 @@ another PC. Conversations live in one; devices and chats are only windows.
     environment receives from one hub is, for another, a change of its own. A
     hub with a new id is a first sync again; removing an environment deletes
     nothing of its library.
+  - `library.peer.forget {environment {id}}` returns `{forgotten, peers}`: the
+    Gateway calls it on the hub when the owner removes an environment, and its
+    row goes. «First link» looks at the environments linked now, not at the
+    history (R17): with none left, the next one to link is the first again. An
+    environment that sends again counts as linked again. What it brought stays
+    in the hub's library.
   - `library.changed {reason}` says the library may have changed: after a
     method that writes a piece, after a turn (a cheap check of sizes and dates,
     never contents) and after the hub took changes (`from`). The Gateway groups

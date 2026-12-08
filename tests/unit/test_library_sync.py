@@ -215,6 +215,55 @@ def test_a_second_environment_adopts_the_hub_library(envs):
     _quiet(laptop, hub)
 
 
+def test_first_link_looks_at_the_environments_linked_now(envs):
+    """R17: an environment that linked and was removed does not change the rule
+    for ever. Removing it forgets its row in the hub; with nobody linked now,
+    the next one to link is the first again."""
+    hub = envs("Servidor")
+    hub.call("instructions.global.set", {"content": "Server rules."})
+    trial = envs("Prueba")
+    trial.call("instructions.global.set", {"content": "Trial rules."})
+    sync(trial, hub)  # the first to link brings its own
+    assert hub.call("instructions.global.get")["content"].strip() == "Trial rules."
+    assert hub.call("library.status", {"hub": True})["hub"]["peers"] == 1
+
+    assert hub.call("library.peer.forget", {"environment": trial.place}) == {
+        "forgotten": True,
+        "peers": 0,
+    }
+    pc = envs("PC de casa")
+    pc.call("instructions.global.set", {"content": "PC rules."})
+    sync(pc, hub)  # linked alone now: it is the first link again
+    assert hub.call("instructions.global.get")["content"].strip() == "PC rules."
+    assert hub.call("library.status", {"hub": True})["hub"]["peers"] == 1
+    # Forgetting it twice changes nothing.
+    assert hub.call("library.peer.forget", {"environment": trial.place})["forgotten"] is False
+
+
+def test_an_environment_that_comes_back_is_linked_again(envs):
+    hub, pc = envs("Servidor"), envs("PC de casa")
+    pc.call("instructions.global.set", {"content": "PC rules."})
+    sync(pc, hub)
+    hub.call("library.peer.forget", {"environment": pc.place})
+    # Back with nothing new to send: the Gateway skips accept and only asks
+    # the hub what it has for it. That is enough to count it again.
+    out = pc.call("library.outbox", {"hub": hub.place})
+    assert out["changes"] == [] and out["first"] is False
+    hub.call("library.changes", {"seen": out["seen"], "for": pc.place["id"]})
+    assert hub.call("library.status", {"hub": True})["hub"]["peers"] == 1
+    laptop = envs("Laptop")
+    laptop.call("instructions.global.set", {"content": "Laptop rules."})
+    sync(laptop, hub)  # the PC is linked: the laptop adopts the hub's
+    assert laptop.call("instructions.global.get")["content"].strip() == "PC rules."
+    assert hub.call("library.status", {"hub": True})["hub"]["peers"] == 2
+
+
+def test_forgetting_an_environment_needs_its_id(envs):
+    hub = envs("Servidor")
+    response = _call(hub.server, "library.peer.forget", {"environment": {"name": "x"}})
+    assert response["ok"] is False and response["error"]["code"] == "INVALID_PARAMS"
+
+
 def test_a_factory_value_never_covers_one_somebody_chose(envs):
     hub, pc = envs("Servidor"), envs("PC de casa")
     hub.call("instructions.global.set", {"content": "Server rules."})

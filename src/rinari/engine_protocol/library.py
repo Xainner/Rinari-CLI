@@ -166,6 +166,7 @@ class LibraryMethods:
         dispatcher.register("library.apply", self.apply)
         dispatcher.register("library.conflict.resolve", self.conflict_resolve)
         dispatcher.register("library.trash.restore", self.trash_restore)
+        dispatcher.register("library.peer.forget", self.peer_forget)
         dispatcher.register("instructions.global.get", self.instructions_get)
         dispatcher.register("instructions.global.set", self.instructions_set)
 
@@ -392,6 +393,14 @@ class LibraryMethods:
             raise _error(exc) from exc
         self.poke("write")
         return result
+
+    def peer_forget(self, params: dict[str, Any]) -> dict[str, Any]:
+        """The Gateway, when the owner removes an environment (R17)."""
+        environment = _place(params or {}, "environment")
+        try:
+            return self.sync.forget_peer(environment["id"])
+        except LibraryError as exc:
+            raise _error(exc) from exc
 
     # -- ~/.rinari/RINARI.md ---------------------------------------------------------
 
