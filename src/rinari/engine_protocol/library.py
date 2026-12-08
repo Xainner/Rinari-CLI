@@ -145,8 +145,10 @@ class LibraryMethods:
         self._emit = emit
         self.sync = LibrarySync(services, describe)
         self._lock = threading.Lock()
-        self._timer: threading.Timer | None = None
+        #: A look is already waiting: one per burst of changes.
+        self._waiting = False
         self._closed = False
+        self._stop = threading.Event()
         self._last: str | None = None
 
     def register(self, dispatcher: Any) -> None:
@@ -187,17 +189,30 @@ class LibraryMethods:
             self.poke("turn")
 
     def poke(self, reason: str) -> None:
-        """Look in a moment whether anything changed; one look per burst."""
+        """Look in a moment whether anything changed; one look per burst.
+
+        Never fails the method that wrote: the Gateway's 15-minute net picks
+        up whatever a look missed."""
         with self._lock:
-            if self._timer is not None or self._closed:
+            if self._waiting or self._closed:
                 return
-            self._timer = threading.Timer(_SETTLE_S, self._look, args=(reason,))
-            self._timer.daemon = True
-            self._timer.start()
+            self._waiting = True
+        try:
+            threading.Thread(
+                target=self._later, args=(reason,), name="rinari-library-look", daemon=True
+            ).start()
+        except Exception:
+            with self._lock:
+                self._waiting = False
+            logger.exception("library: the change check could not start")
+
+    def _later(self, reason: str) -> None:
+        if not self._stop.wait(_SETTLE_S):
+            self._look(reason)
 
     def _look(self, reason: str) -> None:
         with self._lock:
-            self._timer = None
+            self._waiting = False
         try:
             current = self.sync.fingerprint()
         except Exception:
@@ -211,10 +226,8 @@ class LibraryMethods:
 
     def close(self) -> None:
         with self._lock:
-            timer, self._timer = self._timer, None
             self._closed = True
-        if timer is not None:
-            timer.cancel()
+        self._stop.set()
 
     def _settle(self) -> None:
         """What a sync wrote is not a change of this environment's own."""
