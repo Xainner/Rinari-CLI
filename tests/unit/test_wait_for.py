@@ -188,7 +188,11 @@ def test_a_file_is_awaited_until_it_exists(ctx):
     def create():
         time.sleep(0.4)
         target.parent.mkdir()
-        target.write_text("ok", encoding="utf-8")
+        # The condition is "exists": write then rename, so the probe never sees
+        # the file half written (it once caught it empty on a CI runner).
+        partial = target.with_suffix(".part")
+        partial.write_text("ok", encoding="utf-8")
+        partial.replace(target)
 
     threading.Thread(target=create, daemon=True).start()
     result = wait_for({"file": "build/done.txt", "timeout_s": 10, "interval_s": 0.1}, ctx)
