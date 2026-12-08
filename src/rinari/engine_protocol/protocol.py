@@ -160,6 +160,8 @@ CAPABILITIES: dict[str, bool] = {
     "session_pins_v1": True,
     # skill.* library: standard skills, reviewed installs, on/off, edit, import.
     "skill_library_v1": True,
+    # E7a: skill entries carry `requires`, `available` and `missing` (R3, R23).
+    "skill_requirements_v1": True,
     # speech.* local dictation (whisper.cpp): status, settings, model jobs,
     # transcription as a job with speech.transcribed / speech.failed.
     "speech_dictation_v1": True,

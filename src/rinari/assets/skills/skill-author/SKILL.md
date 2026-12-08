@@ -1,7 +1,7 @@
 ---
 name: skill-author
 description: Turn what worked in this conversation into a reusable skill and save it with skills.propose (what /learn runs). Use when the owner asks to learn, remember a procedure or save something as a skill.
-version: 1.4.0
+version: 1.5.0
 risk: low
 can_delegate: false
 triggers:
@@ -25,7 +25,7 @@ required_tools:
 3. Look for an existing skill first: skills.list with a query for the task. If one covers it, read it with skills.show and improve it with update_of instead of creating another. Start from its current SKILL.md and keep what still holds; an update replaces the whole SKILL.md.
 4. Distill, do not transcribe:
    - Goal and when to use it. This becomes the description: what it does and when, one or two sentences, with the words the owner would use.
-   - Preconditions: tools, access, files, services.
+   - Preconditions: tools, access, files, services. If it only works on one system or needs programs on the PATH, declare them in the frontmatter so every environment can tell whether it runs there: `metadata` with `requires-os` (windows, macos, linux) and `requires-bins` (for example `ffmpeg, git`); what cannot be checked (a GPU, a folder) goes in `compatibility`. Do not declare what any machine has.
    - The steps that worked, in order, with the exact commands. Drop failed attempts, keep the pitfall they revealed.
    - How to verify it worked.
    - Pitfalls and how to recover.

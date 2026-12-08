@@ -31,6 +31,7 @@ from pathlib import Path
 
 from rinari.application.context import AppContext
 from rinari.shared.clock import now_iso
+from rinari.skills import requirements as skill_requirements
 from rinari.skills.install import (
     IMPORT_FOLDERS,
     SkillFetcher,
@@ -202,17 +203,23 @@ class SkillService:
         out = []
         for name in sorted(found):
             m = found[name]
-            out.append(
-                {
-                    "name": m.name,
-                    "description": m.description,
-                    "version": m.version,
-                    "source": m.source,
-                    "risk": m.risk,
-                    "triggers": list(m.triggers),
-                    "active": name in active,
-                }
-            )
+            here = skill_requirements.check(m.metadata, m.compatibility)
+            row = {
+                "name": m.name,
+                "description": m.description,
+                "version": m.version,
+                "source": m.source,
+                "risk": m.risk,
+                "triggers": list(m.triggers),
+                "active": name in active,
+                # E7a: what it declares it needs, checked on this machine.
+                "available": here["available"],
+            }
+            if here["missing"]:
+                row["missing"] = here["missing"]
+            if m.compatibility:
+                row["compatibility"] = m.compatibility
+            out.append(row)
         return out
 
     def search(self, query: str, project: Path | None = None) -> list[dict]:
@@ -313,6 +320,15 @@ class SkillService:
 
     def activate(self, name: str, session_id: str, project: Path | None = None) -> SkillManifest:
         manifest = self.get(name, project)
+        here = skill_requirements.check(manifest.metadata, manifest.compatibility)
+        if not here["available"]:
+            # It declares what it needs and this machine lacks it (E7a): say what,
+            # instead of a procedure that fails halfway.
+            raise SkillError(
+                "SKILL_UNAVAILABLE",
+                f"The skill {manifest.name} cannot run in this environment: "
+                f"{skill_requirements.describe_missing(here['missing'])}.",
+            )
         rec = self._session(session_id)
         current = tuple(rec.active_skills or ())
         if (manifest.name, manifest.version) in current:
@@ -425,6 +441,11 @@ class SkillService:
             manifest, error = None, {"code": exc.code, "message": exc.message}
         origin = _origin(source, record)
         installed_hash = (record or {}).get("content_hash")
+        here = (
+            skill_requirements.check(manifest.metadata, manifest.compatibility)
+            if manifest
+            else {"available": True, "missing": [], "requires": None}
+        )
         return {
             "name": folder.name,
             "description": manifest.description if manifest else "",
@@ -437,6 +458,10 @@ class SkillService:
             "valid": manifest is not None,
             "error": error,
             "issues": validate_skill(manifest, known) if manifest else [],
+            # E7a: what it declares it needs from the machine, checked here.
+            "requires": here["requires"],
+            "available": here["available"],
+            "missing": here["missing"],
             "shadows": shadows,
             "editable": origin in _EDITABLE_ORIGINS,
             "modified": (
