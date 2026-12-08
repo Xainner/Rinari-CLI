@@ -121,6 +121,12 @@ class SessionRecord:
     # mark_read write them, never update().
     result_seq: int = 0
     read_seq: int = 0
+    # Continued in another environment (plan «Entornos», E6b, R29): where it
+    # came from ({environment: {id, name}, session_id, export_id}) and where it
+    # went on ({environment, session_id}). Their own fields, never the lineage.
+    # Written by SessionRepository.set_continued_from / set_continued_to only.
+    continued_from: dict[str, Any] | None = None
+    continued_to: dict[str, Any] | None = None
 
 
 @dataclass(slots=True)

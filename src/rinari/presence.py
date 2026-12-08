@@ -107,6 +107,12 @@ def remember_session(ctx: Any, value: str) -> None:
     ctx.config_repo.set(ConfigValue(key=SESSION_KEY, value=value, updated_at=now_iso(ctx.clock)))
 
 
+def forget_session(ctx: Any) -> None:
+    """Presencia went on in another environment (plan «Entornos», E6b): here
+    there is none until the owner turns the mode on again."""
+    ctx.config_repo.delete(SESSION_KEY)
+
+
 __all__ = [
     "IDENTITY",
     "LINEAGE_PRESENCE",
@@ -114,6 +120,7 @@ __all__ = [
     "REGISTER",
     "TITLE",
     "enabled",
+    "forget_session",
     "identity_text",
     "is_presence",
     "register_text",

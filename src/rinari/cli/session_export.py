@@ -85,7 +85,6 @@ def import_session(s, text: str):
             hint=f"Current import version: {EXPORT_VERSION}.",
         )
     data = document.get("session") or {}
-    from rinari.models.types import ToolCall
     from rinari.shared.clock import now_iso
     from rinari.storage.records import SessionMessageRecord, SessionRecord
 
@@ -100,9 +99,13 @@ def import_session(s, text: str):
         current_cwd=data.get("current_cwd") or data.get("created_cwd") or str(Path.cwd()),
         provider_id=data.get("provider_id"),
         model_id=data.get("model_id"),
-        profile_id=data.get("profile_id") or "workspace",
-        mode=data.get("mode") or "auto",
-        state="idle",
+        profile_id=data.get("profile_id") or "default",
+        # Only the modes and the state a session can have: «auto» and «idle»
+        # are no such thing, and the imported session could not be opened.
+        mode=data.get("mode")
+        if data.get("mode") in ("plan", "build", "review", "ask")
+        else "build",
+        state="active",
         compact_state=None,
         created_at=data.get("created_at") or now,
         updated_at=now,
@@ -114,12 +117,17 @@ def import_session(s, text: str):
     s.ctx.session_repo.insert(record)
     messages = []
     for i, m in enumerate(document.get("messages") or [], start=1):
-        tool_calls = tuple(
-            ToolCall(
-                id=tc.get("id", ""), name=tc.get("name", ""), arguments=tc.get("arguments") or {}
-            )
+        # The wire shape the message rows store: dicts, never ToolCall objects
+        # (json.dumps could not write those, and the import failed).
+        tool_calls = [
+            {
+                "id": tc.get("id", ""),
+                "name": tc.get("name", ""),
+                "arguments": tc.get("arguments") or {},
+            }
             for tc in (m.get("tool_calls") or [])
-        )
+            if isinstance(tc, dict)
+        ]
         messages.append(
             SessionMessageRecord(
                 id=s.ctx.ids.new("msg"),

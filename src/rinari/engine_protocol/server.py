@@ -32,6 +32,7 @@ from rinari.engine_protocol.diagnostics import RequestLog
 from rinari.engine_protocol.diagnostics import collect as collect_diagnostics
 from rinari.engine_protocol.dispatcher import EngineDispatcher
 from rinari.engine_protocol.ecosystem import mcp_row_view, plugin_row_view, tool_row_view
+from rinari.engine_protocol.elsewhere import Elsewhere
 from rinari.engine_protocol.environments import parse_via
 from rinari.engine_protocol.errors import (
     ENGINE_ERROR,
@@ -530,6 +531,20 @@ class EngineServer:
         self._dispatcher.register("environment.errand.report", self._turns.errands.report)
         self._dispatcher.register("environment.errand.list", self._turns.errands.list)
         self._dispatcher.register("environment.errand.get", self._turns.errands.get)
+        # Continue a conversation in another environment (E6b).
+        self._elsewhere = Elsewhere(
+            self._services,
+            self._turns,
+            self._environment.describe,
+            self._session_create,
+            self._presence_view,
+        )
+        self._dispatcher.register("session.export", self._elsewhere.export)
+        self._dispatcher.register("session.import", self._elsewhere.import_)
+        self._dispatcher.register("session.import.check", self._elsewhere.import_check)
+        self._dispatcher.register("session.continued", self._elsewhere.continued)
+        self._dispatcher.register("presence.adopt", self._elsewhere.presence_adopt)
+        self._dispatcher.register("presence.release", self._elsewhere.presence_release)
         self._dispatcher.register("command.list", self._command_list)
         self._dispatcher.register(
             "operation.start",

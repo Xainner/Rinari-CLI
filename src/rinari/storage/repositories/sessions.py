@@ -208,6 +208,28 @@ class SessionRepository:
             ),
         )
 
+    def clear_lineage(self, session_id: str) -> None:
+        """An ordinary conversation again: a Presencia that stopped being it (R29)."""
+        self._db.execute(
+            "UPDATE sessions SET parent_session_id = NULL, lineage_kind = NULL, brief_json = NULL "
+            "WHERE id = ?",
+            (session_id,),
+        )
+
+    def set_continued_from(self, session_id: str, value: dict | None) -> None:
+        """Where a conversation continued here came from (plan «Entornos», E6b)."""
+        self._db.execute(
+            "UPDATE sessions SET continued_from_json = ? WHERE id = ?",
+            (json.dumps(value, sort_keys=True) if value else None, session_id),
+        )
+
+    def set_continued_to(self, session_id: str, value: dict | None) -> None:
+        """Where a conversation went on in another environment (E6b)."""
+        self._db.execute(
+            "UPDATE sessions SET continued_to_json = ? WHERE id = ?",
+            (json.dumps(value, sort_keys=True) if value else None, session_id),
+        )
+
     def set_rinari_profile(self, session_ids: list[str], rinari_profile_id: str) -> None:
         """Only writer of a conversation's profile (see SessionRecord)."""
         for session_id in session_ids:
@@ -270,6 +292,8 @@ def _session_to_record(row: dict) -> SessionRecord:
         team_id=_column(row, "team_id"),
         result_seq=int(_column(row, "result_seq") or 0),
         read_seq=int(_column(row, "read_seq") or 0),
+        continued_from=_brief(_column(row, "continued_from_json")),
+        continued_to=_brief(_column(row, "continued_to_json")),
     )
 
 

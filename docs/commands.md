@@ -5317,6 +5317,74 @@ another PC. Conversations live in one; devices and chats are only windows.
     an Engine stopped are interrupted when it starts again.
   - Every change of an errand emits `environment.errand.updated {errand}` for
     every window. Errand views never show `owner_message` nor `via`.
+- **Continue a conversation in another environment** (`session_continue_v1`,
+  plan «Entornos» E6b, D21, D22, R24, R29, R31). The Engines never talk to
+  each other: the desktop app moves the package.
+  - `session.export {session_id, check: true}` writes nothing and returns
+    `check`:
+    - `travels {messages, files, bytes, compacted, checklist, mode,
+      permission_profile}` and `stays {grants, children, schedules}`;
+    - `turn_running`, `blocked` (an Agency conversation, an errand
+      conversation, or one with a memory privacy action, cannot go: why) and
+      `presence`;
+    - `package_bytes`, what the package weighs at most, so the app can say
+      beforehand that a remote side would refuse the upload;
+    - `goal {objective, state}` while one is working;
+    - `project {root, name, remote, commit, branch, dirty}` for a project
+      conversation (`dirty`: changes not committed, which do not travel);
+    - `model {type, endpoint, account_hint, provider, model, label}`.
+  - Without `check` it writes the package and adds `package {export_id, uri,
+    path, size, sha256}`. The package is the artifact
+    `artifact://<session>/exports/<export_id>.zip`, so a remote client fetches
+    it like any file; a newer one replaces it, and any package nobody
+    confirmed goes after a day. `TURN_RUNNING` while a turn runs, `CONFLICT`
+    when `blocked`.
+  - The package is a zip with `package.json` (format `rinari.session`, version
+    2, with its `key`: the environment, the conversation and its last
+    message), `messages.jsonl` and `files/<namespace>/<name>`. Messages keep their
+    origin, attachments and display text. Grants, children, scheduled tasks
+    and events do not travel.
+  - `session.import.check {project?, model?}` (the `project` and `model` of
+    the check) creates nothing. It returns:
+    - `project {found, same_commit, root, project_id, commit}`: a project here
+      with the same remote `origin`, however it is written (R5), preferring
+      one at the same commit, or null without one;
+    - `model {kept, provider_id, model_id, provider, model}`: the same
+      provider type, endpoint and account (`account_hint`, never empty) with
+      that model. Otherwise `{kept: false, reason: no_model | no_account |
+      not_here, provider, model}`, the active one it will use.
+  - `session.import {path, discard?}` makes the conversation and returns
+    `{session, created, model, project}`. With `discard: true` the file at
+    `path` is the caller's copy and is removed once imported.
+    - It gets new ids for the conversation and its messages, so going back to
+      where it started collides with nothing. The compacted summary covers
+      the same messages by their new ids. The files are copied under it and
+      every `artifact://` naming them is rewritten.
+    - A project conversation lands in the project of the same remote, at the
+      same commit or another (the check said which); its branch is kept only
+      at the same commit. Without that repo here it is a chat.
+    - The provider's own message state (`continuation`) is dropped when the
+      model is not kept.
+    - The same conversation in the same state again (its `key`, whichever
+      export carried it) returns `created: false` with the same conversation
+      (`session_imports`), unless the owner deleted it. So after a failure
+      the app repeats the whole move and only the missing step happens. New
+      messages make a new key: another conversation.
+    - The new conversation has `continued_from {environment {id, name},
+      session_id, export_id, at}`.
+  - `session.continued {session_id, to {environment {id, name}, session_id}}`
+    marks the one that stays with `continued_to`, pauses its goal
+    (`goal_paused`) and drops its package.
+  - Presencia moves the same way. After importing her conversation:
+    - `presence.adopt {session_id, language?}` makes it Presencia there and
+      turns the mode on. The Presencia that was there becomes an ordinary
+      chat titled «Rinari (anterior)» / «Rinari (previous)», returned as
+      `previous` (M2).
+    - Only then `presence.release {language?}` lets her go here: her
+      conversation becomes such a chat (`released`), the mode goes off and
+      `presence.session_id` is forgotten.
+    - Both return `presence`. A conversation that stopped being Presencia is
+      listed, and can be closed, archived or deleted (R29).
 - **Connectors that hold the owner's own content** (`mcp_content_trust_v1`):
   `mcp.content_trust.set {name, own_content}`; such a server's results do not
   raise the guard of external content. MCP views carry `own_content`.
