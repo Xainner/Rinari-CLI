@@ -780,6 +780,12 @@ NO_EXTRA_COST = frozenset({"included", "local"})
 
 
 #: What a channel binding can grant (tools.native.channel.CAPABILITIES).
+#: What a read-only refusal says (G-6): the profile, what it blocks, how to change it.
+_READ_ONLY_SAYS = (
+    "This conversation is read-only, so it cannot {what}. The owner can change its "
+    "permissions (for an agent: its card, «Permisos»)."
+)
+
 _CHANNEL_CAPABILITIES = frozenset(
     {
         "channel.send_attachment",
@@ -906,7 +912,7 @@ class PolicyEngine:
             if read_only:
                 return self._deny(
                     capability,
-                    "read-only profile does not record validation state",
+                    _READ_ONLY_SAYS.format(what="save routines or validation records"),
                     risk=risk,
                     risk_class=risk_class,
                 )
@@ -1005,12 +1011,13 @@ class PolicyEngine:
                 capability, "presenting a result to the owner has no side effects", risk, risk_class
             )
         if capability in _CHANNEL_CAPABILITIES:
+            allowed = not read_only or capability in {"channel.delivery_get", "channel.info"}
             return PolicyDecision(
-                action=PolicyAction.ALLOW
-                if not read_only or capability in {"channel.delivery_get", "channel.info"}
-                else PolicyAction.DENY,
+                action=PolicyAction.ALLOW if allowed else PolicyAction.DENY,
                 capability=capability,
-                reason="Host-bound reply to the originating owner conversation",
+                reason="Host-bound reply to the originating owner conversation"
+                if allowed
+                else _READ_ONLY_SAYS.format(what="write in a channel"),
                 risk=risk,
                 risk_class=risk_class,
             )
@@ -1019,14 +1026,18 @@ class PolicyEngine:
             return PolicyDecision(
                 action=PolicyAction.ALLOW if not read_only else PolicyAction.DENY,
                 capability=capability,
-                reason="Host-routed errand to another of the owner's environments",
+                reason="Host-routed errand to another of the owner's environments"
+                if not read_only
+                else _READ_ONLY_SAYS.format(what="send an errand to another environment"),
                 risk=risk,
                 risk_class=risk_class,
             )
         if capability == "owner.deliver":
-            # Only ever the owner's own private chat, chosen by the host.
+            # Only ever the owner's own private chat, chosen by the host: it changes
+            # nothing outside, so read-only may do it too (G-6). An agent made with
+            # «Créalo con Rinari» starts read-only and could not send its work.
             return PolicyDecision(
-                action=PolicyAction.ALLOW if not read_only else PolicyAction.DENY,
+                action=PolicyAction.ALLOW,
                 capability=capability,
                 reason="Host-bound delivery to the owner's own chat",
                 risk=risk,

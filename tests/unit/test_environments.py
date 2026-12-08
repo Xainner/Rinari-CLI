@@ -503,8 +503,12 @@ def test_read_only_keeps_only_the_chat_tools_that_change_nothing():
     here = Path.cwd()
     scope = SessionScope(kind="CHAT", root=here, cwd=here, profile=PermissionProfile.READ_ONLY)
     assert engine.decide("channel.info", scope).action is PolicyAction.ALLOW
-    assert engine.decide("channel.send", scope).action is PolicyAction.DENY
-    assert engine.decide("owner.deliver", scope).action is PolicyAction.DENY
+    refused = engine.decide("channel.send", scope)
+    assert refused.action is PolicyAction.DENY and "read-only" in refused.reason
+    # G-6: to the owner's own chat changes nothing outside: read-only may deliver.
+    assert engine.decide("owner.deliver", scope).action is PolicyAction.ALLOW
+    routine = engine.decide("state.write", scope)
+    assert routine.action is PolicyAction.DENY and "save routines" in routine.reason
     writes = SessionScope(kind="CHAT", root=here, cwd=here)
     assert engine.decide("channel.poll", writes).action is PolicyAction.ALLOW
     assert engine.decide("owner.deliver", writes).action is PolicyAction.ALLOW
