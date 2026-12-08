@@ -263,3 +263,12 @@ def test_a_terminal_turn_interrupted_by_a_provider_reads_as_failed_with_its_caus
     assert "slow down" in view["errors"][0]
     # Rows written before the detail existed keep their old reading.
     assert Introspection(services).session(legacy.id)["turns"][-1]["outcome"] == "cancelled"
+
+
+def test_a_turn_cut_by_the_output_limit_is_not_called_completed():
+    """G-1: the Presence read «completed» and said every run ended well."""
+    from rinari.application.introspection import _end_status
+
+    assert _end_status("turn.completed", {"kind": "truncated", "content": ""}) == "truncated"
+    assert _end_status("turn.completed", {"kind": "answer", "content": ""}) == "completed_empty"
+    assert _end_status("turn.completed", {"kind": "answer", "content": "ok"}) == "completed"
