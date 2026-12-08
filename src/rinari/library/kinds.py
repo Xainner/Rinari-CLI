@@ -30,6 +30,7 @@ import json
 import logging
 import re
 import shutil
+import stat
 import time
 import uuid
 import zipfile
@@ -49,6 +50,10 @@ MAX_SKILL_BYTES = 20 * 1024 * 1024
 TRASH_DAYS = 30
 TRASH_DIR = ".trash"
 INCOMING_DIR = ".incoming"
+#: A skill stepping aside while its new version takes its place.
+_OLD_SUFFIX = ".old"
+#: The origin the skills service gives a repo's own skill (`.rinari/skills`).
+PROJECT_ORIGIN = "project"
 #: Preferences that are the owner's everywhere (D28); the rest is of each place.
 CONFIG_PREFERENCES = ("permissions.profile", "permissions.ask_new_destinations")
 STORED_PREFERENCES = ("skills.auto_learn",)
@@ -684,8 +689,8 @@ class SkillKind(Kind):
     def _fingerprint(self, folder: Path) -> tuple[str, int]:
         listing = hashlib.sha256()
         for relative, path in tree_files(folder):
-            stat = path.stat()
-            listing.update(f"{relative}|{stat.st_size}|{stat.st_mtime_ns};".encode())
+            info = path.stat()
+            listing.update(f"{relative}|{info.st_size}|{info.st_mtime_ns};".encode())
         signature = listing.hexdigest()
         cached = self._cache.get(str(folder))
         if cached is not None and cached[0] == signature:
@@ -701,6 +706,7 @@ class SkillKind(Kind):
         base = self._base()
         pieces: dict[str, Piece] = {}
         unknown: set[str] = set()
+        self._recover()
         try:
             entries = sorted(base.iterdir(), key=lambda p: p.name) if base.is_dir() else []
         except OSError as exc:
@@ -754,6 +760,8 @@ class SkillKind(Kind):
                     relative = _safe_member(member.filename)
                     if relative is None:
                         continue
+                    if stat.S_ISLNK(member.external_attr >> 16):
+                        raise ValueError(f"a link in the package: {member.filename!r}")
                     total += member.file_size
                     if total > MAX_SKILL_BYTES:
                         raise ValueError("the skill package is too big")
@@ -778,11 +786,15 @@ class SkillKind(Kind):
         self._swap(key, ready)
 
     def _swap(self, key: str, ready: Path) -> None:
-        """Replace the skill with the unpacked folder at once."""
+        """Replace the skill with the unpacked folder at once.
+
+        The old folder steps aside as ``<name>~<id>.old`` first: if the process
+        is cut between the two moves, the next read puts it back (`_recover`)
+        instead of taking the missing skill for a deletion."""
         target = self._base() / key
         old = None
         if target.exists():
-            old = self._incoming() / f"{uuid.uuid4().hex}-old"
+            old = self._incoming() / f"{key}~{uuid.uuid4().hex}{_OLD_SUFFIX}"
             target.replace(old)
         try:
             ready.replace(target)
@@ -792,6 +804,36 @@ class SkillKind(Kind):
             raise
         if old is not None:
             shutil.rmtree(old, ignore_errors=True)
+
+    def _recover(self) -> None:
+        """What a cut halfway left behind (the library's lock is held here).
+
+        A skill that stepped aside and whose new folder never arrived goes back
+        in its place; a folder half unpacked is thrown away."""
+        incoming = self._base() / INCOMING_DIR
+        if not incoming.is_dir():
+            return
+        for entry in sorted(incoming.iterdir(), key=lambda p: p.name):
+            key = entry.name.partition("~")[0]
+            target = self._base() / key
+            if (
+                entry.name.endswith(_OLD_SUFFIX)
+                and _SKILL_NAME.match(key)
+                and entry.is_dir()
+                and not target.exists()
+            ):
+                try:
+                    entry.replace(target)
+                    logger.info("library: skill %s was put back after a cut halfway", key)
+                    continue
+                except OSError:
+                    logger.exception("library: skill %s could not be put back", key)
+                    continue
+            if entry.is_dir():
+                shutil.rmtree(entry, ignore_errors=True)
+            else:
+                with contextlib.suppress(OSError):
+                    entry.unlink()
 
     def delete(self, key: str) -> None:
         """To the trash for 30 days: a deletion by mistake can be undone."""
@@ -921,7 +963,11 @@ def unmark_copy(skill_md: Path, name: str) -> None:
 class SkillStateKind(Kind):
     """A skill turned on or off, by name, apart from its folder (D28): for the
     owner's skills and for the ones Rinari brings. An environment without that
-    skill keeps the switch without using it."""
+    skill keeps the switch without using it.
+
+    The switch of a project's skill (``.rinari/skills`` of a repo) never
+    travels: it belongs to that place, and by name it would mix with a skill
+    of the same name in another repo or with one of the owner's."""
 
     name = "skill_state"
     order = 30
@@ -931,6 +977,8 @@ class SkillStateKind(Kind):
         for row in self.env.ctx.skill_repo.list():
             if (row.get("status") or "active") != "active":
                 continue
+            if row.get("origin") == PROJECT_ORIGIN:
+                continue
             value = bool(row.get("enabled", 1))
             pieces[row["name"]] = Piece(row["name"], value_hash(value), value, row["name"])
         return pieces, set()
@@ -938,6 +986,9 @@ class SkillStateKind(Kind):
     def apply(self, key, value, **_: Any) -> None:
         repo = self.env.ctx.skill_repo
         existing = repo.get(key)
+        if (existing or {}).get("origin") == PROJECT_ORIGIN:
+            # Here that name is a project's skill: its switch is this place's.
+            return
         origin = (existing or {}).get("origin")
         if not origin:
             entry = next(
@@ -948,7 +999,8 @@ class SkillStateKind(Kind):
 
     def delete(self, key: str) -> None:
         repo = self.env.ctx.skill_repo
-        if repo.get(key) is not None:
+        existing = repo.get(key)
+        if existing is not None and existing.get("origin") != PROJECT_ORIGIN:
             repo.upsert(key, enabled=True, updated_at=self.env.now())
 
 
