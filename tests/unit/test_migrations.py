@@ -33,6 +33,8 @@ TABLES_AFTER_MIGRATIONS = {
     "session_children",
     "session_goals",
     "session_imports",
+    "library_items",
+    "library_scopes",
     "session_resumes",
     "followup_suggestions",
     "errands_out",
@@ -177,6 +179,7 @@ def test_migrate_fresh_database_applies_all(db):
         74,
         75,
         76,
+        77,
     ]
     assert _table_names(db) == TABLES_AFTER_MIGRATIONS
 
@@ -185,7 +188,7 @@ def test_migrate_is_idempotent(db):
     runner = MigrationRunner(db, FakeClock())
     runner.migrate()
     assert runner.migrate() == []
-    assert runner.current_version() == 76
+    assert runner.current_version() == 77
 
 
 def _previous_home_migrations(tmp_path: Path, upto: int) -> Path:
@@ -378,6 +381,7 @@ def test_a_home_migrated_by_the_voice_branch_gets_the_missing_migrations(db, tmp
         74,
         75,
         76,
+        77,
     ]
     columns = {row["name"] for row in db.query("PRAGMA table_info(sessions)")}
     assert "pinned_at" in columns
@@ -433,6 +437,7 @@ def test_a_home_that_applied_the_old_numbers_is_not_migrated_twice(db, tmp_path)
         74,
         75,
         76,
+        77,
     ]
     recorded = {row["version"]: row["name"] for row in db.query("SELECT * FROM schema_migrations")}
     assert recorded[38] == "0038_session_pins" and recorded[40] == "0040_scheduled_tasks"
@@ -510,6 +515,7 @@ def test_stored_runtime_notes_are_marked_as_harness_not_as_the_owner(db, tmp_pat
         74,
         75,
         76,
+        77,
     ]
     origins = {m.id: m.origin for m in SessionMessageRepository(db).list("ses_h")}
     assert origins == {
@@ -673,7 +679,7 @@ def test_lineage_is_filled_for_forks_notes_and_scheduled_runs(db, tmp_path):
         "VALUES ('run_1', 'tsk_1', 'done', 'schedule', 'ses_run')"
     )
 
-    assert MigrationRunner(db, FakeClock()).migrate() == list(range(53, 77))
+    assert MigrationRunner(db, FakeClock()).migrate() == list(range(53, 78))
     repo = SessionRepository(db)
     fork, note, run, plain = (repo.get(i) for i in ("ses_fork", "ses_note", "ses_run", "ses_plain"))
     assert (fork.parent_session_id, fork.lineage_kind) == ("ses_mother", "fork")
@@ -754,3 +760,23 @@ def test_a_conversation_continued_elsewhere_keeps_where_it_came_from(db):
     assert {"continued_from_json", "continued_to_json"} <= columns
     imports = {row["name"] for row in db.query("PRAGMA table_info(session_imports)")}
     assert imports == {"import_key", "export_id", "session_id", "imported_at"}
+
+
+def test_the_library_keeps_what_it_shares_and_where_it_came_from(db):
+    """0077 (plan «Entornos», E7b): the library shared between environments."""
+    MigrationRunner(db, FakeClock()).migrate()
+    items = {row["name"] for row in db.query("PRAGMA table_info(library_items)")}
+    assert items == {
+        "scope",
+        "kind",
+        "key",
+        "hash",
+        "revision",
+        "deleted",
+        "origin_environment",
+        "updated_at",
+    }
+    scopes = {row["name"] for row in db.query("PRAGMA table_info(library_scopes)")}
+    assert scopes == {"scope", "revision", "peers", "name", "kinds_json", "synced_at"}
+    memory = {row["name"] for row in db.query("PRAGMA table_info(project_memory)")}
+    assert "origin_environment_json" in memory

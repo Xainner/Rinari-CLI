@@ -2375,7 +2375,8 @@ class MemoryService:
             text = " ".join(str(row["text"]).split())
             if len(text) > MEM_CONTEXT_LINE_MAX:
                 text = text[: MEM_CONTEXT_LINE_MAX - 1] + "…"
-            line = f"- {'[project] ' if is_project else ''}{row['topic']}: {text}"
+            tag = f"[project{_learned_in(row)}] " if is_project else ""
+            line = f"- {tag}{row['topic']}: {text}"
             if size + len(line) + 1 > MEM_CONTEXT_MAX_CHARS:
                 break
             lines.append(line)
@@ -2423,7 +2424,7 @@ class MemoryService:
         else:
             candidates = [(row, False) for row in user_rows] + [(row, True) for row in project_rows]
         lines = [
-            f"- [{_place_tag(row, is_project)}{row['kind']}] {row['text']}"
+            f"- [{_place_tag(row, is_project)}{row['kind']}{_learned_in(row)}] {row['text']}"
             for row, is_project in candidates
         ]
         line_ids = [str(row["id"]) for row, _ in candidates]
@@ -2481,6 +2482,19 @@ _ABOUT_LABELS = {
 
 def _about_value(row: dict | None) -> str | None:
     return str(row["text"]) if row and row.get("text") else None
+
+
+def _learned_in(row: dict) -> str:
+    """A project memory learned in another environment says where (R5), so a
+    path of the PC is not taken for one of the server."""
+    raw = row.get("origin_environment_json")
+    if not raw:
+        return ""
+    try:
+        name = json.loads(raw).get("name")
+    except (TypeError, ValueError, AttributeError):
+        return ""
+    return f", learned in {name}" if name else ""
 
 
 def _place_tag(row: dict, is_project: bool) -> str:

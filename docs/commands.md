@@ -5385,6 +5385,105 @@ another PC. Conversations live in one; devices and chats are only windows.
       `presence.session_id` is forgotten.
     - Both return `presence`. A conversation that stopped being Presencia is
       listed, and can be closed, archived or deleted (R29).
+- **Your library follows you** (`library_sync_v1`, plan «Entornos» E7b,
+  section 15, D24 to D29, R5, R17, R31). The server's Engine is the hub: its
+  copy is the canonical one and one counter gives every accepted change its
+  revision, so no machine's clock decides an order. The Gateway leads each
+  cycle, like the errands, and keeps nothing.
+  - What travels (`library.status` lists the `kinds`):
+    - `skill`: a skill of `~/.rinari/skills`, its whole folder. Its content
+      goes as a file, never in a message (the line limit is 16 MiB); a skill
+      over 20 MB does not travel and the library says so (`too_big`).
+    - `skill_state`: a skill on or off, by name, apart from its folder; it
+      covers the skills Rinari brings too.
+    - `memory` (places `general` and `profile`) and `memory_forget` (what was
+      forgotten: it stays forgotten everywhere).
+    - `project_memory`: by the repo's remote `origin` (host and path). It is
+      kept by that key where the repo is not cloned (`project_root`
+      `repo:<key>`) and taken by the project when it is added. Each record
+      says where it was learned (`origin_environment_json`); the prompt shows
+      «learned in X».
+    - `soul` (the files of a custom soul), `active_soul`, `soul_intensity`,
+      `instructions` (`~/.rinari/RINARI.md`) and `preference`
+      (`permissions.profile`, `permissions.ask_new_destinations`,
+      `skills.auto_learn`). One value each, with «not set» as a state of its
+      own: a factory value never covers one somebody chose.
+    - `profile`: its soul and the model of each agent as the provider (type,
+      endpoint, account) and the model's real name. A model not here stays
+      as it came (`model_from`) and the agent uses the active one.
+    - `provider` (the definition and its models; a reference to an
+      environment variable travels, a key never) and `mcp_remote` (a remote
+      connector without its secrets). The same provider is matched by type,
+      endpoint and account (R31); without an account it is its own id. An
+      alias taken here gets the environment's name as a suffix.
+    - Never: anything pointing at the machine itself (`localhost`,
+      `127.0.0.0/8`, `::1`), local connectors, the Claude Subscription
+      provider, memory of a chat, agent or team, skills of a project, secrets.
+  - Changes are found by snapshot (D24): a fingerprint of each piece, the same
+    on every system (relative paths with `/`, files in order, content only,
+    without what a system or interpreter makes). What is applied is recorded
+    with its fingerprint read back, so it never bounces. A store that could
+    not be read is skipped in that pass: a failed read is not a deletion.
+    Deletions travel and are never purged.
+  - One cycle for an environment `E` and the hub `H`:
+    1. `E: library.outbox {hub {id, name}, hub_kinds?}` returns `{hub_id,
+       first, seen {kind: revision}, kinds, changes, more, too_big,
+       waiting}`. A change is `{kind, key, hash, deleted, base, value | size,
+       label}`. With `hub_kinds` the kinds the hub does not know wait
+       (`waiting`) instead of going.
+    2. `E: library.pack {kind: "skill", key}` writes the skill as
+       `artifact://library/packs/<id>.zip` and returns `{uri, path, size,
+       hash}`; `library.pack.drop {uri}` removes it (any package older than an
+       hour goes at the next pack).
+    3. `H: library.accept {from {id, name}, first, changes}` reconciles the
+       hub's own edits first and returns `{revision, results}`, one per change
+       with its `status`:
+       - `same`, `accepted` (with its `revision`);
+       - `lost`: the hub keeps its own and sends it again (a delete of
+         something the hub changed after, a forgotten memory, or on a first
+         link a value the hub already had);
+       - `conflict` with `copy`: a skill both changed. The hub's keeps the
+         name; the one that arrived is kept as `<name>-<environment>`, off,
+         with `rinari-conflict-of` and `rinari-conflict-from` in its metadata
+         (D27);
+       - `need_file`: send it again with `file`, the path of its package (a
+         copy: it is removed once used);
+       - `unknown_kind`: an older hub; the environment keeps it pending.
+       On the first link the union rules hold (R17): skills and memory join,
+       and for one value the first environment to link brings its own, after
+       that the hub's wins.
+    4. `E: library.acknowledge {hub, results}` records what the hub took.
+    5. `H: library.changes {seen, for, kinds}` returns `{revision, changes,
+       more}`: what the hub has after what `E` saw, kind by kind (a kind an
+       updated Engine learns comes from the start), without what `E` sent
+       itself. Each change carries its `revision`.
+    6. `E: library.apply {hub, revision, changes, kinds, complete}` returns
+       `{applied, need, failed, waiting, revision, seen, synced}`. `need`
+       lists the skills whose package must come first (`H: library.pack`,
+       then again with `file`). A piece with a change here still waiting to go
+       out is left (`waiting`): the next cycle sends it and the hub settles
+       it. A skill deleted elsewhere goes to `~/.rinari/skills/.trash` for 30
+       days. `synced` is true once a whole cycle ended.
+  - State is kept per hub (`library_scopes`, `library_items`, D26): what an
+    environment receives from one hub is, for another, a change of its own. A
+    hub with a new id is a first sync again; removing an environment deletes
+    nothing of its library.
+  - `library.changed {reason}` says the library may have changed: after a
+    method that writes a piece, after a turn (a cheap check of sizes and dates,
+    never contents) and after the hub took changes (`from`). The Gateway groups
+    them and syncs every 15 minutes too, which picks up edits made by hand.
+  - `library.view` is «Tu biblioteca»: `{version, environment, hub, hubs [{id,
+    name, synced_at, pending}], items [{kind, key, label, pending, too_big?,
+    size?, connected?, needs_secret?, conflict?}], trash [{id, name,
+    deleted_at}], unreadable}`. `connected: false` on a provider and
+    `needs_secret` on a connector say it still needs connecting here.
+  - `library.conflict.resolve {name, keep: original | copy | both}` settles a
+    copy; `library.trash.restore {id}` brings a skill back. Both travel as any
+    change.
+  - `instructions.global.get` returns `{content, path}` of
+    `~/.rinari/RINARI.md` (`content` null without one);
+    `instructions.global.set {content}` writes the whole file, or removes it
+    with null or empty text.
 - **Connectors that hold the owner's own content** (`mcp_content_trust_v1`):
   `mcp.content_trust.set {name, own_content}`; such a server's results do not
   raise the guard of external content. MCP views carry `own_content`.
