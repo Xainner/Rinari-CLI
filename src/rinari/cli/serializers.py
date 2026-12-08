@@ -91,6 +91,9 @@ def session_dict(record: SessionRecord) -> dict[str, Any]:
         "read_seq": record.read_seq,
         "result_seq": record.result_seq,
         "unread": record.result_seq > record.read_seq,
+        # Continued in another environment (plan «Entornos», E6b).
+        "continued_from": getattr(record, "continued_from", None),
+        "continued_to": getattr(record, "continued_to", None),
     }
 
 

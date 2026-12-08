@@ -84,6 +84,32 @@ def test_fork_copies_state(env) -> None:
     assert forked.forked_from == source.id
 
 
+def test_a_fork_summary_covers_its_own_copies(env) -> None:
+    """The compacted summary named the source's message ids: in the fork it
+    covered nothing, and the model got the summary and the whole history it
+    summarizes."""
+    tmp_path, _user_home, s = env
+    cwd = tmp_path / "chatdir"
+    cwd.mkdir()
+    source = _start_chat(s, cwd)
+    messages = [
+        _msg(s, source.id, 1, "user", "read the report"),
+        _msg(s, source.id, 2, "assistant", "sales are up"),
+        _msg(s, source.id, 3, "user", "now the summary"),
+    ]
+    s.ctx.message_repo.append_many(source.id, messages)
+    source = s.ctx.session_repo.get(source.id)
+    covered = [messages[0].id, messages[1].id]
+    source.compact_state = {"summary": "sales are up", "covered_message_ids": covered}
+    s.ctx.session_repo.update(source)
+
+    forked = s.sessions.fork(source.id).session
+    copies = s.ctx.message_repo.list(forked.id)
+    assert forked.compact_state["covered_message_ids"] == [copies[0].id, copies[1].id]
+    assert forked.compact_state["summary"] == "sales are up"
+    assert s.ctx.session_repo.get(source.id).compact_state["covered_message_ids"] == covered
+
+
 def test_fork_copies_conversation_independently(env) -> None:
     tmp_path, _user_home, s = env
     cwd = tmp_path / "chatdir"

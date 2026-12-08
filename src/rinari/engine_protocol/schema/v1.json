@@ -6,6 +6,7 @@
   "x-codegen-definitions": [
     "attachment",
     "sessionSummary",
+    "continuedLink",
     "gitHead",
     "projectFolder",
     "projectFolderError",
@@ -732,7 +733,13 @@
         "environment.errand.start",
         "environment.errand.report",
         "environment.errand.list",
-        "environment.errand.get"
+        "environment.errand.get",
+        "session.export",
+        "session.import",
+        "session.import.check",
+        "session.continued",
+        "presence.adopt",
+        "presence.release"
       ]
     },
     "event": {
@@ -1203,6 +1210,63 @@
         "unread": {
           "type": "boolean",
           "description": "result_seq > read_seq: a result the owner has not read."
+        },
+        "continued_from": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/continuedLink"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Continued here from another environment (plan «Entornos», E6b): where it came from."
+        },
+        "continued_to": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/continuedLink"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Continued in another environment (plan «Entornos», E6b): where it went on."
+        }
+      },
+      "additionalProperties": true
+    },
+    "continuedLink": {
+      "type": "object",
+      "description": "A conversation continued in another environment (plan «Entornos», E6b): that environment and the conversation there.",
+      "required": [
+        "environment",
+        "session_id"
+      ],
+      "properties": {
+        "environment": {
+          "type": "object",
+          "required": [
+            "id",
+            "name"
+          ],
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            }
+          }
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "export_id": {
+          "type": "string"
+        },
+        "at": {
+          "type": "string"
         }
       },
       "additionalProperties": true

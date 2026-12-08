@@ -402,6 +402,14 @@ CAPABILITIES: dict[str, bool] = {
     # back with environment.errand.report, which wakes the conversation.
     # environment.errand.list / .get let a host that restarts catch up.
     "environment_errand_v1": True,
+    # Plan «Entornos» E6b (D21, D22, R24, R29, R31): continue a conversation in
+    # another environment. session.export writes a package (artifact
+    # `exports/<export_id>.zip`) after its check, session.import makes the
+    # conversation from it (repeatable by export_id), session.import.check says
+    # beforehand whether the project and the model are there, and
+    # session.continued links the one that stays. presence.adopt and
+    # presence.release move Presencia: the one that stops being it becomes a chat.
+    "session_continue_v1": True,
 }
 
 
