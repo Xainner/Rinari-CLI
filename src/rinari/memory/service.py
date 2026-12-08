@@ -95,6 +95,24 @@ def _canonical_numbers(value: object) -> object:
     return value
 
 
+#: Where a personal record is read back, said with the result (Presence, 8-dic: she
+#: said «in your general memory» of one that only this chat reads).
+_PLACE_SAID = {
+    "general": "read in every conversation",
+    "chat": "read only in this conversation",
+    "profile": "read only with this profile",
+    "agent": "read only by this agent",
+    "team": "read only by this team",
+}
+
+
+def _where(store: str, place: str | None) -> dict[str, str]:
+    if store != "user":
+        return {"place": "project", "read": "read in this project"}
+    place = place or "general"
+    return {"place": place, "read": _PLACE_SAID.get(place, f"read only in its {place}")}
+
+
 @dataclass(frozen=True, slots=True)
 class MemoryCandidate:
     """A bounded owner-message proposal before durable memory exists."""
@@ -428,7 +446,13 @@ class MemoryService:
                                 }
                             )
                     action = "refreshed"
-                    return {"id": row["id"], "store": store, "kind": kind, "action": action}
+                    return {
+                        "id": row["id"],
+                        "store": store,
+                        "kind": kind,
+                        "action": action,
+                        **_where(store, place),
+                    }
                 if store == "user":
                     self.repo.user_supersede(row["id"], memory_id, now)
                 else:
@@ -484,6 +508,7 @@ class MemoryService:
                 "kind": kind,
                 "topic": topic_n,
                 "action": action,
+                **_where(store, place),
             }
 
     # -- user memory -------------------------------------------------------------

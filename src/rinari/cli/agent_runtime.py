@@ -210,6 +210,18 @@ def _runtime_facts(services: ServiceContainer, record: SessionRecord) -> dict[st
             if now.hour < 19
             else "evening"
         )
+    moved = getattr(record, "continued_from", None)
+    if isinstance(moved, dict):
+        # The Presence read «saturno» from an earlier hostname and «Desktop-Xainner»
+        # later and thought she had been wrong: nothing said the conversation moved.
+        where = str((moved.get("environment") or {}).get("name") or "another environment")
+        when = str(moved.get("at") or "")[:16].replace("T", " ")
+        facts["continued_here"] = (
+            f"this conversation continued here from {where}"
+            + (f" at {when} UTC" if when else "")
+            + ": what tools showed before then (files, hostname, processes) was on that "
+            "machine or an earlier one, not this one"
+        )
     if os.name == "nt":
         facts["shell"] = (
             "shell.exec `command` runs in cmd.exe: chain with &&, not a semicolon; "

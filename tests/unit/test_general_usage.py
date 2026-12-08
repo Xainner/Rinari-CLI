@@ -202,6 +202,11 @@ def test_the_prompt_knows_today_where_it_runs_and_which_model_answers() -> None:
     # A model that cannot be resolved leaves the rest of the facts in place.
     services.models = SimpleNamespace(resolve=lambda *_a: (_ for _ in ()).throw(KeyError()))
     assert "model" not in _runtime_facts(services, record)
+    assert "continued_here" not in facts
+    # A conversation that came from another environment says so (Presence, 8-dic).
+    record.continued_from = {"environment": {"name": "saturno"}, "at": "2026-12-08T22:41:50.000Z"}
+    moved = _runtime_facts(services, record)["continued_here"]
+    assert moved.startswith("this conversation continued here from saturno at 2026-12-08 22:41")
 
 
 def test_anthropic_marks_tools_system_and_newest_message_for_caching() -> None:
