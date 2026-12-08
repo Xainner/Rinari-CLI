@@ -536,10 +536,20 @@ class ProviderService:
                 # La retención se registra en su propia tabla: la metadata se
                 # borra en cascada con el proveedor y no sirve para esto.
                 self._ctx.provider_repo.retain_credential(credential, retained_at=self._now())
+            self._forget_library_keys(record.id)
             self._ctx.provider_repo.delete(record.id)
         if credential is not None and not keep_credentials:
             self._credentials.delete(credential.secret_ref)
         return record
+
+    def _forget_library_keys(self, provider_id: str) -> None:
+        """The library keys it answered to (K1) go with it."""
+        from rinari.library.kinds import KEY_PROVIDER_LIBRARY_KEYS, joined_keys
+
+        joined = joined_keys(self._ctx)
+        left = {key: pid for key, pid in joined.items() if pid != provider_id}
+        if left != joined:
+            self._ctx.config_repo.set_json(KEY_PROVIDER_LIBRARY_KEYS, left, self._now())
 
     def _stage_candidate(self, provider_id: str, secret: str) -> str:
         def record_candidate(ref):

@@ -837,6 +837,8 @@ class LibrarySync:
             items: list[dict[str, Any]] = []
             unreadable: list[str] = []
             skills = self._kinds.get("skill")
+            # A joined provider answers to several keys (K1): it is shown once.
+            providers_seen: dict[str, dict[str, Any]] = {}
             for kind in self._ordered():
                 read = snap.get(kind.name)
                 if read is None:
@@ -845,6 +847,16 @@ class LibrarySync:
                 for key, piece in sorted(read[0].items()):
                     if kind.single and piece.value is None:
                         continue
+                    if kind.name == "provider":
+                        from rinari.library.kinds import find_provider
+
+                        record = find_provider(self._env.ctx, key)
+                        first = providers_seen.get(record.id) if record is not None else None
+                        if first is not None:
+                            for where in pending.get((kind.name, key), []):
+                                if where not in first["pending"]:
+                                    first["pending"].append(where)
+                            continue
                     item: dict[str, Any] = {
                         "kind": kind.name,
                         "key": key,
@@ -856,6 +868,8 @@ class LibrarySync:
                         item["size"] = piece.size
                     if kind.name == "provider":
                         item["connected"] = self._provider_connected(key)
+                        if record is not None:
+                            providers_seen[record.id] = item
                     if kind.name == "mcp_remote":
                         item["needs_secret"] = self._connector_needs_secret(key)
                     if kind.name == "skill" and isinstance(skills, SkillKind):
@@ -879,17 +893,17 @@ class LibrarySync:
             }
 
     def _provider_connected(self, key: str) -> bool:
-        from rinari.library.kinds import provider_key
+        from rinari.library.kinds import find_provider
 
         ctx = self._env.ctx
-        for record in ctx.provider_repo.list():
-            if provider_key(record) == key:
-                if record.auth_method in ("none", "external-cli"):
-                    return True
-                if record.auth_method == "oauth":
-                    return bool(record.status_connected)
-                return ctx.provider_repo.get_credential(record.id) is not None
-        return False
+        record = find_provider(ctx, key)
+        if record is None:
+            return False
+        if record.auth_method in ("none", "external-cli"):
+            return True
+        if record.auth_method == "oauth":
+            return bool(record.status_connected)
+        return ctx.provider_repo.get_credential(record.id) is not None
 
     def _connector_needs_secret(self, name: str) -> bool:
         """A remote connector whose secret did not travel: connect it here."""

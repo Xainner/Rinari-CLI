@@ -21,6 +21,7 @@ from rinari.application.provider_service import AddProviderInput
 from rinari.application.services import build_services
 from rinari.engine_protocol.server import EngineServer
 from rinari.shared.clock import FakeClock
+from rinari.storage.records import ConfigValue
 
 _ids = itertools.count()
 
@@ -470,6 +471,73 @@ def test_a_provider_alias_taken_here_gets_a_suffix_and_the_profile_finds_its_mod
     # The model is matched by provider and real name, not by the PC's alias.
     model = hub.services.models.resolve(profile.agents[agent]["model"])
     assert model.provider_model_id == "gpt-real-name"
+    _quiet(pc, hub)
+
+
+def _opencode(env: Env, secret: str, model: str) -> str:
+    env.services.providers.add(
+        AddProviderInput(
+            alias="opencode-go",
+            provider_type="openai",
+            endpoint="https://opencode.example/v1",
+            secret=secret,
+        )
+    )
+    env.services.models.add("opencode-go", model, model)
+    return env.ctx.provider_repo.get_by_alias("opencode-go").id
+
+
+def _providers(env: Env) -> list[str]:
+    return sorted(p.alias for p in env.ctx.provider_repo.list())
+
+
+def test_the_same_provider_on_both_sides_joins_instead_of_copying(envs):
+    """K1: both had opencode-go before linking; each keeps its own key."""
+    hub, pc = envs("Servidor"), envs("PC de casa")
+    hub_id = _opencode(hub, "sk-hub-not-real", "model-a")
+    pc_id = _opencode(pc, "sk-pc-not-real", "model-b")
+    sync(pc, hub)
+    sync(pc, hub)
+    assert _providers(hub) == ["opencode-go"] and _providers(pc) == ["opencode-go"]
+    assert hub.ctx.provider_repo.get(hub_id) and pc.ctx.provider_repo.get(pc_id)
+    for env, own in ((hub, "sk-hub-not-real"), (pc, "sk-pc-not-real")):
+        record = env.ctx.provider_repo.get_by_alias("opencode-go")
+        assert env.services.providers.secret_for_call(record) == own
+        models = {m.provider_model_id for m in env.ctx.model_repo.list(record.id)}
+        assert models == {"model-a", "model-b"}
+    # «Tu biblioteca» shows it once.
+    shown = [i for i in pc.call("library.view")["items"] if i["kind"] == "provider"]
+    assert [i["label"] for i in shown] == ["opencode-go"]
+    _quiet(pc, hub)
+
+
+def test_an_old_copy_folds_into_its_original_and_nothing_goes_elsewhere(envs, monkeypatch):
+    """K1: copies made before 0.4.6 («opencode-go-servidor») join their original."""
+    from rinari.application.provider_service import KEY_ACTIVE_PROVIDER
+    from rinari.library import kinds
+
+    hub, pc = envs("Servidor"), envs("PC de casa")
+    hub_id = _opencode(hub, "sk-hub-not-real", "model-a")
+    pc_id = _opencode(pc, "sk-pc-not-real", "model-b")
+    with monkeypatch.context() as old_engine:
+        old_engine.setattr(kinds, "same_provider", lambda record, value: False)
+        old_engine.setattr(kinds.ProviderKind, "_fold_copies", lambda self: None)
+        sync(pc, hub)
+        sync(pc, hub)
+        assert _providers(pc) == ["opencode-go", "opencode-go-servidor"]
+        assert _providers(hub) == ["opencode-go", "opencode-go-pc-de-casa"]
+    copy = pc.ctx.provider_repo.get_by_alias("opencode-go-servidor")
+    pc.ctx.config_repo.set(
+        ConfigValue(key=KEY_ACTIVE_PROVIDER, value=copy.id, updated_at="2026-12-08T00:00:00Z")
+    )
+    sync(pc, hub)
+    sync(pc, hub)
+    assert _providers(pc) == ["opencode-go"] and _providers(hub) == ["opencode-go"]
+    # The originals are the ones left, with their keys.
+    assert pc.ctx.provider_repo.get(pc_id) and hub.ctx.provider_repo.get(hub_id)
+    assert pc.ctx.provider_repo.get_credential(pc_id) is not None
+    assert hub.ctx.provider_repo.get_credential(hub_id) is not None
+    assert pc.ctx.config_repo.get(KEY_ACTIVE_PROVIDER) == pc_id
     _quiet(pc, hub)
 
 

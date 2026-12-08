@@ -82,12 +82,12 @@ class SecretCopy:
         return {"envelope": envelope, "fields": sorted(_fields(values))}
 
     def _provider(self, key: str) -> Any:
-        from rinari.library.kinds import provider_key
+        from rinari.library.kinds import find_provider
 
-        for record in self._ctx.provider_repo.list():
-            if provider_key(record) == key:
-                return record
-        raise CopyError("NOT_FOUND", "That provider is not here.")
+        record = find_provider(self._ctx, key)
+        if record is None:
+            raise CopyError("NOT_FOUND", "That provider is not here.")
+        return record
 
     def _provider_values(self, key: str) -> dict[str, Any]:
         record = self._provider(key)

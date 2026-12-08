@@ -192,8 +192,10 @@ def test_a_conversation_goes_on_in_the_other_engine_with_its_files_summary_and_l
     record = services.sessions.show(new["id"])
     assert record.compact_state["covered_message_ids"] == [messages[0].id, messages[1].id]
     assert record.compact_state["artifacts"] == [uri]
-    # Another account may not take the provider's own state: it is dropped.
-    assert made["model"]["kept"] is False and made["model"]["reason"] == "no_account"
+    # The same provider by type, endpoint and name keeps its model (G-3), but
+    # without an account it may be another one: the provider's own state is dropped.
+    assert made["model"]["kept"] is True and made["model"]["same_account"] is False
+    assert made["session"]["model_id"] == made["model"]["model_id"]
     assert messages[1].continuation is None
     # The list waits where it was; grants and the goal stayed behind.
     checklist = services.checklist.get(new["id"])
@@ -214,6 +216,38 @@ def test_a_conversation_goes_on_in_the_other_engine_with_its_files_summary_and_l
     # Repeating does not make a second one.
     again = _ok(server, "session.import", {"path": package["path"]})
     assert again["created"] is False and again["session"]["id"] == new["id"]
+
+
+def test_without_an_account_the_only_provider_of_that_kind_keeps_the_model(engines):
+    """G-3: opencode-go on both sides, under another name here, has no account."""
+    pc, pc_services, pc_ctx = engines("PC de casa")
+    server, services, _ctx = engines("Servidor")
+    services.providers.rename("fake", "fake-del-servidor")
+    sid, _ = _conversation(pc, pc_services, pc_ctx)
+    wanted = _ok(pc, "session.export", {"session_id": sid, "check": True})["check"]["model"]
+    assert wanted["library_key"].startswith("id:")
+    check = _ok(server, "session.import.check", {"model": wanted})["model"]
+    assert check["kept"] is True and check["provider"] == "fake-del-servidor"
+    assert check["same_account"] is False
+
+
+def test_two_providers_of_that_kind_and_neither_named_so_is_not_a_guess(engines):
+    pc, pc_services, pc_ctx = engines("PC de casa")
+    server, services, _ctx = engines("Servidor")
+    services.providers.rename("fake", "uno")
+    services.providers.add(
+        AddProviderInput(
+            alias="dos",
+            provider_type="openai",
+            endpoint="http://127.0.0.1:9/v1",
+            secret="dummy-secret-not-real",
+        )
+    )
+    services.models.add("dos", "fake-model-1", "fake-dos")
+    sid, _ = _conversation(pc, pc_services, pc_ctx)
+    wanted = _ok(pc, "session.export", {"session_id": sid, "check": True})["check"]["model"]
+    check = _ok(server, "session.import.check", {"model": wanted})["model"]
+    assert check["kept"] is False and check["reason"] == "not_here"
 
 
 def test_the_same_provider_and_account_keeps_the_model_and_its_state(engines):
@@ -394,7 +428,7 @@ def test_a_retry_after_the_app_fell_over_finishes_without_a_second_conversation(
     again = _ok(server, "session.import", {"path": second["path"]})
     # …of the same state is the conversation already made, and the missing step finishes.
     assert again["created"] is False and again["session"]["id"] == made["id"]
-    assert again["model"]["kept"] is False
+    assert again["model"]["kept"] is True  # the same answer as the first time
     assert _stay(pc, sid, made["id"])["session"]["continued_to"]["session_id"] == made["id"]
     assert _arrived_from(ctx, sid) == [made["id"]]
     # New messages there make it another «go on elsewhere»: another conversation.
