@@ -116,6 +116,16 @@ class QuestionBroker:
             wait.set()
             return request.copy()
 
+    def pending_counts(self) -> dict[str, int]:
+        """session_id -> questions waiting for an answer now."""
+        counts: dict[str, int] = {}
+        with self.lock:
+            for request, wait, _emit, _turn in self.pending.values():
+                if not wait.is_set() and request.get("status") == "pending":
+                    sid = str(request.get("session_id") or "")
+                    counts[sid] = counts.get(sid, 0) + 1
+        return counts
+
     def list(self, session_id):
         if not isinstance(session_id, str) or not session_id:
             raise EngineProtocolError(INVALID_PARAMS, "session_id is required.")

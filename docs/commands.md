@@ -5172,3 +5172,366 @@ belongs to one project only.
 - Opening one of a project's folders opens that project; a CLI session started
   inside an extra folder binds to the project (its primary root, cwd kept).
   Checkpoints, LSP and the index stay on the primary folder.
+
+## Environments (plan «Entornos», E1)
+
+An environment is an Engine with its data folder: this computer, a server,
+another PC. Conversations live in one; devices and chats are only windows.
+
+- **Identity** (`environment_identity_v1`): the hello carries `environment`
+  `{id, name, name_set, public_key}`. `id` is the random identifier of
+  `<home>/home-id` (`home_id` stays the digest of the folder's path, which two
+  servers with the same path share). `name` is the machine's name until
+  `environment.update {name}` sets one (`null` goes back; emits
+  `environment.changed`). `public_key` is `x25519:<base64url>`: the pair is
+  created with the environment, the private half is a secret in the
+  credential store (`environment/private-key`) and never leaves the Engine.
+  `environment.get` returns it with the declared host.
+- **Renewing** (`environment_renew_v1`): `environment.renew` gives the
+  environment a new id and key pair and returns `{environment}` (also emits
+  `environment.changed`). The name and the secrets stay: the old id goes to
+  `<home>/home-id.previous` before the new one is published, and the OS
+  credential store keeps reading what was saved under it. A host calls it
+  when its Gateway reports the same id from two machines (a copied data
+  folder); a folder copied without the OS store already gets a new key pair
+  on its own (the file points at the private half with `key_ref`).
+- **Host** (`host_declaration_v1`): `host.declare {kind: desktop | gateway |
+  cli, name?, channels?, server?: {name, online, channels?}, browser?}` says
+  what the program that started the Engine has at hand; the host declares it
+  again when that changes. `host.get` returns the last declaration and
+  `delivery {available, channels, reason?: no_server | server_offline |
+  no_channels, server?}`, what `owner.deliver` can reach from here. The
+  Engine uses it to say what it cannot do here and where it can: a voice note
+  without the speech model on a server tells the owner to install it there,
+  not in the app's Settings; the integrated browser exists only on a computer
+  with the app.
+- **Where a message came from** (`message_via_v1`): `session.turn.start`,
+  `operation.start` and `session.turn.steer` take `via {window: desktop |
+  mobile | web | telegram | whatsapp | discord, device?, label?}`, set by the
+  host. It is kept in the message's `origin.via`, in `turn.started.via` and in
+  `steer.applied.via`.
+- **Keeping windows in sync**: stored live events carry their `seq` in the
+  session (`live_event_seq_v1`), so a window that missed some asks
+  `session.events` from the last one it saw. `session.created {session}`
+  announces every conversation, whoever created it (`session_created_v1`).
+  `session.list` rows carry `running` and `waiting {approvals, questions}`, and
+  the list pages with `cursor` / `next_cursor` and filters with
+  `changed_since` (`session_list_status_v1`).
+- **Unread** (`session_read_v1`, E5): «no leído» lives in the Engine, so a
+  result read in one window is read in all of them. Each conversation has
+  `result_seq`, the `seq` of the event that ended its last turn with a result,
+  and `read_seq`, how far the owner read. It is unread while `result_seq >
+  read_seq`; both only rise.
+  - A turn leaves a result when it fails, writes a final text or changes
+    files, whoever started it (the owner, a goal, a routine). A turn that only
+    compacted, or that stopped or was cancelled before writing, does not.
+  - `session.read {items: [{session_id, seq}]}` (up to 500) moves `read_seq`
+    forward to each `seq`, never past the conversation's last event. It
+    returns each conversation's marks; one that no longer exists is skipped.
+  - A message of the owner reads what its conversation had when it arrived,
+    from any window or chat: `session.turn.start`, `session.turn.steer`,
+    `session.turn.steer_now` and `operation.start` with `memory_origin`
+    `interactive` or `owner_channel`. An automation's `operation.start` does
+    not.
+  - Every change emits one `session.unread.changed {items: [{session_id,
+    read_seq, result_seq, unread}]}` for every window, watching that
+    conversation or not. Session views (`session.list`, `session.get`,
+    `session.created`) carry `read_seq`, `result_seq` and `unread`, and
+    `changed_since` also returns a conversation read elsewhere. Each turn of
+    `session.timeline` carries `terminal_seq`, the seq a window reads that
+    result up to.
+  - Updating to this version counts everything finished before as read
+    (migration 0074).
+- **Approvals** (`approval_list_v1`): they wait an hour, like questions, and
+  `approval.requested` carries `requested_at` and `expires_at`.
+  `approval.list {session_id?}` returns the ones waiting now with the same
+  card. The first answer wins: an `approval.resolve` that arrives after the
+  approval closed returns the decision that was taken (`deny` when it expired).
+- **Channels**: a binding may grant the chat's native tools
+  (`channel_native_tools_v1`): `channel.info`, `channel.send` (buttons),
+  `channel.edit`, `channel.react` and `channel.poll`, on demand: out of the
+  fixed tool list, announced once in the conversation with their exact
+  `tool.call`; read-only keeps only `channel.info` and
+  `channel.delivery_get`. `operation.start` takes `command` like
+  `session.turn.start` (`operation_command_v1`). `channel.resolve` may answer
+  `{accepted: true, delivery_id}` for a long send; the host then calls
+  `channel.delivery.report {delivery_id, status: delivered | failed, reason?}`,
+  and a failure leaves `channel.delivery.failed` in the conversation
+  (`channel_delivery_report_v1`).
+- **The owner's own chat** (`owner_delivery_v1`): `owner.deliver {channel?,
+  text?, files?}` exists in every conversation (on demand; when the host can
+  reach a chat, a runtime fact names it and the conversation announces its
+  exact `tool.call`). It goes through the ChannelBroker with
+  the binding `owner`, and the host picks the owner's private chat. When it
+  cannot, the result says why: no server linked, the server is offline, no
+  chat set up, or the asked chat is missing (with the ones there are).
+- **Errands between environments** (`environment_errand_v1`, plan «Entornos»
+  E6a): a conversation asks another of the owner's environments to do a step
+  there. The Engines never talk to each other; the host of the one that asks
+  routes it.
+  - `host.declare` takes `environments: [{id, name, online}]`, the owner's
+    other environments the host reaches (`id` is that environment's own id).
+    With at least one, a turn may call `environment.errand {environment,
+    instruction}` (on demand: a runtime fact lists them and the conversation
+    announces its exact `tool.call`).
+  - The Engine keeps the errand (`errands_out`) and asks its host with
+    `channel.requested`, binding `environment`, tool `environment.errand`.
+    The arguments are `{errand_id, environment: {id, name}, instruction,
+    owner_message, from: {session_id, title?, environment?}, via?}`;
+    `owner_message` is what the owner wrote in the turn that asked, set by
+    the Engine (null when the owner did not write it). The host answers
+    with `channel.resolve` as soon as it has started it there (`{ok: true,
+    data: {session_id?}}`), or with an error that the model reads (offline,
+    refused): the turn does not wait for the result.
+  - In the environment asked, the host calls `environment.errand.start
+    {errand_id, from: {environment: {id, name}, session_id, title?},
+    instruction, owner_message?, reply?: {channel, chat?}, via?}`. It runs in
+    the errand conversation of that asking conversation (one per asking
+    conversation, `lineage_kind` `errand` with the source in `brief`, made
+    again if it was closed or deleted). An errand that arrives while another
+    works there waits in its queue. The same `errand_id` twice is one errand.
+  - That turn has origin `{kind: environment, errand_id, environment,
+    session_id, request, owner_message?, reply?}` and `memory_origin`
+    `automation`. It counts as the owner for what it can do and takes the
+    permissions of the conversation it runs in. What needs the owner's own
+    words (a memory saved without asking, a skill authorized by a quote)
+    reads `owner_message`, never the instruction. It cannot send an errand of
+    its own, nor can a child it opens. `owner.deliver` from it carries
+    `reply_to`, the chat the errand was asked from.
+  - When that turn ends the Engine emits `environment.errand.finished
+    {errand}` with `state` done, failed or interrupted and `report {text,
+    summary, files, session_id, turn_id, terminal, error?}`. The host passes
+    it to the Engine that asked with `environment.errand.report {errand_id,
+    state, report}` (`recorded`; `already` after the first, `unknown` for an
+    errand it does not have).
+  - The report wakes the conversation that asked: it joins its running turn,
+    or a new turn starts with origin `{kind: automation, source:
+    errand_report, errands, reports, environments, errand_chain}` and the `via` of the turn
+    that asked, so it answers in the same window or chat. Errands sent one
+    after another from reports stop at 8 without a message from the owner; a
+    message of the owner resets the count.
+  - Open errands live in the Engine that asked. `environment.errand.list
+    {direction?: out | in, open?: true}` and `environment.errand.get
+    {errand_id}` let a host that restarts or reconnects ask how they ended,
+    instead of making a report up. Errands that were queued or running when
+    an Engine stopped are interrupted when it starts again.
+  - Every change of an errand emits `environment.errand.updated {errand}` for
+    every window. Errand views never show `owner_message` nor `via`.
+- **Continue a conversation in another environment** (`session_continue_v1`,
+  plan «Entornos» E6b, D21, D22, R24, R29, R31). The Engines never talk to
+  each other: the desktop app moves the package.
+  - `session.export {session_id, check: true}` writes nothing and returns
+    `check`:
+    - `travels {messages, files, bytes, compacted, checklist, mode,
+      permission_profile}` and `stays {grants, children, schedules}`;
+    - `turn_running`, `blocked` (an Agency conversation, an errand
+      conversation, or one with a memory privacy action, cannot go: why) and
+      `presence`;
+    - `package_bytes`, what the package weighs at most, so the app can say
+      beforehand that a remote side would refuse the upload;
+    - `goal {objective, state}` while one is working;
+    - `project {root, name, remote, commit, branch, dirty}` for a project
+      conversation (`dirty`: changes not committed, which do not travel);
+    - `model {type, endpoint, account_hint, provider, model, label}`.
+  - Without `check` it writes the package and adds `package {export_id, uri,
+    path, size, sha256}`. The package is the artifact
+    `artifact://<session>/exports/<export_id>.zip`, so a remote client fetches
+    it like any file; a newer one replaces it, and any package nobody
+    confirmed goes after a day. `TURN_RUNNING` while a turn runs, `CONFLICT`
+    when `blocked`.
+  - The package is a zip with `package.json` (format `rinari.session`, version
+    2, with its `key`: the environment, the conversation and its last
+    message), `messages.jsonl` and `files/<namespace>/<name>`. Messages keep their
+    origin, attachments and display text. Grants, children, scheduled tasks
+    and events do not travel.
+  - `session.import.check {project?, model?}` (the `project` and `model` of
+    the check) creates nothing. It returns:
+    - `project {found, same_commit, root, project_id, commit}`: a project here
+      with the same remote `origin`, however it is written (R5), preferring
+      one at the same commit, or null without one;
+    - `model {kept, provider_id, model_id, provider, model}`: the same
+      provider type, endpoint and account (`account_hint`, never empty) with
+      that model. Otherwise `{kept: false, reason: no_model | no_account |
+      not_here, provider, model}`, the active one it will use.
+  - `session.import {path, discard?}` makes the conversation and returns
+    `{session, created, model, project}`. With `discard: true` the file at
+    `path` is the caller's copy and is removed once imported.
+    - It gets new ids for the conversation and its messages, so going back to
+      where it started collides with nothing. The compacted summary covers
+      the same messages by their new ids. The files are copied under it and
+      every `artifact://` naming them is rewritten.
+    - A project conversation lands in the project of the same remote, at the
+      same commit or another (the check said which); its branch is kept only
+      at the same commit. Without that repo here it is a chat.
+    - The provider's own message state (`continuation`) is dropped when the
+      model is not kept.
+    - The same conversation in the same state again (its `key`, whichever
+      export carried it) returns `created: false` with the same conversation
+      (`session_imports`), unless the owner deleted it. So after a failure
+      the app repeats the whole move and only the missing step happens. New
+      messages make a new key: another conversation.
+    - The new conversation has `continued_from {environment {id, name},
+      session_id, export_id, at}`.
+  - `session.continued {session_id, to {environment {id, name}, session_id}}`
+    marks the one that stays with `continued_to`, pauses its goal
+    (`goal_paused`) and drops its package.
+  - Presencia moves the same way. After importing her conversation:
+    - `presence.adopt {session_id, language?}` makes it Presencia there and
+      turns the mode on. The Presencia that was there becomes an ordinary
+      chat titled «Rinari (anterior)» / «Rinari (previous)», returned as
+      `previous` (M2).
+    - Only then `presence.release {language?}` lets her go here: her
+      conversation becomes such a chat (`released`), the mode goes off and
+      `presence.session_id` is forgotten.
+    - Both return `presence`. A conversation that stopped being Presencia is
+      listed, and can be closed, archived or deleted (R29).
+- **Your library follows you** (`library_sync_v1`, plan «Entornos» E7b,
+  section 15, D24 to D29, R5, R17, R31). The server's Engine is the hub: its
+  copy is the canonical one and one counter gives every accepted change its
+  revision, so no machine's clock decides an order. The Gateway leads each
+  cycle, like the errands, and keeps nothing.
+  - What travels (`library.status` lists the `kinds`):
+    - `skill`: a skill of `~/.rinari/skills`, its whole folder. Its content
+      goes as a file, never in a message (the line limit is 16 MiB); a skill
+      over 20 MB does not travel and the library says so (`too_big`).
+    - `skill_state`: a skill on or off, by name, apart from its folder; it
+      covers the skills Rinari brings too. A project's skill (`.rinari/skills`
+      of a repo) keeps its switch in its place: it does not go out, and where
+      a name is a project's skill an arriving switch does not touch it.
+    - A skill that arrives is applied whole or not at all: unpacked apart,
+      checked against the announced fingerprint, then swapped in at once. A
+      package entry that leaves the folder (absolute path, `..`, a drive, a
+      link) is refused. The old folder steps aside first: if the process is
+      cut between the two moves, the next read puts it back, so a cut is never
+      taken for a deletion.
+    - `memory` (places `general` and `profile`) and `memory_forget` (what was
+      forgotten: it stays forgotten everywhere).
+    - `project_memory`: by the repo's remote `origin` (host and path). It is
+      kept by that key where the repo is not cloned (`project_root`
+      `repo:<key>`) and taken by the project when it is added. Each record
+      says where it was learned (`origin_environment_json`); the prompt shows
+      «learned in X».
+    - `soul` (the files of a custom soul), `active_soul`, `soul_intensity`,
+      `instructions` (`~/.rinari/RINARI.md`) and `preference`
+      (`permissions.profile`, `permissions.ask_new_destinations`,
+      `skills.auto_learn`). One value each, with «not set» as a state of its
+      own: a factory value never covers one somebody chose.
+    - `profile`: its soul and the model of each agent as the provider (type,
+      endpoint, account) and the model's real name. A model not here stays
+      as it came (`model_from`) and the agent uses the active one.
+    - `provider` (the definition and its models; a reference to an
+      environment variable travels, a key never) and `mcp_remote` (a remote
+      connector without its secrets). The same provider is matched by type,
+      endpoint and account (R31); without an account it is its own id. An
+      alias taken here gets the environment's name as a suffix.
+    - Never: anything pointing at the machine itself (`localhost`,
+      `127.0.0.0/8`, `::1`), local connectors, the Claude Subscription
+      provider, memory of a chat, agent or team, skills of a project, secrets.
+  - Changes are found by snapshot (D24): a fingerprint of each piece, the same
+    on every system (relative paths with `/`, files in order, content only,
+    without what a system or interpreter makes). What is applied is recorded
+    with its fingerprint read back, so it never bounces. A store that could
+    not be read is skipped in that pass: a failed read is not a deletion.
+    Deletions travel and are never purged.
+  - After a method that may write a piece (`WRITERS` in
+    `engine_protocol/library.py`) or a turn, the Engine compares a cheap
+    fingerprint (the size and date of every file, deep in each folder, and
+    the count and last date of each table) and says `library.changed`. A test
+    fails when the schema gains a method that may write in a library
+    namespace without being in `WRITERS` or saying why it is not the
+    library's.
+  - One cycle for an environment `E` and the hub `H`:
+    1. `E: library.outbox {hub {id, name}, hub_kinds?}` returns `{hub_id,
+       first, seen {kind: revision}, kinds, changes, more, too_big,
+       waiting}`. A change is `{kind, key, hash, deleted, base, value | size,
+       label}`. With `hub_kinds` the kinds the hub does not know wait
+       (`waiting`) instead of going.
+    2. `E: library.pack {kind: "skill", key}` writes the skill as
+       `artifact://library/packs/<id>.zip` and returns `{uri, path, size,
+       hash}`; `library.pack.drop {uri}` removes it (any package older than an
+       hour goes at the next pack).
+    3. `H: library.accept {from {id, name}, first, changes}` reconciles the
+       hub's own edits first and returns `{revision, results}`, one per change
+       with its `status`:
+       - `same`, `accepted` (with its `revision`);
+       - `lost`: the hub keeps its own and sends it again (a delete of
+         something the hub changed after, a forgotten memory, or on a first
+         link a value the hub already had);
+       - `conflict` with `copy`: a skill both changed. The hub's keeps the
+         name; the one that arrived is kept as `<name>-<environment>`, off,
+         with `rinari-conflict-of` and `rinari-conflict-from` in its metadata
+         (D27);
+       - `need_file`: send it again with `file`, the path of its package (a
+         copy: it is removed once used);
+       - `unknown_kind`: an older hub; the environment keeps it pending.
+       On the first link the union rules hold (R17): skills and memory join,
+       and for one value the first environment to link brings its own, after
+       that the hub's wins.
+    4. `E: library.acknowledge {hub, results}` records what the hub took.
+    5. `H: library.changes {seen, for, kinds}` returns `{revision, changes,
+       more}`: what the hub has after what `E` saw, kind by kind (a kind an
+       updated Engine learns comes from the start), without what `E` sent
+       itself. Each change carries its `revision`.
+    6. `E: library.apply {hub, revision, changes, kinds, complete}` returns
+       `{applied, need, failed, waiting, revision, seen, synced}`. `need`
+       lists the skills whose package must come first (`H: library.pack`,
+       then again with `file`). A piece with a change here still waiting to go
+       out is left (`waiting`): the next cycle sends it and the hub settles
+       it. A skill deleted elsewhere goes to `~/.rinari/skills/.trash` for 30
+       days. `synced` is true once a whole cycle ended.
+  - State is kept per hub (`library_scopes`, `library_items`, D26): what an
+    environment receives from one hub is, for another, a change of its own. A
+    hub with a new id is a first sync again; removing an environment deletes
+    nothing of its library.
+  - `library.changed {reason}` says the library may have changed: after a
+    method that writes a piece, after a turn (a cheap check of sizes and dates,
+    never contents) and after the hub took changes (`from`). The Gateway groups
+    them and syncs every 15 minutes too, which picks up edits made by hand.
+  - `library.synced {hub, sent, received}` tells the windows that a cycle
+    with that hub recorded or wrote something, so «Tu biblioteca» reads again.
+    It is not a change of this environment's own: the Gateway ignores it.
+  - `library.view` is «Tu biblioteca»: `{version, environment, hub, hubs [{id,
+    name, synced_at, pending}], items [{kind, key, label, pending, too_big?,
+    size?, connected?, needs_secret?, conflict?}], trash [{id, name,
+    deleted_at}], unreadable}`. `connected: false` on a provider and
+    `needs_secret` on a connector say it still needs connecting here.
+  - `library.conflict.resolve {name, keep: original | copy | both}` settles a
+    copy; `library.trash.restore {id}` brings a skill back. Both travel as any
+    change.
+  - `instructions.global.get` returns `{content, path}` of
+    `~/.rinari/RINARI.md` (`content` null without one);
+    `instructions.global.set {content}` writes the whole file, or removes it
+    with null or empty text.
+- **Copy a key to another environment** (`secret_copy_v1`, plan «Entornos»
+  E7c, D30). The library carries a provider or a connector without its key;
+  instead of typing it again, the key travels sealed for that environment.
+  - `secret.export {kind: provider | mcp_remote, key, to: {id, public_key}}` →
+    `{envelope, fields}`. `key` is the provider's library key (R31) or the
+    connector's name. The caller takes `public_key` from the destination's own
+    hello, never from a window: the desktop app's main process does it, and
+    neither the key nor the envelope reaches a window. A destination without
+    a key is refused before anything is read (`NO_PUBLIC_KEY`).
+  - Only what the owner typed is exported: a provider's API key, a remote
+    connector's token, secret headers, secret URL and own OAuth client
+    secret. Never an OAuth token, the environment's private key or a link's
+    token (`NOT_COPYABLE` for a subscription sign-in); an `env://NAME`
+    reference already travels (`NOTHING_TO_COPY`, saying which variable).
+  - The envelope (`v`, `alg` x25519-hkdf-sha256-chacha20poly1305, `from`,
+    `to`, `slot`, `epk`, `nonce`, `data`) authenticates its origin,
+    destination and slot: `secret.import {envelope}` in another environment
+    fails with `WRONG_ENVIRONMENT`, and a changed header with
+    `SEAL_MISMATCH`. It returns `{kind, key, filled, from}`; the provider or
+    connector must have arrived there first (`NOT_FOUND`). A connector's
+    `env://` references stay as they are.
+- **Sign in for another computer's Engine** (`oauth_relay_v1`, D31). When this
+  Engine is on a server and the owner's browser on a PC, the app starts with
+  `mcp.auth.start {name, open_browser: false}`, opens the address in the
+  system browser, listens on the port of `redirect_uri` on its own computer
+  and passes what comes back: `mcp.auth.callback {name, flow_id, query}` →
+  `{name, status, text}` (the page for the browser). The state and the PKCE
+  verifier are checked here exactly as for the local listener; a query for
+  another flow or with another state is refused (400) and the sign-in keeps
+  waiting. A busy port on the PC is said; the port is never changed.
+- **Connectors that hold the owner's own content** (`mcp_content_trust_v1`):
+  `mcp.content_trust.set {name, own_content}`; such a server's results do not
+  raise the guard of external content. MCP views carry `own_content`.

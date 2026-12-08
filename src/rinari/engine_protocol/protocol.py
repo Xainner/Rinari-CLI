@@ -160,6 +160,8 @@ CAPABILITIES: dict[str, bool] = {
     "session_pins_v1": True,
     # skill.* library: standard skills, reviewed installs, on/off, edit, import.
     "skill_library_v1": True,
+    # E7a: skill entries carry `requires`, `available` and `missing` (R3, R23).
+    "skill_requirements_v1": True,
     # speech.* local dictation (whisper.cpp): status, settings, model jobs,
     # transcription as a job with speech.transcribed / speech.failed.
     "speech_dictation_v1": True,
@@ -340,6 +342,87 @@ CAPABILITIES: dict[str, bool] = {
     # / .resolve keep its «To get started» list. Routines of kind "flow" start
     # a flow with no model.
     "agency_team_builder_v1": True,
+    # Plan «Entornos» (E1). The hello's `environment` {id, name, name_set,
+    # public_key}: the random id of <home>/home-id (home_id stays the digest of
+    # the path), a name (environment.update, environment.changed) and the public
+    # half of the environment's X25519 key, created with it.
+    "environment_identity_v1": True,
+    # host.declare {kind: desktop | gateway | cli, name?, channels?, server?:
+    # {name, online, channels?}, browser?} and host.get: what the host has at
+    # hand, declared again when it changes. The Engine says from it what it
+    # cannot do here and where it can.
+    "host_declaration_v1": True,
+    # `via` {window: desktop | mobile | web | telegram | whatsapp | discord,
+    # device?, label?} on session.turn.start, operation.start and
+    # session.turn.steer: kept in the message's origin and in turn.started.
+    "message_via_v1": True,
+    # Live events that are stored carry their `seq` in the session, so a window
+    # asks session.events from the last one it saw after a cut.
+    "live_event_seq_v1": True,
+    # session.created {session}: every conversation, whoever created it.
+    "session_created_v1": True,
+    # session.list: each session's `running` and `waiting` {approvals,
+    # questions}, `cursor` / `next_cursor` pages and `changed_since`.
+    "session_list_status_v1": True,
+    # approval.list {session_id?}: the approvals waiting now with their card;
+    # approval.requested carries requested_at / expires_at (an hour, like a
+    # question); an answer after one closed gets the decision that won.
+    "approval_list_v1": True,
+    # environment.renew: a new id and key pair for this environment, keeping
+    # its name and its secrets (the OS store still reads the old id's
+    # entries). A Gateway asks for it when one id reaches it from two machines.
+    "environment_renew_v1": True,
+    # The chat's native tools in channel turns, when the binding grants them:
+    # channel.info / send / edit / react / poll (on demand, named in the prompt).
+    "channel_native_tools_v1": True,
+    # operation.start takes `command` like session.turn.start (`/learn`, a skill).
+    "operation_command_v1": True,
+    # mcp.content_trust.set {name, own_content}: a server whose results are the
+    # owner's own content does not raise the guard of external content.
+    "mcp_content_trust_v1": True,
+    # owner.deliver in every conversation, through the ChannelBroker with the
+    # binding "owner"; when the host cannot reach a chat it says why.
+    "owner_delivery_v1": True,
+    # channel.resolve may answer {accepted: true, delivery_id}; the host then
+    # reports channel.delivery.report {delivery_id, status: delivered | failed,
+    # reason?}; a failure leaves channel.delivery.failed in the conversation.
+    "channel_delivery_report_v1": True,
+    # «No leído» in the Engine (plan «Entornos», D13). Each conversation has
+    # read_seq and result_seq (in session.list / get / created, with `unread`).
+    # session.read {items: [{session_id, seq}]} only moves read_seq forward,
+    # never past the conversation's last event. A message of the owner
+    # (session.turn.start, steer, operation.start interactive | owner_channel)
+    # reads what it had. Every change: session.unread.changed {items:
+    # [{session_id, read_seq, result_seq, unread}]}, for every window.
+    "session_read_v1": True,
+    # Plan «Entornos» E6a (D16-D20): errands between environments. host.declare
+    # takes `environments` [{id, name, online}], and then a turn may call
+    # environment.errand (on demand): the Engine keeps it and asks its host with
+    # channel.requested (binding `environment`). In the environment asked the
+    # host calls environment.errand.start; its turn has origin `environment`,
+    # and its end is environment.errand.finished. The host passes the report
+    # back with environment.errand.report, which wakes the conversation.
+    # environment.errand.list / .get let a host that restarts catch up.
+    "environment_errand_v1": True,
+    # Plan «Entornos» E6b (D21, D22, R24, R29, R31): continue a conversation in
+    # another environment. session.export writes a package (artifact
+    # `exports/<export_id>.zip`) after its check, session.import makes the
+    # conversation from it (repeatable by export_id), session.import.check says
+    # beforehand whether the project and the model are there, and
+    # session.continued links the one that stays. presence.adopt and
+    # presence.release move Presencia: the one that stops being it becomes a chat.
+    "session_continue_v1": True,
+    # Plan «Entornos» E7b (section 15, D24 to D29): your library follows you. The
+    # Gateway leads each cycle: library.outbox / .pack / .accept / .acknowledge /
+    # .changes / .apply, and library.changed says when to look. library.view is
+    # «Tu biblioteca»; instructions.global.get / .set edit ~/.rinari/RINARI.md.
+    # One capability per library version: an older hub refuses kinds it lacks.
+    "library_sync_v1": True,
+    # Plan «Entornos», E7c (D30, D31): secret.export / secret.import copy a typed
+    # key sealed for another environment; mcp.auth.callback takes a sign-in's
+    # callback that the host heard on its own computer.
+    "secret_copy_v1": True,
+    "oauth_relay_v1": True,
 }
 
 

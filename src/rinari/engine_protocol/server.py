@@ -7,6 +7,7 @@ roundtrips, provider/model reads. Envelope contract is unchanged.
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import json
 import logging
@@ -31,6 +32,8 @@ from rinari.engine_protocol.diagnostics import RequestLog
 from rinari.engine_protocol.diagnostics import collect as collect_diagnostics
 from rinari.engine_protocol.dispatcher import EngineDispatcher
 from rinari.engine_protocol.ecosystem import mcp_row_view, plugin_row_view, tool_row_view
+from rinari.engine_protocol.elsewhere import Elsewhere
+from rinari.engine_protocol.environments import parse_via
 from rinari.engine_protocol.errors import (
     ENGINE_ERROR,
     INVALID_PARAMS,
@@ -46,6 +49,7 @@ from rinari.engine_protocol.observability import (
     usage_from_events,
 )
 from rinari.engine_protocol.pty import EnginePtyService
+from rinari.engine_protocol.reading import OWNER_ORIGINS
 from rinari.engine_protocol.snapshots import (
     build_snapshot,
     message_to_dict,
@@ -264,6 +268,23 @@ def _lighten_for_timeline(payload: dict[str, Any]) -> None:
         payload["presentation"] = presentation
 
 
+def _encode_list_cursor(record: Any) -> str:
+    raw = json.dumps([record.last_active_at, record.id]).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii")
+
+
+def _decode_list_cursor(value: Any) -> tuple[str, str] | None:
+    if value is None:
+        return None
+    try:
+        last, ref = json.loads(base64.urlsafe_b64decode(str(value).encode("ascii")))
+    except (ValueError, TypeError, UnicodeError):
+        raise EngineProtocolError(INVALID_PARAMS, "Param 'cursor' is not valid.") from None
+    if not isinstance(last, str) or not isinstance(ref, str):
+        raise EngineProtocolError(INVALID_PARAMS, "Param 'cursor' is not valid.")
+    return last, ref
+
+
 class EngineServer:
     def __init__(self, services: ServiceContainer, user_home: Path | str | None = None) -> None:
         self._services = services
@@ -275,6 +296,27 @@ class EngineServer:
         home = Path(user_home) if user_home is not None else None
         self._user_home = home
         self._turns = TurnManager(services, user_home=home)
+        from rinari.engine_protocol.environments import EnvironmentIdentity
+
+        # Where this Engine lives and who hosts it (plan «Entornos», E1).
+        self._environment = EnvironmentIdentity(services.ctx.home, services.credentials)
+        self._host = services.host
+        self._turns.host = self._host
+        from rinari.engine_protocol.reading import ReadMarks
+
+        # «No leído» lives here and is shared by every window (D13).
+        self._reading = ReadMarks(services, self._turns.emit_external)
+        self._turns.on_result = self._reading.result
+        # Errands between environments (E6a): what died with the last process
+        # is interrupted, and the host learns it with environment.errand.get.
+        self._turns.errands.here = self._errand_here
+        self._turns.errands.recover()
+        # Every window lists a conversation as soon as it exists, whoever made it.
+        services.sessions.created_listeners.append(
+            lambda record: self._turns.emit_external(
+                event("session.created", {"session": session_to_dict(record)})
+            )
+        )
         self._pty = EnginePtyService(
             self._turns.emit_external,
             home=home,
@@ -299,6 +341,15 @@ class EngineServer:
         self._turns.set_browser_registry(self._browser_registry)
 
         self._dispatcher.register("engine.info", self._engine_info)
+        self._dispatcher.register("environment.get", self._environment_get)
+        self._dispatcher.register("environment.update", self._environment_update)
+        self._dispatcher.register("environment.renew", self._environment_renew)
+        self._dispatcher.register("host.declare", self._host_declare)
+        self._dispatcher.register(
+            "host.get",
+            lambda params: {"host": self._host.get(), "delivery": self._host.delivery()},
+        )
+        self._dispatcher.register("approval.list", self._approval_list)
         self._dispatcher.register("engine.diagnostics", self._engine_diagnostics)
         self._dispatcher.register("browser.view.get", self._turns.browser_view)
         # `host.browser.*` no está en la allowlist del preload: sólo el
@@ -474,14 +525,41 @@ class EngineServer:
         self._dispatcher.register("models.roles.set", self._models_roles_set)
         self._dispatcher.register("resume.settings.set", self._resume_settings_set)
         self._dispatcher.register("session.permission.set", self._session_permission_set)
-        self._dispatcher.register("session.turn.start", self._turn_start)
+        self._dispatcher.register("session.turn.start", self._owner_message(self._turn_start))
+        self._dispatcher.register("session.read", self._reading.handle)
+        self._dispatcher.register("environment.errand.start", self._turns.errands.start)
+        self._dispatcher.register("environment.errand.report", self._turns.errands.report)
+        self._dispatcher.register("environment.errand.list", self._turns.errands.list)
+        self._dispatcher.register("environment.errand.get", self._turns.errands.get)
+        # Continue a conversation in another environment (E6b).
+        self._elsewhere = Elsewhere(
+            self._services,
+            self._turns,
+            self._environment.describe,
+            self._session_create,
+            self._presence_view,
+        )
+        self._dispatcher.register("session.export", self._elsewhere.export)
+        self._dispatcher.register("session.import", self._elsewhere.import_)
+        self._dispatcher.register("session.import.check", self._elsewhere.import_check)
+        self._dispatcher.register("session.continued", self._elsewhere.continued)
+        self._dispatcher.register("presence.adopt", self._elsewhere.presence_adopt)
+        self._dispatcher.register("presence.release", self._elsewhere.presence_release)
         self._dispatcher.register("command.list", self._command_list)
-        self._dispatcher.register("operation.start", self._operation_start)
+        self._dispatcher.register(
+            "operation.start",
+            self._owner_message(
+                self._operation_start,
+                lambda params: params.get("memory_origin") in OWNER_ORIGINS,
+            ),
+        )
         self._dispatcher.register("operation.get", self._operation_get)
         self._dispatcher.register("operation.cancel", self._operation_cancel)
         self._dispatcher.register("session.turn.cancel", self._turn_cancel)
-        self._dispatcher.register("session.turn.steer", self._turn_steer)
-        self._dispatcher.register("session.turn.steer_now", self._turn_steer_now)
+        self._dispatcher.register("session.turn.steer", self._owner_message(self._turn_steer))
+        self._dispatcher.register(
+            "session.turn.steer_now", self._owner_message(self._turn_steer_now)
+        )
         self._dispatcher.register("session.turn.steer.update", self._turn_steer_update)
         self._dispatcher.register("session.turn.steer.cancel", self._turn_steer_cancel)
         self._dispatcher.register("session.turn.steer.promote", self._turn_steer_promote)
@@ -491,6 +569,7 @@ class EngineServer:
         self._dispatcher.register("turn.changes.undo", self._turn_changes_undo)
         self._dispatcher.register("approval.resolve", self._approval_resolve)
         self._dispatcher.register("channel.resolve", self._turns.channels.resolve)
+        self._dispatcher.register("channel.delivery.report", self._turns.report_delivery)
         self._dispatcher.register("channel.pending", lambda params: self._turns.channels.list())
         self._dispatcher.register("flow.get", self._flow_get)
         self._dispatcher.register("project.init.start", self._project_init_start)
@@ -564,6 +643,7 @@ class EngineServer:
         self._dispatcher.register("mcp.get", self._mcp_get)
         self._dispatcher.register("mcp.create", self._mcp_create)
         self._dispatcher.register("mcp.update", self._mcp_update)
+        self._dispatcher.register("mcp.content_trust.set", self._mcp_content_trust_set)
         self._dispatcher.register("mcp.remove", self._mcp_remove)
         self._dispatcher.register("mcp.enable", self._mcp_enable)
         self._dispatcher.register("mcp.disable", self._mcp_disable)
@@ -736,13 +816,75 @@ class EngineServer:
         self._dispatcher.register("model.unhide", self._model_unhide)
         self._dispatcher.register("model.test", self._model_test)
         self._dispatcher.register("runtime.snapshot.get", self._snapshot_get)
+        # Your library, synced between environments by the Gateway (E7b). Last,
+        # so it can look after every method that writes a piece of it.
+        from rinari.engine_protocol.library import LibraryMethods
+
+        self._library = LibraryMethods(
+            self._services, self._environment.describe, self._turns.emit_external
+        )
+        self._library.register(self._dispatcher)
+        self._library.watch(self._dispatcher, self._turns)
+        # Plan «Entornos», E7c: a typed key copied, sealed, to another environment.
+        from rinari.engine_protocol.secret_copy import SecretCopyMethods
+
+        SecretCopyMethods(self._services, self._environment).register(self._dispatcher)
 
     @property
     def turns(self) -> TurnManager:
         return self._turns
 
     def hello(self) -> dict[str, Any]:
-        return hello(self._engine_instance_id, home_id=self._home_id)
+        return hello(
+            self._engine_instance_id,
+            home_id=self._home_id,
+            environment=self._environment_info(),
+        )
+
+    def _environment_info(self) -> dict[str, Any] | None:
+        try:
+            return self._environment.describe()
+        except Exception:  # never keeps the Engine from greeting
+            logger.exception("environment identity unavailable")
+            return None
+
+    def _errand_here(self) -> dict[str, Any] | None:
+        """This environment as an errand's report names it: {id, name}."""
+        info = self._environment_info()
+        return {"id": info["id"], "name": info["name"]} if info else None
+
+    def _environment_get(self, params: dict[str, Any]) -> dict[str, Any]:
+        _ = params
+        return {"environment": self._environment_info(), "host": self._host.get()}
+
+    def _environment_update(self, params: dict[str, Any]) -> dict[str, Any]:
+        if "name" not in params:
+            raise EngineProtocolError(INVALID_PARAMS, "Param 'name' is required (null resets it).")
+        environment = self._environment.rename(params.get("name"))
+        self._turns.emit_external(event("environment.changed", {"environment": environment}))
+        return {"environment": environment}
+
+    def _environment_renew(self, params: dict[str, Any]) -> dict[str, Any]:
+        """A new id and key pair, keeping the name and the secrets (D1)."""
+        _ = params
+        environment = self._environment.renew()
+        self._turns.emit_external(event("environment.changed", {"environment": environment}))
+        return {"environment": environment}
+
+    def _host_declare(self, params: dict[str, Any]) -> dict[str, Any]:
+        """What the host is and has at hand; it declares it again when that changes."""
+        host = self._host.declare(params)
+        return {
+            "host": host,
+            "delivery": self._host.delivery(),
+            "environment": self._environment_info(),
+        }
+
+    def _approval_list(self, params: dict[str, Any]) -> dict[str, Any]:
+        session_id = params.get("session_id")
+        if session_id is not None and (not isinstance(session_id, str) or not session_id):
+            raise EngineProtocolError(INVALID_PARAMS, "Param 'session_id' must be a string.")
+        return {"approvals": self._turns.pending_approvals(session_id)}
 
     def handle_line(self, line: str) -> dict[str, Any] | None:
         started = time.monotonic()
@@ -768,6 +910,8 @@ class EngineServer:
         self._services.mcp.start_background()
 
     def close(self) -> None:
+        if hasattr(self, "_library"):
+            self._library.close()
         if hasattr(self, "_mcp_auth"):
             self._mcp_auth.close()
         self._schedule.close()
@@ -796,6 +940,7 @@ class EngineServer:
             "engine_version": protocol.engine_version(),
             "engine_instance_id": self._engine_instance_id,
             "home_id": self._home_id,
+            "environment": self._environment_info(),
             "capabilities": dict(protocol.CAPABILITIES),
         }
 
@@ -961,6 +1106,10 @@ class EngineServer:
             raise EngineProtocolError(INVALID_PARAMS, "Param 'agent_id' must be a string.")
         # Rinari Agency: an agent's conversations are not Rinari's. They are
         # listed only when asked for by agent.
+        changed_since = params.get("changed_since")
+        if changed_since is not None and (not isinstance(changed_since, str) or not changed_since):
+            raise EngineProtocolError(INVALID_PARAMS, "Param 'changed_since' must be a string.")
+        before = _decode_list_cursor(params.get("cursor"))
         records = self._services.sessions.list(
             kind=kind,
             project_id=project_id,
@@ -971,12 +1120,29 @@ class EngineServer:
             exclude_agents=agent_id is None,
             # Presencia is not one of the chats: clients reach it with presence.get.
             exclude_lineage=presence.LINEAGE_PRESENCE,
+            changed_since=changed_since,
+            before=before,
         )
+        # The next page starts after the last row read, kept or not.
+        next_cursor = _encode_list_cursor(records[-1]) if len(records) == limit else None
         if not params.get("include_closed", False) and state is None:
             records = [
                 r for r in records if r.state not in {SESSION_STATE_CLOSED, SESSION_STATE_ARCHIVED}
             ]
-        return {"sessions": [session_to_dict(record) for record in records]}
+        running = self._turns.running_sessions()
+        waiting = self._turns.waiting_counts()
+        return {
+            "sessions": [
+                {
+                    **session_to_dict(record),
+                    # «En curso» and «te espera», for a window that just connected.
+                    "running": record.id in running,
+                    "waiting": waiting.get(record.id, {"approvals": 0, "questions": 0}),
+                }
+                for record in records
+            ],
+            "next_cursor": next_cursor,
+        }
 
     def _session_get(self, params: dict[str, Any]) -> dict[str, Any]:
         ref = params.get("ref")
@@ -1984,6 +2150,8 @@ class EngineServer:
                 turn["status"] = event_name.removeprefix("turn.")
                 turn["completed_at"] = payload.get("occurred_at") or row.created_at
                 turn["terminal"] = payload
+                # What a window passes to session.read for this result (D13).
+                turn["terminal_seq"] = row.seq
                 continue
             payload["event"] = event_name
             payload["activity_seq"] = row.activity_seq or payload.get("activity_seq")
@@ -3796,6 +3964,19 @@ class EngineServer:
             raise EngineProtocolError(INVALID_PARAMS, str(exc)) from exc
         return {"server": self._mcp_view(row, False)}
 
+    def _mcp_content_trust_set(self, params: dict[str, Any]) -> dict[str, Any]:
+        """`mcp.content_trust.set {name, own_content}`: its results are the owner's own."""
+        params = params or {}
+        name = self._mcp_name(params)
+        value = params.get("own_content")
+        if not isinstance(value, bool):
+            raise EngineProtocolError(INVALID_PARAMS, "Param 'own_content' must be a boolean.")
+        try:
+            row = self._services.mcp.set_own_content(name, value)
+        except LookupError:
+            raise NotFoundError(f"Unknown MCP server: {name}.") from None
+        return {"server": self._mcp_view(row, False)}
+
     def _mcp_remove(self, params: dict[str, Any]) -> dict[str, Any]:
         name = (params or {}).get("name", "")
         if not self._services.mcp.remove(name):
@@ -4445,6 +4626,21 @@ class EngineServer:
 
     # -- turns ------------------------------------------------------------
 
+    def _owner_message(self, handler: Any, owner: Any = None) -> Any:
+        """A message of the owner reads what its conversation had (D14), from any
+        window or chat: once it is accepted, read_seq reaches the result_seq it
+        found, so a result that lands meanwhile stays unread."""
+
+        def run(params: dict[str, Any]) -> dict[str, Any]:
+            session_id = params.get("session_id")
+            upto = self._reading.result_of(session_id)
+            reply = handler(params)
+            if upto is not None and (owner is None or owner(params)):
+                self._reading.owner_wrote(session_id, upto)
+            return reply
+
+        return run
+
     def _turn_start(self, params: dict[str, Any]) -> dict[str, Any]:
         session_id = params.get("session_id")
         if not isinstance(session_id, str) or not session_id:
@@ -4453,6 +4649,7 @@ class EngineServer:
             )
         from rinari.engine_protocol import plan_turns
 
+        parse_via(params.get("via"))  # refused before anything starts
         plan_origin = plan_turns.parse_origin(params.get("origin"))
         message = params.get("message")
         if plan_origin is not None and (message is None or message == ""):
@@ -4516,6 +4713,7 @@ class EngineServer:
             allow_unconfirmed_vision=params.get("allow_unconfirmed_vision") is True,
             command=command_name,
             origin=origin,
+            via=parse_via(params.get("via")),
         )
 
     def _plan_turn_start(
@@ -4675,14 +4873,29 @@ class EngineServer:
             if self._services.sessions.show(self._need_str(params, "session_id")).kind != "CHAT":
                 raise EngineProtocolError(INVALID_PARAMS, "SSH operations require a chat session")
         session_id = self._need_str(params, "session_id")
+        channel = validate_channel(params.get("channel"))
+        via = parse_via(params.get("via"))
         attachment_context, image_refs, metadata = _prepare_turn_attachments(
             self._services,
             session_id,
             params.get("attachments", []),
             allow_unconfirmed_vision=params.get("allow_unconfirmed_vision") is True,
         )
+        # A chat message can pin a skill or run a command (`/learn`, a skill by
+        # name) and keep its durable operation and its channel, as a desktop
+        # turn does with session.turn.start (operation_command_v1).
+        request, command_name = self._expand_command(session_id, params.get("command"), message)
+        origin = None
+        if command_name:
+            from rinari.commands import find_command
+
+            origin = {
+                "kind": "user",
+                "command": command_name,
+                "command_kind": "command" if find_command(command_name) else "skill",
+            }
         enriched = (
-            f"{attachment_context}\n\nUser request:\n{message}" if attachment_context else message
+            f"{attachment_context}\n\nUser request:\n{request}" if attachment_context else request
         )
         return self._turns.start_operation(
             operation_id,
@@ -4690,12 +4903,15 @@ class EngineServer:
             enriched,
             effort,
             remote_target,
-            validate_channel(params.get("channel")),
+            channel,
             image_refs,
             attachment_metadata=metadata,
             display_message=message,
             allow_unconfirmed_vision=params.get("allow_unconfirmed_vision") is True,
             memory_origin=memory_origin,
+            command=command_name,
+            origin=origin,
+            via=via,
         )
 
     def _operation_get(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -4735,6 +4951,7 @@ class EngineServer:
             image_refs=image_refs,
             attachment_metadata=metadata,
             now=params.get("_now") is True,
+            via=parse_via(params.get("via")),
         )
 
     def _turn_steer_now(self, params: dict[str, Any]) -> dict[str, Any]:

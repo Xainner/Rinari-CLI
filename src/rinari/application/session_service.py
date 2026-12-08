@@ -18,6 +18,7 @@ from rinari.application.context import AppContext
 from rinari.application.project_service import ProjectService, default_permission
 from rinari.application.provider_service import ProviderService
 from rinari.application.reconcile import Finding, ResumeReconciler, trust_warning
+from rinari.context.compact_state import remap_compact_state
 from rinari.policy.engine import PermissionProfile, normalize_profile
 from rinari.projects.detector import ProjectDetection, detect_project
 from rinari.shared.clock import now_iso
@@ -185,9 +186,19 @@ class SessionService:
         self._projects = projects
         self._trust = trust
         self._user_home = user_home
+        # Told about every conversation created here, after it is stored: the
+        # Engine announces it (`session.created`) so every window lists it.
+        self.created_listeners: list[Any] = []
         # Called after a rename is stored: the protocol server publishes it
         # as `session.renamed` so every client shows the new title live.
         self.on_renamed = None
+
+    def _announce_created(self, record: SessionRecord) -> None:
+        for listener in list(self.created_listeners):
+            try:
+                listener(record)
+            except Exception:
+                logger.exception("session created listener failed")
 
     def _now(self) -> str:
         return now_iso(self._ctx.clock)
@@ -301,6 +312,7 @@ class SessionService:
                     {"kind": kind, "project_id": project_id, "marker": detection.marker},
                 )
             created = True
+            self._announce_created(record)
             if project_root_snapshot is not None:
                 warning = (
                     trust_warning(self._trust, Path(project_root_snapshot)) if self._trust else None
@@ -411,6 +423,7 @@ class SessionService:
                 EVENT_SESSION_STARTED,
                 {"kind": kind, "project_id": project_id, "marker": detection.marker},
             )
+        self._announce_created(record)
         return record
 
     # -- fork -------------------------------------------------------------------
@@ -452,6 +465,11 @@ class SessionService:
             parent_id = ancestor.forked_from
             ancestor = self._ctx.session_repo.get(parent_id) if parent_id else None
         now = self._now()
+        originals = self._ctx.message_repo.list(source.id)
+        # New ids for the copies, and the summary covers the copies: with the old
+        # ids it covered nothing, and the fork sent the summary and the whole
+        # history it summarizes.
+        new_ids = {message.id: self._ctx.ids.new("msg") for message in originals}
         record = SessionRecord(
             id=self._ctx.ids.new("ses"),
             kind=source.kind,
@@ -465,7 +483,7 @@ class SessionService:
             profile_id=source.profile_id,
             mode=source.mode,
             state=SESSION_STATE_ACTIVE,
-            compact_state=source.compact_state,
+            compact_state=remap_compact_state(source.compact_state, new_ids),
             created_at=now,
             updated_at=now,
             last_active_at=now,
@@ -481,7 +499,7 @@ class SessionService:
         )
         messages = [
             SessionMessageRecord(
-                id=self._ctx.ids.new("msg"),
+                id=new_ids[message.id],
                 session_id=record.id,
                 seq=0,
                 role=message.role,
@@ -495,7 +513,7 @@ class SessionService:
                 origin=message.origin,
                 continuation=message.continuation,
             )
-            for message in self._ctx.message_repo.list(source.id)
+            for message in originals
         ]
         with self._ctx.db.transaction():
             self._ctx.session_repo.insert(record)
@@ -503,6 +521,7 @@ class SessionService:
                 self._ctx.message_repo.append_many(record.id, messages)
             self._append_event(record.id, EVENT_SESSION_FORKED, {"from": source.id})
             inherit_agency(self._ctx, source, record)
+        self._announce_created(record)
         return StartedSession(session=record, created=True)
 
     # -- promotion ----------------------------------------------------------
@@ -688,6 +707,8 @@ class SessionService:
         agent_id: str | None = None,
         exclude_agents: bool = False,
         exclude_lineage: str | None = None,
+        changed_since: str | None = None,
+        before: tuple[str, str] | None = None,
     ) -> list[SessionRecord]:
         records = self._ctx.session_repo.list(
             kind=kind,
@@ -698,6 +719,8 @@ class SessionService:
             agent_id=agent_id,
             exclude_agents=exclude_agents,
             exclude_lineage=exclude_lineage,
+            changed_since=changed_since,
+            before=before,
         )
         # Older Windows transports decoded UTF-8 titles with the ANSI locale.
         # Repair only the known generated title; never guess at user-authored text.

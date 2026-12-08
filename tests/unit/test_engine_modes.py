@@ -66,6 +66,7 @@ def test_profile_for_mode_maps_plan_review_to_read_only() -> None:
 
 def test_mode_set_roundtrip_and_event(server, tmp_path) -> None:
     session_id = _create_chat(server, tmp_path)
+    server.drain_events()  # session.created
     response = server.handle_line(
         _req("m1", "session.mode.set", {"ref": session_id, "mode": "PLAN"})
     )

@@ -124,15 +124,23 @@ class RepositorySummary:
 #: again on every turn, a time-limited sample could differ and change the
 #: prompt, losing the provider's cache, and a large folder paid the walk each turn.
 #: A change to the root folder itself (a new module, a new manifest) drops it.
-_RECENT: dict[str, tuple[float, int, RepositorySummary]] = {}
+_RECENT: dict[str, tuple[float, tuple[int, int], RepositorySummary]] = {}
 RECENT_TTL_S = 600.0
 
 
-def _root_stamp(root: Path) -> int:
+def _root_stamp(root: Path) -> tuple[int, int]:
+    """What the root folder looks like now: its mtime and the names in it.
+
+    The names catch an entry created within the same clock tick as the last
+    look (about 16 ms on Windows), when the folder's mtime does not move.
+    Listing only the root is cheap, unlike walking the tree again.
+    """
     try:
-        return root.stat().st_mtime_ns
+        with os.scandir(root) as listing:
+            names = tuple(sorted(entry.name for entry in listing))
+        return root.stat().st_mtime_ns, hash(names)
     except OSError:
-        return -1
+        return -1, 0
 
 
 def analyze_repository(root: str | Path) -> RepositorySummary:

@@ -1,0 +1,533 @@
+"""Continue a conversation in another environment (plan «Entornos», E6b).
+
+Two Engines with their own homes stand for the PC and the server; the test
+moves the package between them the way the desktop app does.
+"""
+
+from __future__ import annotations
+
+import itertools
+import json
+import subprocess
+import zipfile
+from pathlib import Path
+
+import pytest
+
+from rinari.application.context import build_app_context
+from rinari.application.provider_service import AddProviderInput
+from rinari.application.services import build_services
+from rinari.engine_protocol.elsewhere import repo_key
+from rinari.engine_protocol.server import EngineServer
+from rinari.shared.clock import FakeClock
+from rinari.storage.records import SessionMessageRecord
+
+_ids = itertools.count()
+
+
+def _engine(tmp_path: Path, name: str, monkeypatch, *, account: str | None = None):
+    monkeypatch.setenv("RINARI_KEYRING", "0")
+    ctx = build_app_context(
+        home=str(tmp_path / f"{name}-rinari"), clock=FakeClock(start=1_700_000_000.0, step=1.0)
+    )
+    user_home = tmp_path / f"{name}-home"
+    user_home.mkdir()
+    services = build_services(ctx, user_home=user_home)
+    services.providers.add(
+        AddProviderInput(
+            alias="fake",
+            provider_type="openai",
+            endpoint="http://127.0.0.1:9/v1",
+            secret="dummy-secret-not-real",
+        )
+    )
+    services.models.add("fake", "fake-model-1", "fake-one")
+    services.providers.use("fake")
+    if account is not None:
+        provider = ctx.provider_repo.get_by_alias("fake")
+        provider.account_hint = account
+        ctx.provider_repo.update(provider)
+    server = EngineServer(services, user_home=user_home)
+    _ok(server, "environment.update", {"name": name})
+    return server, services, ctx
+
+
+@pytest.fixture
+def engines(tmp_path, monkeypatch):
+    made = []
+
+    def make(name: str, **kwargs):
+        engine = _engine(tmp_path, name, monkeypatch, **kwargs)
+        made.append(engine)
+        return engine
+
+    yield make
+    for server, _services, ctx in made:
+        server.close()
+        ctx.close()
+
+
+def _call(server, method, params=None):
+    line: dict = {"id": f"r-{method}-{next(_ids)}", "method": method}
+    if params is not None:
+        line["params"] = params
+    return server.handle_line(json.dumps(line))
+
+
+def _ok(server, method, params=None):
+    response = _call(server, method, params)
+    assert response is not None and response["ok"] is True, response
+    return response["result"]
+
+
+def _error(server, method, params=None) -> dict:
+    response = _call(server, method, params)
+    assert response is not None and response["ok"] is False, response
+    return response["error"]
+
+
+def _conversation(server, services, ctx) -> tuple[str, list[str]]:
+    """A chat with a file, a compacted summary, a checklist and a goal."""
+    sid = _ok(server, "session.create", {"chat": True, "title": "Informe trimestral"})["session"][
+        "id"
+    ]
+    store_uri = services.artifacts.create(
+        sid, "media", "abc-octubre.pdf", b"%PDF-1.4 octubre", content_type="application/pdf"
+    ).uri()
+    rows = [
+        SessionMessageRecord(
+            id=ctx.ids.new("msg"),
+            session_id=sid,
+            seq=0,
+            role="user",
+            content=f"Lee el informe\n[attachment: {store_uri}]",
+            display_content="Lee el informe",
+            attachments=[{"uri": store_uri, "sha256": "x", "name": "octubre.pdf"}],
+            created_at="2026-12-01T00:00:00Z",
+        ),
+        SessionMessageRecord(
+            id=ctx.ids.new("msg"),
+            session_id=sid,
+            seq=0,
+            role="assistant",
+            content="Lo leí: ventas arriba.",
+            created_at="2026-12-01T00:00:01Z",
+            continuation={"protocol": "openai", "items": ["x"]},
+        ),
+        SessionMessageRecord(
+            id=ctx.ids.new("msg"),
+            session_id=sid,
+            seq=0,
+            role="user",
+            content="Ahora el resumen",
+            created_at="2026-12-01T00:00:02Z",
+        ),
+    ]
+    ctx.message_repo.append_many(sid, rows)
+    record = services.sessions.show(sid)
+    record.compact_state = {
+        "summary": f"Leyó {store_uri}",
+        "covered_message_ids": [rows[0].id, rows[1].id],
+        "artifacts": [store_uri],
+    }
+    record.mode = "plan"
+    ctx.session_repo.update(record)
+    services.checklist.replace(
+        sid,
+        [
+            {"id": "a", "content": "Leer el informe", "status": "completed"},
+            {"id": "b", "content": "Escribir el resumen", "status": "pending"},
+        ],
+    )
+    services.goals.set(sid, "Entregar el resumen trimestral")
+    ctx.db.execute(
+        "INSERT INTO session_approval_grants (session_id, capability, granted_at) VALUES (?, ?, ?)",
+        (sid, "shell.run", "2026-12-01T00:00:00Z"),
+    )
+    return sid, [row.id for row in rows]
+
+
+def test_the_check_says_what_travels_what_stays_and_what_to_mind(engines):
+    pc, services, ctx = engines("PC de casa")
+    sid, _ = _conversation(pc, services, ctx)
+    check = _ok(pc, "session.export", {"session_id": sid, "check": True})["check"]
+    assert check["travels"]["messages"] == 3
+    assert check["travels"]["files"] == 1
+    assert check["travels"]["compacted"] is True and check["travels"]["checklist"] is True
+    assert check["travels"]["mode"] == "plan"
+    assert check["stays"] == {"grants": 1, "children": 0, "schedules": 0}
+    assert check["goal"] == {"objective": "Entregar el resumen trimestral", "state": "pursuing"}
+    assert check["model"]["type"] == "openai" and check["model"]["model"] == "fake-model-1"
+    assert check["turn_running"] is False and check["blocked"] == ""
+    assert check["project"] is None
+    # A check writes nothing.
+    assert not [a for a in services.artifacts.list(session_id=sid) if a.namespace == "exports"]
+
+
+def test_a_conversation_goes_on_in_the_other_engine_with_its_files_summary_and_list(engines):
+    pc, pc_services, pc_ctx = engines("PC de casa")
+    server, services, ctx = engines("Servidor")
+    sid, old_ids = _conversation(pc, pc_services, pc_ctx)
+    package = _ok(pc, "session.export", {"session_id": sid})["package"]
+    assert package["uri"].startswith(f"artifact://{sid}/exports/")
+    assert zipfile.is_zipfile(package["path"])
+
+    made = _ok(server, "session.import", {"path": package["path"]})
+    assert made["created"] is True
+    new = made["session"]
+    assert new["id"] != sid and new["title"] == "Informe trimestral" and new["mode"] == "plan"
+    assert new["continued_from"]["environment"]["name"] == "PC de casa"
+    assert new["continued_from"]["session_id"] == sid
+    assert new["continued_from"]["export_id"] == package["export_id"]
+
+    messages = ctx.message_repo.list(new["id"])
+    assert [m.role for m in messages] == ["user", "assistant", "user"]
+    assert not set(old_ids) & {m.id for m in messages}
+    # Its file came with it, under the new conversation, and the message names it there.
+    uri = f"artifact://{new['id']}/media/abc-octubre.pdf"
+    assert services.artifacts.get(uri) == b"%PDF-1.4 octubre"
+    assert messages[0].attachments[0]["uri"] == uri and uri in messages[0].content
+    assert messages[0].display_content == "Lee el informe"
+    # The summary covers the same two messages, by their new ids.
+    record = services.sessions.show(new["id"])
+    assert record.compact_state["covered_message_ids"] == [messages[0].id, messages[1].id]
+    assert record.compact_state["artifacts"] == [uri]
+    # Another account may not take the provider's own state: it is dropped.
+    assert made["model"]["kept"] is False and made["model"]["reason"] == "no_account"
+    assert messages[1].continuation is None
+    # The list waits where it was; grants and the goal stayed behind.
+    checklist = services.checklist.get(new["id"])
+    assert checklist.state == "open" and [i["status"] for i in checklist.items] == [
+        "completed",
+        "pending",
+    ]
+    assert services.goals.get(new["id"]) is None
+    granted = ctx.db.query_one(
+        "SELECT COUNT(*) AS n FROM session_approval_grants WHERE session_id = ?", (new["id"],)
+    )
+    assert granted["n"] == 0
+    # The package itself is not one of its files.
+    assert not [
+        a for a in services.artifacts.list(session_id=new["id"]) if a.namespace == "exports"
+    ]
+
+    # Repeating does not make a second one.
+    again = _ok(server, "session.import", {"path": package["path"]})
+    assert again["created"] is False and again["session"]["id"] == new["id"]
+
+
+def test_the_same_provider_and_account_keeps_the_model_and_its_state(engines):
+    pc, pc_services, pc_ctx = engines("PC de casa", account="owner@example.test")
+    server, services, ctx = engines("Servidor", account="owner@example.test")
+    sid, _ = _conversation(pc, pc_services, pc_ctx)
+    package = _ok(pc, "session.export", {"session_id": sid})["package"]
+    check = _ok(
+        server,
+        "session.import.check",
+        {"model": _ok(pc, "session.export", {"session_id": sid, "check": True})["check"]["model"]},
+    )
+    assert check["model"]["kept"] is True and check["model"]["model"] == "fake-model-1"
+    made = _ok(server, "session.import", {"path": package["path"]})
+    assert made["model"]["kept"] is True
+    record = services.sessions.show(made["session"]["id"])
+    model = ctx.model_repo.get(record.model_id)
+    assert model.provider_model_id == "fake-model-1"
+    assert ctx.message_repo.list(record.id)[1].continuation == {
+        "protocol": "openai",
+        "items": ["x"],
+    }
+
+
+def test_coming_back_to_where_it_started_collides_with_nothing(engines):
+    pc, services, ctx = engines("PC de casa")
+    sid, _ = _conversation(pc, services, ctx)
+    package = _ok(pc, "session.export", {"session_id": sid})["package"]
+    back = _ok(pc, "session.import", {"path": package["path"]})["session"]
+    assert back["id"] != sid
+    assert len(ctx.message_repo.list(sid)) == 3 and len(ctx.message_repo.list(back["id"])) == 3
+    # The original keeps its own file.
+    assert services.artifacts.get(f"artifact://{sid}/media/abc-octubre.pdf")
+
+
+def test_what_cannot_go_says_why(engines, monkeypatch):
+    pc, services, ctx = engines("PC de casa")
+    sid, _ = _conversation(pc, services, ctx)
+    monkeypatch.setattr(pc._turns, "has_active_turn", lambda session_id: True)
+    assert _error(pc, "session.export", {"session_id": sid})["code"] == "TURN_RUNNING"
+    monkeypatch.undo()
+    ctx.db.execute("UPDATE sessions SET agent_id = ? WHERE id = ?", ("agt_1", sid))
+    check = _ok(pc, "session.export", {"session_id": sid, "check": True})["check"]
+    assert "Agency" in check["blocked"]
+    assert _error(pc, "session.export", {"session_id": sid})["code"] == "CONFLICT"
+
+
+def test_a_package_that_is_not_one_is_refused(engines, tmp_path):
+    server, _services, _ctx = engines("Servidor")
+    junk = tmp_path / "junk.zip"
+    junk.write_bytes(b"not a zip")
+    assert _error(server, "session.import", {"path": str(junk)})["code"] == "INVALID_PARAMS"
+    other = tmp_path / "other.zip"
+    with zipfile.ZipFile(other, "w") as archive:
+        archive.writestr("package.json", json.dumps({"format": "rinari.session", "version": 99}))
+    error = _error(server, "session.import", {"path": str(other)})
+    assert "version 99" in error["message"]
+
+
+def test_the_one_that_stays_says_where_it_went_pauses_its_goal_and_drops_the_package(engines):
+    pc, services, ctx = engines("PC de casa")
+    sid, _ = _conversation(pc, services, ctx)
+    _ok(pc, "session.export", {"session_id": sid})
+    stayed = _ok(
+        pc,
+        "session.continued",
+        {
+            "session_id": sid,
+            "to": {"environment": {"id": "env_srv", "name": "Servidor"}, "session_id": "ses_x"},
+        },
+    )
+    assert stayed["session"]["continued_to"]["environment"]["name"] == "Servidor"
+    assert stayed["session"]["continued_to"]["session_id"] == "ses_x"
+    assert stayed["goal_paused"] is True and services.goals.get(sid).state == "paused"
+    assert not [a for a in services.artifacts.list(session_id=sid) if a.namespace == "exports"]
+
+
+def _git(root: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(root), *args], check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
+def test_the_other_environment_says_whether_it_has_the_project_and_the_commit(engines, tmp_path):
+    server, services, _ctx = engines("Servidor")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "t@example.test")
+    _git(repo, "config", "user.name", "T")
+    _git(repo, "remote", "add", "origin", "git@github.com:Owner/Proyecto.git")
+    (repo / "a.txt").write_text("a", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "a")
+    head = _git(repo, "rev-parse", "HEAD")
+    services.projects.add(repo)
+    remote = "https://token@github.com/owner/proyecto"
+    same = _ok(server, "session.import.check", {"project": {"remote": remote, "commit": head}})
+    assert same["project"]["found"] is True and same["project"]["same_commit"] is True
+    other = _ok(server, "session.import.check", {"project": {"remote": remote, "commit": "0" * 40}})
+    assert other["project"]["found"] is True and other["project"]["same_commit"] is False
+    none = _ok(
+        server,
+        "session.import.check",
+        {"project": {"remote": "https://github.com/owner/otro", "commit": head}},
+    )
+    assert none["project"]["found"] is False
+    assert _ok(server, "session.import.check", {})["project"] is None
+
+
+def test_remotes_are_the_same_repository_however_they_are_written():
+    assert repo_key("git@github.com:Owner/Repo.git") == "github.com/owner/repo"
+    assert repo_key("https://user:tok@github.com/owner/repo/") == "github.com/owner/repo"
+    assert repo_key("ssh://git@github.com:22/owner/repo.git") == "github.com/owner/repo"
+    assert repo_key(None) is None
+
+
+def test_presencia_moves_and_the_one_that_stops_being_her_is_a_chat(engines):
+    pc, _, _ = engines("PC de casa")
+    server, _, _ = engines("Servidor")
+    mine = _ok(pc, "presence.set", {"enabled": True})["presence"]["session"]["id"]
+    theirs = _ok(server, "presence.set", {"enabled": True})["presence"]["session"]["id"]
+    package = _ok(pc, "session.export", {"session_id": mine})["package"]
+    arrived = _ok(server, "session.import", {"path": package["path"]})["session"]
+    # D22: adopted there first…
+    adopted = _ok(server, "presence.adopt", {"session_id": arrived["id"], "language": "es"})
+    assert adopted["presence"]["session"]["id"] == arrived["id"]
+    assert (
+        adopted["previous"]["id"] == theirs and adopted["previous"]["title"] == "Rinari (anterior)"
+    )
+    assert adopted["previous"]["lineage_kind"] is None
+    listed = {s["id"] for s in _ok(server, "session.list", {})["sessions"]}
+    assert theirs in listed and arrived["id"] not in listed
+    # The one that was Presencia there can be deleted now.
+    _ok(server, "session.delete", {"ref": theirs})
+    # …and only then let go here: a chat, and the mode off.
+    released = _ok(pc, "presence.release", {"language": "es"})
+    assert released["released"]["id"] == mine
+    assert released["released"]["title"] == "Rinari (anterior)"
+    assert released["presence"] == {"enabled": False, "session": None}
+    listed = {s["id"] for s in _ok(pc, "session.list", {})["sessions"]}
+    assert mine in listed
+    # Adopting again is the same thing, not a new move.
+    again = _ok(server, "presence.adopt", {"session_id": arrived["id"]})
+    assert again["previous"] is None and again["presence"]["session"]["id"] == arrived["id"]
+
+
+def _stay(server, sid, to_session):
+    return _ok(
+        server,
+        "session.continued",
+        {
+            "session_id": sid,
+            "to": {"environment": {"id": "env_srv", "name": "Servidor"}, "session_id": to_session},
+        },
+    )
+
+
+def _arrived_from(ctx, sid) -> list[str]:
+    rows = ctx.db.query("SELECT id, continued_from_json FROM sessions")
+    return [
+        row["id"]
+        for row in rows
+        if row["continued_from_json"]
+        and json.loads(row["continued_from_json"])["session_id"] == sid
+    ]
+
+
+def test_a_retry_after_the_app_fell_over_finishes_without_a_second_conversation(engines):
+    pc, pc_services, pc_ctx = engines("PC de casa")
+    server, _services, ctx = engines("Servidor")
+    sid, _ = _conversation(pc, pc_services, pc_ctx)
+    first = _ok(pc, "session.export", {"session_id": sid})["package"]
+    made = _ok(server, "session.import", {"path": first["path"]})["session"]
+    # The app fell over before `session.continued`; the owner presses again: a new export…
+    second = _ok(pc, "session.export", {"session_id": sid})["package"]
+    assert second["export_id"] != first["export_id"]
+    again = _ok(server, "session.import", {"path": second["path"]})
+    # …of the same state is the conversation already made, and the missing step finishes.
+    assert again["created"] is False and again["session"]["id"] == made["id"]
+    assert again["model"]["kept"] is False
+    assert _stay(pc, sid, made["id"])["session"]["continued_to"]["session_id"] == made["id"]
+    assert _arrived_from(ctx, sid) == [made["id"]]
+    # New messages there make it another «go on elsewhere»: another conversation.
+    pc_ctx.message_repo.append_many(
+        sid,
+        [
+            SessionMessageRecord(
+                id=pc_ctx.ids.new("msg"),
+                session_id=sid,
+                seq=0,
+                role="user",
+                content="Una cosa más",
+                created_at="2026-12-02T00:00:00Z",
+            )
+        ],
+    )
+    third = _ok(pc, "session.export", {"session_id": sid})["package"]
+    other = _ok(server, "session.import", {"path": third["path"]})
+    assert other["created"] is True and other["session"]["id"] != made["id"]
+
+
+def test_the_importer_drops_the_copy_it_was_handed(engines, tmp_path):
+    pc, pc_services, pc_ctx = engines("PC de casa")
+    server, _services, _ctx = engines("Servidor")
+    sid, _ = _conversation(pc, pc_services, pc_ctx)
+    package = _ok(pc, "session.export", {"session_id": sid})["package"]
+    copy = tmp_path / "subida.zip"
+    copy.write_bytes(Path(package["path"]).read_bytes())
+    made = _ok(server, "session.import", {"path": str(copy), "discard": True})
+    assert made["created"] is True and not copy.exists()
+    copy.write_bytes(Path(package["path"]).read_bytes())
+    again = _ok(server, "session.import", {"path": str(copy), "discard": True})
+    assert again["created"] is False and not copy.exists()
+    # Without `discard` the file is the caller's and stays.
+    copy.write_bytes(Path(package["path"]).read_bytes())
+    _ok(server, "session.import", {"path": str(copy)})
+    assert copy.exists()
+
+
+def test_a_package_nobody_confirmed_goes_after_a_day(engines):
+    pc, services, ctx = engines("PC de casa")
+    sid, _ = _conversation(pc, services, ctx)
+    _ok(pc, "session.export", {"session_id": sid})
+    other = _ok(pc, "session.create", {"chat": True, "title": "Otra"})["session"]["id"]
+    ctx.clock.advance(25 * 60 * 60)
+    _ok(pc, "session.export", {"session_id": other})
+
+    def packages(session_id):
+        listed = services.artifacts.list(session_id=session_id)
+        return [a for a in listed if a.namespace == "exports"]
+
+    assert packages(sid) == [] and len(packages(other)) == 1
+
+
+def test_an_errand_conversation_stays_with_the_one_that_asked(engines):
+    pc, services, ctx = engines("PC de casa")
+    sid, _ = _conversation(pc, services, ctx)
+    ctx.session_repo.set_lineage(sid, None, "errand", {"from": "Servidor"})
+    check = _ok(pc, "session.export", {"session_id": sid, "check": True})["check"]
+    assert "errand" in check["blocked"]
+    assert _error(pc, "session.export", {"session_id": sid})["code"] == "CONFLICT"
+
+
+def test_the_check_says_what_the_package_weighs(engines):
+    pc, services, ctx = engines("PC de casa")
+    sid, _ = _conversation(pc, services, ctx)
+    check = _ok(pc, "session.export", {"session_id": sid, "check": True})["check"]
+    assert check["package_bytes"] > check["travels"]["bytes"] > 0
+
+
+def _repo(root: Path, remote: str, content: str) -> str:
+    root.mkdir()
+    _git(root, "init", "-q")
+    _git(root, "config", "user.email", "t@example.test")
+    _git(root, "config", "user.name", "T")
+    _git(root, "remote", "add", "origin", remote)
+    (root / "a.txt").write_text(content, encoding="utf-8")
+    _git(root, "add", ".")
+    _git(root, "commit", "-q", "-m", content)
+    return _git(root, "rev-parse", "HEAD")
+
+
+def test_a_project_goes_on_in_the_same_repo_even_at_another_commit_and_as_a_chat_without_it(
+    engines, tmp_path
+):
+    pc, pc_services, _pc_ctx = engines("PC de casa")
+    server, services, _ctx = engines("Servidor")
+    bare, _bare_services, _bare_ctx = engines("Sin repo")
+    pc_repo = tmp_path / "pc-repo"
+    _repo(pc_repo, "git@github.com:Owner/Proyecto.git", "pc")
+    (pc_repo / "a.txt").write_text("sin commit", encoding="utf-8")
+    project = pc_services.projects.add(pc_repo)[0]
+    sid = _ok(pc, "session.create", {"project_id": project.id})["session"]["id"]
+    record = pc_services.sessions.show(sid)
+    record.git_branch = "feature/x"
+    _pc_ctx.session_repo.update(record)
+    check = _ok(pc, "session.export", {"session_id": sid, "check": True})["check"]
+    # Changes not committed do not travel: the check says so.
+    assert check["project"]["dirty"] is True
+    package = _ok(pc, "session.export", {"session_id": sid})["package"]
+
+    server_repo = tmp_path / "server-repo"
+    _repo(server_repo, "https://github.com/owner/proyecto", "servidor")
+    services.projects.add(server_repo)
+    made = _ok(server, "session.import", {"path": package["path"]})
+    assert made["project"]["found"] is True and made["project"]["same_commit"] is False
+    there = services.sessions.show(made["session"]["id"])
+    assert there.kind == "PROJECT" and Path(there.project_root_snapshot) == server_repo
+    # The branch said where the repo was there, not here.
+    assert there.git_branch != "feature/x"
+
+    alone = _ok(bare, "session.import", {"path": package["path"]})
+    assert alone["project"]["found"] is False and alone["session"]["kind"] == "CHAT"
+
+
+def test_presencia_that_failed_between_adopt_and_release_finishes_on_retry(engines):
+    pc, _, _ = engines("PC de casa")
+    server, _services, ctx = engines("Servidor")
+    mine = _ok(pc, "presence.set", {"enabled": True})["presence"]["session"]["id"]
+    theirs = _ok(server, "presence.set", {"enabled": True})["presence"]["session"]["id"]
+    package = _ok(pc, "session.export", {"session_id": mine})["package"]
+    arrived = _ok(server, "session.import", {"path": package["path"]})["session"]
+    first = _ok(server, "presence.adopt", {"session_id": arrived["id"], "language": "es"})
+    assert first["previous"]["id"] == theirs
+    # The app fell over before `presence.release`. The move runs again from the start:
+    again = _ok(pc, "session.export", {"session_id": mine})["package"]
+    same = _ok(server, "session.import", {"path": again["path"]})
+    assert same["created"] is False and same["session"]["id"] == arrived["id"]
+    adopted = _ok(server, "presence.adopt", {"session_id": arrived["id"], "language": "es"})
+    assert adopted["previous"] is None
+    released = _ok(pc, "presence.release", {"language": "es"})
+    assert released["released"]["id"] == mine
+    _stay(pc, mine, arrived["id"])
+    assert _arrived_from(ctx, mine) == [arrived["id"]]
+    assert _ok(server, "presence.get", {})["presence"]["session"]["id"] == arrived["id"]
+    assert _ok(pc, "presence.get", {})["presence"]["enabled"] is False

@@ -6,6 +6,7 @@
   "x-codegen-definitions": [
     "attachment",
     "sessionSummary",
+    "continuedLink",
     "gitHead",
     "projectFolder",
     "projectFolderError",
@@ -101,7 +102,13 @@
     "mcpImportCandidate",
     "mcpImportSource",
     "mcpImportResult",
-    "mcpProjectOffers"
+    "mcpProjectOffers",
+    "messageVia",
+    "environmentIdentity",
+    "hostDeclaration",
+    "sessionWaiting",
+    "sessionUnread",
+    "environmentErrand"
   ],
   "$defs": {
     "webPreview": {
@@ -713,12 +720,49 @@
         "mcp.import.scan",
         "mcp.import.apply",
         "mcp.project_offers.list",
-        "mcp.project_offers.decide"
+        "mcp.project_offers.decide",
+        "environment.get",
+        "environment.update",
+        "environment.renew",
+        "host.declare",
+        "host.get",
+        "approval.list",
+        "channel.delivery.report",
+        "mcp.content_trust.set",
+        "session.read",
+        "environment.errand.start",
+        "environment.errand.report",
+        "environment.errand.list",
+        "environment.errand.get",
+        "session.export",
+        "session.import",
+        "session.import.check",
+        "session.continued",
+        "presence.adopt",
+        "presence.release",
+        "library.status",
+        "library.view",
+        "library.outbox",
+        "library.pack",
+        "library.pack.drop",
+        "library.accept",
+        "library.acknowledge",
+        "library.changes",
+        "library.apply",
+        "library.conflict.resolve",
+        "library.trash.restore",
+        "instructions.global.get",
+        "instructions.global.set",
+        "secret.export",
+        "secret.import",
+        "mcp.auth.callback"
       ]
     },
     "event": {
       "type": "string",
       "enum": [
+        "library.changed",
+        "library.synced",
         "turn.started",
         "turn.completed",
         "turn.failed",
@@ -839,7 +883,14 @@
         "steer.updated",
         "steer.cancelled",
         "mcp.auth.progress",
-        "mcp.auth.finished"
+        "mcp.auth.finished",
+        "session.created",
+        "environment.changed",
+        "channel.delivery.failed",
+        "channel.delivery.updated",
+        "session.unread.changed",
+        "environment.errand.updated",
+        "environment.errand.finished"
       ]
     },
     "attachment": {
@@ -1146,6 +1197,7 @@
             "fork",
             "schedule",
             "presence",
+            "errand",
             null
           ]
         },
@@ -1154,6 +1206,85 @@
             "object",
             "null"
           ]
+        },
+        "running": {
+          "type": "boolean",
+          "description": "session.list only: a turn is running in it now."
+        },
+        "waiting": {
+          "$ref": "#/$defs/sessionWaiting",
+          "description": "session.list only: approvals and questions waiting for the owner."
+        },
+        "read_seq": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "How far the owner read: the seq of the last event read (plan «Entornos», D13)."
+        },
+        "result_seq": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The seq of the event that ended its last turn with a result."
+        },
+        "unread": {
+          "type": "boolean",
+          "description": "result_seq > read_seq: a result the owner has not read."
+        },
+        "continued_from": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/continuedLink"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Continued here from another environment (plan «Entornos», E6b): where it came from."
+        },
+        "continued_to": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/continuedLink"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Continued in another environment (plan «Entornos», E6b): where it went on."
+        }
+      },
+      "additionalProperties": true
+    },
+    "continuedLink": {
+      "type": "object",
+      "description": "A conversation continued in another environment (plan «Entornos», E6b): that environment and the conversation there.",
+      "required": [
+        "environment",
+        "session_id"
+      ],
+      "properties": {
+        "environment": {
+          "type": "object",
+          "required": [
+            "id",
+            "name"
+          ],
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            }
+          }
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "export_id": {
+          "type": "string"
+        },
+        "at": {
+          "type": "string"
         }
       },
       "additionalProperties": true
@@ -2335,7 +2466,8 @@
             "harness",
             "agency_office",
             "agency_errand",
-            "agency_delivery"
+            "agency_delivery",
+            "environment"
           ]
         },
         "message_id": {
@@ -2543,6 +2675,126 @@
             "null"
           ],
           "description": "A scheduled run in its conversation: the task's name, to show with the message."
+        },
+        "via": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/messageVia"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The window the owner wrote from («desde Telegram»), when the host said it."
+        },
+        "environment": {
+          "anyOf": [
+            {
+              "type": "object",
+              "required": [
+                "id",
+                "name"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "session_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "request": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "owner_message": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reply": {
+          "anyOf": [
+            {
+              "type": "object",
+              "required": [
+                "channel"
+              ],
+              "properties": {
+                "channel": {
+                  "type": "string"
+                },
+                "chat": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "errands": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "reports": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "environments": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "errand_chain": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "report_files": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
         }
       }
     },
@@ -6837,6 +7089,357 @@
         "offers",
         "answered"
       ]
+    },
+    "messageVia": {
+      "type": "object",
+      "description": "The window a message was written from, set by the host (plan «Entornos»).",
+      "required": [
+        "window"
+      ],
+      "properties": {
+        "window": {
+          "enum": [
+            "desktop",
+            "mobile",
+            "web",
+            "telegram",
+            "whatsapp",
+            "discord"
+          ]
+        },
+        "device": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "label": {
+          "type": "string",
+          "maxLength": 128
+        }
+      },
+      "additionalProperties": false
+    },
+    "environmentIdentity": {
+      "type": "object",
+      "description": "Where an Engine lives: the random id of <home>/home-id, its name and the public half of its X25519 key (x25519:<base64url>). Sent in the hello.",
+      "required": [
+        "id",
+        "name",
+        "name_set",
+        "public_key"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "name_set": {
+          "type": "boolean",
+          "description": "False: the machine name is used."
+        },
+        "public_key": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "hostDeclaration": {
+      "type": "object",
+      "description": "What the host that started the Engine is and has at hand (host.declare). A desktop linked to a Rinari server names it with whether it is reachable and its chats; a Gateway declares its own channels. `environments` are the owner's other environments the host reaches for an errand (plan «Entornos», E6a).",
+      "required": [
+        "kind",
+        "name",
+        "channels",
+        "server",
+        "browser",
+        "environments"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "desktop",
+            "gateway",
+            "cli"
+          ]
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "channels": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "telegram",
+              "whatsapp",
+              "discord"
+            ]
+          }
+        },
+        "server": {
+          "anyOf": [
+            {
+              "type": "object",
+              "required": [
+                "name",
+                "online",
+                "channels"
+              ],
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "online": {
+                  "type": "boolean"
+                },
+                "channels": {
+                  "type": "array",
+                  "items": {
+                    "enum": [
+                      "telegram",
+                      "whatsapp",
+                      "discord"
+                    ]
+                  }
+                }
+              },
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "browser": {
+          "type": "boolean"
+        },
+        "environments": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "name",
+              "online"
+            ],
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "online": {
+                "type": "boolean"
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "sessionWaiting": {
+      "type": "object",
+      "description": "What waits for the owner in a conversation now.",
+      "required": [
+        "approvals",
+        "questions"
+      ],
+      "properties": {
+        "approvals": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "questions": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "sessionUnread": {
+      "type": "object",
+      "description": "A conversation's read marks (session.read, session.unread.changed).",
+      "required": [
+        "session_id",
+        "read_seq",
+        "result_seq",
+        "unread"
+      ],
+      "properties": {
+        "session_id": {
+          "type": "string"
+        },
+        "read_seq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "result_seq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "unread": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "environmentErrand": {
+      "type": "object",
+      "description": "An errand between environments (plan «Entornos», E6a): `out` when this Engine asked it, `in` when it does it (environment.errand.*).",
+      "required": [
+        "errand_id",
+        "direction",
+        "session_id",
+        "turn_id",
+        "state",
+        "report",
+        "created_at",
+        "updated_at"
+      ],
+      "properties": {
+        "errand_id": {
+          "type": "string"
+        },
+        "direction": {
+          "enum": [
+            "out",
+            "in"
+          ]
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "turn_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "enum": [
+            "requested",
+            "queued",
+            "running",
+            "done",
+            "failed",
+            "interrupted"
+          ]
+        },
+        "report": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "text": {
+                  "type": "string"
+                },
+                "summary": {
+                  "type": "string"
+                },
+                "files": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "session_id": {
+                  "type": "string"
+                },
+                "turn_id": {
+                  "type": "string"
+                },
+                "terminal": {
+                  "type": "string"
+                },
+                "error": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "environment": {
+          "type": "object",
+          "required": [
+            "id",
+            "name"
+          ],
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        "instruction": {
+          "type": "string"
+        },
+        "chain": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "target_session_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reported": {
+          "type": "boolean"
+        },
+        "source": {
+          "type": "object",
+          "required": [
+            "environment",
+            "session_id"
+          ],
+          "properties": {
+            "environment": {
+              "type": "object",
+              "required": [
+                "id",
+                "name"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false
+            },
+            "session_id": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        "created_at": {
+          "type": "string"
+        },
+        "updated_at": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
     }
   }
 }

@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from rinari.skills.manifest import SkillError
+from rinari.skills.service import quotes_owner
 
 #: Turn commands that are the owner asking for a skill change: `/learn`,
 #: `/lesson` (save what a turn taught) and `/merge-skills`.
@@ -24,6 +25,9 @@ OWNER_COMMANDS = frozenset({"learn", "lesson", "merge-skills"})
 class SkillToolHost:
     service: object
     project: object | None = None
+    #: The other environments the host declares (E6a), for the hint when a
+    #: skill cannot run here: `() -> [{id, name, online}]`.
+    environments: object | None = None
 
     def _session_id(self, ctx) -> str:
         return getattr(ctx, "session_id", "") or ""
@@ -43,6 +47,34 @@ def _door_calls(ctx, names) -> str:
         if registry.get(name) is not None and not exposure.in_list(name, registry)
     ]
     return door_text(tools) if tools else ""
+
+
+def _requirements_view(manifest) -> dict:
+    """What a skill declares it needs and whether this machine has it (E7a)."""
+    from rinari.skills.requirements import check
+
+    here = check(manifest.metadata, manifest.compatibility)
+    view: dict = {"available": here["available"]}
+    if here["missing"]:
+        view["missing"] = here["missing"]
+    if manifest.compatibility:
+        view["compatibility"] = manifest.compatibility
+    return view
+
+
+def _elsewhere_hint(host: SkillToolHost) -> str:
+    """Level 3 of section 7: another environment may have it; ask there."""
+    listed = []
+    with contextlib.suppress(Exception):
+        listed = list(host.environments() or []) if callable(host.environments) else []
+    online = [str(item.get("name")) for item in listed if item.get("online") and item.get("name")]
+    if not online:
+        return ""
+    return (
+        " The owner's other environments online: "
+        + ", ".join(online)
+        + ". If one of them has what is missing, ask that step there with environment.errand."
+    )
 
 
 def skill_tools(host: SkillToolHost):
@@ -130,6 +162,7 @@ def skill_tools(host: SkillToolHost):
                 "optional_tools": list(m.optional_tools),
                 "format": m.format,
                 "folder": str(Path(m.path).parent),
+                **_requirements_view(m),
                 "body": service.prompt_body(name, _project()),
                 "references": service.references(name, _project()),
             },
@@ -180,6 +213,14 @@ def skill_tools(host: SkillToolHost):
         try:
             m = service.activate(name, sid, _project())
         except SkillError as exc:
+            if exc.code == "SKILL_UNAVAILABLE":
+                return ToolResult(
+                    ok=False,
+                    error=ToolErrorInfo(
+                        ToolErrorCode.DEPENDENCY_ERROR, exc.message + _elsewhere_hint(host)
+                    ),
+                    origin="skills",
+                )
             return ToolResult(
                 ok=False,
                 error=ToolErrorInfo(
@@ -268,6 +309,15 @@ def skill_tools(host: SkillToolHost):
             message_id = service.owner_message_quoting(_sid(ctx), quote)
             if message_id:
                 authorization = {"source": "owner_request", "message_id": message_id}
+        elif (
+            save
+            and isinstance(quote, str)
+            and getattr(ctx, "origin_kind", "") == "environment"
+            # An errand: the owner's words are the message they wrote in the
+            # environment that asked, never the instruction Rinari wrote (D17).
+            and quotes_owner(getattr(ctx, "owner_text", ""), quote)
+        ):
+            authorization = {"source": "owner_request", "errand": True}
         owner_asked = authorization is not None
         try:
             method = service.propose if save else service.validate_draft

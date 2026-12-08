@@ -202,3 +202,60 @@ def test_export_runtime_states_do_not_mutate(app_ctx, tmp_path) -> None:
         current = s.ctx.session_repo.get(session_id)
         assert current is not None and current.state == state
         assert [(m.id, m.created_at) for m in s.ctx.message_repo.list(session_id)] == before
+
+
+def test_a_session_with_tool_calls_round_trips_through_export_and_import(app_ctx, tmp_path):
+    """The import stored ToolCall objects json.dumps cannot write, and gave the
+    session a mode («auto») and a state («idle») a session cannot have."""
+    import json
+
+    from rinari.application.provider_service import AddProviderInput
+    from rinari.application.services import build_services
+    from rinari.cli.session_export import import_session
+    from rinari.storage.records import SessionMessageRecord
+
+    user_home = tmp_path / "home"
+    user_home.mkdir()
+    services = build_services(app_ctx, user_home=user_home)
+    services.providers.add(
+        AddProviderInput(
+            alias="fake",
+            provider_type="openai",
+            endpoint="http://127.0.0.1:9/v1",
+            secret="dummy-secret-not-real",
+        )
+    )
+    services.models.add("fake", "fake-model-1", "fake-one")
+    services.providers.use("fake")
+    sid = services.sessions.new(cwd=tmp_path, title="Con herramientas", forced_chat=True).id
+    app_ctx.message_repo.append_many(
+        sid,
+        [
+            SessionMessageRecord(
+                id=app_ctx.ids.new("msg"),
+                session_id=sid,
+                seq=0,
+                role="assistant",
+                content="",
+                tool_calls=[{"id": "c1", "name": "fs.read", "arguments": {"path": "a.txt"}}],
+                created_at="2026-12-01T00:00:00Z",
+            ),
+            SessionMessageRecord(
+                id=app_ctx.ids.new("msg"),
+                session_id=sid,
+                seq=0,
+                role="tool",
+                content="hola",
+                tool_call_id="c1",
+                name="fs.read",
+                created_at="2026-12-01T00:00:01Z",
+            ),
+        ],
+    )
+    document = export_session(services, sid)
+    record = import_session(services, json.dumps(document))
+    assert record.mode in ("plan", "build", "review", "ask") and record.state == "active"
+    back = app_ctx.message_repo.list(record.id)
+    assert back[0].tool_calls == [{"id": "c1", "name": "fs.read", "arguments": {"path": "a.txt"}}]
+    assert back[1].tool_call_id == "c1"
+    assert services.sessions.show(record.id).title == "Con herramientas"

@@ -118,9 +118,20 @@ class SessionRepository:
         agent_id: str | None = None,
         exclude_agents: bool = False,
         exclude_lineage: str | None = None,
+        changed_since: str | None = None,
+        before: tuple[str, str] | None = None,
     ) -> list[SessionRecord]:
+        """Newest activity first. `before` = (last_active_at, id) of the last row of
+        the previous page; `changed_since` keeps what changed after that moment."""
         sql = "SELECT * FROM sessions WHERE 1=1"
         params: list[object] = []
+        if changed_since is not None:
+            # Read in another window counts as a change too (plan «Entornos», D13).
+            sql += " AND (updated_at > ? OR last_active_at > ? OR read_at > ?)"
+            params.extend((changed_since, changed_since, changed_since))
+        if before is not None:
+            sql += " AND (last_active_at < ? OR (last_active_at = ? AND id < ?))"
+            params.extend((before[0], before[0], before[1]))
         if rinari_profile_id is not None:
             sql += " AND rinari_profile_id = ?"
             params.append(rinari_profile_id)
@@ -141,11 +152,42 @@ class SessionRepository:
         if state is not None:
             sql += " AND state = ?"
             params.append(state)
-        sql += " ORDER BY last_active_at DESC"
+        sql += " ORDER BY last_active_at DESC, id DESC"
         if limit is not None:
             sql += " LIMIT ?"
             params.append(limit)
         return [_session_to_record(r) for r in self._db.query(sql, params)]
+
+    def read_state(self, session_id: str) -> tuple[int, int] | None:
+        """(read_seq, result_seq) of a conversation; None if it does not exist."""
+        row = self._db.query_one(
+            "SELECT read_seq, result_seq FROM sessions WHERE id = ?", (session_id,)
+        )
+        return (int(row["read_seq"]), int(row["result_seq"])) if row else None
+
+    def raise_result(self, session_id: str, seq: int) -> bool:
+        """Its last result is at `seq`; it only rises. True if it moved."""
+        cursor = self._db.execute(
+            "UPDATE sessions SET result_seq = ? WHERE id = ? AND result_seq < ?",
+            (seq, session_id, seq),
+        )
+        return cursor.rowcount > 0
+
+    def mark_read(self, session_id: str, seq: int, at: str) -> bool:
+        """Read up to `seq`, never past its last event and never back. True if it moved."""
+        last = "(SELECT COALESCE(MAX(seq), 0) FROM session_events WHERE session_id = sessions.id)"
+        cursor = self._db.execute(
+            f"UPDATE sessions SET read_seq = MIN(?, {last}), read_at = ? "
+            f"WHERE id = ? AND read_seq < MIN(?, {last})",
+            (seq, at, session_id, seq),
+        )
+        return cursor.rowcount > 0
+
+    def reset_read(self, session_id: str) -> None:
+        """Its events were cleared: the seqs start over, and so do the marks."""
+        self._db.execute(
+            "UPDATE sessions SET read_seq = 0, result_seq = 0 WHERE id = ?", (session_id,)
+        )
 
     def set_lineage(
         self,
@@ -164,6 +206,28 @@ class SessionRepository:
                 json.dumps(brief, sort_keys=True) if brief else None,
                 session_id,
             ),
+        )
+
+    def clear_lineage(self, session_id: str) -> None:
+        """An ordinary conversation again: a Presencia that stopped being it (R29)."""
+        self._db.execute(
+            "UPDATE sessions SET parent_session_id = NULL, lineage_kind = NULL, brief_json = NULL "
+            "WHERE id = ?",
+            (session_id,),
+        )
+
+    def set_continued_from(self, session_id: str, value: dict | None) -> None:
+        """Where a conversation continued here came from (plan «Entornos», E6b)."""
+        self._db.execute(
+            "UPDATE sessions SET continued_from_json = ? WHERE id = ?",
+            (json.dumps(value, sort_keys=True) if value else None, session_id),
+        )
+
+    def set_continued_to(self, session_id: str, value: dict | None) -> None:
+        """Where a conversation went on in another environment (E6b)."""
+        self._db.execute(
+            "UPDATE sessions SET continued_to_json = ? WHERE id = ?",
+            (json.dumps(value, sort_keys=True) if value else None, session_id),
         )
 
     def set_rinari_profile(self, session_ids: list[str], rinari_profile_id: str) -> None:
@@ -226,6 +290,10 @@ def _session_to_record(row: dict) -> SessionRecord:
         brief=_brief(_column(row, "brief_json")),
         agent_id=_column(row, "agent_id"),
         team_id=_column(row, "team_id"),
+        result_seq=int(_column(row, "result_seq") or 0),
+        read_seq=int(_column(row, "read_seq") or 0),
+        continued_from=_brief(_column(row, "continued_from_json")),
+        continued_to=_brief(_column(row, "continued_to_json")),
     )
 
 
@@ -258,10 +326,13 @@ class SessionEventRepository:
         )
         return int(row["n"]) if row else 1
 
-    def insert(self, rec: SessionEventRecord) -> None:
-        # seq is assigned under an IMMEDIATE transaction when no outer one is
-        # open, so concurrent writers (subagent worker threads) cannot collide
-        # on the (session_id, seq) unique key; rec.seq is the fallback.
+    def insert(self, rec: SessionEventRecord) -> int:
+        """Store the event and return the `seq` it was given.
+
+        seq is assigned under an IMMEDIATE transaction when no outer one is
+        open, so concurrent writers (subagent worker threads) cannot collide
+        on the (session_id, seq) unique key; rec.seq is the fallback.
+        """
         if self._db.in_transaction():
             seq = self._next_seq_locked(rec.session_id, rec.seq)
             self._execute_insert(rec, seq)
@@ -269,6 +340,7 @@ class SessionEventRepository:
             with self._db.transaction():
                 seq = self._next_seq_locked(rec.session_id, rec.seq)
                 self._execute_insert(rec, seq)
+        return seq
 
     def _next_seq_locked(self, session_id: str, fallback: int) -> int:
         row = self._db.query_one(

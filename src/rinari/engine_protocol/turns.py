@@ -21,6 +21,7 @@ import threading
 import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from rinari.application.services import ServiceContainer
@@ -30,7 +31,9 @@ from rinari.application.session_service import (
     profile_for_session,
 )
 from rinari.cli.agent_runtime import build_agent_session, run_turn
-from rinari.engine_protocol import errors
+from rinari.engine_protocol import errors, reading
+from rinari.engine_protocol.channels import BoundChannel
+from rinari.engine_protocol.environments import with_via
 from rinari.engine_protocol.errors import EngineProtocolError
 from rinari.engine_protocol.messages import event
 from rinari.engine_protocol.operations import OperationStore
@@ -48,7 +51,9 @@ MAX_WAKES_PER_HOUR = 6
 
 logger = logging.getLogger(__name__)
 
-APPROVAL_TIMEOUT_S = 600.0
+#: How long an approval waits for an answer, from any window: an hour, like a
+#: question (owner, 2026-11-29). Then the Engine answers «no».
+APPROVAL_TIMEOUT_S = 3600.0
 APPROVAL_POLL_S = 0.05
 PREPARATION_TIMEOUT_S = 20.0
 PREPARATION_POLL_S = 0.05
@@ -56,6 +61,14 @@ MAX_DELTA_CHARS = 8000
 MAX_DETAIL_CHARS = 2000
 MAX_STREAM_CHARS = 64_000
 _TOOL_ENDS = frozenset({"tool.completed", "tool.failed", "tool.cancelled"})
+
+
+def _errand_owner_text(origin: dict[str, Any] | None) -> str:
+    """The owner's words behind an errand's turn, as the asking Engine sent them (D17)."""
+    origin = origin or {}
+    if origin.get("kind") != "environment":
+        return ""
+    return str(origin.get("owner_message") or "")
 
 
 def _origin_kind(origin: dict[str, Any] | None) -> str:
@@ -102,6 +115,11 @@ class _QueuedPrompt:
     memory_origin: str = "interactive"
 
 
+#: How long a request waits for a turn that sent its end event to let go of
+#: its conversation (it takes milliseconds; a busy machine may take more).
+_SETTLE_WAIT_S = 2.0
+
+
 @dataclass
 class _ActiveTurn:
     turn_id: str
@@ -120,6 +138,8 @@ class _ActiveTurn:
     mode: str | None = None
     remote_target: dict | None = None
     channel: dict | None = None
+    # The window the owner wrote from ({window, device?, label?}), set by the host.
+    via: dict | None = None
     memory_origin: str = "automation"
     operation_id: str = ""
     attachments: list | None = None
@@ -158,6 +178,14 @@ class _ActiveTurn:
     steering_open: bool = True
     steer_count: int = 0
     terminal_event: str | None = None
+    # It wrote a final text or changed files: its end leaves something to read
+    # (plan «Entornos», D13).
+    wrote_result: bool = False
+    # The owner's last own words in this turn (the message that started it or one
+    # sent while it runs): an errand carries them as they are (D17).
+    owner_text: str = ""
+    # Errands sent in a row without a message from the owner (D18).
+    errand_chain: int = 0
     # What the goal runner needs from a finished turn (plan 0.4.0 #23).
     goal_result: Any = None
     goal_error: tuple[str, str] = ("", "")
@@ -188,6 +216,8 @@ class _PendingApproval:
     choices: tuple[str, ...] = DECISIONS
     rule_id: str = "default"
     reusable: bool = True
+    # What approval.requested said, for approval.list (a window that connects later).
+    card: dict[str, Any] = field(default_factory=dict)
 
 
 # Events whose text is the owner's, not the model's or a tool's.
@@ -291,7 +321,13 @@ class TurnManager:
         # Told what «Vaciar» took out of a session's queue: a scheduled run
         # waiting there ends cancelled, set by the schedule runner.
         self.queue_cleared: Any = None
-        self._closed_approvals: dict[str, str] = {}
+        # approval_id -> {status, decision}: an answer that arrives after it
+        # closed learns what was decided (R14), not its own decision back.
+        self._closed_approvals: dict[str, dict[str, Any]] = {}
+        # What the host declared it has at hand (environments.HostState).
+        self.host: Any = None
+        # (session_id, seq) of a turn's end that leaves something to read (D13).
+        self.on_result: Any = None
         # session_id -> when the Engine woke it for finished work (a cap per hour).
         self._wakes: dict[str, collections.deque[float]] = {}
         self._queue: dict[str, collections.deque[_QueuedPrompt]] = {}
@@ -311,6 +347,10 @@ class TurnManager:
         from rinari.engine_protocol.children import ChildSessions
 
         self.children = ChildSessions(self)
+        from rinari.engine_protocol.errands import Errands
+
+        # Errands between environments (plan «Entornos», E6a).
+        self.errands = Errands(self)
         # Nor leaves its turns open: one that died mid-turn is closed now.
         self.reconcile_orphan_turns()
         try:
@@ -358,7 +398,28 @@ class TurnManager:
 
     # -- state ------------------------------------------------------------
 
+    def _settle(self, session_id: str | None = None) -> None:
+        """A turn that already sent its end event lets go of its conversation a
+        moment later. A request that arrives in between (close, compact, a new
+        turn right after `turn.completed`) waits for that, briefly, instead of
+        finding the conversation still busy. Never on the turn's own thread,
+        which may ask while it sends that event."""
+        here = getattr(self._local, "turn_id", None)
+        with self._lock:
+            settling = [
+                turn
+                for turn in self._turns.values()
+                if turn.terminal_emitted
+                and not turn.done.is_set()
+                and turn.turn_id != here
+                and (session_id is None or turn.session_id == session_id)
+            ]
+        deadline = time.monotonic() + _SETTLE_WAIT_S
+        for turn in settling:
+            turn.done.wait(max(0.0, deadline - time.monotonic()))
+
     def has_active_turns(self) -> bool:
+        self._settle()
         with self._lock:
             return any(not turn.done.is_set() for turn in self._turns.values())
 
@@ -439,6 +500,7 @@ class TurnManager:
         )
 
     def has_active_turn(self, session_id: str) -> bool:
+        self._settle(session_id)
         with self._lock:
             return any(
                 not turn.done.is_set() and turn.session_id == session_id
@@ -588,7 +650,9 @@ class TurnManager:
             "occurred_at": occurred_at,
             **payload,
         }
-        self._persist_activity(event_name, safe)
+        seq = self._persist_activity(event_name, safe)
+        if seq is not None:
+            safe["seq"] = seq
         self._emit(event(event_name, safe))
 
     def emit_followup_resolution(self, suggestion: Any) -> None:
@@ -890,8 +954,12 @@ class TurnManager:
         seed_checklist: list[dict[str, Any]] | None = None,
         read_only: bool = False,
         activate_tools: tuple[str, ...] = (),
+        via: dict | None = None,
     ) -> dict[str, Any]:
         record = self._services.sessions.show(session_id)
+        if via is None and isinstance((origin or {}).get("via"), dict):
+            # A queued message keeps the window it was written from.
+            via = dict(origin["via"])
         # A scheduled task that runs in its conversation («Repetir aquí») runs
         # there even when it was archived, and leaves it archived.
         scheduled_here = (
@@ -912,7 +980,9 @@ class TurnManager:
                 # its rules and its children, unless the turn chose one.
                 agent = self._services.ctx.agency_repo.get(record.agent_id) or {}
                 reasoning_effort = agent.get("reasoning_effort") or None
-            if origin is None and memory_origin == "interactive":
+            if (
+                origin is None or set(origin) <= {"kind", "via"}
+            ) and memory_origin == "interactive":
                 self._warn_pasted_secret(record.id, message)
         # A turn is what recency means, and nothing else refreshed it here, so
         # a session stayed where it was however much was said in it. Compaction
@@ -928,6 +998,7 @@ class TurnManager:
             done=threading.Event(),
             remote_target=remote_target,
             channel=channel,
+            via=via,
             memory_origin=memory_origin,
             operation_id=operation_id,
             attachments=attachments,
@@ -942,6 +1013,11 @@ class TurnManager:
             read_only=read_only,
             activate_tools=tuple(activate_tools),
         )
+        if memory_origin in ("interactive", "owner_channel") and _origin_kind(origin) == "user":
+            turn.owner_text = (display_message or message or "").strip()
+        chain = (origin or {}).get("errand_chain")
+        turn.errand_chain = chain if isinstance(chain, int) and chain > 0 else 0
+        self._settle(session_id)
         with self._lock:
             record = self._services.sessions.show(session_id)
             for active in self._turns.values():
@@ -962,9 +1038,11 @@ class TurnManager:
                 "message": display_message or message,
                 "attachments": attachment_metadata or [],
                 **({"origin": origin} if origin else {}),
+                **({"via": via} if via else {}),
             },
         )
         self.children.before_turn(turn)
+        self.errands.started(origin, turn_id)
         thread = threading.Thread(
             target=self._run_turn,
             args=(turn_id, record, message, reasoning_effort),
@@ -991,6 +1069,9 @@ class TurnManager:
         display_message: str | None = None,
         allow_unconfirmed_vision: bool = False,
         memory_origin: str = "automation",
+        command: str = "",
+        origin: dict[str, Any] | None = None,
+        via: dict | None = None,
     ) -> dict[str, Any]:
         if memory_origin not in {"interactive", "owner_channel", "automation"}:
             raise EngineProtocolError(
@@ -1025,6 +1106,9 @@ class TurnManager:
                         display_message=display_message,
                         allow_unconfirmed_vision=allow_unconfirmed_vision,
                         memory_origin=memory_origin,
+                        command=command,
+                        origin=origin,
+                        via=via,
                     )
                 except Exception:
                     # Dispatch may have reached a worker: never label this retryable.
@@ -1285,7 +1369,8 @@ class TurnManager:
                 )
             turn.session.context.pending_attachments = tuple(turn.attachment_metadata or ())
             turn.session.context.pending_display_content = turn.display_message
-            turn.session.context.pending_origin = dict(turn.origin) if turn.origin else None
+            origin = with_via(turn.origin, turn.via)
+            turn.session.context.pending_origin = dict(origin) if origin else None
             if not turn.compaction_only or turn.continue_after:
                 turn.session.context.collect_steering = lambda: self._drain_steering(turn)
             if turn.compaction_only:
@@ -1435,6 +1520,7 @@ class TurnManager:
             self._start_next_queued(turn.session_id)
             self._goal_after_turn(turn)
             self.children.after_turn(turn)
+            self.errands.after_turn(turn)
 
     def _watch_processes(self, turn: _ActiveTurn, context: Any, processes: Any) -> None:
         """Tell the model what it has running, and what ends during the turn (#90)."""
@@ -1554,13 +1640,27 @@ class TurnManager:
                     ),
                     **(
                         {
-                            "channel_host": lambda tool, args, ctx: self.channels.call(
-                                turn, self._activity_cb(turn), tool, args, ctx
+                            "channel_host": BoundChannel(
+                                lambda tool, args, ctx: self.channels.call(
+                                    turn, self._activity_cb(turn), tool, args, ctx
+                                ),
+                                turn.channel.get("capabilities"),
                             )
                         }
                         if turn.channel
                         else {}
                     ),
+                    **(
+                        {"owner_host": lambda args, ctx: self.deliver_to_owner(turn, args, ctx)}
+                        if not turn.remote_target
+                        else {}
+                    ),
+                    **(
+                        {"errand_host": lambda args, ctx: self.errands.request(turn, args, ctx)}
+                        if not turn.remote_target and self.errands.announce(turn)
+                        else {}
+                    ),
+                    owner_text=_errand_owner_text(turn.origin),
                 )
                 session.next_turn_command = turn.command
                 # A child born after its mother read external content keeps the
@@ -1654,6 +1754,7 @@ class TurnManager:
         origin_extra: dict[str, Any] | None = None,
         queued_origin: dict[str, Any] | None = None,
         queue_if_idle: bool = True,
+        via: dict | None = None,
     ) -> dict[str, Any]:
         """`attachment_context`, `image_refs` and `attachment_metadata` come from
         the same preparation as a normal message (plan 0.4.0 #54): the files
@@ -1693,6 +1794,11 @@ class TurnManager:
                         f"Too many unread messages ({MAX_QUEUE_DEPTH}).",
                     )
                 turn.steer_count += 1
+                if source is None:
+                    # The owner wrote: an errand from here carries these words, and
+                    # the count of errands in a row starts again (D17, D18).
+                    turn.owner_text = text
+                    turn.errand_chain = 0
                 steer_id = f"{turn.turn_id}:steer_{turn.steer_count}"
                 body = (
                     f"{attachment_context}\n\nUser request:\n{text}" if attachment_context else text
@@ -1715,6 +1821,7 @@ class TurnManager:
                             **({"interrupt": True} if now else {}),
                             # `parent`: the mother conversation wrote it (child sessions).
                             **({"source": source} if source else {}),
+                            **({"via": dict(via)} if via else {}),
                             **(origin_extra or {}),
                         },
                     )
@@ -1741,11 +1848,11 @@ class TurnManager:
             queued = self.queue_add(
                 record.id,
                 (prefix or "") + text,
-                origin=queued_origin,
+                origin=with_via(queued_origin, via),
                 display_message=text if prefix else None,
             )
         else:
-            queued = self.queue_add(record.id, text)
+            queued = self.queue_add(record.id, text, origin=with_via(None, via))
         self._start_next_queued(record.id)
         return {"session_id": record.id, "delivery": "queued", "position": queued["position"]}
 
@@ -1903,7 +2010,11 @@ class TurnManager:
     def _settle_steering(self, turn: _ActiveTurn, leftover: list[ChatMessage]) -> None:
         # A child's report the mother did not read stays unreported: her turn's
         # end wakes her with it (#100).
-        leftover = [m for m in leftover if (m.origin or {}).get("source") != "child_report"]
+        leftover = [
+            m
+            for m in leftover
+            if (m.origin or {}).get("source") not in ("child_report", "errand_report")
+        ]
         if not leftover:
             return
         texts = [item.display_content or item.content for item in leftover]
@@ -2260,6 +2371,8 @@ class TurnManager:
             if event_name == "steer.applied" and payload.get("source") == "child_report":
                 # The mother read the reports inside her turn (#100).
                 self.children.reports_read(turn.session_id, payload.get("children") or [])
+            if event_name == "steer.applied" and payload.get("source") == "errand_report":
+                self.errands.reports_read(turn.session_id, payload.get("errands") or [])
             effective = (
                 payload.get("child_event", event_name)
                 if event_name == "agent.activity"
@@ -2388,11 +2501,27 @@ class TurnManager:
                 turn.activities[activity_key] = {**current, **safe, "event": event_name}
             if event_name in {"turn.completed", "turn.failed", "turn.cancelled", "turn.stopped"}:
                 self.operations.finish(turn.turn_id, event_name.removeprefix("turn."))
+            seq = None
             if effective_event != "model.content.delta" and (
                 event_name != "usage.updated" or persist_usage
             ):
-                self._persist_activity(event_name, safe)
+                seq = self._persist_activity(event_name, safe)
+                if seq is not None:
+                    safe = {**safe, "seq": seq}
             self._emit(event(event_name, safe))
+            if (
+                event_name == "model.content.completed"
+                and safe.get("output_kind") in (None, "final")
+                and str(safe.get("content") or "").strip()
+            ) or (event_name == "turn.changes.completed" and safe.get("files")):
+                turn.wrote_result = True
+            if (
+                event_name in {"turn.completed", "turn.failed", "turn.cancelled", "turn.stopped"}
+                and seq is not None
+                and self.on_result is not None
+                and reading.is_result(event_name, safe, turn.wrote_result)
+            ):
+                self.on_result(turn.session_id, seq)
             if (
                 event_name == "model.content.completed"
                 and not turn.model_notice_checked
@@ -2414,15 +2543,26 @@ class TurnManager:
             with turn.activity_lock:
                 if turn.terminal_emitted:
                     return
-                _on_activity(event_name, payload)
-                if event_name in {
+                terminal = event_name in {
                     "turn.completed",
                     "turn.failed",
                     "turn.cancelled",
                     "turn.stopped",
-                }:
-                    turn.terminal_emitted = True
-                    turn.terminal_event = event_name
+                }
+                if not terminal:
+                    _on_activity(event_name, payload)
+                    return
+                # Marked before it goes out: whoever reads the end event and asks
+                # at once (close, compact, a new turn) must find the turn ending,
+                # so it waits for it to let go instead of finding it running.
+                turn.terminal_emitted = True
+                turn.terminal_event = event_name
+                try:
+                    _on_activity(event_name, payload)
+                except BaseException:
+                    turn.terminal_emitted = False
+                    turn.terminal_event = None
+                    raise
 
         return _serialized
 
@@ -2548,7 +2688,13 @@ class TurnManager:
             return f"system:{event_name}"
         return f"event:{self._services.ctx.ids.new('activity')}:{event_name}"
 
-    def _persist_activity(self, event_name: str, payload: dict[str, Any]) -> None:
+    def _persist_activity(self, event_name: str, payload: dict[str, Any]) -> int | None:
+        """Store a turn's event; returns its `seq` in the session (None if not stored).
+
+        The live event carries the same `seq`, so a window that missed some
+        (a cut, a slow link) asks `session.events` from the last one it saw.
+        """
+        seq = None
         with (
             self._lock,
             (
@@ -2557,7 +2703,7 @@ class TurnManager:
                 else contextlib.suppress(Exception)
             ),
         ):
-            self._services.ctx.event_repo.insert(
+            seq = self._services.ctx.event_repo.insert(
                 SessionEventRecord(
                     id=self._services.ctx.ids.new("evt"),
                     session_id=str(payload["session_id"]),
@@ -2576,6 +2722,7 @@ class TurnManager:
                     str(payload["turn_id"]),
                     str(payload["tool_call_id"]),
                 )
+        return seq
 
     def _cancel_running_activities(self, turn: _ActiveTurn) -> None:
         with self._lock:
@@ -2679,7 +2826,16 @@ class TurnManager:
             ),
             # `exact`: a session grant binds to this target only.
             "binding_mode": request.binding_mode,
+            # Every window can say how long it waits and when it lapsed.
+            "requested_at": now_iso(self._services.ctx.clock),
+            "expires_at": _iso_after(self._services.ctx.clock, APPROVAL_TIMEOUT_S),
         }
+        with self._lock:
+            pending.card = {
+                **approval_payload,
+                "session_id": request.session_id,
+                "turn_id": turn_id,
+            }
         if turn is not None:
             self._activity_cb(turn)("approval.requested", approval_payload)
         else:
@@ -2742,7 +2898,11 @@ class TurnManager:
         finally:
             with self._lock:
                 self._approvals.pop(approval_id, None)
-                self._closed_approvals[approval_id] = "expired" if expired else "resolved"
+                self._closed_approvals[approval_id] = {
+                    "status": "expired" if expired else "resolved",
+                    # An expired or abandoned approval was answered «no».
+                    "decision": "deny" if expired else pending.decision or "deny",
+                }
                 if len(self._closed_approvals) > 200:
                     self._closed_approvals.pop(next(iter(self._closed_approvals)))
         if pending.decision is None:
@@ -2775,9 +2935,14 @@ class TurnManager:
         with self._lock:
             pending = self._approvals.get(approval_id)
             if pending is None:
-                status = self._closed_approvals.get(approval_id)
-                if status is not None:
-                    return {"status": status, "approval_id": approval_id, "decision": decision}
+                closed = self._closed_approvals.get(approval_id)
+                if closed is not None:
+                    # First answer wins: a later window learns what was decided.
+                    return {
+                        "status": closed["status"],
+                        "approval_id": approval_id,
+                        "decision": closed["decision"],
+                    }
                 raise EngineProtocolError(
                     errors.APPROVAL_NOT_FOUND, f"Unknown approval: {approval_id}."
                 )
@@ -2795,6 +2960,196 @@ class TurnManager:
             pending.decision = decision
             pending.decided.set()
         return {"status": "resolved", "approval_id": approval_id, "decision": decision}
+
+    # -- the owner's own chat (owner_delivery_v1) ---------------------------------
+
+    def deliver_to_owner(self, turn: _ActiveTurn, args: dict[str, Any], ctx: Any) -> Any:
+        """`owner.deliver`: through the ChannelBroker to the host, bound to the owner's chat.
+
+        When the host cannot reach a chat, the result says why and where it
+        can be done (plan «Entornos», section 5) instead of waiting for nothing.
+        """
+        from rinari.engine_protocol.channels import OWNER_BINDING
+        from rinari.tools.definition import ToolErrorCode, ToolErrorInfo, ToolResult
+
+        text = args.get("text")
+        files = list(args.get("files") or [])
+        if not (isinstance(text, str) and text.strip()) and not files:
+            return ToolResult(
+                ok=False,
+                error=ToolErrorInfo(ToolErrorCode.INVALID_ARGUMENT, "Give text, files or both."),
+            )
+        delivery = self.host.delivery() if self.host is not None else {"available": False}
+        kind = self.host.kind if self.host is not None else None
+        channel = args.get("channel") or "last"
+        refused = _owner_delivery_refusal(delivery, kind, channel)
+        if refused is not None:
+            code, message = refused
+            return ToolResult(
+                ok=False,
+                data={
+                    "reason": delivery.get("reason") or "channel_missing",
+                    "channels": list(delivery.get("channels") or []),
+                },
+                error=ToolErrorInfo(code, message),
+            )
+        uris, failure = self._owner_files(files, ctx)
+        if failure is not None:
+            return failure
+        arguments: dict[str, Any] = {"channel": channel, "files": uris}
+        if isinstance(text, str) and text.strip():
+            arguments["text"] = text
+        reply = (turn.origin or {}).get("reply")
+        if (turn.origin or {}).get("kind") == "environment" and isinstance(reply, dict):
+            # An errand asked from a chat: what it sends goes to that chat (D20).
+            arguments["reply_to"] = dict(reply)
+        bound = SimpleNamespace(
+            channel={"binding_id": OWNER_BINDING, "capabilities": ["owner.deliver"]},
+            # The broker names a call by operation and tool call: a turn the owner
+            # started in the app has no operation, so its own id stands in.
+            operation_id=turn.operation_id or turn.turn_id,
+            turn_id=turn.turn_id,
+            session_id=turn.session_id,
+            cancel_requested=turn.cancel_requested,
+            done=turn.done,
+        )
+        return self.channels.call(bound, self._activity_cb(turn), "owner.deliver", arguments, ctx)
+
+    def _owner_files(self, files: list[str], ctx: Any) -> tuple[list[str], Any]:
+        """artifact:// URIs as they are; a path is imported as one, inside the sandbox."""
+        from rinari.artifacts.transfer import import_file
+        from rinari.tools.definition import ToolErrorCode, ToolErrorInfo, ToolResult
+        from rinari.tools.native.fs import _resolve_read
+
+        uris: list[str] = []
+        for item in files:
+            if item.startswith("artifact://"):
+                uris.append(item)
+                continue
+            source, error = _resolve_read(ctx, item)
+            if error:
+                return [], error
+            try:
+                result = import_file(
+                    self._services.artifacts,
+                    ctx.session_id,
+                    source,
+                    cancellation=ctx.cancellation,
+                    provenance=f"local:{source}",
+                )
+            except (OSError, ValueError) as exc:
+                return [], ToolResult(
+                    ok=False, error=ToolErrorInfo(ToolErrorCode.VALIDATION_FAILED, str(exc))
+                )
+            uris.append(result.uri())
+        return uris, None
+
+    def report_delivery(self, params: dict[str, Any]) -> dict[str, Any]:
+        """`channel.delivery.report`: how a delivery the host accepted ended.
+
+        A failure leaves a notice in the conversation, seen in all its windows,
+        even after the turn ended (R21); before, only the model could ask, and
+        only while its turn lived.
+        """
+        entry = self.channels.report(params)
+        if entry is None:
+            return {"status": "unknown"}
+        status = params["status"]
+        payload = {
+            "session_id": entry["session_id"],
+            "turn_id": entry["turn_id"],
+            "delivery_id": entry["delivery_id"],
+            "tool": entry["tool"],
+            "status": status,
+            **({"reason": params["reason"]} if params.get("reason") else {}),
+        }
+        if status == "failed":
+            self.emit_persisted_activity(
+                "channel.delivery.failed",
+                session_id=entry["session_id"],
+                turn_id=entry["turn_id"],
+                payload={key: value for key, value in payload.items() if key != "turn_id"},
+            )
+        else:
+            self._emit(event("channel.delivery.updated", payload))
+        return {"status": "recorded"}
+
+    def pending_approvals(self, session_id: str | None = None) -> list[dict[str, Any]]:
+        """The approvals waiting for an answer now, oldest first (one session or all).
+
+        A window that connects later (or a chat asking `/status`) shows them
+        with the same card approval.requested had, and answers them with
+        approval.resolve.
+        """
+        with self._lock:
+            cards = [
+                dict(item.card)
+                for item in self._approvals.values()
+                if item.card
+                and not item.decided.is_set()
+                and (session_id is None or item.session_id == session_id)
+            ]
+        return sorted(cards, key=lambda card: str(card.get("requested_at") or ""))
+
+    def waiting_counts(self) -> dict[str, dict[str, int]]:
+        """session_id -> {approvals, questions} still waiting for the owner."""
+        counts: dict[str, dict[str, int]] = {}
+        for card in self.pending_approvals():
+            sid = str(card.get("session_id") or "")
+            if sid:
+                counts.setdefault(sid, {"approvals": 0, "questions": 0})["approvals"] += 1
+        for sid, number in self.questions.pending_counts().items():
+            counts.setdefault(sid, {"approvals": 0, "questions": 0})["questions"] += number
+        return counts
+
+    def running_sessions(self) -> set[str]:
+        with self._lock:
+            return {turn.session_id for turn in self._turns.values() if not turn.done.is_set()}
+
+
+def _owner_delivery_refusal(
+    delivery: dict[str, Any], host_kind: str | None, channel: str
+) -> tuple[Any, str] | None:
+    """Why owner.deliver cannot go from here, in words the model can pass on."""
+    from rinari.tools.definition import ToolErrorCode
+
+    reason = delivery.get("reason")
+    server = delivery.get("server")
+    channels = list(delivery.get("channels") or [])
+    if not delivery.get("available"):
+        if reason == "server_offline":
+            return (
+                ToolErrorCode.NETWORK_ERROR,
+                f"The owner's chats go through the Rinari server {server or ''} this computer "
+                "is linked to, and it cannot be reached right now. Try again when it is back.",
+            )
+        if reason == "no_channels":
+            where = "this Rinari server" if host_kind == "gateway" else f"the server {server}"
+            return (
+                ToolErrorCode.UNSUPPORTED,
+                f"{where[0].upper()}{where[1:]} has no chat set up (Telegram, WhatsApp or "
+                "Discord); the owner sets one up in the server's panel.",
+            )
+        return (
+            ToolErrorCode.UNSUPPORTED,
+            "Chats (Telegram, WhatsApp, Discord) belong to a Rinari server, and this "
+            "computer is not linked to one. The owner links it in the Rinari app, in "
+            "Settings → Environments.",
+        )
+    if channel != "last" and channel not in channels:
+        where = "This Rinari server" if host_kind == "gateway" else f"The server {server}"
+        return (
+            ToolErrorCode.NOT_FOUND,
+            f"{where} has no {channel} chat; it has {', '.join(channels)}.",
+        )
+    return None
+
+
+def _iso_after(clock: Any, seconds: float) -> str:
+    """The clock's now plus `seconds`, in the same form as now_iso."""
+    from rinari.shared.clock import iso_utc
+
+    return iso_utc(clock.now() + seconds)
 
 
 def _json_payload(raw: Any) -> dict[str, Any]:

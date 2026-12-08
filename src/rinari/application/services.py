@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import contextlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import httpx
 
@@ -43,6 +44,12 @@ from rinari.trust import TrustService
 from rinari.verify.service import VerificationService
 
 
+def _new_host_state() -> Any:
+    from rinari.engine_protocol.environments import HostState
+
+    return HostState()
+
+
 @dataclass(frozen=True, slots=True)
 class ServiceContainer:
     ctx: AppContext
@@ -78,6 +85,9 @@ class ServiceContainer:
     agency: AgencyService = None
     teams: TeamService = None
     job_watches: JobWatchService = None
+    # What the Engine's host declared it has at hand (plan «Entornos»): the
+    # Engine reads it to say what it cannot do here and where it can.
+    host: Any = field(default_factory=_new_host_state)
 
 
 def build_services(
