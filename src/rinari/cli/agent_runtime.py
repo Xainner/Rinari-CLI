@@ -911,6 +911,7 @@ def _skill_prompt_parts(
     still goes in the system prompt.
     """
     from rinari.prompts.assembler import ActiveSkill
+    from rinari.skills.requirements import describe_missing
 
     try:
         rows = services.skills.summaries(root, session=record)
@@ -950,6 +951,9 @@ def _skill_prompt_parts(
             description = row["description"]
             if len(description) > _CATALOG_DESCRIPTION_CHARS:
                 description = description[: _CATALOG_DESCRIPTION_CHARS - 1].rstrip() + "…"
+            if row.get("available") is False:
+                # E7a: it declares what it needs and this machine lacks it.
+                description += f" [not here: {describe_missing(row.get('missing') or [])}]"
             lines.append(f"- {row['name']}: {description}")
         if _auto_learn(services) == "propose":
             lines.append(
@@ -1853,7 +1857,15 @@ def _build_tools(
         with registry.loading("skills"):
             from rinari.skills.tools import SkillToolHost, skill_tools
 
-            registry.register_all(skill_tools(SkillToolHost(service=services.skills, project=root)))
+            registry.register_all(
+                skill_tools(
+                    SkillToolHost(
+                        service=services.skills,
+                        project=root,
+                        environments=getattr(getattr(services, "host", None), "environments", None),
+                    )
+                )
+            )
         with registry.loading("schedule"):
             from rinari.schedule.tools import ScheduleToolHost, schedule_tools
 

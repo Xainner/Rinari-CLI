@@ -2363,6 +2363,26 @@ preamble first: the mapping from its tool names to Rinari's (Bash → shell.exec
 Read → fs.read, Edit → fs.patch…) and its folder, so its scripts run through
 `shell.exec` under the usual policy. `allowed-tools` is never a grant.
 
+**What a skill needs from the machine (plan «Entornos», E7a, R3, R23).** A
+skill of the owner's library follows them to every environment, and each one
+runs it with its own shell. A skill that needs something of one machine says so
+in the standard fields, so it stays valid elsewhere:
+
+- `metadata.requires-os` (`windows`, `macos`, `linux`) and
+  `metadata.requires-bins` (programs that must be on the `PATH`), lists
+  separated by commas or spaces, are checked for real by each Engine;
+- `compatibility` is free text for what cannot be checked (a GPU, a folder),
+  shown as it is.
+
+Nothing is guessed from scripts, paths or names. `skill.list` entries carry
+`requires`, `available` and `missing` (`{kind: os, needs, here}` or
+`{kind: bin, name}`); `skills.list` and `skills.show` give the model
+`available`, `missing` and `compatibility`. The catalog marks a skill that
+cannot run here with `[not here: …]`, and activating it fails with
+`DEPENDENCY_ERROR` saying what is missing and, when the host declares other
+environments online, that the step can be asked there with
+`environment.errand`. A skill that declares nothing is tried.
+
 `skill_records` holds what a folder cannot say about itself: origin
 (`installed`, later `learned`), provenance and content hash, on/off and
 approval status. Disabled or pending skills are left out of the catalog,

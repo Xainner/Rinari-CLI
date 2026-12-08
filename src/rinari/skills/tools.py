@@ -25,6 +25,9 @@ OWNER_COMMANDS = frozenset({"learn", "lesson", "merge-skills"})
 class SkillToolHost:
     service: object
     project: object | None = None
+    #: The other environments the host declares (E6a), for the hint when a
+    #: skill cannot run here: `() -> [{id, name, online}]`.
+    environments: object | None = None
 
     def _session_id(self, ctx) -> str:
         return getattr(ctx, "session_id", "") or ""
@@ -44,6 +47,34 @@ def _door_calls(ctx, names) -> str:
         if registry.get(name) is not None and not exposure.in_list(name, registry)
     ]
     return door_text(tools) if tools else ""
+
+
+def _requirements_view(manifest) -> dict:
+    """What a skill declares it needs and whether this machine has it (E7a)."""
+    from rinari.skills.requirements import check
+
+    here = check(manifest.metadata, manifest.compatibility)
+    view: dict = {"available": here["available"]}
+    if here["missing"]:
+        view["missing"] = here["missing"]
+    if manifest.compatibility:
+        view["compatibility"] = manifest.compatibility
+    return view
+
+
+def _elsewhere_hint(host: SkillToolHost) -> str:
+    """Level 3 of section 7: another environment may have it; ask there."""
+    listed = []
+    with contextlib.suppress(Exception):
+        listed = list(host.environments() or []) if callable(host.environments) else []
+    online = [str(item.get("name")) for item in listed if item.get("online") and item.get("name")]
+    if not online:
+        return ""
+    return (
+        " The owner's other environments online: "
+        + ", ".join(online)
+        + ". If one of them has what is missing, ask that step there with environment.errand."
+    )
 
 
 def skill_tools(host: SkillToolHost):
@@ -131,6 +162,7 @@ def skill_tools(host: SkillToolHost):
                 "optional_tools": list(m.optional_tools),
                 "format": m.format,
                 "folder": str(Path(m.path).parent),
+                **_requirements_view(m),
                 "body": service.prompt_body(name, _project()),
                 "references": service.references(name, _project()),
             },
@@ -181,6 +213,14 @@ def skill_tools(host: SkillToolHost):
         try:
             m = service.activate(name, sid, _project())
         except SkillError as exc:
+            if exc.code == "SKILL_UNAVAILABLE":
+                return ToolResult(
+                    ok=False,
+                    error=ToolErrorInfo(
+                        ToolErrorCode.DEPENDENCY_ERROR, exc.message + _elsewhere_hint(host)
+                    ),
+                    origin="skills",
+                )
             return ToolResult(
                 ok=False,
                 error=ToolErrorInfo(
