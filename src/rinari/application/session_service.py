@@ -18,6 +18,7 @@ from rinari.application.context import AppContext
 from rinari.application.project_service import ProjectService, default_permission
 from rinari.application.provider_service import ProviderService
 from rinari.application.reconcile import Finding, ResumeReconciler, trust_warning
+from rinari.context.compact_state import remap_compact_state
 from rinari.policy.engine import PermissionProfile, normalize_profile
 from rinari.projects.detector import ProjectDetection, detect_project
 from rinari.shared.clock import now_iso
@@ -464,6 +465,11 @@ class SessionService:
             parent_id = ancestor.forked_from
             ancestor = self._ctx.session_repo.get(parent_id) if parent_id else None
         now = self._now()
+        originals = self._ctx.message_repo.list(source.id)
+        # New ids for the copies, and the summary covers the copies: with the old
+        # ids it covered nothing, and the fork sent the summary and the whole
+        # history it summarizes.
+        new_ids = {message.id: self._ctx.ids.new("msg") for message in originals}
         record = SessionRecord(
             id=self._ctx.ids.new("ses"),
             kind=source.kind,
@@ -477,7 +483,7 @@ class SessionService:
             profile_id=source.profile_id,
             mode=source.mode,
             state=SESSION_STATE_ACTIVE,
-            compact_state=source.compact_state,
+            compact_state=remap_compact_state(source.compact_state, new_ids),
             created_at=now,
             updated_at=now,
             last_active_at=now,
@@ -493,7 +499,7 @@ class SessionService:
         )
         messages = [
             SessionMessageRecord(
-                id=self._ctx.ids.new("msg"),
+                id=new_ids[message.id],
                 session_id=record.id,
                 seq=0,
                 role=message.role,
@@ -507,7 +513,7 @@ class SessionService:
                 origin=message.origin,
                 continuation=message.continuation,
             )
-            for message in self._ctx.message_repo.list(source.id)
+            for message in originals
         ]
         with self._ctx.db.transaction():
             self._ctx.session_repo.insert(record)

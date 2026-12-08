@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, fields
 from typing import Any
 
@@ -302,6 +303,27 @@ __all__ = [
     "explicit_goal",
     "extract_from_history",
     "merge_evidence",
+    "remap_compact_state",
     "state_from_json",
     "state_to_json",
 ]
+
+
+def remap_compact_state(
+    state: dict[str, Any] | None,
+    ids: dict[str, str],
+    rewrite: Callable[[str], str] | None = None,
+) -> dict[str, Any] | None:
+    """The compacted summary of a copy: it covers the same messages, by their new ids.
+
+    A summary whose ``covered_message_ids`` named the old ids would cover
+    nothing in the copy, and the model would get the summary and the whole
+    history it summarizes."""
+    if not state:
+        return state
+    text = json.dumps(state, ensure_ascii=False)
+    copy = json.loads(rewrite(text) if rewrite else text)
+    covered = copy.get("covered_message_ids")
+    if isinstance(covered, list):
+        copy["covered_message_ids"] = [ids.get(str(item), str(item)) for item in covered]
+    return copy
