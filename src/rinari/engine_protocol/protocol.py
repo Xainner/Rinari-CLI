@@ -412,6 +412,12 @@ CAPABILITIES: dict[str, bool] = {
     # session.continued links the one that stays. presence.adopt and
     # presence.release move Presencia: the one that stops being it becomes a chat.
     "session_continue_v1": True,
+    # Plan «Entornos» E7b (section 15, D24 to D29): your library follows you. The
+    # Gateway leads each cycle: library.outbox / .pack / .accept / .acknowledge /
+    # .changes / .apply, and library.changed says when to look. library.view is
+    # «Tu biblioteca»; instructions.global.get / .set edit ~/.rinari/RINARI.md.
+    # One capability per library version: an older hub refuses kinds it lacks.
+    "library_sync_v1": True,
 }
 
 

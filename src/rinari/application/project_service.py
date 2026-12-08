@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from pathlib import Path
 from typing import Any
 
@@ -219,6 +220,13 @@ class ProjectService:
         if changed:
             record.updated_at = self._now()
             self._ctx.project_repo.update(record)
+        if existing is None:
+            # Its repo's memory may have come from another environment before
+            # it was cloned here (plan «Entornos», R5).
+            from rinari.library.kinds import adopt_project_memory
+
+            with contextlib.suppress(Exception):  # never stops adding a project
+                adopt_project_memory(self._ctx.db, canonical)
         return record, existing is None
 
     def update(

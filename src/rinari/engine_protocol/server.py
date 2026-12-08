@@ -816,6 +816,15 @@ class EngineServer:
         self._dispatcher.register("model.unhide", self._model_unhide)
         self._dispatcher.register("model.test", self._model_test)
         self._dispatcher.register("runtime.snapshot.get", self._snapshot_get)
+        # Your library, synced between environments by the Gateway (E7b). Last,
+        # so it can look after every method that writes a piece of it.
+        from rinari.engine_protocol.library import LibraryMethods
+
+        self._library = LibraryMethods(
+            self._services, self._environment.describe, self._turns.emit_external
+        )
+        self._library.register(self._dispatcher)
+        self._library.watch(self._dispatcher, self._turns)
 
     @property
     def turns(self) -> TurnManager:
@@ -897,6 +906,8 @@ class EngineServer:
         self._services.mcp.start_background()
 
     def close(self) -> None:
+        if hasattr(self, "_library"):
+            self._library.close()
         if hasattr(self, "_mcp_auth"):
             self._mcp_auth.close()
         self._schedule.close()

@@ -739,12 +739,27 @@
         "session.import.check",
         "session.continued",
         "presence.adopt",
-        "presence.release"
+        "presence.release",
+        "library.status",
+        "library.view",
+        "library.outbox",
+        "library.pack",
+        "library.pack.drop",
+        "library.accept",
+        "library.acknowledge",
+        "library.changes",
+        "library.apply",
+        "library.conflict.resolve",
+        "library.trash.restore",
+        "instructions.global.get",
+        "instructions.global.set"
       ]
     },
     "event": {
       "type": "string",
       "enum": [
+        "library.changed",
+        "library.synced",
         "turn.started",
         "turn.completed",
         "turn.failed",
