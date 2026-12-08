@@ -31,6 +31,22 @@ def test_a_process_with_notify_wake_is_pending_once_it_ends() -> None:
     assert registry.pending_wakes()[0].exit_code == 3
 
 
+def test_a_process_nobody_polls_still_calls_back_when_it_ends() -> None:
+    """G-5: between turns nobody polls; the exit must be noticed by itself."""
+    import threading
+
+    registry = ProcessRegistry()
+    woke = threading.Event()
+    registry.on_exit = woke.set
+    # Silent and slow to close its pipes: the end of its output is no sign.
+    registry.start(
+        f'"{sys.executable}" -c "import time; time.sleep(0.5); raise SystemExit(2)"',
+        notify="wake",
+    )
+    assert woke.wait(20), "the exit was never noticed without a poll"
+    assert registry.pending_wakes()[0].exit_code == 2
+
+
 def _record_starts(server, monkeypatch, *, fail: Exception | None = None):  # noqa: F811
     started: list[dict] = []
 

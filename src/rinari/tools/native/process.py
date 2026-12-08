@@ -333,6 +333,10 @@ class ProcessRegistry:
                 handle.readers.append(thread)
             self._handles[handle_id] = handle
         self._register(handle)
+        # G-5: the end of its output can come a moment before the process ends
+        # (Windows), and between turns nobody polls: its exit must be watched,
+        # as an adopted one is, or `notify` never wakes the conversation.
+        threading.Thread(target=self._watch_exit, args=(handle,), daemon=True).start()
         return handle_id
 
     def get(self, handle_id: str) -> _Handle | None:
