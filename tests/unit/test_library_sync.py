@@ -511,3 +511,223 @@ def test_the_windows_hear_when_a_cycle_brought_or_sent_something(envs):
         if f.get("event") == "library.synced"
     )
     assert not [f for f in frames if f.get("event") == "library.changed"]
+
+
+# -- precisions of the plan (section 15) ---------------------------------------------
+
+
+def test_a_project_skill_switch_stays_in_its_place(envs):
+    hub, pc = envs("Servidor"), envs("PC de casa")
+    when = "2026-12-08T00:00:00Z"
+    # A repo's own skill turned off on the PC, and one of the owner's.
+    pc.ctx.skill_repo.upsert("repo-tool", origin="project", enabled=False, updated_at=when)
+    pc.skill("mine")
+    pc.ctx.skill_repo.upsert("mine", origin="installed", enabled=False, updated_at=when)
+    sync(pc, hub)
+    on_hub = {row["name"]: row for row in hub.ctx.skill_repo.list()}
+    assert "repo-tool" not in on_hub  # a project's switch never travels
+    assert on_hub["mine"]["enabled"] == 0
+    # The owner turns a skill of theirs off somewhere else; on the PC that name
+    # is a repo's skill: its switch is the PC's and stays as it was.
+    hub.ctx.skill_repo.upsert("shared-name", origin="installed", enabled=False, updated_at=when)
+    pc.ctx.skill_repo.upsert("shared-name", origin="project", enabled=True, updated_at=when)
+    sync(pc, hub)
+    assert pc.ctx.skill_repo.get("shared-name")["enabled"] == 1
+    assert pc.ctx.skill_repo.get("repo-tool")["enabled"] == 0
+    _quiet(pc, hub)
+
+
+def _package(path: Path, members: dict[str, bytes], link: str | None = None) -> Path:
+    import stat
+    import zipfile
+
+    with zipfile.ZipFile(path, "w") as package:
+        for name, data in members.items():
+            package.writestr(name, data)
+        if link is not None:
+            info = zipfile.ZipInfo(link)
+            info.external_attr = (stat.S_IFLNK | 0o777) << 16
+            package.writestr(info, "../../outside")
+    return path
+
+
+@pytest.mark.parametrize(
+    ("name", "link"),
+    [
+        ("../escape.md", None),
+        ("/etc/escape.md", None),
+        ("C:/escape.md", None),
+        ("sub/../../escape.md", None),
+        (None, "sub/link"),
+    ],
+)
+def test_a_skill_package_that_reaches_outside_its_folder_is_refused(envs, name, link):
+    from rinari.library.kinds import INCOMING_DIR
+
+    pc = envs("PC de casa")
+    original = pc.skill("deploy", "The version here.")
+    members = {"SKILL.md": b"---\nname: deploy\ndescription: x\n---\n\nArrived.\n"}
+    if name is not None:
+        members[name] = b"outside"
+    package = _package(pc.work / "deploy.zip", members, link)
+    kind = pc.server._library.sync._kinds["skill"]
+    with pytest.raises(ValueError):
+        kind.apply("deploy", None, path=package, expected=None)
+    assert "The version here." in (original / "SKILL.md").read_text("utf-8")
+    assert not list((original.parent / INCOMING_DIR).iterdir())
+    assert not (pc.work.parent / "escape.md").exists()
+
+
+def test_a_cut_halfway_never_loses_the_skill(envs, monkeypatch):
+    from rinari.library import kinds as kinds_module
+    from rinari.library.hashing import tree_hash
+    from rinari.library.kinds import INCOMING_DIR
+
+    hub, pc = envs("Servidor"), envs("PC de casa")
+    folder = pc.skill("deploy", "The version here.")
+    (folder / "notes").mkdir()
+    (folder / "notes" / "a.md").write_text("one", encoding="utf-8")
+    kind = pc.server._library.sync._kinds["skill"]
+    incoming = folder.parent / INCOMING_DIR
+    source = hub.skill("deploy", "The new version.")
+    (source / "notes").mkdir()
+    (source / "notes" / "a.md").write_text("two", encoding="utf-8")
+    (source / "notes" / "b.md").write_text("three", encoding="utf-8")
+    expected, _size = tree_hash(source)
+    package = Path(_carry(hub, pc, "skill", "deploy"))
+
+    # 1. Cut while unpacking: nothing changed and nothing is left half done.
+    calls = {"n": 0}
+    real_copy = shutil.copyfileobj
+
+    def cut(src, dst, *args):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise OSError("disk full")
+        return real_copy(src, dst, *args)
+
+    monkeypatch.setattr(kinds_module.shutil, "copyfileobj", cut)
+    with pytest.raises(OSError):
+        kind.apply("deploy", None, path=package, expected=expected)
+    monkeypatch.undo()
+    assert "The version here." in (folder / "SKILL.md").read_text("utf-8")
+    assert not list(incoming.iterdir())
+
+    # 2. A package that does not match what was announced is not applied.
+    with pytest.raises(ValueError, match="fingerprint"):
+        kind.apply("deploy", None, path=package, expected="0" * 64)
+    assert "The version here." in (folder / "SKILL.md").read_text("utf-8")
+
+    # 3. The process dies between the two moves: the next read puts it back
+    # and no deletion goes out.
+    sync(pc, hub)  # both know the PC's version (the hub keeps a conflict copy)
+    aside = incoming / f"deploy~{'a' * 32}.old"
+    folder.replace(aside)
+    stray = incoming / ("b" * 32)
+    stray.mkdir()
+    out = pc.call("library.outbox", {"hub": hub.place})
+    assert not [c for c in out["changes"] if c["key"] == "deploy" and c.get("deleted")]
+    assert (folder / "SKILL.md").is_file() and not aside.exists() and not stray.exists()
+
+    # 4. Whole and verified, it changes at once.
+    kind.apply("deploy", None, path=package, expected=expected)
+    assert "The new version." in (folder / "SKILL.md").read_text("utf-8")
+    assert sorted(p.name for p in (folder / "notes").iterdir()) == ["a.md", "b.md"]
+    assert not list(incoming.iterdir())
+
+
+def test_editing_a_file_deep_in_a_skill_is_seen(envs):
+    import os
+
+    pc = envs("PC de casa")
+    folder = pc.skill("deploy")
+    deep = folder / "refs" / "more"
+    deep.mkdir(parents=True)
+    note = deep / "note.md"
+    note.write_text("first", encoding="utf-8")
+    library = pc.server._library
+    before = library.sync.fingerprint()
+    piece = library.sync._kinds["skill"].read()[0]["deploy"].hash
+    stamp = os.stat(deep).st_mtime_ns
+    note.write_text("second", encoding="utf-8")
+    os.utime(deep, ns=(stamp, stamp))  # the folder's own date says nothing
+    later = note.stat().st_mtime_ns + 5_000_000_000
+    os.utime(note, ns=(later, later))
+    assert library.sync.fingerprint() != before
+    assert library.sync._kinds["skill"].read()[0]["deploy"].hash != piece
+
+
+#: Namespaces where some state is a piece of the library.
+LIBRARY_NAMESPACES = {
+    "advanced",
+    "instructions",
+    "mcp",
+    "memory",
+    "model",
+    "models",
+    "profile_bundle",
+    "project",
+    "provider",
+    "skill",
+    "soul",
+}
+#: Words of a method name that may write.
+WRITE_WORDS = {
+    "accept", "activate", "add", "alias", "apply", "approve", "archive", "callback",
+    "cancel", "clear", "create", "default", "delete", "disable", "edit", "enable",
+    "forget", "import", "install", "learn", "login", "logout", "merge", "move", "pin",
+    "refresh", "reject", "remember", "remove", "rename", "reset", "resolve", "restore",
+    "revert", "save", "set", "signout", "start", "toggle", "trust", "unhide",
+    "uninstall", "update", "write",
+}  # fmt: skip
+#: They may write, but nothing of the library: why each one is not watched.
+NOT_THE_LIBRARY = {
+    "mcp.auth.callback": "a sign-in never travels",
+    "mcp.auth.cancel": "a sign-in never travels",
+    "mcp.auth.signout": "a sign-in never travels",
+    "mcp.auth.start": "a sign-in never travels",
+    "mcp.disable": "on or off is this place's; the definition travels without it",
+    "mcp.enable": "on or off is this place's; the definition travels without it",
+    "memory.settings.set": "how memory works here is this place's",
+    "model.discovery.start": "lists what a provider offers; adding one is model.add",
+    "model.vision.set": "whether a model sees images is not part of the definition",
+    "models.roles.set": "which model does what is this place's",
+    "profile_bundle.activate": "the profile in use is this place's",
+    "profile_bundle.apply": "the profile in use is this place's",
+    "project.folder.add": "a project's folders are this place's",
+    "project.folder.remove": "a project's folders are this place's",
+    "project.init.start": "writes the repo's own RINARI.md, not the global one",
+    "project.instructions.resolve": "the repo's own instructions",
+    "project.move_profile": "a project's profile is this place's",
+    "project.trust": "trusting a folder is this place's",
+    "provider.auth.cancel": "a subscription sign-in never travels",
+    "provider.auth.logout": "a subscription sign-in never travels",
+    "provider.auth.start": "a subscription sign-in never travels",
+    "skill.job.start": "its result is skill.job.completed, which is watched",
+    "skill.pending.reject": "a pending skill is not in the library yet",
+}
+
+
+def test_every_method_that_may_write_the_library_is_watched():
+    """A new method that writes in a library namespace fails here until it is
+    in WRITERS or says above why it is not the library's."""
+    from rinari.engine_protocol.library import WRITERS
+
+    schema = json.loads(
+        (Path(__file__).parents[2] / "src/rinari/engine_protocol/schema/v1.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    methods = set(schema["$defs"]["method"]["enum"])
+    assert not set(WRITERS) - methods, "WRITERS names a method that no longer exists"
+    assert not set(NOT_THE_LIBRARY) - methods, "a method above no longer exists"
+    assert not set(WRITERS) & set(NOT_THE_LIBRARY)
+    unwatched = sorted(
+        method
+        for method in methods
+        if method.split(".")[0] in LIBRARY_NAMESPACES
+        and set(method.split(".")[-1].split("_")) & WRITE_WORDS
+        and method not in WRITERS
+        and method not in NOT_THE_LIBRARY
+    )
+    assert unwatched == [], f"may write the library and is not watched: {unwatched}"

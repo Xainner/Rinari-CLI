@@ -5395,7 +5395,15 @@ another PC. Conversations live in one; devices and chats are only windows.
       goes as a file, never in a message (the line limit is 16 MiB); a skill
       over 20 MB does not travel and the library says so (`too_big`).
     - `skill_state`: a skill on or off, by name, apart from its folder; it
-      covers the skills Rinari brings too.
+      covers the skills Rinari brings too. A project's skill (`.rinari/skills`
+      of a repo) keeps its switch in its place: it does not go out, and where
+      a name is a project's skill an arriving switch does not touch it.
+    - A skill that arrives is applied whole or not at all: unpacked apart,
+      checked against the announced fingerprint, then swapped in at once. A
+      package entry that leaves the folder (absolute path, `..`, a drive, a
+      link) is refused. The old folder steps aside first: if the process is
+      cut between the two moves, the next read puts it back, so a cut is never
+      taken for a deletion.
     - `memory` (places `general` and `profile`) and `memory_forget` (what was
       forgotten: it stays forgotten everywhere).
     - `project_memory`: by the repo's remote `origin` (host and path). It is
@@ -5425,6 +5433,13 @@ another PC. Conversations live in one; devices and chats are only windows.
     with its fingerprint read back, so it never bounces. A store that could
     not be read is skipped in that pass: a failed read is not a deletion.
     Deletions travel and are never purged.
+  - After a method that may write a piece (`WRITERS` in
+    `engine_protocol/library.py`) or a turn, the Engine compares a cheap
+    fingerprint (the size and date of every file, deep in each folder, and
+    the count and last date of each table) and says `library.changed`. A test
+    fails when the schema gains a method that may write in a library
+    namespace without being in `WRITERS` or saying why it is not the
+    library's.
   - One cycle for an environment `E` and the hub `H`:
     1. `E: library.outbox {hub {id, name}, hub_kinds?}` returns `{hub_id,
        first, seen {kind: revision}, kinds, changes, more, too_big,
