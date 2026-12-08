@@ -151,6 +151,20 @@ class EnvironmentIdentity:
                 "public_key": public_key,
             }
 
+    def private_key(self) -> bytes | None:
+        """The raw private half of this environment's key, to open a secret sealed
+        for it (E7c). Never sent anywhere; ``None`` without a usable store."""
+        self.describe()  # creates or recreates the pair if it is missing
+        with self._lock:
+            ref = self._read().get("key_ref")
+            if not isinstance(ref, str) or not ref:
+                return None
+            try:
+                raw = base64.b64decode(self._credentials.resolve(ref))
+            except Exception:
+                return None
+        return raw if len(raw) == 32 else None
+
     def renew(self) -> dict[str, Any]:
         """A new id and key pair for this environment; the name and secrets stay.
 

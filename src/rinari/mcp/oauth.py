@@ -1507,6 +1507,18 @@ class OAuthManager:
     def _emit_progress(self, name: str, flow_id: str, stage: str) -> None:
         self._on_event("mcp.auth.progress", {"name": name, "flow_id": flow_id, "stage": stage})
 
+    def deliver(self, server_id: str, flow_id: str, query: Mapping[str, str]) -> tuple[int, str]:
+        """The callback of a sign-in, received by the host instead of this machine's
+        listener (plan «Entornos», E7c, D31): the owner's browser is on another
+        computer, whose app listens on the same port and hands the query here.
+        The state is checked and the code exchanged with the verifier exactly as
+        if it had come to the listener; the page text goes back to the browser."""
+        with self._lock:
+            flow = self._flows.get(server_id)
+        if flow is None or not hmac.compare_digest(flow.flow_id, flow_id):
+            return 400, "Rinari is not waiting for this sign-in. Return to Rinari."
+        return self._on_callback(flow, query)
+
     # -- status, cancel, sign out ---------------------------------------------------------
 
     def cancel(self, server_id: str) -> bool:

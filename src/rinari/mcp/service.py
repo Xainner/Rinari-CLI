@@ -343,6 +343,58 @@ class McpService:
         validate_draft(draft)
         return self._write(name, scope, draft, existing, enabled=bool(existing.get("enabled")))
 
+    def restore_secrets(self, name: str, values: Mapping[str, Any]) -> list[str]:
+        """Keys copied from another environment (plan «Entornos», E7c).
+
+        The definition arrived with the library, without its secrets: each one
+        given here goes into its slot (`url`, `token`, `client_secret`,
+        `headers`), replacing the one this machine stored, if any. An
+        `env://NAME` reference is the owner's and stays. Returns the slots
+        filled; raises LookupError for an unknown connector."""
+        row = self._ctx.mcp_server_repo.find(name, "global")
+        if row is None or row.get("transport") != TRANSPORT_HTTP:
+            raise LookupError(name)
+        config = stored_config(row)
+        server_id = row["id"]
+        filled: list[str] = []
+        retired: set[str] = set()
+
+        def put(holder: dict[str, Any], field_name: str, label: str, value: Any) -> None:
+            if not isinstance(value, str) or not value:
+                return
+            current = holder.get(field_name)
+            if isinstance(current, str) and current and not is_owned_ref(current):
+                return  # env://NAME: the owner's own
+            ref = self._credentials.store_secret(slot_key(server_id, label), value)
+            if isinstance(current, str) and current and current != ref:
+                retired.add(current)
+            holder[field_name] = ref
+            filled.append(label)
+
+        if "url_ref" in config or values.get("url"):
+            put(config, "url_ref", "url", values.get("url"))
+        auth = config.get("auth")
+        if isinstance(auth, dict):
+            if auth.get("kind") == AUTH_BEARER:
+                put(auth, "token_ref", "auth-token", values.get("token"))
+            if auth.get("kind") == AUTH_OAUTH and auth.get("client_id"):
+                put(auth, "client_secret_ref", "oauth-client-secret", values.get("client_secret"))
+        headers = config.get("headers")
+        given = values.get("headers")
+        if isinstance(headers, dict) and isinstance(given, Mapping):
+            for header, value in given.items():
+                spec = headers.get(header)
+                if isinstance(spec, dict) and "ref" in spec:
+                    put(spec, "ref", f"header-{str(header).lower()}", value)
+        if not filled:
+            raise ValueError("nothing in that key belongs to a slot of this connector")
+        self._ctx.mcp_server_repo.set_config(
+            server_id, json.dumps(config, sort_keys=True), _now(self._ctx)
+        )
+        self._retire_refs(retired)
+        self._restart(name)
+        return filled
+
     def _write(
         self,
         name: str,

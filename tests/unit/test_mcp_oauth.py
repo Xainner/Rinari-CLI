@@ -1243,3 +1243,31 @@ def test_cli_add_login_show_and_logout(fake, tmp_path, monkeypatch) -> None:
     assert "tokens revoked and deleted" in logout.output
     misuse = call("mcp", "add", "plain", "--url", fake.mcp_url, "--client-id", "x")
     assert misuse.exit_code != 0
+
+
+def test_a_callback_heard_by_the_host_finishes_the_sign_in(
+    fake, services, manager, events, opened
+) -> None:
+    # Plan «Entornos», E7c (D31): the Engine is on a server, the owner's browser
+    # on a PC. The app opens the address itself, listens on the same port and
+    # hands the query over; the Engine still checks the state and the verifier.
+    row = _add(services, fake)
+    flow = _start(manager, services, row, open_browser=False)
+    assert opened == [] and flow["browser_opened"] is False
+    with httpx.Client(trust_env=False, follow_redirects=False, timeout=10) as browser:
+        approved = browser.get(flow["authorize_url"])
+    location = urlsplit(approved.headers["location"])
+    assert f"http://{location.netloc}{location.path}" == flow["redirect_uri"]
+    query = {k: v[0] for k, v in parse_qs(location.query).items()}
+
+    # Not this sign-in: refused, and the real one can still arrive.
+    assert manager.deliver(row["id"], "oauth_other", query)[0] == 400
+    assert manager.deliver(row["id"], flow["flow_id"], {**query, "state": "forged"})[0] == 400
+    assert events.finished() == []
+
+    status, text = manager.deliver(row["id"], flow["flow_id"], query)
+    assert status == 200 and "Rinari is connected" in text
+    assert events.finished()[-1]["outcome"] == "signed_in"
+    assert manager.status(row["id"])["signed_in"] is True
+    # The same code twice is not a second sign-in.
+    assert manager.deliver(row["id"], flow["flow_id"], query)[0] == 400
