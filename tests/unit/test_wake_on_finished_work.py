@@ -93,6 +93,20 @@ def test_a_process_that_ends_after_its_turn_wakes_the_conversation(
     assert len(started) == 1
 
 
+def test_work_that_ends_while_the_engine_shuts_down_wakes_nothing(
+    server,  # noqa: F811
+    monkeypatch,
+) -> None:
+    """With G-5 a process's exit is noticed by itself, also while the Engine closes:
+    a turn started then ran on a closed database (seen in the full suite)."""
+    started = _record_starts(server, monkeypatch)
+    server._turns._closing = True
+    assert server._turns.wake("ses_w", "m", {"kind": "automation"}, "m") == "refused"
+    server._turns._wake_after_exit("ses_w", _Ended([_Handle("render", 0)]))
+    assert started == []
+    server._turns._closing = False
+
+
 def test_wakes_are_capped_per_hour_and_a_busy_conversation_is_left_for_later(
     server,  # noqa: F811
     monkeypatch,
