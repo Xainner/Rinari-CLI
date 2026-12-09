@@ -441,6 +441,43 @@ def test_a_command_task_runs_without_the_model_and_keeps_its_output(server, tmp_
     assert stored["session_id"] is None
 
 
+def test_rinari_proposes_a_command_and_the_owner_confirms_it(services) -> None:
+    """M-7: the Tareas screen had «Comando», schedule.propose did not."""
+    from types import SimpleNamespace
+
+    from rinari.schedule.tools import ScheduleToolHost, schedule_tools
+
+    announced: list[dict] = []
+    services.schedules.on_proposed = announced.append
+    tool = schedule_tools(ScheduleToolHost(service=services.schedules, project_id=None))[0]
+    owner = SimpleNamespace(session_id="ses_1", origin_kind="user")
+    result = tool.handler(_command_task("echo copia"), owner)
+    assert result.ok is True and result.data["status"] == "proposed"
+    assert services.schedules.list() == []  # nothing runs until the owner confirms
+    [event] = announced
+    assert event["created"] is False and event["proposal"]["command"]["command"] == "echo copia"
+    agent = schedule_tools(
+        ScheduleToolHost(service=services.schedules, project_id=None, agent_id="agt_1")
+    )[0]
+    refused = agent.handler(_command_task("echo copia"), owner)
+    assert refused.ok is False and "owner's to confirm" in refused.error.message
+
+
+def test_a_command_rinari_never_runs_is_refused_at_its_run(server, tmp_path) -> None:
+    # On the catastrophic list («formats a disk») yet harmless if it ever ran: an echo.
+    task = _ok(
+        _call(
+            server,
+            "schedule.create",
+            {"task": _command_task("echo mkfs.ext4 nada", cwd=str(tmp_path))},
+        )
+    )["task"]
+    run = _ok(_call(server, "schedule.run_now", {"task_id": task["id"]}))["run"]
+    payload = _finished(server, run["id"])
+    assert payload["status"] == "failed" and payload["reason"].startswith("Not run:")
+    assert "formats a disk" in payload["reason"]
+
+
 def test_a_failing_command_is_told(server, tmp_path) -> None:
     import sys
 

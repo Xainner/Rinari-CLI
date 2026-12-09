@@ -171,6 +171,17 @@ def schedule_tools(host: ScheduleToolHost):
                 ),
                 origin="schedule",
             )
+        command = args.get("kind") == "command"
+        if command and host.agent_id:
+            return ToolResult(
+                ok=False,
+                error=ToolErrorInfo(
+                    ToolErrorCode.INVALID_ARGUMENT,
+                    "A command task is the owner's to confirm: an Agency agent cannot "
+                    "create one. Use kind 'tool' or 'agent'.",
+                ),
+                origin="schedule",
+            )
         if host.agent_id:
             args["agent_id"] = host.agent_id
         elif args.get("kind") == "tool":
@@ -191,7 +202,7 @@ def schedule_tools(host: ScheduleToolHost):
             and (task.get("name") or "").lower() == str(args.get("name") or "").strip().lower()
             and task.get("session_id") == args.get("session_id")
         ]
-        if len(same) == 1:
+        if len(same) == 1 and not command:
             try:
                 saved = host.service.update(same[0]["id"], args)
             except ScheduledTaskError as exc:
@@ -210,8 +221,10 @@ def schedule_tools(host: ScheduleToolHost):
                 origin="schedule",
             )
         try:
+            # M-7: a command runs on the owner's machine without the model, so the
+            # owner confirms it (the card opens it in Tareas); the rest is created.
             proposed = host.service.propose(
-                args, session_id=getattr(ctx, "session_id", "") or "", create=True
+                args, session_id=getattr(ctx, "session_id", "") or "", create=not command
             )
         except ScheduledTaskError as exc:
             return ToolResult(
@@ -240,7 +253,8 @@ def schedule_tools(host: ScheduleToolHost):
                     "status": "proposed",
                     "proposal": proposed["proposal"],
                     "description": proposed["description"],
-                    "note": "Nothing is scheduled until the owner confirms this proposal.",
+                    "note": "Nothing is scheduled until the owner confirms this proposal "
+                    "(a notice opens it in Tareas). Tell the owner to confirm it there.",
                 }
             ),
             origin="schedule",
@@ -275,6 +289,11 @@ def schedule_tools(host: ScheduleToolHost):
                 "minutes: kind reminder, schedule {kind: interval, minutes: 30}, prompt the "
                 "line, deliver_to {kind: office, team}); {kind: agent, agent: '<teammate>'} "
                 "mentions that teammate in your shared office and wakes only them. "
+                "kind 'command' runs a shell command at that time without the model: "
+                "command = {command, shell: default | cmd | powershell | bash, cwd, timeout_s, "
+                "on_result: notify_failure | agent | nothing}; it is proposed and the owner "
+                "confirms it (nothing runs until then), and a command Rinari never runs is "
+                "refused at each run. "
                 "The same name again in the same place changes that task; to see, change or "
                 "stop what you scheduled use schedule.list, schedule.update and schedule.cancel."
             ),
@@ -282,8 +301,9 @@ def schedule_tools(host: ScheduleToolHost):
                 "type": "object",
                 "properties": {
                     "name": {"type": "string", "maxLength": 80},
-                    "kind": {"type": "string", "enum": ["agent", "reminder", "tool"]},
+                    "kind": {"type": "string", "enum": ["agent", "reminder", "tool", "command"]},
                     "tool": {"type": "object"},
+                    "command": {"type": "object"},
                     "watch": {"type": "object"},
                     "schedule": {"type": "object"},
                     "prompt": {"type": "string", "maxLength": 8000},

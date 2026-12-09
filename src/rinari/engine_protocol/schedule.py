@@ -61,6 +61,22 @@ _TERMINAL = {
 }
 
 
+def _command_refused(command: str, cwd: str) -> str | None:
+    """Why a scheduled command must not run, by the same rules as a turn's shell.exec.
+
+    The owner confirmed the task, which answers what a turn would ask; what the
+    rules refuse outright (the catastrophic list, Rinari's private state) never runs."""
+    from rinari.policy.engine import CAPABILITY_SHELL, PolicyAction, PolicyEngine, SessionScope
+
+    here = Path(cwd)
+    decision = PolicyEngine().decide(
+        CAPABILITY_SHELL, SessionScope(kind="CHAT", root=here, cwd=here), command=command
+    )
+    if decision.action is PolicyAction.DENY:
+        return f"Not run: {decision.reason}"
+    return None
+
+
 class ScheduleRunner:
     def __init__(self, server: EngineServer) -> None:
         self._server = server
@@ -445,8 +461,14 @@ class ScheduleRunner:
         output to a turn of Rinari, with the task's prompt as the question.
         """
         spec = task.get("command") or {}
+        cwd = self._command_cwd(task, spec)
+        refused = _command_refused(str(spec.get("command") or ""), cwd)
+        if refused:
+            # M-7: what permissions never allow does not run on a schedule either.
+            self._finish(task, run_id, "failed", reason=refused[:500])
+            return
         try:
-            outcome = run_scheduled_command(spec, self._command_cwd(task, spec))
+            outcome = run_scheduled_command(spec, cwd)
         except Exception as exc:  # never a silent failure
             outcome = {"exit_code": None, "output": "", "error": str(exc)[:500], "duration_s": 0.0}
         failed = outcome["exit_code"] != 0
