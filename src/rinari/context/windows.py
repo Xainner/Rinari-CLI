@@ -158,7 +158,7 @@ def _discover(ctx, main, provider):
         try:
             adapter = main.router.adapter(provider)
             items = adapter.list_models(
-                main.router._providers.resolve_secret(provider), provider.endpoint
+                main.router._providers.secret_for_call(provider), provider.endpoint
             )
         except Exception:
             # Discovery is optional; authenticated invocation remains authoritative.

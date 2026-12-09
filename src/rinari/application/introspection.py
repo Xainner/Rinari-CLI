@@ -681,6 +681,9 @@ def _end_status(kind: str, payload: dict) -> str:
         return "failed"
     if kind in ("turn.cancelled", "turn.stopped", "TurnInterrupted"):
         return "cancelled"
+    if kind == "turn.completed" and payload.get("kind") == "truncated":
+        # G-1: cut by the model's output limit, not a finished answer.
+        return "truncated"
     if kind == "turn.completed" and not payload.get("content"):
         return "completed_empty"
     return "completed"

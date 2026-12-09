@@ -438,6 +438,11 @@ def memory_propose(input: dict, ctx: ToolContext) -> ToolResult:
         data["scope"] = record.get("scope", scope)
     elif candidate is not None:
         data["id"] = candidate["id"]
+    if data["scope"] == "user":
+        # Presence, 8-dic: she said «your general memory» of a chat-only record.
+        from rinari.memory.service import _where
+
+        data.update(_where("user", (record or candidate or {}).get("place") or place))
     if status == "saved":
         data["action"] = result.get("action")
         if result.get("action") in ("created", "superseded"):

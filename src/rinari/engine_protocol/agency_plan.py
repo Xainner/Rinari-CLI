@@ -333,6 +333,12 @@ class AgencyPlanner:
                     if existing.get("archived_at") is not None:
                         raise AgencyError(f"{existing['name']} is archived.")
                     ids[agent["key"]] = existing["id"]
+                    if (
+                        agent["key"] == plan["team"]["chief"]
+                        and existing.get("permission_profile") == "read-only"
+                    ):
+                        # G-4: a chief is never read-only, chosen anew or reused.
+                        agency.update(existing["id"], {"permission_profile": "workspace"})
                     # Their card is theirs (every team they are in reads it): what this
                     # team needs on top goes to the team, which their post also sees.
                     team_connectors += [c for c in connectors if c not in existing["connectors"]]

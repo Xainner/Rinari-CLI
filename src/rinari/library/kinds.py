@@ -399,15 +399,62 @@ def _walk(data: dict[str, Any], dotted: str) -> Any:
 # -- providers and remote connectors ---------------------------------------------
 
 
+def _endpoint(value: str | None) -> str:
+    return (value or "").strip().rstrip("/").lower()
+
+
 def provider_key(record: Any) -> str:
     """The same provider in every environment (R31): type, endpoint and account.
 
     Without an account hint two accounts of the same type would look the same,
     so the provider is its own id, kept when it travels."""
     if record.account_hint:
-        endpoint = (record.endpoint or "").strip().rstrip("/").lower()
-        return f"acct:{record.type}|{endpoint}|{record.account_hint}"
+        return f"acct:{record.type}|{_endpoint(record.endpoint)}|{record.account_hint}"
     return f"id:{record.id}"
+
+
+#: The other library keys a provider answers to (K1): `{key: provider id}`.
+KEY_PROVIDER_LIBRARY_KEYS = "library.provider_keys"
+
+
+def joined_keys(ctx: Any) -> dict[str, str]:
+    raw = ctx.config_repo.get_json(KEY_PROVIDER_LIBRARY_KEYS)
+    return {str(k): str(v) for k, v in raw.items()} if isinstance(raw, dict) else {}
+
+
+def provider_keys(record: Any, joined: dict[str, str]) -> list[str]:
+    """Every library key this provider answers to, its own first."""
+    own = provider_key(record)
+    return [own, *sorted(k for k, pid in joined.items() if pid == record.id and k != own)]
+
+
+def find_provider(ctx: Any, key: str) -> Any:
+    """The provider here that answers to a library key, if any."""
+    target = joined_keys(ctx).get(key)
+    if target:
+        record = ctx.provider_repo.get(target)
+        if record is not None:
+            return record
+    for record in ctx.provider_repo.list():
+        if provider_key(record) == key:
+            return record
+    return None
+
+
+def same_provider(record: Any, value: dict[str, Any]) -> bool:
+    """K1: a provider two environments already had, under the same name.
+
+    Same type, sign-in, endpoint and alias, and no account on either side (with
+    one, the account is the key already). Each environment keeps its own key, so
+    joining them moves no secret."""
+    return (
+        record.type == value.get("type")
+        and (record.auth_method or "api-key") == (value.get("auth_method") or "api-key")
+        and _endpoint(record.endpoint) == _endpoint(value.get("endpoint"))
+        and not record.account_hint
+        and not value.get("account_hint")
+        and record.alias == str(value.get("alias") or "")
+    )
 
 
 class ProviderKind(Kind):
@@ -421,6 +468,8 @@ class ProviderKind(Kind):
 
     def read(self) -> tuple[dict[str, Piece], set[str]]:
         ctx = self.env.ctx
+        self._fold_copies()
+        joined = joined_keys(ctx)
         pieces: dict[str, Piece] = {}
         for record in ctx.provider_repo.list():
             if not self._shared(record):
@@ -450,15 +499,118 @@ class ProviderKind(Kind):
             }
             hashed = {k: v for k, v in value.items() if k not in self.LOCAL}
             hashed["models"] = [item["model"] for item in value["models"]]
-            key = provider_key(record)
-            pieces[key] = Piece(key, value_hash(hashed), value, record.alias)
+            fingerprint = value_hash(hashed)
+            # A joined provider answers to each key: none of them looks deleted.
+            for key in provider_keys(record, joined):
+                pieces[key] = Piece(key, fingerprint, value, record.alias)
         return pieces, set()
 
     def _find(self, key: str) -> Any:
-        for record in self.env.ctx.provider_repo.list():
-            if provider_key(record) == key:
-                return record
-        return None
+        return find_provider(self.env.ctx, key)
+
+    def _join(self, key: str, record: Any, now: str) -> None:
+        joined = joined_keys(self.env.ctx)
+        joined[key] = record.id
+        self.env.ctx.config_repo.set_json(KEY_PROVIDER_LIBRARY_KEYS, joined, now)
+
+    def _fold_copies(self) -> None:
+        """K1: a copy made before 0.4.6 joins the provider it copied.
+
+        A provider two environments already had arrived as a copy with the other
+        environment's name as a suffix («opencode-go-saturno»), without its key.
+        It folds into the one here: that one answers to the copy's library key,
+        so nothing is deleted anywhere, and what pointed at the copy (its models,
+        conversations, the active provider and the model roles) points at it."""
+        ctx = self.env.ctx
+        records = [r for r in ctx.provider_repo.list() if self._shared(r)]
+        # The names of the environments this one synced with: a copy carries one.
+        slugs = {
+            env_slug(row["name"])
+            for row in ctx.db.query("SELECT name FROM library_scopes WHERE name IS NOT NULL")
+            if row["name"]
+        }
+        if not slugs or len(records) < 2:
+            return
+        for copy in records:
+            if ctx.provider_repo.get_credential(copy.id) is not None or copy.account_hint:
+                continue
+            keeper = next(
+                (
+                    r
+                    for r in records
+                    if r.id != copy.id
+                    and _suffixed(copy.alias, r.alias, slugs)
+                    and same_provider(r, {**self._as_value(copy), "alias": r.alias})
+                ),
+                None,
+            )
+            if keeper is not None:
+                self._fold(copy, keeper)
+
+    @staticmethod
+    def _as_value(record: Any) -> dict[str, Any]:
+        return {
+            "type": record.type,
+            "auth_method": record.auth_method,
+            "endpoint": record.endpoint,
+            "account_hint": record.account_hint,
+        }
+
+    def _fold(self, copy: Any, keeper: Any) -> None:
+        from rinari.application.provider_service import KEY_ACTIVE_MODEL, KEY_ACTIVE_PROVIDER
+        from rinari.models.roles import KEY_AUXILIARY, KEY_FALLBACK
+        from rinari.storage.records import ConfigValue
+
+        ctx = self.env.ctx
+        now = self.env.now()
+        have = {m.provider_model_id: m for m in ctx.model_repo.list(keeper.id)}
+        moved: dict[str, str] = {}
+        with ctx.db.transaction():
+            for model in ctx.model_repo.list(copy.id):
+                same = have.get(model.provider_model_id)
+                if same is not None:
+                    moved[model.id] = same.id
+                    continue
+                alias = model.alias
+                if ctx.model_repo.get_by_alias(keeper.id, alias) is not None:
+                    alias = model.provider_model_id
+                ctx.db.execute(
+                    "UPDATE models SET provider_id = ?, alias = ?, updated_at = ? WHERE id = ?",
+                    (keeper.id, alias, now, model.id),
+                )
+                have[model.provider_model_id] = model
+            ctx.db.execute(
+                "UPDATE sessions SET provider_id = ? WHERE provider_id = ?",
+                (keeper.id, copy.id),
+            )
+            for table in ("session_resumes",):
+                ctx.db.execute(
+                    f"UPDATE {table} SET provider_id = ? WHERE provider_id = ?",
+                    (keeper.id, copy.id),
+                )
+            for old, new in moved.items():
+                ctx.db.execute("UPDATE sessions SET model_id = ? WHERE model_id = ?", (new, old))
+                # Scheduled tasks and Agency agents name a model by its id too.
+                for table in ("scheduled_tasks", "agency_agents"):
+                    ctx.db.execute(f"UPDATE {table} SET model = ? WHERE model = ?", (new, old))
+            for key in (KEY_ACTIVE_MODEL, KEY_FALLBACK, KEY_AUXILIARY):
+                if ctx.config_repo.get(key) in moved:
+                    value = moved[ctx.config_repo.get(key)]
+                    ctx.config_repo.set(ConfigValue(key=key, value=value, updated_at=now))
+            if ctx.config_repo.get(KEY_ACTIVE_PROVIDER) == copy.id:
+                ctx.config_repo.set(
+                    ConfigValue(key=KEY_ACTIVE_PROVIDER, value=keeper.id, updated_at=now)
+                )
+            joined = joined_keys(ctx)
+            for key, pid in list(joined.items()):
+                if pid == copy.id:
+                    joined[key] = keeper.id
+            joined[provider_key(copy)] = keeper.id
+            ctx.config_repo.set_json(KEY_PROVIDER_LIBRARY_KEYS, joined, now)
+            for old in moved:
+                ctx.model_repo.delete(old)
+            ctx.provider_repo.delete(copy.id)
+        logger.info("library: %s folded into %s (K1)", copy.alias, keeper.alias)
 
     def _free_alias(self, wanted: str, origin: dict[str, str] | None) -> str:
         repo = self.env.ctx.provider_repo
@@ -483,7 +635,21 @@ class ProviderKind(Kind):
         validate_provider_type(value["type"], value.get("auth_method"), settings.get("protocol"))
         now = self.env.now()
         record = self._find(key)
+        joining = False
+        if record is None:
+            # K1: the one here with the same name joins it instead of a copy.
+            record = next(
+                (
+                    r
+                    for r in ctx.provider_repo.list()
+                    if self._shared(r) and same_provider(r, value)
+                ),
+                None,
+            )
+            joining = record is not None
         with ctx.db.transaction():
+            if joining:
+                self._join(key, record, now)
             if record is None:
                 wanted_id = key[3:] if key.startswith("id:") else None
                 record = ProviderRecord(
@@ -508,7 +674,8 @@ class ProviderKind(Kind):
             else:
                 record.endpoint = value.get("endpoint")
                 record.settings = settings
-                record.enabled = bool(value.get("enabled", True))
+                # On or off stays as this environment has it (K1): only a
+                # provider that arrives new takes it from where it was made.
                 record.updated_at = now
                 ctx.provider_repo.update(record)
             # Its models join the ones here: removing one here is not a reason
@@ -569,6 +736,15 @@ class ProviderKind(Kind):
             switch_to = others[0].id if others else None
         # The key, if this environment had one, stays retained (section 6).
         providers.remove(record.id, switch_to=switch_to, keep_credentials=True)
+
+
+def _suffixed(alias: str, base: str, slugs: set[str]) -> bool:
+    """`alias` is `base` plus an environment's name, as a copy was named (R31)."""
+    for slug in slugs:
+        stem = f"{base}-{slug}"
+        if alias == stem or re.fullmatch(re.escape(stem) + r"-\d+", alias):
+            return True
+    return False
 
 
 def _strip_owned(value: Any) -> Any:
@@ -866,19 +1042,36 @@ class SkillKind(Kind):
             name, _, stamp = entry.name.rpartition("~")
             if not entry.is_dir() or not stamp.isdigit():
                 continue
-            items.append({"id": entry.name, "name": name, "deleted_at": int(stamp)})
+            items.append(
+                {
+                    "id": entry.name,
+                    "name": name,
+                    "deleted_at": int(stamp),
+                    # Round 0.4.5: keeping the other version of a conflict sets this
+                    # one aside under the same name, which is still installed.
+                    "replaced": (self._base() / name).is_dir(),
+                }
+            )
         return items
 
     def restore(self, trash_id: str) -> str:
+        """Back where it was; a version set aside comes back as a copy, off."""
         folder = self._base() / TRASH_DIR / trash_id
         name, _, stamp = trash_id.rpartition("~")
         if "/" in trash_id or "\\" in trash_id or not stamp.isdigit() or not folder.is_dir():
             raise FileNotFoundError(trash_id)
         target = self._base() / name
-        if target.exists():
-            raise FileExistsError(name)
-        folder.replace(target)
-        return name
+        if not target.exists():
+            folder.replace(target)
+            return name
+        copy = self.free_name(f"{name}-previous")
+        skill_md = folder / "SKILL.md"
+        if skill_md.is_file():
+            fields, body = _skill_fields(skill_md)
+            _write_skill(skill_md, {**dict(fields), "name": copy}, body)
+        folder.replace(self._base() / copy)
+        self.env.ctx.skill_repo.upsert(copy, enabled=False, updated_at=self.env.now())
+        return copy
 
     def free_name(self, wanted: str) -> str:
         base = self._base()

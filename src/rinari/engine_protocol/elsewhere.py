@@ -310,10 +310,15 @@ class Elsewhere:
         model = ctx.model_repo.get(record.model_id) if record.model_id else None
         if provider is None:
             return None
+        from rinari.library.kinds import provider_key
+
         return {
             "type": provider.type,
             "endpoint": provider.endpoint,
             "account_hint": provider.account_hint,
+            "auth_method": provider.auth_method,
+            # G-3: the same provider in the shared library, account or not.
+            "library_key": provider_key(provider),
             "provider": provider.alias,
             "model": model.provider_model_id if model is not None else None,
             "label": model.alias if model is not None else None,
@@ -344,6 +349,8 @@ class Elsewhere:
                 "title": record.title,
                 "mode": record.mode,
                 "permission_profile": record.permission_profile,
+                # G-2: it goes on in the same profile there, when that one exists.
+                "rinari_profile_id": record.rinari_profile_id,
                 "compact_state": record.compact_state,
                 "active_skills": [list(pair) for pair in (record.active_skills or ())],
                 "git_branch": record.git_branch,
@@ -434,35 +441,64 @@ class Elsewhere:
                 found = candidate
         return found
 
+    def _same_providers(self, wanted: dict[str, Any]) -> list[Any]:
+        """The providers here that are the one the conversation used, best first.
+
+        The library's key says it for sure (an account, or the provider the
+        library brought or joined, K1). Without it, an older package: the same
+        account, then the same type, endpoint and name, then the only one of that
+        type at that endpoint (G-3)."""
+        from rinari.library.kinds import find_provider
+
+        enabled = self._services.providers.list(include_disabled=False)
+        by_id = {provider.id: provider for provider in enabled}
+        found: list[Any] = []
+
+        def add(provider: Any) -> None:
+            if provider is not None and provider.id in by_id and provider not in found:
+                found.append(by_id[provider.id])
+
+        if wanted.get("library_key"):
+            add(find_provider(self._ctx, str(wanted["library_key"])))
+        same_place = [
+            provider
+            for provider in enabled
+            if provider.type == wanted.get("type")
+            and _same_endpoint(provider.endpoint, wanted.get("endpoint"))
+        ]
+        if wanted.get("account_hint"):
+            for provider in same_place:
+                if provider.account_hint == wanted.get("account_hint"):
+                    add(provider)
+            return found
+        for provider in same_place:
+            if not provider.account_hint and provider.alias == wanted.get("provider"):
+                add(provider)
+        unnamed = [provider for provider in same_place if not provider.account_hint]
+        if len(unnamed) == 1:
+            add(unnamed[0])
+        return found
+
     def _find_model(self, wanted: dict[str, Any] | None) -> dict[str, Any]:
         """The same provider and model here (R31), or the active one and why not."""
         ctx = self._ctx
-        if wanted and wanted.get("account_hint") and wanted.get("model"):
-            for provider in self._services.providers.list(include_disabled=False):
-                if (
-                    provider.type == wanted.get("type")
-                    and _same_endpoint(provider.endpoint, wanted.get("endpoint"))
-                    and provider.account_hint
-                    and provider.account_hint == wanted.get("account_hint")
-                ):
-                    model = ctx.model_repo.get_by_provider_model_id(
-                        provider.id, str(wanted["model"])
-                    )
-                    if model is not None:
-                        return {
-                            "kept": True,
-                            "provider_id": provider.id,
-                            "model_id": model.id,
-                            "provider": provider.alias,
-                            "model": model.provider_model_id,
-                        }
-        reason = (
-            "no_model"
-            if not wanted
-            else "no_account"
-            if not wanted.get("account_hint")
-            else "not_here"
-        )
+        if wanted and wanted.get("model"):
+            for provider in self._same_providers(wanted):
+                model = ctx.model_repo.get_by_provider_model_id(provider.id, str(wanted["model"]))
+                if model is not None:
+                    return {
+                        "kept": True,
+                        # Only the same account may take the provider's own state.
+                        "same_account": bool(
+                            wanted.get("account_hint")
+                            and provider.account_hint == wanted.get("account_hint")
+                        ),
+                        "provider_id": provider.id,
+                        "model_id": model.id,
+                        "provider": provider.alias,
+                        "model": model.provider_model_id,
+                    }
+        reason = "no_model" if not wanted else "not_here"
         current = None
         with contextlib.suppress(Exception):
             current = self._services.providers.current()
@@ -525,10 +561,14 @@ class Elsewhere:
         # The repo is here: it goes on in that project even at another commit (the
         # owner wants to work in that repo; the check said so). No repo: a chat.
         in_project = bool(project and project.get("found"))
+        chat: dict[str, Any] = {"chat": True, "title": data.get("title") or None}
+        profile = data.get("rinari_profile_id")
+        # G-2: it was born in the server's active profile and the app, filtering by
+        # its own, never showed it. The library brings the profiles along.
+        if isinstance(profile, str) and self._services.rinari_profiles.store.exists(profile):
+            chat["rinari_profile_id"] = profile
         created = self._create_session(
-            {"project_id": project["project_id"]}
-            if in_project
-            else {"chat": True, "title": data.get("title") or None}
+            {"project_id": project["project_id"]} if in_project else chat
         )["session"]["id"]
         try:
             self._fill(package_zip, package, created, old_id, model, project)
@@ -620,8 +660,10 @@ class Elsewhere:
                         attachments=item.get("attachments") or None,
                         display_content=item.get("display_content"),
                         origin=item.get("origin") if isinstance(item.get("origin"), dict) else None,
-                        # Provider-specific state only means something to the same one.
-                        continuation=item.get("continuation") if model.get("kept") else None,
+                        # Provider-specific state only means something to the same account.
+                        continuation=item.get("continuation")
+                        if model.get("same_account")
+                        else None,
                     )
                 )
         record = self._services.sessions.show(session_id)

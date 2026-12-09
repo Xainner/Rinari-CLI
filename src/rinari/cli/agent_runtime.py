@@ -210,6 +210,18 @@ def _runtime_facts(services: ServiceContainer, record: SessionRecord) -> dict[st
             if now.hour < 19
             else "evening"
         )
+    moved = getattr(record, "continued_from", None)
+    if isinstance(moved, dict):
+        # The Presence read «saturno» from an earlier hostname and «Desktop-Xainner»
+        # later and thought she had been wrong: nothing said the conversation moved.
+        where = str((moved.get("environment") or {}).get("name") or "another environment")
+        when = str(moved.get("at") or "")[:16].replace("T", " ")
+        facts["continued_here"] = (
+            f"this conversation continued here from {where}"
+            + (f" at {when} UTC" if when else "")
+            + ": what tools showed before then (files, hostname, processes) was on that "
+            "machine or an earlier one, not this one"
+        )
     if os.name == "nt":
         facts["shell"] = (
             "shell.exec `command` runs in cmd.exe: chain with &&, not a semicolon; "
@@ -354,9 +366,11 @@ def _agency_agent(services: ServiceContainer, record: SessionRecord) -> dict | N
 
 
 def _agent_soul(services: ServiceContainer, agent: dict, record: SessionRecord) -> str:
-    """D-34: the Soul an agent speaks with: the one on its card (or the one the owner set
-    on this conversation), never Rinari's active Soul. Empty: its card is its identity."""
-    soul_id = agent.get("soul_id") or record.soul_id
+    """D-34: the Soul an agent speaks with: the one on its card, never Rinari's.
+
+    Empty: its card is its identity. Not the conversation's either (M-3): a new
+    conversation takes its profile's Soul, so agents spoke as tsundere Rinari."""
+    soul_id = agent.get("soul_id")
     if not soul_id:
         return ""
     try:

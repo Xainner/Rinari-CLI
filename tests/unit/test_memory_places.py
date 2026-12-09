@@ -70,6 +70,8 @@ def test_the_model_chooses_chat_and_the_owner_changes_it_on_the_card(app_ctx, tm
     memory, ctx, _ = _tool_ctx(app_ctx, tmp_path)
     proposed = _propose_chat(ctx)
     assert proposed.ok and proposed.data["status"] == "pending"
+    assert proposed.data["place"] == "chat"
+    assert proposed.data["read"] == "read only in this conversation"
     [candidate] = memory.list_candidates()
     assert candidate["place"] == "chat" and candidate["place_ref"] == SESSION
     approved = memory.resolve_candidate(candidate["id"], "allow_once", place="general")
@@ -201,3 +203,18 @@ def test_the_list_names_the_origin_conversation(app_ctx, tmp_path) -> None:
     assert origins["Saved here"] == {"session_id": "ses_origin", "title": "t", "exists": True}
     assert origins["Learned before 0.4.0"]["session_id"] == "ses_origin"
     assert origins["No origin"] is None
+
+
+def test_the_result_says_where_the_record_is_read_back(app_ctx) -> None:
+    """Presence, 8-dic: she said «your general memory» of a chat-only record."""
+    memory = MemoryService(app_ctx)
+    here = memory.remember_user(
+        "Calls herself waifu", kind="fact", topic="nick", place="chat", place_ref="ses_a"
+    )
+    assert here["place"] == "chat" and here["read"] == "read only in this conversation"
+    again = memory.remember_user(
+        "Calls herself waifu", kind="fact", topic="nick", place="chat", place_ref="ses_a"
+    )
+    assert again["action"] == "refreshed" and again["place"] == "chat"
+    everywhere = memory.remember_user("Prefers short answers", kind="preference", topic="tone")
+    assert everywhere["place"] == "general" and everywhere["read"] == "read in every conversation"

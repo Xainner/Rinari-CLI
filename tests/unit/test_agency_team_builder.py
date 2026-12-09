@@ -133,6 +133,17 @@ def test_the_chief_is_one_of_the_agents_and_steps_name_them() -> None:
     assert validate_plan(no_chief, Inventory())[0]["team"]["chief"] == "lector"
 
 
+def test_the_chief_is_never_read_only() -> None:
+    """G-4: a read-only chief could not create the routines the owner asked for."""
+    raw = _plan()
+    for agent in raw["agents"]:
+        agent["permission_profile"] = "read-only"
+    plan, notes = validate_plan(raw, Inventory())
+    profiles = {a["key"]: a["permission_profile"] for a in plan["agents"]}
+    assert profiles == {"lector": "workspace", "archivo": "read-only"}
+    assert any("chief" in note for note in notes)
+
+
 def test_a_slip_drops_its_part_and_never_the_whole_proposal() -> None:
     raw = _plan(
         routines=[

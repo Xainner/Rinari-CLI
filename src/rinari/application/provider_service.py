@@ -71,6 +71,30 @@ KEY_ACTIVE_MODEL = "active_model"
 #: it by default is not settled, so nobody gets it without asking.
 KEY_EXTERNAL_RUNTIMES = "providers.external_runtimes"
 
+#: `details["credential"]` of the error for a provider with no key here.
+MISSING_KEY = "missing"
+
+
+def missing_key_error(record: ProviderRecord):
+    """An AUTH failure that names the provider and says where its key is."""
+    from rinari.providers.errors import ProviderError, ProviderErrorCode
+
+    error = ProviderError(
+        f"{record.alias} has no API key in this environment",
+        code=ProviderErrorCode.AUTH,
+        retryable=False,
+        provider=record.alias,
+        hint=(
+            "Keys do not travel with your library: copy it from an environment where "
+            "this provider is connected (Settings → Your library) or set it here with "
+            f"`rinari providers auth {record.alias}`."
+        ),
+    )
+    error.details["credential"] = MISSING_KEY
+    error.details["provider_id"] = record.id
+    error.details["provider_alias"] = record.alias
+    return error
+
 
 class ProviderService:
     def __init__(
@@ -512,10 +536,20 @@ class ProviderService:
                 # La retención se registra en su propia tabla: la metadata se
                 # borra en cascada con el proveedor y no sirve para esto.
                 self._ctx.provider_repo.retain_credential(credential, retained_at=self._now())
+            self._forget_library_keys(record.id)
             self._ctx.provider_repo.delete(record.id)
         if credential is not None and not keep_credentials:
             self._credentials.delete(credential.secret_ref)
         return record
+
+    def _forget_library_keys(self, provider_id: str) -> None:
+        """The library keys it answered to (K1) go with it."""
+        from rinari.library.kinds import KEY_PROVIDER_LIBRARY_KEYS, joined_keys
+
+        joined = joined_keys(self._ctx)
+        left = {key: pid for key, pid in joined.items() if pid != provider_id}
+        if left != joined:
+            self._ctx.config_repo.set_json(KEY_PROVIDER_LIBRARY_KEYS, left, self._now())
 
     def _stage_candidate(self, provider_id: str, secret: str) -> str:
         def record_candidate(ref):
@@ -771,6 +805,22 @@ class ProviderService:
             return None
         return self._credentials.resolve(ref)
 
+    def missing_key(self, record: ProviderRecord) -> bool:
+        """An API-key provider with no key in this environment.
+
+        Creating one always asks for its key, so this is a provider that came
+        from your library: keys do not travel with it (E7c)."""
+        return record.auth_method == "api-key" and self.credential_ref(record) is None
+
+    def secret_for_call(self, record: ProviderRecord) -> str | None:
+        """The secret for a request to the provider.
+
+        A provider with no key here fails before anything goes out, saying so,
+        instead of reaching the provider without its key and getting a bare 401."""
+        if self.missing_key(record):
+            raise missing_key_error(record)
+        return self.resolve_secret(record)
+
     def set_oauth(self, ref, bundle):
         import json
 
@@ -784,8 +834,11 @@ class ProviderService:
 
     def test(self, ref: str) -> ProviderHealth:
         record = self.get(ref)
-        adapter = adapter_for(record, self._client)
-        health = adapter.health(self.resolve_secret(record), record.endpoint)
+        if self.missing_key(record):
+            health = ProviderHealth(connected=False, detail=missing_key_error(record).message)
+        else:
+            adapter = adapter_for(record, self._client)
+            health = adapter.health(self.resolve_secret(record), record.endpoint)
         with self._ctx.db.transaction():
             record.status_connected = health.connected
             record.status_checked_at = self._now()

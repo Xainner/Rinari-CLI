@@ -129,3 +129,20 @@ def test_unconfigured_generation_omits_vision_cap(tmp_path):
 def test_invalid_policy_rejected(value):
     with pytest.raises(ValueError):
         validate(value)
+
+
+@pytest.mark.parametrize(
+    ("known", "expected"), [(128_000, 32_000), (20_000, 20_000), (4_096, 8192), (None, 8192)]
+)
+def test_a_provider_that_needs_a_limit_gets_what_the_model_can_write(tmp_path, known, expected):
+    """G-1: Opus was cut at the adapter's 8192 while the catalog said 128k."""
+    router = ModelRouter.__new__(ModelRouter)
+    router.adapter = lambda p: SimpleNamespace(default_max_tokens=8192)
+    router._providers = SimpleNamespace(_ctx=SimpleNamespace(home=tmp_path))
+    capabilities = {"max_output_tokens": known} if known else None
+    result = router.generation_request(
+        SimpleNamespace(type="custom", endpoint=None, settings={}),
+        SimpleNamespace(id="m", provider_model_id="remote", settings={}, capabilities=capabilities),
+        ModelRequest(model="m", messages=(ChatMessage.user("write a lot"),)),
+    )
+    assert result.max_tokens == expected

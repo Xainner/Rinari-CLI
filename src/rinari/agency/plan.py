@@ -137,7 +137,8 @@ invent a connector, a product or a name that is not in the inventory.
 exact name; if one clearly fits a job and the owner did not say, set "suggest_reuse" to its \
 exact name (the owner decides). Otherwise the agent is new.
 - "permission_profile": "read-only" if the agent only reads, "workspace" by default, \
-"full-access" only if the owner asked for it to act without asking.
+"full-access" only if the owner asked for it to act without asking. Never "read-only" for the \
+chief: it creates the routines and flows the owner asks for.
 - Never ask for or write passwords, keys, tokens or accounts.
 - If something that changes the team is unclear (what the work is, where results go when \
 the owner implied a place, how often when the owner implied it repeats), answer ONLY \
@@ -452,6 +453,12 @@ def validate_plan(raw: Any, inventory: Inventory) -> tuple[dict[str, Any], list[
     if not name:
         raise PlanError('"team.name" is required.')
     chief = key_of(team_raw.get("chief")) or agents[0]["key"]
+    for agent in agents:
+        # G-4: the chief creates the routines and flows the owner asks for; read-only
+        # it could not («read-only profile does not record validation state»).
+        if agent["key"] == chief and agent["permission_profile"] == "read-only":
+            agent["permission_profile"] = "workspace"
+            notes.append(f"{agent['name']} is the chief: it works in the project, not read-only.")
     project_folder = _text(team_raw.get("project_folder"), MAX_FOLDER) or None
     if project_folder and not _is_full_path(project_folder):
         notes.append(f"Not a full path, left out: {project_folder}")

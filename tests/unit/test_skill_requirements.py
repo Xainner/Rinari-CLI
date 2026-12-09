@@ -138,3 +138,21 @@ def test_the_catalog_marks_what_cannot_run_here(services):
     assert "[not here:" in line and "rinari-test-missing-program" in line
     plain = next(item for item in catalog.splitlines() if item.startswith("- plain-notes"))
     assert "not here" not in plain
+
+
+def test_a_top_level_requires_block_counts_too(tmp_path):
+    """Round 0.4.5: `requires: bins:` at the top was ignored in silence."""
+    from rinari.skills.manifest import load_skill_manifest
+
+    folder = tmp_path / "needs-tool"
+    folder.mkdir()
+    (folder / "SKILL.md").write_text(
+        "---\nname: needs-tool\ndescription: Uses a tool.\nrequires:\n"
+        "  bins: [rinari-test-missing-program]\n  os: linux\n---\n\nRun it.\n",
+        encoding="utf-8",
+    )
+    manifest = load_skill_manifest(folder, "user")
+    assert manifest.metadata["requires-bins"] == "rinari-test-missing-program"
+    assert manifest.metadata["requires-os"] == "linux"
+    missing = requirements.check(manifest.metadata, manifest.compatibility)["missing"]
+    assert {"kind": "bin", "name": "rinari-test-missing-program"} in missing

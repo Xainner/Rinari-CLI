@@ -2,7 +2,7 @@
   "id": "research",
   "agents": [
     {
-      "permission_profile": "read-only"
+      "permission_profile": "workspace"
     },
     {
       "permission_profile": "read-only"

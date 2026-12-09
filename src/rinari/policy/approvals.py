@@ -69,6 +69,8 @@ class ApprovalOutcome:
     granted: bool
     grant: ApprovalGrant | None = None
     reason: str = ""
+    #: Nobody answered in time (M-11): not a refusal.
+    expired: bool = False
 
 
 AnswerPrompt = Callable[[ApprovalRequest], str]
@@ -113,6 +115,12 @@ class ApprovalEngine:
             self._record(outcome)
             return outcome
         answer = (self._prompt(request) if self._prompt is not None else "n").strip().lower()
+        if answer == "expired":
+            outcome = ApprovalOutcome(
+                granted=False, reason="expired: nobody answered in time", expired=True
+            )
+            self._record(outcome)
+            return outcome
         if answer in ("y", "yes") and "allow_once" in request.choices:
             return self._record(self._issue(request, GrantScope.ONCE, reason="approved once"))
         if (

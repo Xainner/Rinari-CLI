@@ -218,6 +218,11 @@ class ImageService:
                     raise ImageConnectorError(
                         "AUTH_REQUIRED", f"{entry['label']}: the provider is no longer connected"
                     ) from exc
+                if self._services.providers.missing_key(record):
+                    raise ImageConnectorError(
+                        "AUTH_REQUIRED",
+                        f"{entry['label']}: {record.alias} has no API key in this environment",
+                    )
                 key = self._services.providers.resolve_secret(record) or ""
                 endpoint = entry.get("endpoint") or (record.endpoint or endpoint).rstrip("/")
             else:

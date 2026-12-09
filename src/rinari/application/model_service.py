@@ -221,7 +221,7 @@ class ModelService:
         adapter = adapter_for(provider, self._client)
         try:
             discovered = adapter.list_models(
-                self._providers.resolve_secret(provider), provider.endpoint
+                self._providers.secret_for_call(provider), provider.endpoint
             )
         except RinariError:
             raise
@@ -470,7 +470,7 @@ class ModelService:
             try:
                 discovered = {
                     m.provider_model_id: m.capabilities
-                    for m in adapter.list_models(self._providers.resolve_secret(rec), rec.endpoint)
+                    for m in adapter.list_models(self._providers.secret_for_call(rec), rec.endpoint)
                 }
             except Exception as exc:
                 results[rec.alias] = RefreshResult(

@@ -181,6 +181,15 @@ def resolve_tool_name(name: str, names: list[str]) -> str | None:
     return matches[0] if len(matches) == 1 else None
 
 
+#: M-11: what the model hears when an approval lapsed. It read «denied» and told the
+#: owner it would not go around «your decision» when nobody had decided anything.
+APPROVAL_EXPIRED_TEXT = (
+    "Nobody answered the approval in time: the owner did not deny it. Do not call it "
+    "their decision. Tell them what you need it for and ask again when they are back, "
+    "or go on without it."
+)
+
+
 class ToolRuntime:
     def __init__(
         self,
@@ -501,6 +510,8 @@ class ToolRuntime:
                 granted, ctx = self._request_approval(
                     tool, decision, ctx, tool_call_id, mcp=getattr(action, "mcp", None)
                 )
+                if granted is None:
+                    return self._error(ctx, ToolErrorCode.APPROVAL_EXPIRED, APPROVAL_EXPIRED_TEXT)
                 if not granted:
                     return self._error(ctx, ToolErrorCode.APPROVAL_DENIED, decision.reason)
                 approved.append(decision.reason)
@@ -792,10 +803,12 @@ class ToolRuntime:
                 "capability": decision.capability,
                 "reason": outcome.reason,
                 "scope": outcome.grant.scope.value if outcome.grant else None,
+                **({"expired": True} if outcome.expired else {}),
             },
         )
         if not outcome.granted:
-            return False, ctx
+            # None: nobody answered (M-11), which the call site says apart from a «no».
+            return (None if outcome.expired else False), ctx
         if decision.capability == "fs.read" and decision.target and tool.side_effects == "none":
             target = Path(decision.target).resolve()
             sandbox = FilesystemSandbox(

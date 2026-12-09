@@ -324,6 +324,8 @@ class TurnManager:
         # approval_id -> {status, decision}: an answer that arrives after it
         # closed learns what was decided (R14), not its own decision back.
         self._closed_approvals: dict[str, dict[str, Any]] = {}
+        # Set by close(): work that ends while the Engine shuts down wakes nothing.
+        self._closing = False
         # What the host declared it has at hand (environments.HostState).
         self.host: Any = None
         # (session_id, seq) of a turn's end that leaves something to read (D13).
@@ -448,8 +450,12 @@ class TurnManager:
         """Start a turn for work that finished while nobody was waiting.
 
         "started", "busy" (a turn runs: try again later) or "refused" (the
-        conversation is closed, or it was woken too often this hour).
+        conversation is closed, it was woken too often this hour, or the Engine
+        is shutting down: a process that ends then must not start a turn on
+        services that are closing).
         """
+        if self._closing:
+            return "refused"
         if self.has_active_turn(session_id):
             return "busy"
         now = time.monotonic()
@@ -1167,6 +1173,7 @@ class TurnManager:
                     turn.session.token.cancel()
 
     def close(self) -> None:
+        self._closing = True
         self.cancel_all_turns()
         with self._lock:
             threads = list(self._threads.values())
@@ -2874,7 +2881,8 @@ class TurnManager:
                                 },
                             )
                         )
-                    return "n"
+                    # M-11: nobody answered; the runtime tells the model so, not «denied».
+                    return "expired"
         except CancelledError:
             expired = True
             if turn is not None:

@@ -583,6 +583,22 @@ def test_an_agent_can_speak_with_a_saved_soul(server) -> None:
     assert "capitana de barco" not in _system_prompt(services, ana["session_id"])
 
 
+def test_the_conversations_soul_is_not_the_agents(server) -> None:
+    """M-3: a new conversation takes its profile's Soul; agents spoke tsundere."""
+    from rinari.soul.store import SoulStore
+
+    services = server._services
+    SoulStore(services.ctx.home).create(
+        "tsundere-de-prueba",
+        name="Tsundere",
+        identity="# Tsundere\n\nDices «Hmph» y finges fastidio.",
+    )
+    ana = _agent(server, "Ana", instructions="Traduce del inglés al español.")
+    services.sessions.set_soul(ana["session_id"], "tsundere-de-prueba")
+    prompt = _system_prompt(services, ana["session_id"])
+    assert "finges fastidio" not in prompt and "Traduce del inglés" in prompt
+
+
 def test_a_post_and_a_rule_run_also_use_the_agents_persona(server, turns) -> None:
     services = server._services
     ana, beto = _agent(server, "Ana"), _agent(server, "Beto")

@@ -339,6 +339,10 @@ def scheduled(method):
     return wrapped
 
 
+#: The most a request reserves for the answer when nothing set a limit (G-1).
+OUTPUT_CEILING = 32_000
+
+
 class ModelRouter:
     def __init__(
         self,
@@ -504,6 +508,13 @@ class ModelRouter:
         limit = config.get("models", {}).get(model.id, generation.get("max_tokens"))
         if limit is None:
             limit = self.adapter(provider).default_max_tokens
+            # G-1: a provider that needs a limit got 8192 even for a model that
+            # writes far more, and adaptive thinking spends it first. What the
+            # catalog says the model can write, up to a ceiling that leaves the
+            # window for the conversation.
+            known = effective_metadata(provider, model).get("max_output_tokens")
+            if limit is not None and type(known) is int and known > limit:
+                limit = min(known, OUTPUT_CEILING)
         return replace(
             request,
             model=model.provider_model_id,
@@ -648,7 +659,7 @@ class ModelRouter:
         from rinari.providers.errors import ProviderError, ProviderErrorCode
         from rinari.shared.errors import NetworkError, ProviderModelError
 
-        secret = self._providers.resolve_secret(provider)
+        secret = self._providers.secret_for_call(provider)
         try:
             return call(secret)
         except NetworkError as exc:
