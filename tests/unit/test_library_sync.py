@@ -310,6 +310,15 @@ def test_two_versions_of_a_skill_keep_both_and_the_copy_is_off(envs):
     assert "Edited on the PC." in hub_md.read_text("utf-8")
     assert not (Path(hub.services.skills.user_skills_dir()) / "deploy-pc-de-casa").exists()
     _quiet(pc, hub)
+    # Round 0.4.5: the version set aside is said as such, and comes back as a copy.
+    [aside] = pc.call("library.view")["trash"]
+    assert aside["name"] == "deploy" and aside["replaced"] is True
+    restored = pc.call("library.trash.restore", {"id": aside["id"]})["restored"]
+    assert restored == "deploy-previous"
+    pc_base = Path(pc.services.skills.user_skills_dir())
+    assert "Edited on the server." in (pc_base / restored / "SKILL.md").read_text("utf-8")
+    assert "name: deploy-previous" in (pc_base / restored / "SKILL.md").read_text("utf-8")
+    assert pc.ctx.skill_repo.get(restored)["enabled"] == 0
 
 
 def test_a_skill_deleted_elsewhere_waits_in_the_trash(envs):

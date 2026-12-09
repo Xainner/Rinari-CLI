@@ -80,5 +80,6 @@ def language_note(language: str | None) -> str | None:
     return (
         f"The user is writing in {language}. Write every user-facing sentence in {language}, "
         "including openings before tool calls, progress notes, questions and the final answer, "
-        "until the user writes in another language."
+        "until the user writes in another language. Match the user's own variety of it "
+        "(their spelling and words, e.g. Latin American or Spain Spanish), not a default one."
     )

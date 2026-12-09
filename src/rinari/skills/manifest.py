@@ -33,6 +33,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from rinari.skills.catalog import skill_version
 from rinari.skills.frontmatter import as_list, as_str_map, as_text, read_frontmatter
@@ -85,6 +86,24 @@ PROCEDURE_EXAMPLE = (
     "when to use it.\\n---\\n# Procedure\\n## Prepare\\n1. First step.\\n## Run\\n"
     "2. Next step.\\n# Verification\\n- How to check it worked.'"
 )
+
+
+def _fold_requires(raw: Any, metadata: dict[str, str]) -> None:
+    """A top-level ``requires: {bins, os}`` (other tools write it so) counts as
+    ``metadata: requires-bins / requires-os``. Round 0.4.5: it was ignored in silence."""
+    if not isinstance(raw, dict):
+        return
+    for key, target in (("bins", "requires-bins"), ("os", "requires-os")):
+        value = raw.get(key)
+        items = (
+            [str(item).strip() for item in value if str(item).strip()]
+            if isinstance(value, list)
+            else [str(value).strip()]
+            if isinstance(value, str) and value.strip()
+            else []
+        )
+        if items and not metadata.get(target):
+            metadata[target] = ", ".join(items)
 
 
 def _section_title(title: str) -> str:
@@ -264,6 +283,7 @@ def load_skill_manifest(path: str | Path, source: str) -> SkillManifest:
     sections = _split_sections(body)
     skill_format = "rinari" if _RINARI_KEYS & set(fields) or "procedure" in sections else "standard"
     metadata = as_str_map(fields.get("metadata"))
+    _fold_requires(fields.get("requires"), metadata)
 
     name = as_text(fields.get("name")) or skill_md.parent.name
     if not _NAME_RE.match(name):

@@ -1042,19 +1042,36 @@ class SkillKind(Kind):
             name, _, stamp = entry.name.rpartition("~")
             if not entry.is_dir() or not stamp.isdigit():
                 continue
-            items.append({"id": entry.name, "name": name, "deleted_at": int(stamp)})
+            items.append(
+                {
+                    "id": entry.name,
+                    "name": name,
+                    "deleted_at": int(stamp),
+                    # Round 0.4.5: keeping the other version of a conflict sets this
+                    # one aside under the same name, which is still installed.
+                    "replaced": (self._base() / name).is_dir(),
+                }
+            )
         return items
 
     def restore(self, trash_id: str) -> str:
+        """Back where it was; a version set aside comes back as a copy, off."""
         folder = self._base() / TRASH_DIR / trash_id
         name, _, stamp = trash_id.rpartition("~")
         if "/" in trash_id or "\\" in trash_id or not stamp.isdigit() or not folder.is_dir():
             raise FileNotFoundError(trash_id)
         target = self._base() / name
-        if target.exists():
-            raise FileExistsError(name)
-        folder.replace(target)
-        return name
+        if not target.exists():
+            folder.replace(target)
+            return name
+        copy = self.free_name(f"{name}-previous")
+        skill_md = folder / "SKILL.md"
+        if skill_md.is_file():
+            fields, body = _skill_fields(skill_md)
+            _write_skill(skill_md, {**dict(fields), "name": copy}, body)
+        folder.replace(self._base() / copy)
+        self.env.ctx.skill_repo.upsert(copy, enabled=False, updated_at=self.env.now())
+        return copy
 
     def free_name(self, wanted: str) -> str:
         base = self._base()
