@@ -349,6 +349,8 @@ class Elsewhere:
                 "title": record.title,
                 "mode": record.mode,
                 "permission_profile": record.permission_profile,
+                # G-2: it goes on in the same profile there, when that one exists.
+                "rinari_profile_id": record.rinari_profile_id,
                 "compact_state": record.compact_state,
                 "active_skills": [list(pair) for pair in (record.active_skills or ())],
                 "git_branch": record.git_branch,
@@ -559,10 +561,14 @@ class Elsewhere:
         # The repo is here: it goes on in that project even at another commit (the
         # owner wants to work in that repo; the check said so). No repo: a chat.
         in_project = bool(project and project.get("found"))
+        chat: dict[str, Any] = {"chat": True, "title": data.get("title") or None}
+        profile = data.get("rinari_profile_id")
+        # G-2: it was born in the server's active profile and the app, filtering by
+        # its own, never showed it. The library brings the profiles along.
+        if isinstance(profile, str) and self._services.rinari_profiles.store.exists(profile):
+            chat["rinari_profile_id"] = profile
         created = self._create_session(
-            {"project_id": project["project_id"]}
-            if in_project
-            else {"chat": True, "title": data.get("title") or None}
+            {"project_id": project["project_id"]} if in_project else chat
         )["session"]["id"]
         try:
             self._fill(package_zip, package, created, old_id, model, project)

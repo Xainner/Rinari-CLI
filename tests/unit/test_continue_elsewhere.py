@@ -250,6 +250,27 @@ def test_two_providers_of_that_kind_and_neither_named_so_is_not_a_guess(engines)
     assert check["kept"] is False and check["reason"] == "not_here"
 
 
+def test_it_goes_on_in_its_profile_when_that_profile_is_there(engines):
+    """G-2: it was born in the server's active profile and the app never showed it."""
+    pc, pc_services, pc_ctx = engines("PC de casa")
+    server, services, _ctx = engines("Servidor")
+    for engine in (pc, server):
+        _ok(engine, "profile_bundle.create", {"id": "trabajo", "name": "Trabajo"})
+    sid, _ = _conversation(pc, pc_services, pc_ctx)
+    pc_ctx.session_repo.set_rinari_profile([sid], "trabajo")
+    package = _ok(pc, "session.export", {"session_id": sid})["package"]
+    made = _ok(server, "session.import", {"path": package["path"]})["session"]
+    assert made["rinari_profile_id"] == "trabajo"
+    # A profile it does not have: the active one, as before.
+    pc_ctx.session_repo.set_rinari_profile([sid], "default")
+    _ok(pc, "profile_bundle.create", {"id": "solo-pc", "name": "Solo PC"})
+    other, _ = _conversation(pc, pc_services, pc_ctx)
+    pc_ctx.session_repo.set_rinari_profile([other], "solo-pc")
+    package = _ok(pc, "session.export", {"session_id": other})["package"]
+    there = _ok(server, "session.import", {"path": package["path"]})["session"]
+    assert there["rinari_profile_id"] == services.rinari_profiles.active_id()
+
+
 def test_the_same_provider_and_account_keeps_the_model_and_its_state(engines):
     pc, pc_services, pc_ctx = engines("PC de casa", account="owner@example.test")
     server, services, ctx = engines("Servidor", account="owner@example.test")
