@@ -2874,7 +2874,8 @@ class TurnManager:
                                 },
                             )
                         )
-                    return "n"
+                    # M-11: nobody answered; the runtime tells the model so, not «denied».
+                    return "expired"
         except CancelledError:
             expired = True
             if turn is not None:

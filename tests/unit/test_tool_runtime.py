@@ -213,6 +213,18 @@ def test_approval_denied(project) -> None:
     assert not (tmp_path / "nope.txt").exists()
 
 
+def test_an_approval_nobody_answered_is_not_a_denial(project) -> None:
+    """M-11: at the hour, the model read APPROVAL_DENIED and spoke of «your decision»."""
+    tmp_path, root, _ = project
+    ctx = _ctx(tmp_path, root)
+    runtime, _ = _runtime(ctx, tmp_path, answer="expired")
+    result = runtime.execute("fs.write", {"path": "../nope.txt", "content": "x"}, ctx)
+    assert result.ok is False
+    assert result.error.code is ToolErrorCode.APPROVAL_EXPIRED
+    assert "did not deny it" in result.error.message
+    assert not (tmp_path / "nope.txt").exists()
+
+
 def _free_reads(ctx):
     """Production sandboxes read anywhere; the policy guards system secrets."""
     from dataclasses import replace
