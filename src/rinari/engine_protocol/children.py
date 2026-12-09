@@ -366,7 +366,10 @@ class ChildSessions:
             return {"children": self.list(parent_id)}
         if tool == "session.message":
             return self.message(
-                parent_id, str(args.get("child_session_id") or ""), str(args.get("message") or "")
+                parent_id,
+                str(args.get("child_session_id") or ""),
+                str(args.get("message") or ""),
+                reasoning_effort=getattr(turn, "reasoning_effort", None),
             )
         raise InvalidUsageError(f"Unknown child tool: {tool}")
 
@@ -438,8 +441,18 @@ class ChildSessions:
                 )
         return out
 
-    def message(self, parent_session_id: str, child_session_id: str, text: str) -> dict[str, Any]:
-        """The mother writes to one of her own children, never to anyone else (A-4)."""
+    def message(
+        self,
+        parent_session_id: str,
+        child_session_id: str,
+        text: str,
+        *,
+        reasoning_effort: str | None = None,
+    ) -> dict[str, Any]:
+        """The mother writes to one of her own children, never to anyone else (A-4).
+
+        The turn it starts thinks as hard as the mother's (round 0.4.5): its brief
+        did, and the next message fell back to the model's default."""
         child = self.store.get(child_session_id)
         if child is None or child.parent_session_id != parent_session_id:
             raise NotFoundError("That is not a child session of this conversation.")
@@ -466,6 +479,7 @@ class ChildSessions:
             self._turns.start_turn(
                 child_session_id,
                 PARENT_PREFIX + text,
+                reasoning_effort=reasoning_effort,
                 display_message=text,
                 origin={
                     "kind": "user",

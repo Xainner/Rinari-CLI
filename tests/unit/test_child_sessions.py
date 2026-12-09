@@ -186,10 +186,12 @@ def test_the_mother_writes_only_to_her_own_children(server, tmp_path, routed) ->
         mother, title="Migrar", prompt="Migra el módulo de pagos a la API nueva.", origin="start"
     )["child_session_id"]
     assert _wait(lambda: _idle(server, child) and _idle(server, mother))
-    sent = children.message(mother, child, "Usa la versión 2 del cliente.")
+    sent = children.message(mother, child, "Usa la versión 2 del cliente.", reasoning_effort="high")
     assert sent["delivery"] == "turn"
     assert _wait(lambda: len(routed.requests.get(child, [])) == 2)
     assert "Usa la versión 2 del cliente." in _text(routed.requests[child][1])
+    # Round 0.4.5: the next message thinks as hard as the mother, like the brief.
+    assert routed.requests[child][1].reasoning_effort == "high"
     assert "not typed by the user" in _text(routed.requests[child][1])
     from rinari.shared.errors import NotFoundError
 
