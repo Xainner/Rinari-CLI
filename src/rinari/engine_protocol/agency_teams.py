@@ -50,6 +50,9 @@ logger = logging.getLogger(__name__)
 
 MAX_HOPS = 8
 MAX_MENTIONS = 5
+#: How far back the office looks for the same message from the same agent (M-1).
+DUPLICATE_LOOKBACK = 40
+DUPLICATE_MIN_CHARS = 200
 MAX_OFFICE_TEXT = 8000
 TICK_S = 3.0
 SUMMARY_CHARS = 2000
@@ -1113,6 +1116,22 @@ class AgencyTeams:
         the summary quotes). `report`, when given, is filled with who was woken
         and who was not, and why (what `office.say` tells its agent).
         """
+        said = text.strip()
+        if author_agent_id and not system and len(said) >= DUPLICATE_MIN_CHARS:
+            # M-1: woken again in the same chain, the chief posted the same summary
+            # four times. The same report from the same agent in the same work is
+            # already in the office: nothing new to say, nobody to wake. A short
+            # «Listo» may be a new answer: it is never held back.
+            for earlier in reversed(self._repo.messages(team["id"], limit=DUPLICATE_LOOKBACK)):
+                if (
+                    earlier.get("agent_id") == author_agent_id
+                    and (chain_id is None or earlier.get("chain_id") == chain_id)
+                    and (earlier.get("text") or "").strip() == said
+                ):
+                    if report is not None:
+                        report["woken"], report["not_woken"] = [], []
+                        report["already_said"] = True
+                    return earlier
         ids = self._services.ctx.ids
         problems: list[dict[str, Any]] = []
         if system:

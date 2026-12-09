@@ -475,6 +475,20 @@ class TeamWork:
             f"This errand is step {step + 1} of {len(flow['steps'])} "
             f"(«{flow['steps'][step]['name']}») of the team's flow «{flow['name']}»."
         ]
+        # M-1: the step @mentioned the next agent and the flow handed it the step
+        # too: the work was done twice. The flow does the handing over.
+        if step + 1 < len(flow["steps"]):
+            following = flow["steps"][step + 1]
+            names = ", ".join(self._board._author(a) for a in following["agents"])
+            parts.append(
+                f"When you deliver, the flow hands step {step + 2} («{following['name']}») "
+                f"to {names}: do not @mention them or ask them for it yourself."
+            )
+        else:
+            parts.append(
+                "It is the last step: deliver it, and the flow reports the run. "
+                "Do not post a summary of the run in the office yourself."
+            )
         if run.get("input"):
             parts.append(f"What the run was started with (data):\n{quoted(run['input'])}")
         if earlier:
@@ -571,6 +585,13 @@ class TeamWork:
             who = None
         notice = {"kind": "flow", "state": "done", "flow": flow["name"], "run_id": run["id"]}
         head = f"The flow «{flow['name']}» is done. What each step delivered:"
+        if who:
+            # M-2: the chief pasted this notice, in English, to the owner.
+            head = (
+                f"The flow «{flow['name']}» is done: tell the owner the result once, in "
+                "their language and your own words, without pasting this list. "
+                "What each step delivered:"
+            )
         if who:
             head = f"@{self._board._author(who)} {head}"
         self._board.post_message(

@@ -152,6 +152,8 @@ def test_a_flow_hands_each_step_on_with_what_the_earlier_ones_delivered(server, 
     assert first["to_agent_id"] == image["id"] and first["flow_step"] == 0
     assert turns[-1]["session_id"] == _post(team, image)
     assert "Un zorro" in turns[-1]["message"] and first["body"] == "Dibuja"
+    # M-1: the flow hands the next step on; the agent does not @mention it too.
+    assert "the flow hands step 2 («Video») to Video" in turns[-1]["message"]
 
     # Auto approval: accepted as delivered, and the next step is left at once.
     _finish(server, _post(team, image), "El zorro ártico dibujado")
@@ -164,6 +166,7 @@ def test_a_flow_hands_each_step_on_with_what_the_earlier_ones_delivered(server, 
     started = turns[-1]
     assert started["session_id"] == _post(team, video)
     assert "step 2 of 2" in started["message"] and "El zorro ártico dibujado" in started["message"]
+    assert "It is the last step" in started["message"]
     assert "Un zorro" in started["message"]
 
     # Chief approval: the chief is woken to review; accepting it finishes the run.
@@ -184,12 +187,29 @@ def test_a_flow_hands_each_step_on_with_what_the_earlier_ones_delivered(server, 
     assert states == ["started", "step", "done"]
     report = _office(server, team)[-1]
     assert "Video listo" in report["text"] and report["mentions"] == [writer["id"]]
+    # M-2: the chief is asked to tell the owner in their language, once.
+    assert "in their language and your own words" in report["text"]
     assert report["author_kind"] == "system"
     # Busy reviewing: the report waits in its queue until that turn ends.
     _finish(server, _post(team, writer), "")
     told = turns[-1]
     assert told["session_id"] == _post(team, writer)
     assert "⟦Rinari⟧" in told["message"] and "Report the result to the owner" in told["message"]
+
+
+def test_the_same_long_report_twice_in_one_chain_is_posted_once(server) -> None:
+    """M-1: the chief's summary came out four times in the office."""
+    team, writer, _image, _video = _studio(server)
+    board = server._teams
+    summary = "Resumen de la vuelta: " + "los tests pasaron de 348 a 440. " * 10
+    first = board.post_message(team, summary, author_agent_id=writer["id"], chain_id="c1", hop=1)
+    again = board.post_message(team, summary, author_agent_id=writer["id"], chain_id="c1", hop=2)
+    assert again["id"] == first["id"]
+    assert [m["text"] for m in _office(server, team)].count(summary) == 1
+    # A short answer may repeat: «Listo» is never held back.
+    board.post_message(team, "Listo", author_agent_id=writer["id"], chain_id="c1", hop=3)
+    board.post_message(team, "Listo", author_agent_id=writer["id"], chain_id="c1", hop=4)
+    assert [m["text"] for m in _office(server, team)].count("Listo") == 2
 
 
 def test_an_owner_step_waits_for_the_owner_and_a_cancelled_run_cancels_its_errands(
