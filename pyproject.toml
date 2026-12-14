@@ -51,6 +51,9 @@ packages = ["src/rinari"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# A test still running after 5 minutes prints every thread's stack: a hang
+# in CI says where it is before the job's timeout ends it.
+faulthandler_timeout = 300
 
 [tool.ruff]
 line-length = 100

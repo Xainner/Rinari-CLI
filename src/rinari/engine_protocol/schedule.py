@@ -115,14 +115,21 @@ class ScheduleRunner:
         self._thread = threading.Thread(target=self._loop, name="rinari-scheduler", daemon=True)
         self._thread.start()
 
-    def close(self) -> None:
+    def close(self, timeout: float = 5.0) -> None:
+        """Stop and wait for a tick in flight: the Engine closes its database
+        right after."""
         self._stop.set()
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout)
 
     def _loop(self) -> None:
         while not self._stop.is_set():
             try:
                 self.tick()
             except Exception:
+                if self._stop.is_set():
+                    return  # the Engine is closing: nothing to report
                 logger.exception("scheduler tick failed")
             self._stop.wait(TICK_S)
 

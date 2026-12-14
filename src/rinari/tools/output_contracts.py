@@ -35,8 +35,8 @@ FIELDS = {
     "fs.read_lines": (
         "path:s text:s start_line:i end_line:i? total_lines:i? next_line:i? unchanged:b? note:s?"
     ),
-    "fs.write": "path:s bytes_written:i sha256:s",
-    "fs.patch": "path:s replacements:i sha256:s",
+    "fs.write": "path:s bytes_written:i sha256:s line_endings:s?",
+    "fs.patch": "path:s replacements:i sha256:s line_endings:s?",
     "fs.list": "path:s entries:a total_entries:i revision:s next_offset:i?",
     "fs.glob": "root:s pattern:s matches:a truncated:b next_offset:i?",
     "fs.search_text": "root:s pattern:s matches:a files_searched:i truncated:b",

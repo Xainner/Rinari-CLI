@@ -6,6 +6,7 @@ import time
 from rinari.shared.errors import CancelledError
 from rinari.tools.atomic import ContentConflict, replace_text
 from rinari.tools.definition import ToolErrorCode, ToolErrorInfo, ToolResult
+from rinari.tools.line_endings import edit as in_file_endings
 
 EDIT_SCHEMA = {
     "type": "object",
@@ -68,8 +69,11 @@ def patch_files(files, ctx):
                 ),
             )
         updated = original
+        adapted = None
         for edit in row["edits"]:
-            if updated.count(edit["old_string"]) != 1:
+            old, new, endings = in_file_endings(updated, edit["old_string"], edit["new_string"])
+            adapted = adapted or endings
+            if updated.count(old) != 1:
                 return ToolResult(
                     ok=False,
                     error=ToolErrorInfo(
@@ -77,7 +81,7 @@ def patch_files(files, ctx):
                         "Each edit must match exactly once; no files were changed",
                     ),
                 )
-            updated = updated.replace(edit["old_string"], edit["new_string"], 1)
+            updated = updated.replace(old, new, 1)
         from rinari.shared.redaction import REDACTION_WRITE_ERROR, adds_redaction_marker
 
         if adds_redaction_marker(original, updated):
@@ -92,16 +96,18 @@ def patch_files(files, ctx):
                     ToolErrorCode.INVALID_ARGUMENT, "Patched output exceeds 1 MiB; no files changed"
                 ),
             )
-        prepared.append((path, original, updated, digest))
+        prepared.append((path, original, updated, digest, adapted))
     committed = []
+    endings: dict[str, str | None] = {}
     try:
-        for path, original, updated, digest in prepared:
+        for path, original, updated, digest, adapted in prepared:
             if ctx.cancellation:
                 ctx.cancellation.throw_if_cancelled()
             if ctx.deadline_at is not None and time.time() >= ctx.deadline_at:
                 raise TimeoutError("Patch deadline exceeded")
             after = replace_text(path, updated, digest)
             committed.append((path, original, after))
+            endings[str(path)] = adapted
     except Exception as exc:
         rollback = []
         for path, original, after in reversed(committed):
@@ -127,7 +133,14 @@ def patch_files(files, ctx):
     return ToolResult(
         ok=True,
         data={
-            "files": [{"path": str(p), "sha256": h} for p, _, h in committed],
+            "files": [
+                {
+                    "path": str(p),
+                    "sha256": h,
+                    **({"line_endings": endings[str(p)]} if endings.get(str(p)) else {}),
+                }
+                for p, _, h in committed
+            ],
             "file_count": len(committed),
         },
     )

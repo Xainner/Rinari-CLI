@@ -267,14 +267,22 @@ class AgencyTeams:
         self._thread = threading.Thread(target=self._loop, name="agency-board", daemon=True)
         self._thread.start()
 
-    def close(self) -> None:
+    def close(self, timeout: float = 5.0) -> None:
+        """Stop ticking and wait for a tick in flight: the Engine closes its
+        database right after, and a tick still running then failed with
+        «Cannot operate on a closed database»."""
         self._stop.set()
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout)
 
     def _loop(self) -> None:
         while not self._stop.wait(TICK_S):
             try:
                 self.tick()
             except Exception:  # never stop the board on one bad errand
+                if self._stop.is_set():
+                    return  # the Engine is closing: nothing to report
                 logger.exception("agency board tick failed")
 
     def _recover(self) -> None:

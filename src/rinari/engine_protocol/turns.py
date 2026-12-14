@@ -962,6 +962,10 @@ class TurnManager:
         activate_tools: tuple[str, ...] = (),
         via: dict | None = None,
     ) -> dict[str, Any]:
+        if self._closing:
+            # A turn that ends while the Engine closes must not start another on
+            # services that are closing: its thread would outlive close().
+            raise EngineProtocolError(errors.ENGINE_ERROR, "The Engine is closing")
         record = self._services.sessions.show(session_id)
         if via is None and isinstance((origin or {}).get("via"), dict):
             # A queued message keeps the window it was written from.
@@ -1175,10 +1179,17 @@ class TurnManager:
     def close(self) -> None:
         self._closing = True
         self.cancel_all_turns()
-        with self._lock:
-            threads = list(self._threads.values())
-        for thread in threads:
-            thread.join(timeout=10)
+        # Until none is left: a turn that was already starting when closing
+        # began registers its thread after the first look.
+        joined: set[threading.Thread] = set()
+        while True:
+            with self._lock:
+                threads = [t for t in self._threads.values() if t not in joined]
+            if not threads:
+                break
+            for thread in threads:
+                thread.join(timeout=10)
+                joined.add(thread)
         # A timed-out/cancelled turn can leave its bounded runtime builder
         # finishing in the background. Keep the service container alive until
         # those builders have observed abandonment and released DB resources.
@@ -2274,6 +2285,8 @@ class TurnManager:
 
     def start_goal_turn(self, session_id: str) -> dict[str, Any] | None:
         """Start the next iteration of a pursued goal, if the session is free."""
+        if self._closing:
+            return None  # not a reason to pause the goal: it goes on at the next start
         service = self._goal_service()
         if service is None:
             return None
@@ -2316,6 +2329,8 @@ class TurnManager:
         self._start_next_queued(session_id)
 
     def _start_next_queued(self, session_id: str) -> None:
+        if self._closing:
+            return  # the queue waits for the next start
         hold = self.queue_hold
         if hold is not None:
             try:
