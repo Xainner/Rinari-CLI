@@ -66,3 +66,21 @@ def test_closing_waits_for_a_tick_in_flight_and_stays_quiet(
         engine.close()
     assert finished.is_set(), "close returned while a tick was still running"
     assert "tick failed" not in caplog.text
+
+
+def test_nothing_new_starts_while_closing(engine, tmp_path) -> None:
+    # A turn that ended while the Engine closed started the next queued
+    # message; that thread outlived close() and read the closed database
+    # (test_resumes, now and then, 2026-12-14).
+    from rinari.engine_protocol import errors
+    from rinari.engine_protocol.errors import EngineProtocolError
+
+    session_id = engine._services.sessions.start(tmp_path).session.id
+    turns = engine._turns
+    turns._closing = True
+    with pytest.raises(EngineProtocolError) as refused:
+        turns.start_turn(session_id, "hola")
+    assert refused.value.code == errors.ENGINE_ERROR
+    turns.kick_queue(session_id)  # the queue waits for the next start
+    assert turns.start_goal_turn(session_id) is None
+    assert not turns._threads
