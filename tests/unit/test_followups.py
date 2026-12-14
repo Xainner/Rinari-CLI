@@ -282,3 +282,96 @@ def test_doing_a_note_here_accepts_it_in_its_own_conversation(server, services, 
     assert again["ok"] is False and again["error"]["code"] == "CONFLICT"
     wrong = _call(server, "followup.accept", {"suggestion_id": note.id, "here": "yes"})
     assert wrong["ok"] is False and wrong["error"]["code"] == "INVALID_PARAMS"
+
+
+# -- the owner keeps an item of «Queda» (plan 0.4.6 §9.3) -----------------------------
+
+
+def test_the_owners_note_neither_expires_nor_gives_way(services, followups, tmp_path):
+    session = services.sessions.new(tmp_path, forced_chat=True)
+    long = "Probar el pase multijugador con dos personas a bordo " * 3
+    kept, created = followups.remember(
+        session.id, turn_id="t0", index=0, what=long, why="solo lo puedes probar tú"
+    )
+    assert created and kept.origin == "owner"
+    assert kept.from_left == {"turn_id": "t0", "index": 0}
+    assert len(kept.title) == 80 and kept.title.endswith("…")
+    assert kept.prompt == " ".join(long.split()) and kept.rationale == "solo lo puedes probar tú"
+    # Rinari's notes keep their own cap and never push the owner's out.
+    for turn in range(3):
+        followups.begin_turn(session.id, f"t{turn + 1}")
+        _note(followups, session.id, f"Idea número {turn}")
+        _note(followups, session.id, f"Otra idea número {turn}")
+    pending = followups.list(session_id=session.id)
+    assert kept.id in [note.id for note in pending]
+    assert len([note for note in pending if note.origin == "rinari"]) == 3
+    # Rinari does not suggest it a second time.
+    followups.begin_turn(session.id, "t9")
+    with pytest.raises(FollowupError) as exc:
+        _note(followups, session.id, kept.title)
+    assert exc.value.code == "DUPLICATE"
+    services.ctx.db.execute(
+        "UPDATE followup_suggestions SET created_at = '2020-01-01T00:00:00.000Z' WHERE id = ?",
+        (kept.id,),
+    )
+    assert followups.get(kept.id).status == "pending"
+    assert kept.id in [note.id for note in followups.list(session_id=session.id)]
+    # Keeping it again returns it.
+    assert followups.remember(session.id, turn_id="t0", index=0, what=long) == (
+        followups.get(kept.id),
+        False,
+    )
+
+
+def test_an_item_left_by_an_answer_is_kept_as_the_owners_note(
+    server, services, tmp_path, monkeypatch
+):
+    session = services.sessions.new(tmp_path, forced_chat=True)
+    left = [
+        {"what": "Pase multijugador", "why": "solo lo puedes probar tú con otra persona"},
+        {"what": "Subir el instalador", "why": "necesita tu autorización"},
+    ]
+    finish = ModelResponse(
+        content="",
+        tool_calls=(ToolCall("f1", "turn_finish", {"answer": "Hecho casi todo.", "left": left}),),
+        stop_reason=StopReason.TOOL_CALLS,
+    )
+    monkeypatch.setattr(agent_runtime, "_caller_for", lambda services, rec: _Model([finish]))
+    turn_id = _ok(_call(server, "session.turn.start", {"session_id": session.id, "message": "x"}))[
+        "turn_id"
+    ]
+    _until_terminal(server, session.id)
+    server.drain_events()
+    one = {"index": 1}
+
+    kept = _ok(
+        _call(server, "followup.remember", {"session_id": session.id, "turn_id": turn_id, **one})
+    )
+    note = kept["suggestion"]
+    assert kept["created"] is True
+    assert (note["title"], note["prompt"], note["rationale"]) == (
+        "Subir el instalador",
+        "Subir el instalador",
+        "necesita tu autorización",
+    )
+    assert note["origin"] == "owner" and note["from_left"] == {"turn_id": turn_id, "index": 1}
+    assert note["turn_id"] == turn_id and note["status"] == "pending"
+    events = [e for e in server.drain_events() if e["event"] == "followup.suggested"]
+    assert [e["payload"]["suggestion"]["id"] for e in events] == [note["id"]]
+    listed = _ok(_call(server, "followup.list", {"session_id": session.id}))["suggestions"]
+    assert [item["id"] for item in listed] == [note["id"]]
+
+    again = _ok(
+        _call(server, "followup.remember", {"session_id": session.id, "turn_id": turn_id, **one})
+    )
+    assert again == {"suggestion": note, "created": False}
+    assert not [e for e in server.drain_events() if e["event"] == "followup.suggested"]
+
+    for params, code in (
+        ({"turn_id": turn_id, "index": 2}, "NOT_FOUND"),
+        ({"turn_id": "turn_nope", "index": 0}, "NOT_FOUND"),
+        ({"turn_id": turn_id, "index": -1}, "INVALID_PARAMS"),
+        ({"turn_id": turn_id, "index": True}, "INVALID_PARAMS"),
+    ):
+        refused = _call(server, "followup.remember", {"session_id": session.id, **params})
+        assert refused["ok"] is False and refused["error"]["code"] == code, params

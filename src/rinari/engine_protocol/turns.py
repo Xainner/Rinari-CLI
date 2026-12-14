@@ -663,21 +663,32 @@ class TurnManager:
 
     def emit_followup_resolution(self, suggestion: Any) -> None:
         """`followup.resolved` on the turn that left the note (live or after)."""
-        payload = {
-            "suggestion_id": suggestion.id,
-            "status": suggestion.status,
-            "suggestion": suggestion.as_dict(),
-        }
+        self._emit_followup(
+            "followup.resolved",
+            suggestion,
+            {
+                "suggestion_id": suggestion.id,
+                "status": suggestion.status,
+                "suggestion": suggestion.as_dict(),
+            },
+        )
+
+    def emit_followup_suggestion(self, suggestion: Any) -> None:
+        """`followup.suggested` for a note made outside a model call: the
+        owner kept an item of an answer's «Queda» list (plan 0.4.6 §9.3)."""
+        self._emit_followup("followup.suggested", suggestion, {"suggestion": suggestion.as_dict()})
+
+    def _emit_followup(self, name: str, suggestion: Any, payload: dict[str, Any]) -> None:
         if not suggestion.turn_id:
-            self._emit(event("followup.resolved", {**payload, "session_id": suggestion.session_id}))
+            self._emit(event(name, {**payload, "session_id": suggestion.session_id}))
             return
         with self._lock:
             live = self._turns.get(suggestion.turn_id)
         if live is not None and not live.done.is_set():
-            self._activity_cb(live)("followup.resolved", payload)
+            self._activity_cb(live)(name, payload)
         else:
             self.emit_persisted_activity(
-                "followup.resolved",
+                name,
                 session_id=suggestion.session_id,
                 turn_id=suggestion.turn_id,
                 payload=payload,

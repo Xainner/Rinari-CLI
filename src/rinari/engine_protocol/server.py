@@ -508,6 +508,7 @@ class EngineServer:
         self._dispatcher.register("followup.list", self._followup_list)
         self._dispatcher.register("followup.dismiss", self._followup_dismiss)
         self._dispatcher.register("followup.accept", self._followup_accept)
+        self._dispatcher.register("followup.remember", self._followup_remember)
         self._dispatcher.register("session.checklist.clear", self._session_checklist_clear)
         self._dispatcher.register("session.checklist.complete", self._session_checklist_complete)
         self._dispatcher.register("session.goal.get", self._session_goal_get)
@@ -2280,6 +2281,44 @@ class EngineServer:
         if dismissed.status != suggestion.status:
             self._turns.emit_followup_resolution(dismissed)
         return {"suggestion": dismissed.as_dict()}
+
+    def _followup_remember(self, params: dict[str, Any]) -> dict[str, Any]:
+        """The owner keeps an item of an answer's «Queda» list as a note
+        (plan 0.4.6 §9.3): `index` in the `left` of the turn's answer. The
+        item is read from the stored answer, not taken from the client.
+        Keeping it again while its note is pending returns that note."""
+        record = self._services.sessions.show(self._need_str(params, "session_id"))
+        turn_id = self._need_str(params, "turn_id")
+        index = params.get("index")
+        if not isinstance(index, int) or isinstance(index, bool) or index < 0:
+            raise EngineProtocolError(INVALID_PARAMS, "Param 'index' must be an integer >= 0.")
+        rows = self._services.ctx.db.query(
+            "SELECT payload_json FROM session_events WHERE session_id = ? "
+            "AND type = 'model.content.completed' "
+            "AND json_extract(payload_json, '$.turn_id') = ? "
+            "AND json_extract(payload_json, '$.output_kind') = 'final' "
+            "ORDER BY seq DESC LIMIT 1",
+            (record.id, turn_id),
+        )
+        left = (json.loads(rows[0]["payload_json"]) or {}).get("left") if rows else None
+        if not isinstance(left, list) or index >= len(left) or not isinstance(left[index], dict):
+            raise NotFoundError("That answer has no such item left.")
+        item = left[index]
+        from rinari.followups import FollowupError
+
+        try:
+            suggestion, created = self._followups().remember(
+                record.id,
+                turn_id=turn_id,
+                index=index,
+                what=str(item.get("what") or ""),
+                why=str(item.get("why") or ""),
+            )
+        except FollowupError as exc:
+            raise EngineProtocolError(INVALID_PARAMS, str(exc)) from exc
+        if created:
+            self._turns.emit_followup_suggestion(suggestion)
+        return {"suggestion": suggestion.as_dict(), "created": created}
 
     def _followup_accept(self, params: dict[str, Any]) -> dict[str, Any]:
         """The owner accepts a note: a new conversation starts the task.

@@ -5167,6 +5167,17 @@ Events on the turn: `followup.suggested {suggestion}` and `followup.resolved
   note is marked accepted there (`{suggestion, session, turn: null, here:
   true, already_accepted: false}`); a note that is no longer pending →
   `CONFLICT`.
+- `followup.remember {session_id, turn_id, index}` → `{suggestion, created}`
+  (`followup_remember_v1`, plan 0.4.6 §9.3, «Recordármelo»): the owner keeps
+  item `index` of the `left` list of that turn's answer (`turn.finish`) as a
+  note of their own. The item is read from the stored answer. The note has
+  `origin: "owner"` and `from_left {turn_id, index}`, the item as title and
+  prompt (the title cut at 80 characters) and its reason as rationale. It does
+  not count against Rinari's caps, is never superseded and does not expire;
+  keeping the same item while its note is pending returns it (`created:
+  false`, no event). A new one goes out as `followup.suggested` on that turn.
+  No such answer or item → `NOT_FOUND`. Every note carries `origin`
+  (`rinari` | `owner`) and `from_left` (`null` for Rinari's).
 
 ## Projects with several folders (`project_folders_v1`)
 
