@@ -136,6 +136,9 @@ CAPABILITIES: dict[str, bool] = {
     # followup.suggest notes: followup.suggested/resolved on the turn,
     # followup.list/dismiss/accept (accept starts a new conversation).
     "followup_suggestions_v1": True,
+    # followup.remember: the owner keeps an item of an answer's «Queda» list
+    # as a note of their own (origin "owner", from_left), plan 0.4.6 §9.3.
+    "followup_remember_v1": True,
     # Plan 0.4.0 #40: sessions carry parent_session_id, lineage_kind and brief.
     "session_lineage_v1": True,
     # Child sessions: open, report, integrate (plan-sesiones-hijas 5).

@@ -9,6 +9,11 @@ notes useful instead of noisy:
   conversation, for loose chats) is a duplicate, whatever happened to it;
 - pending notes expire after 14 days.
 
+A note the owner keeps from an answer's «Queda» list (`remember`, plan 0.4.6
+§9.3) is the owner's, not Rinari's: none of those rules apply to it. It does
+not expire, it never gives way to a newer note, and keeping the same item
+twice returns the note already kept.
+
 Accepting is the owner's decision: the engine creates the conversation and
 starts it (engine_protocol), this service only records the outcome.
 """
@@ -36,6 +41,10 @@ MAX_PENDING_PER_PROJECT = 5
 DUPLICATE_WINDOW = timedelta(days=30)
 EXPIRY = timedelta(days=14)
 STATUSES = ("pending", "accepted", "dismissed", "superseded", "expired")
+OWNER = "owner"
+TITLE_MAX = 80
+# Rinari's notes only: the owner's are neither superseded nor expired.
+_RINARI_ONLY = "COALESCE(json_extract(provenance_json, '$.source'), '') != 'owner'"
 
 
 class FollowupError(ValueError):
@@ -59,6 +68,19 @@ class Suggestion:
     created_at: str
     resolved_at: str | None
     kind: str = "note"
+
+    @property
+    def origin(self) -> str:
+        return OWNER if self.provenance.get("source") == OWNER else "rinari"
+
+    @property
+    def from_left(self) -> dict[str, Any] | None:
+        """The answer's «Queda» item this note keeps, when the owner kept one."""
+        raw = self.provenance.get("left")
+        if not isinstance(raw, dict) or not isinstance(raw.get("turn_id"), str):
+            return None
+        index = raw.get("index")
+        return {"turn_id": raw["turn_id"], "index": index if isinstance(index, int) else 0}
 
     @property
     def spawn(self) -> dict[str, str]:
@@ -87,6 +109,8 @@ class Suggestion:
             "created_at": self.created_at,
             "resolved_at": self.resolved_at,
             "kind": self.kind,
+            "origin": self.origin,
+            "from_left": self.from_left,
             **self.spawn,
         }
 
@@ -195,6 +219,47 @@ class FollowupService:
                 self._per_turn[counter] = self._per_turn.get(counter, 0) + 1
         return self.get(suggestion_id), superseded
 
+    def remember(
+        self, session_id: str, *, turn_id: str, index: int, what: str, why: str = ""
+    ) -> tuple[Suggestion, bool]:
+        """Keep an item of an answer's «Queda» list as the owner's note.
+
+        Returns the note and whether it is new: keeping the same item while
+        its note is pending returns that note.
+        """
+        what = " ".join(str(what or "").split())
+        if not what:
+            raise FollowupError("INVALID", "the item is empty")
+        record = self._ctx.session_repo.get(session_id)
+        if record is None:
+            raise FollowupError("NOT_FOUND", "unknown conversation")
+        title = what if len(what) <= TITLE_MAX else what[: TITLE_MAX - 1].rstrip() + "…"
+        provenance = {"source": OWNER, "left": {"turn_id": turn_id, "index": index}}
+        now = now_iso(self._ctx.clock)
+        with self._lock:
+            for pending in self.list(session_id=record.id):
+                if pending.from_left == provenance["left"]:
+                    return pending, False
+            suggestion_id = self._ctx.ids.new("fup")
+            self._ctx.db.execute(
+                "INSERT INTO followup_suggestions (id, session_id, turn_id, project_id, "
+                "title, prompt, rationale, normalized_key, status, provenance_json, "
+                "created_at, kind) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, 'note')",
+                (
+                    suggestion_id,
+                    record.id,
+                    turn_id,
+                    record.project_id,
+                    title,
+                    what,
+                    " ".join(str(why or "").split())[:200],
+                    normalized_key(title),
+                    json.dumps(provenance, ensure_ascii=False),
+                    now,
+                ),
+            )
+        return self.get(suggestion_id), True
+
     def _duplicate(self, record, key: str, now: str) -> bool:
         since = _shift(now, -DUPLICATE_WINDOW)
         if record.project_id:
@@ -220,7 +285,8 @@ class FollowupService:
         for column, value, cap in scopes:
             rows = self._ctx.db.query(
                 f"SELECT id FROM followup_suggestions WHERE {column} = ? "
-                "AND status = 'pending' AND kind = 'note' ORDER BY created_at DESC, rowid DESC",
+                f"AND status = 'pending' AND kind = 'note' AND {_RINARI_ONLY} "
+                "ORDER BY created_at DESC, rowid DESC",
                 (value,),
             )
             for row in rows[cap:]:
@@ -271,7 +337,7 @@ class FollowupService:
         now = now_iso(self._ctx.clock)
         return self._ctx.db.execute(
             "UPDATE followup_suggestions SET status = 'expired', resolved_at = ? "
-            "WHERE status = 'pending' AND created_at < ?",
+            f"WHERE status = 'pending' AND created_at < ? AND {_RINARI_ONLY}",
             (now, _shift(now, -EXPIRY)),
         ).rowcount
 

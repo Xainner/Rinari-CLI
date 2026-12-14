@@ -89,6 +89,7 @@
     "goal",
     "goalAssessment",
     "goalBudget",
+    "followupLeft",
     "followupSuggestion",
     "conversationSummary",
     "repoPullRequest",
@@ -705,6 +706,7 @@
         "followup.list",
         "followup.dismiss",
         "followup.accept",
+        "followup.remember",
         "project.folders.validate",
         "project.create",
         "project.folder.add",
@@ -5078,6 +5080,24 @@
       },
       "additionalProperties": false
     },
+    "followupLeft": {
+      "type": "object",
+      "description": "An item of an answer's «Queda» list (turn.finish `left`): its turn and position.",
+      "required": [
+        "turn_id",
+        "index"
+      ],
+      "properties": {
+        "turn_id": {
+          "type": "string"
+        },
+        "index": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
     "followupSuggestion": {
       "type": "object",
       "required": [
@@ -5181,6 +5201,24 @@
         },
         "done_when": {
           "type": "string"
+        },
+        "origin": {
+          "type": "string",
+          "enum": [
+            "rinari",
+            "owner"
+          ]
+        },
+        "from_left": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/followupLeft"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The item of an answer's «Queda» list the owner kept as this note (plan 0.4.6 §9.3); null for Rinari's notes."
         }
       },
       "additionalProperties": false
