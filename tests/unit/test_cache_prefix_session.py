@@ -24,6 +24,14 @@ from tests.unit.test_agent_loop import FakeModel
 from tests.unit.test_tool_list_session import _session
 
 
+def _with_state(session, text: str = "step 1 of 3 is running"):
+    """Something the harness tracks for this turn (a chat session has no repository)."""
+    from dataclasses import replace
+
+    session.context.assembler_base = replace(session.context.assembler_base, task_state=text)
+    return session
+
+
 def _responses_turn(n: int, *, call: bool) -> dict:
     items: list[dict] = [
         {"type": "reasoning", "id": f"rs_{n}", "summary": [], "encrypted_content": f"ENC{n}=="}
@@ -173,7 +181,9 @@ def test_with_the_state_kept_in_history_each_request_extends_the_last(
     (tmp_path / "work" / "a.txt").write_text("uno\n", encoding="utf-8")
     model = FakeModel(scripted=_script(shape))
     for message in ("read a.txt twice", "and again?"):
-        session = agent_runtime.build_agent_session(services, record, interactive=False)
+        session = _with_state(
+            agent_runtime.build_agent_session(services, record, interactive=False)
+        )
         session.loop._provider = model
         agent_runtime.run_turn(session, message)
         session.end()
@@ -215,7 +225,7 @@ def test_a_state_change_mid_turn_is_appended_and_anthropic_keeps_turns_alternati
     services.sessions.name_from_first_message = lambda *a, **k: None
     (tmp_path / "work" / "a.txt").write_text("uno\n", encoding="utf-8")
     model = FakeModel(scripted=_script(_chat_turn))
-    session = agent_runtime.build_agent_session(services, record, interactive=False)
+    session = _with_state(agent_runtime.build_agent_session(services, record, interactive=False))
     original = model.invoke
 
     def invoke(request):
@@ -290,7 +300,6 @@ def test_a_cancelled_turn_leaves_its_note_and_the_next_one_reuses_it(app_ctx, tm
 
     services, record = _session(app_ctx, tmp_path)
     services.sessions.name_from_first_message = lambda *a, **k: None
-    # Something for the turn state to say (the folder's files).
     (tmp_path / "work" / "a.txt").write_text("uno\n", encoding="utf-8")
 
     class Cancelling(FakeModel):
@@ -299,7 +308,9 @@ def test_a_cancelled_turn_leaves_its_note_and_the_next_one_reuses_it(app_ctx, tm
             raise CancelledError("stopped by the owner")
 
     def turn(model, message):
-        session = agent_runtime.build_agent_session(services, record, interactive=False)
+        session = _with_state(
+            agent_runtime.build_agent_session(services, record, interactive=False)
+        )
         session.loop._provider = model
         agent_runtime.run_turn(session, message)
         session.end()

@@ -568,6 +568,11 @@ class ToolDefinition:
     # value: anything ambiguous is left for validation to reject.
     normalize: Callable[[dict], tuple[dict, list[str]]] | None = None
     always_loaded: bool = True
+    # Keeping the record of the work, not doing it: the checklist, a note, a
+    # file shown, a check recorded, memory. Such calls may go with
+    # `turn.finish` in one response, and text written after the last real
+    # work of a turn is still that turn's answer.
+    bookkeeping: bool = False
     concurrency: str = "serial"
     namespace: str = "core"
     manifest: dict[str, Any] = field(default_factory=dict, compare=False)

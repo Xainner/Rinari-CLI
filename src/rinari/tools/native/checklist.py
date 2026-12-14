@@ -27,8 +27,8 @@ DESCRIPTION = (
     "list from the user); never for simple questions or chats. Send the whole list "
     "each call, one item in_progress at a time, completed only when really done, "
     "blocked with blocked_reason. Keep it true when the plan changes; [] clears it. "
-    "Close it (last items completed) before your final summary, never after it: the "
-    "summary is your last message of the turn."
+    "Close it (last items completed) before your final summary, never after it; "
+    "turn.finish closes it for you when nothing is left."
 )
 
 INPUT_SCHEMA: dict[str, Any] = {
@@ -101,6 +101,7 @@ def checklist_tools() -> list[ToolDefinition]:
     return [
         ToolDefinition(
             name="checklist.update",
+            bookkeeping=True,
             description=DESCRIPTION,
             input_schema=INPUT_SCHEMA,
             capabilities=("state.mutate",),

@@ -900,14 +900,17 @@ def _opening_loop(env, scripted):
     return model, loop, activity, events
 
 
-def test_first_tool_batch_waits_for_an_opening_sentence(env) -> None:
+def test_a_silent_first_batch_runs_and_the_next_response_opens(env) -> None:
+    """The calls of a first response without a word to the user used to be
+    dropped to ask for the opening: a whole model call spent on nothing. Now
+    they run, and the next response is asked to open with a sentence."""
     listing = {"path": str(env["root"])}
     model, loop, activity, events = _opening_loop(
         env,
         [
             ModelResponse(content="", tool_calls=(ToolCall("l1", "fs.list", listing),)),
             ModelResponse(
-                content="Voy a revisar la estructura del proyecto.",
+                content="Reviso la estructura del proyecto.",
                 tool_calls=(ToolCall("l2", "fs.list", listing),),
             ),
             ModelResponse(content="Tiene una carpeta src."),
@@ -915,18 +918,15 @@ def test_first_tool_batch_waits_for_an_opening_sentence(env) -> None:
     )
     result = loop.turn(env["ctx"], "Revisa el proyecto")
     assert result.content == "Tiene una carpeta src."
-    # The silent batch never ran; the announced one did, after its text.
     requested = [p["tool_call_id"] for name, p in activity if name == "tool.requested"]
-    assert requested == ["l2"]
-    order = [name for name, _ in activity if name in {"model.content.completed", "tool.requested"}]
-    assert order[:2] == ["model.content.completed", "tool.requested"]
+    assert requested == ["l1", "l2"]
+    assert len(model.requests) == 3
     sent = model.requests[1].messages
     reminder = next(m for m in sent if (m.origin or {}).get("source") == "opening")
     assert reminder.origin == {"kind": "harness", "source": "opening"}
-    assert "none of those calls ran" in reminder.content
-    # The opening it asks for must follow the owner, not the Soul's examples:
-    # the language rides in the turn state the conversation keeps (F42).
-    assert any("The user is writing in Spanish" in (m.content or "") for m in sent)
+    assert "your tools ran" in reminder.content
+    # After the tool result, so the conversation stays call → result → note.
+    assert sent[-1] is reminder and sent[-2].role == "tool"
     assert events.count("OpeningRequested") == 1
 
 
@@ -942,8 +942,30 @@ def test_the_opening_is_asked_for_only_once(env) -> None:
         ],
     )
     loop.turn(env["ctx"], "Revisa el proyecto")
-    assert [p["tool_call_id"] for name, p in activity if name == "tool.requested"] == ["l2", "l3"]
+    assert [p["tool_call_id"] for name, p in activity if name == "tool.requested"] == [
+        "l1",
+        "l2",
+        "l3",
+    ]
     assert len(model.requests) == 4
+    notes = [m for m in env["ctx"].history if (m.origin or {}).get("source") == "opening"]
+    assert len(notes) == 1
+
+
+def test_an_answer_given_with_turn_finish_needs_no_opening(env) -> None:
+    model, loop, _activity, events = _opening_loop(
+        env,
+        [
+            ModelResponse(
+                content="",
+                tool_calls=(ToolCall("f1", "turn.finish", {"answer": "Son dos archivos."}),),
+            ),
+        ],
+    )
+    result = loop.turn(env["ctx"], "¿Cuántos archivos hay?")
+    assert result.content == "Son dos archivos."
+    assert "OpeningRequested" not in events
+    assert len(model.requests) == 1
 
 
 def test_direct_answers_and_announced_work_need_no_extra_call(env) -> None:

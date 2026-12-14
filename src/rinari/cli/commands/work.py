@@ -178,7 +178,8 @@ def _one_shot(ctx: typer.Context, command: str, target: list[str] | None) -> Non
             emit_json(success_envelope(f"{command}", data))
             return
         if result.kind in ("answer", "truncated"):
-            if not streamed["any"] and result.content:
+            # A `turn.finish` answer never streamed: it travels in the tool call.
+            if (not streamed["any"] or result.handed_in) and result.content:
                 if tty:
                     console.print(Text("RINARI", style="bold bright_magenta"))
                     console.print(Markdown(result.content))

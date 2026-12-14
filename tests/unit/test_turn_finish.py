@@ -1,0 +1,332 @@
+"""The turn's one answer: `turn.finish`, and the standing answer without it.
+
+Real sessions of 2026-12-08/09 (plan 0.4.6 §7.2): Rinari wrote its summary,
+a runtime note asked it to «say what is left in one line», and that line
+became the turn's answer while the summary went into the folded work. The
+answer is now handed in with `turn.finish` and ends the turn on that call;
+a model that answers in plain text keeps its answer when a note makes it go
+on, and only one text per turn ever goes out as `final`.
+"""
+
+from __future__ import annotations
+
+from rinari.models.types import ModelResponse, StopReason, ToolCall
+from rinari.runtime.agent import AgentLoop
+from rinari.tools.definition import (
+    SIDE_EFFECT_NONE,
+    ClassifiedAction,
+    ToolDefinition,
+    ToolResult,
+)
+from tests.unit.test_agent_loop import FakeModel, env  # noqa: F401
+
+#: Another alphabet than the owner writes in (no punctuation the linter flags).
+CHINESE = "所有模块都已完成并在游戏中通过测试 但多人模式还没有开始 需要你来测试 " * 3
+SUMMARY = (
+    "Los seis bloques ya están hechos y pasan en el juego, pero el trabajo no está "
+    "terminado: falta el pase multijugador."
+)
+
+
+def _loop(env, scripted):  # noqa: F811
+    model = FakeModel(scripted=scripted)
+    activity: list[tuple[str, dict]] = []
+    events: list[str] = []
+    loop = AgentLoop(
+        model,
+        env["runtime"],
+        env["assembler"],
+        event_sink=lambda sid, t, p: events.append(t),
+        activity_sink=lambda name, payload: activity.append((name, payload)),
+    )
+    return model, loop, activity, events
+
+
+def _finals(activity):
+    return [
+        p
+        for name, p in activity
+        if name == "model.content.completed" and p.get("output_kind") == "final"
+    ]
+
+
+def _keep_tool(name="note.keep", ok=True):
+    """A bookkeeping tool that succeeds (or fails) without any service."""
+
+    def handler(_args, _ctx):
+        return ToolResult(ok=ok, data={"kept": True}) if ok else ToolResult.failure("no store")
+
+    return ToolDefinition(
+        name=name,
+        bookkeeping=True,
+        description="keeps a record",
+        input_schema={"type": "object", "additionalProperties": True},
+        side_effects=SIDE_EFFECT_NONE,
+        handler=handler,
+        classify=lambda _input: ClassifiedAction("state.mutate"),
+    )
+
+
+def _finish(answer=SUMMARY, left=None, call_id="f1"):
+    arguments = {"answer": answer}
+    if left is not None:
+        arguments["left"] = left
+    return ToolCall(call_id, "turn.finish", arguments)
+
+
+def test_finish_ends_the_turn_with_its_answer_and_no_further_model_call(env):  # noqa: F811
+    model, loop, activity, _ = _loop(
+        env,
+        [
+            ModelResponse(
+                content="Reviso la estructura.",
+                tool_calls=(ToolCall("l1", "fs.list", {"path": str(env["root"])}),),
+            ),
+            ModelResponse(content="", tool_calls=(_finish(),)),
+        ],
+    )
+    result = loop.turn(env["ctx"], "Revisa el proyecto")
+    assert result.kind == "answer"
+    assert result.content == SUMMARY
+    assert len(model.requests) == 2
+    finals = _finals(activity)
+    assert [p["content"] for p in finals] == [SUMMARY]
+    # The response's own text stays work; the answer has its own id.
+    progress = [
+        p["content"]
+        for name, p in activity
+        if name == "model.content.completed" and p.get("output_kind") == "progress"
+    ]
+    assert progress == ["Reviso la estructura."]
+    assert finals[0]["model_call_id"].endswith("/finish")
+    # Stored: call → result → the answer as a plain reply, so a fork, an
+    # export or search reads it like any other answer.
+    history = env["ctx"].history
+    assert [m.role for m in history][-3:] == ["assistant", "tool", "assistant"]
+    assert history[-1].content == SUMMARY and not history[-1].tool_calls
+
+
+def test_the_model_sees_a_handed_in_answer_once(env):  # noqa: F811
+    left = [{"what": "Pase multijugador", "why": "solo lo puedes probar tú"}]
+    model, loop, _, _ = _loop(
+        env,
+        [
+            # The provider names it turn_finish; the history keeps that name.
+            ModelResponse(
+                content="",
+                tool_calls=(ToolCall("f1", "turn_finish", {"answer": SUMMARY, "left": left}),),
+            ),
+            ModelResponse(content="Claro, sigo."),
+        ],
+    )
+    loop.turn(env["ctx"], "Dale a todo")
+    loop.turn(env["ctx"], "Gracias")
+    sent = model.requests[-1].messages
+    calls = [m for m in sent if m.role == "assistant" and m.tool_calls]
+    assert calls and calls[-1].tool_calls[0].arguments["answer"] == SUMMARY
+    # The plain copy is left out of the request, and only that copy.
+    assert not any(
+        m.role == "assistant" and not m.tool_calls and SUMMARY in (m.content or "") for m in sent
+    )
+    assert any(m.role == "user" and "Gracias" in (m.content or "") for m in sent)
+
+
+def test_what_is_left_goes_under_the_answer(env):  # noqa: F811
+    left = [{"what": "Pase multijugador (M7)", "why": "solo lo puedes probar tú con otra persona"}]
+    _, loop, activity, _ = _loop(env, [ModelResponse(content="", tool_calls=(_finish(left=left),))])
+    result = loop.turn(env["ctx"], "Dale a todo")
+    assert result.left == left
+    # Readers without the app (a channel, the CLI) get it as a list after the answer.
+    assert (
+        result.content
+        == SUMMARY + "\n\n- Pase multijugador (M7): solo lo puedes probar tú con otra persona"
+    )
+    assert _finals(activity)[0]["left"] == left
+    assert _finals(activity)[0]["content"] == SUMMARY
+
+
+def test_finish_sent_along_with_real_work_is_refused_and_the_work_runs(env):  # noqa: F811
+    listing = {"path": str(env["root"])}
+    model, loop, activity, _ = _loop(
+        env,
+        [
+            ModelResponse(
+                content="",
+                tool_calls=(ToolCall("l1", "fs.list", listing), _finish(call_id="f1")),
+            ),
+            ModelResponse(content="", tool_calls=(_finish(call_id="f2"),)),
+        ],
+    )
+    result = loop.turn(env["ctx"], "Revisa el proyecto")
+    assert result.content == SUMMARY
+    assert len(model.requests) == 2
+    failed = [p for name, p in activity if name == "tool.failed" and p["tool_call_id"] == "f1"]
+    assert failed and "written before their results" in failed[0]["observation"]
+    assert next(p["tool_call_id"] for name, p in activity if name == "tool.completed") == "l1"
+    assert len(_finals(activity)) == 1
+
+
+def test_finish_with_bookkeeping_runs_after_it(env):  # noqa: F811
+    env["runtime"].registry.register(_keep_tool())
+    model, loop, activity, _ = _loop(
+        env,
+        [
+            ModelResponse(
+                content="",
+                tool_calls=(_finish(call_id="f1"), ToolCall("k1", "note.keep", {})),
+            ),
+        ],
+    )
+    result = loop.turn(env["ctx"], "Anótalo y cierra")
+    assert result.content == SUMMARY
+    assert len(model.requests) == 1
+    done = [p["tool_call_id"] for name, p in activity if name == "tool.completed"]
+    assert done == ["k1", "f1"]
+
+
+def test_a_failed_bookkeeping_call_keeps_the_turn_open(env):  # noqa: F811
+    env["runtime"].registry.register(_keep_tool("note.broken", ok=False))
+    model, loop, activity, _ = _loop(
+        env,
+        [
+            ModelResponse(
+                content="",
+                tool_calls=(ToolCall("k1", "note.broken", {}), _finish(call_id="f1")),
+            ),
+            ModelResponse(content="", tool_calls=(_finish(call_id="f2"),)),
+        ],
+    )
+    result = loop.turn(env["ctx"], "Anótalo y cierra")
+    assert result.content == SUMMARY
+    assert len(model.requests) == 2
+    refused = [p for name, p in activity if name == "tool.failed" and p["tool_call_id"] == "f1"]
+    assert refused and "note.broken failed" in refused[0]["observation"]
+
+
+def test_an_answer_in_another_alphabet_is_sent_back_once(env):  # noqa: F811
+    _, loop, activity, _ = _loop(
+        env,
+        [
+            ModelResponse(content="", tool_calls=(_finish(CHINESE, call_id="f1"),)),
+            ModelResponse(content="", tool_calls=(_finish(call_id="f2"),)),
+        ],
+    )
+    result = loop.turn(env["ctx"], "Perfecto, dale a todo")
+    assert result.content == SUMMARY
+    refused = [p for name, p in activity if name == "tool.failed" and p["tool_call_id"] == "f1"]
+    assert refused and "language the user writes in" in refused[0]["observation"]
+
+
+def test_the_checklist_note_never_puts_its_one_line_in_place_of_the_answer(env):  # noqa: F811
+    """ses_01M9BZX693M65WK458WY8T8FA1: summary, note, list update, one line."""
+    env["runtime"].registry.register(_keep_tool("checklist.keep"))
+    env["ctx"].checklist_final_check = lambda: (
+        "Checklist check before you finish: the user's list still says «M7» pending."
+    )
+    _, loop, activity, _ = _loop(
+        env,
+        [
+            ModelResponse(content=SUMMARY),
+            ModelResponse(content="", tool_calls=(ToolCall("k1", "checklist.keep", {}),)),
+            ModelResponse(content="Queda M7, el pase multijugador."),
+        ],
+    )
+    result = loop.turn(env["ctx"], "Perfecto, dale a todo")
+    assert result.content == SUMMARY + "\n\nQueda M7, el pase multijugador."
+    finals = _finals(activity)
+    assert len(finals) == 1
+    first_call = next(
+        p["model_call_id"]
+        for name, p in activity
+        if name == "model.content.completed" and p["content"] == SUMMARY
+    )
+    # The summary went out as progress while the turn went on, and the
+    # answer takes it back out of the work.
+    assert finals[0]["absorbed"] == [first_call]
+    # Marked as part of the answer, so a channel does not send it twice.
+    standing = [
+        p
+        for name, p in activity
+        if name == "model.content.completed" and p["model_call_id"] == first_call
+    ]
+    assert standing[0]["output_kind"] == "progress" and standing[0]["standing"] is True
+
+
+def test_the_note_answered_with_the_update_alone_keeps_the_answer(env):  # noqa: F811
+    env["runtime"].registry.register(_keep_tool("checklist.keep"))
+    env["ctx"].checklist_final_check = lambda: "Checklist check before you finish: «M7»."
+    _, loop, activity, _ = _loop(
+        env,
+        [
+            ModelResponse(content=SUMMARY),
+            ModelResponse(content="", tool_calls=(ToolCall("k1", "checklist.keep", {}),)),
+            ModelResponse(content=""),
+        ],
+    )
+    result = loop.turn(env["ctx"], "Perfecto, dale a todo")
+    assert result.content == SUMMARY
+    assert [p["content"] for p in _finals(activity)] == [SUMMARY]
+
+
+def test_real_work_after_a_standing_answer_starts_over(env):  # noqa: F811
+    env["ctx"].checklist_final_check = lambda: "Checklist check before you finish: «M7»."
+    listing = {"path": str(env["root"])}
+    _, loop, activity, _ = _loop(
+        env,
+        [
+            ModelResponse(content=SUMMARY),
+            ModelResponse(content="", tool_calls=(ToolCall("l1", "fs.list", listing),)),
+            ModelResponse(content="Ahora sí quedó todo."),
+        ],
+    )
+    result = loop.turn(env["ctx"], "Perfecto, dale a todo")
+    assert result.content == "Ahora sí quedó todo."
+    assert "absorbed" not in _finals(activity)[0]
+
+
+def test_a_rewrite_in_the_users_alphabet_is_the_only_final(env):  # noqa: F811
+    _, loop, activity, _ = _loop(
+        env, [ModelResponse(content=CHINESE), ModelResponse(content=SUMMARY)]
+    )
+    result = loop.turn(env["ctx"], "Perfecto, dale a todo")
+    assert result.content == SUMMARY
+    assert [p["content"] for p in _finals(activity)] == [SUMMARY]
+
+
+def test_a_plain_reply_needs_no_tool(env):  # noqa: F811
+    model, loop, activity, _ = _loop(env, [ModelResponse(content="¡Hola! ¿En qué te ayudo?")])
+    result = loop.turn(env["ctx"], "hola")
+    assert result.content == "¡Hola! ¿En qué te ayudo?"
+    assert len(model.requests) == 1
+    assert len(_finals(activity)) == 1
+
+
+def test_truncated_answers_still_end_as_truncated(env):  # noqa: F811
+    _, loop, _, _ = _loop(
+        env, [ModelResponse(content="Una respuesta cortada", stop_reason=StopReason.MAX_TOKENS)]
+    )
+    assert loop.turn(env["ctx"], "Escribe mucho").kind == "truncated"
+
+
+def test_the_answer_streams_while_the_model_writes_the_call():
+    import json
+
+    from rinari.runtime.agent import FinishStream
+
+    answer = 'Listo, "ya" quedó.\nLínea 2 \\ ok 😀'
+    for raw in (
+        json.dumps({"answer": answer, "left": []}),
+        json.dumps({"answer": answer}, ensure_ascii=False),
+    ):
+        events: list[tuple[str, dict]] = []
+        stream = FinishStream(
+            lambda name, payload, seen=events: seen.append((name, payload)), "model_3"
+        )
+        for i in range(0, len(raw), 3):  # pieces cut anywhere, escapes included
+            stream("turn_finish", raw[i : i + 3])
+        assert "".join(p["delta"] for _, p in events) == answer
+        assert {p["model_call_id"] for _, p in events} == {"model_3/finish"}
+        assert {name for name, _ in events} == {"model.content.delta"}
+    other: list = []
+    FinishStream(lambda *a: other.append(a), "model_3")("fs.write", '{"answer": "no"}')
+    assert other == []

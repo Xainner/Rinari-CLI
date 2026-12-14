@@ -653,6 +653,7 @@ def memory_tools() -> list[ToolDefinition]:
     return [
         ToolDefinition(
             name="memory.remember",
+            bookkeeping=True,
             description=(
                 "Store one explicit durable memory. scope=user: a preference/rule/"
                 "fact about the owner or their environment that should survive "
@@ -695,6 +696,7 @@ def memory_tools() -> list[ToolDefinition]:
         ),
         ToolDefinition(
             name="memory.propose",
+            bookkeeping=True,
             description=(
                 "Keep a stable fact you learned while working, so the owner does not have to "
                 "repeat it: environment/infrastructure (hosts, ports, paths, which machine "
@@ -829,6 +831,7 @@ def memory_tools() -> list[ToolDefinition]:
         ),
         ToolDefinition(
             name="memory.episodic",
+            bookkeeping=True,
             description=(
                 "Record a short episodic summary of a finished task for this "
                 "session/project: what was done and the outcome. Max 400 chars. "

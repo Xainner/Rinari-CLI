@@ -2072,6 +2072,7 @@ a concurrent executor.
 - `context.*`
 - `budget.*`
 - `cancel.*`
+- `turn.finish` (the turn's answer after work with tools; 0.4.6, the owner's decision)
 
 ### On Demand (lazy until activated)
 - browser (`browser.*`)

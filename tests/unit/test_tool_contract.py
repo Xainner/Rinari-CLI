@@ -276,7 +276,7 @@ def test_builtin_catalog_covers_session_tools_without_executing_them():
     from rinari.tools.catalog import builtin_catalog
 
     registry = builtin_catalog()
-    assert len(registry.names()) == 149
+    assert len(registry.names()) == 150
     assert {
         "artifact.export",
         "schedule.list",
@@ -395,7 +395,8 @@ CORE_TOOLS = frozenset(
         "memory.propose", "memory.recall", "memory.remember", "process.list",
         "process.logs", "process.output", "process.signal", "process.start",
         "process.stop", "process.wait", "search.regex", "shell.exec", "skills.activate",
-        "skills.deactivate", "skills.list", "skills.read", "skills.show", "user.ask",
+        "skills.deactivate", "skills.list", "skills.read", "skills.show", "turn.finish",
+        "user.ask",
         "verify.evaluate", "verify.plan", "verify.record", "wait.for", "web.download",
         "web.fetch", "web.open", "web.search",
     }

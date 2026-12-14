@@ -100,6 +100,7 @@ def followup_tools() -> list[ToolDefinition]:
     return [
         ToolDefinition(
             name="followup.suggest",
+            bookkeeping=True,
             description=DESCRIPTION,
             input_schema=INPUT_SCHEMA,
             capabilities=("state.mutate",),

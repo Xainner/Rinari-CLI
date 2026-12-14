@@ -130,6 +130,7 @@ FIELDS = {
     "project.instructions.propose": "proposal_id:s status:s updates:b message:s",
     "audio.transcribe": "file:s text:s segments:a? model:s language:s elapsed_ms:i",
     "followup.suggest": "suggestion_id:s status:s",
+    "turn.finish": "finished:b left:i checklist_closed:b",
     "image.generate": "operation:s connector:s model:s cost:s images:a note:s",
     "image.edit": "operation:s connector:s model:s cost:s images:a note:s",
     "image.variations": "operation:s connector:s model:s cost:s images:a note:s",

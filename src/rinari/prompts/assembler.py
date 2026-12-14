@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from rinari.models.types import TURN_CONTEXT_SOURCE, ChatMessage
-from rinari.prompts.language import language_note, owner_language
+from rinari.prompts.language import LANGUAGE_NOTE
 from rinari.prompts.segments import (
     CachePolicy,
     PromptSegment,
@@ -382,20 +382,18 @@ class PromptAssembler:
                     cache_policy=CachePolicy.TURN,
                 )
             )
-        note = language_note(owner_language(context.history))
-        if note:
-            # Per call: the owner may switch language mid-conversation, and the
-            # latest turn the model sees is often a runtime note or a tool
-            # result, not the owner (rinari.prompts.language).
-            segments.append(
-                PromptSegment(
-                    id="user-language",
-                    kind=SegmentKind.ENVIRONMENT,
-                    content=note,
-                    trust=SegmentTrust.TRUSTED,
-                    cache_policy=CachePolicy.TURN,
-                )
+        # The same words on every call, so they live in the cached prompt: the
+        # newest turn is often a runtime note or a tool result, not the owner,
+        # and the model is told how to tell (rinari.prompts.language).
+        segments.append(
+            PromptSegment(
+                id="user-language",
+                kind=SegmentKind.ENVIRONMENT,
+                content=LANGUAGE_NOTE,
+                trust=SegmentTrust.TRUSTED,
+                cache_policy=CachePolicy.SESSION,
             )
+        )
         if context.voice:
             segments.append(
                 PromptSegment(

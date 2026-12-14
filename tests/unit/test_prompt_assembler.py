@@ -38,6 +38,8 @@ def test_stable_ordering() -> None:
         "skill",
         "task-state",
         "environment",
+        # How to tell the user's language (rinari.prompts.language), always there.
+        "environment",
         "evidence",
     ]
 
@@ -129,10 +131,13 @@ def test_history_appended_after_system() -> None:
 
 
 def test_empty_context() -> None:
+    from rinari.prompts.language import LANGUAGE_NOTE
+
     bundle = PromptAssembler().build(AssemblerContext())
-    assert bundle.system_prompt == ""
-    assert bundle.segments == ()
-    assert bundle.messages == (ChatMessage.system(""),)
+    # Only the language note, which every conversation carries.
+    assert [s.id for s in bundle.segments] == ["user-language"]
+    assert LANGUAGE_NOTE in bundle.system_prompt
+    assert bundle.messages == (ChatMessage.system(bundle.system_prompt),)
 
 
 def test_environment_rendered_sorted() -> None:
