@@ -212,6 +212,7 @@ def verify_tools() -> list[ToolDefinition]:
     return [
         ToolDefinition(
             name="verify.record",
+            bookkeeping=True,
             description=(
                 "Record one unit of validation evidence for this project. Run the "
                 "commands you planned, then record each outcome here (kind, result, "

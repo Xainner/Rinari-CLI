@@ -26,7 +26,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import Any, ClassVar
 
 from rinari.context.tokens import (
     DEFAULT_CONTEXT_WINDOW,
@@ -44,6 +44,7 @@ from rinari.runtime.governor import RECOVERY_PROMPTS, GovernorAction, TurnGovern
 from rinari.runtime.loopdetection import LoopDetector, outcome_digest
 from rinari.shared.errors import CancelledError
 from rinari.tools.definition import ToolContext, ToolErrorCode, ToolErrorInfo, ToolResult
+from rinari.tools.native.finish import FINISH_TOOL, finish_answer, finish_left, render_left
 from rinari.tools.runtime import ToolRuntime
 from rinari.tools.scheduler import schedule
 
@@ -85,10 +86,9 @@ _EMPTY_REMINDER = (
 EMPTY_RESPONSE_STOP = "empty_response"
 # Sent when a task's first response calls tools without a word to the user.
 _OPENING_REMINDER = (
-    "Runtime: your last response called tools without telling the user what you are "
-    "about to do, so none of those calls ran. Write one or two sentences, in the user's "
-    "language, saying what you understood and what you will do first, and make the tool "
-    "calls you need in that same response. State intent, not findings you do not have yet."
+    "Runtime: your tools ran, but the user has seen no text from you yet in this turn. "
+    "Start your next response with one or two sentences, in the user's language, saying "
+    "what you understood and what you are doing, then go on with the work."
 )
 
 DEFAULT_MAX_MODEL_CALLS = 500
@@ -123,6 +123,12 @@ class TurnResult:
     # Machine-readable cause of a stop (e.g. the loop kind and its subject),
     # so clients word it in their own language instead of showing `content`.
     stop_detail: dict | None = None
+    # What `turn.finish` said is still open ({"what", "why"}); `content`
+    # already lists it after the answer for readers without the app.
+    left: list[dict] | None = None
+    # The answer came in a `turn.finish` call, not as streamed text: a client
+    # that prints streamed text prints this one from the result.
+    handed_in: bool = False
 
 
 # `model_provider` exposes: capabilities() -> ProviderCapabilities,
@@ -494,9 +500,11 @@ class AgentLoop:
         language_asked = False
         empty_retried = False
         checklist_checked = False
-        # The answer given before the checklist note; it stands if the model
-        # then only updates the list.
-        answered: str | None = None
+        # Answers the model ended with that the checklist note made go on:
+        # they stand, and what the model writes after them (only bookkeeping
+        # in between) is added to them, never put in their place.
+        # (model_call_id, text) in order.
+        standing: list[tuple[str, str]] = []
         circuit_breaker = EmergencyCircuitBreaker(budget) if budget is not None else None
 
         # A present meter is authoritative for model-call iterations; the
@@ -506,6 +514,61 @@ class AgentLoop:
             if budget is not None and budget.limits.max_model_calls is not None
             else self._max_model_calls
         )
+
+        def answer_turn(
+            text: str,
+            *,
+            call_id: str,
+            kind: str = "answer",
+            duration_ms: float | None = None,
+            left: list[dict] | None = None,
+            absorbed: list[str] | None = None,
+            handed_in: bool = False,
+        ) -> TurnResult:
+            """End the turn with `text` as its one answer.
+
+            Only here does a model text go out as `final`: a response the
+            loop makes go on is progress, so a client never sees two answers
+            for one turn. `absorbed` are earlier texts that are part of this
+            answer (they went out as progress and leave the work list).
+            """
+            if text:
+                payload: dict[str, Any] = {
+                    "model_call_id": call_id,
+                    "content": text,
+                    "output_kind": "final",
+                }
+                if duration_ms is not None:
+                    payload["duration_ms"] = duration_ms
+                if absorbed:
+                    payload["absorbed"] = list(absorbed)
+                if left:
+                    payload["left"] = left
+                self._emit_activity("model.content.completed", payload)
+            self._emit_hook("BeforeFinal", {"kind": kind, "preview": text[:200]})
+            self._emit(
+                ctx.session_id,
+                EVENT_TURN_COMPLETED,
+                _turn_completed_payload(
+                    kind,
+                    tool_calls_executed,
+                    budget,
+                    turn_index,
+                    requested=tool_calls_requested,
+                    rejected=tool_calls_rejected,
+                ),
+            )
+            return TurnResult(
+                kind=kind,
+                content=render_left(text, left or []),
+                tool_calls=tool_calls_executed,
+                usage=total_usage,
+                budget=budget.snapshot() if budget is not None else None,
+                governor=governor.snapshot(),
+                left=left or None,
+                handed_in=handed_in,
+            )
+
         for model_index in range(max_iters):
             cancel.throw_if_cancelled()
             if budget is not None:
@@ -576,7 +639,10 @@ class AgentLoop:
             )
             request = replace(
                 request,
-                tool_input_observer=ToolInputProgress(self._emit_activity, model_call_id),
+                tool_input_observer=_both(
+                    ToolInputProgress(self._emit_activity, model_call_id),
+                    FinishStream(self._emit_activity, model_call_id),
+                ),
             )
 
             accepted_output = False
@@ -694,15 +760,16 @@ class AgentLoop:
                 and not steered
                 and _foreign_script(ctx.history, response.content)
             )
-            if response.content:
+            # A response that may end the turn waits: whether it is the answer
+            # (alone or after standing ones) is decided below.
+            candidate = not (response.has_tool_calls or subagent_results or steered or relanguage)
+            if response.content and not candidate:
                 self._emit_activity(
                     "model.content.completed",
                     {
                         "model_call_id": model_call_id,
                         "content": response.content,
-                        "output_kind": "progress"
-                        if response.has_tool_calls or subagent_results or steered or relanguage
-                        else "final",
+                        "output_kind": "progress",
                         "duration_ms": duration_ms,
                     },
                 )
@@ -765,6 +832,7 @@ class AgentLoop:
             if self._prepare_context is None:
                 self._check_pressure(ctx, response, governor)
 
+            ask_opening = False
             if (response.content or "").strip():
                 opened = True
             elif (
@@ -772,47 +840,30 @@ class AgentLoop:
                 and response.has_tool_calls
                 and not opened
                 and not opening_asked
+                and not all(self._is_bookkeeping(call.name) for call in calls)
             ):
-                # None of these calls ran: they are dropped with the response
-                # and the model asks for them again after the opening.
+                # The calls run (dropping them cost a whole model call); the
+                # next response opens with a sentence for the user.
                 opening_asked = True
+                ask_opening = True
                 self._emit(
                     ctx.session_id,
                     EVENT_OPENING_REQUESTED,
-                    {"model_call_id": model_call_id, "tool_calls": len(response.tool_calls)},
+                    {
+                        "model_call_id": model_call_id,
+                        "tool_calls": len(response.tool_calls),
+                        "ran": True,
+                    },
                 )
-                ctx.history.append(ChatMessage.harness(_OPENING_REMINDER, "opening"))
-                continue
 
-            if (
-                not response.has_tool_calls
-                and answered is not None
-                and not (response.content or "").strip()
-            ):
-                # The checklist note was answered with the update alone.
-                response = replace(response, content=answered)
-                answered = None
-                kind = "truncated" if response.stop_reason is StopReason.MAX_TOKENS else "answer"
-                self._emit_hook("BeforeFinal", {"kind": kind, "preview": response.content[:200]})
-                self._emit(
-                    ctx.session_id,
-                    EVENT_TURN_COMPLETED,
-                    _turn_completed_payload(
-                        kind,
-                        tool_calls_executed,
-                        budget,
-                        turn_index,
-                        requested=tool_calls_requested,
-                        rejected=tool_calls_rejected,
-                    ),
-                )
-                return TurnResult(
-                    kind=kind,
-                    content=response.content or "",
-                    tool_calls=tool_calls_executed,
-                    usage=total_usage,
-                    budget=budget.snapshot() if budget is not None else None,
-                    governor=governor.snapshot(),
+            if candidate and standing and not (response.content or "").strip():
+                # The checklist note was answered with the update alone: the
+                # answer above stands.
+                return answer_turn(
+                    "\n\n".join(text.strip() for _, text in standing),
+                    call_id=model_call_id,
+                    kind="truncated" if response.stop_reason is StopReason.MAX_TOKENS else "answer",
+                    absorbed=[call_id for call_id, _ in standing],
                 )
 
             if not response.has_tool_calls:
@@ -869,9 +920,14 @@ class AgentLoop:
                 if steered:
                     self._append_steering(ctx, steered)
                 if subagent_results or steered:
+                    # The model now answers what came in; earlier answers
+                    # stay in the work above, as progress.
+                    standing.clear()
                     continue
                 if relanguage:
+                    # The rewrite replaces it, standing answers included.
                     language_asked = True
+                    standing.clear()
                     ctx.history.append(ChatMessage.harness(_LANGUAGE_REMINDER, "language"))
                     continue
                 if (
@@ -884,32 +940,34 @@ class AgentLoop:
                     with contextlib.suppress(Exception):
                         note = ctx.checklist_final_check()
                     if note:
-                        answered = response.content or ""
+                        if (response.content or "").strip():
+                            # This answer stands; until the turn ends it shows
+                            # as work, and the answer then takes it in.
+                            standing.append((model_call_id, response.content or ""))
+                            self._emit_activity(
+                                "model.content.completed",
+                                {
+                                    "model_call_id": model_call_id,
+                                    "content": response.content,
+                                    "output_kind": "progress",
+                                    "duration_ms": duration_ms,
+                                    # Part of the answer to come: a channel
+                                    # that cannot take a message back waits
+                                    # for it instead of sending this twice.
+                                    "standing": True,
+                                },
+                            )
                         ctx.history.append(ChatMessage.harness(note, "checklist-final"))
                         continue
-                kind = "truncated" if response.stop_reason is StopReason.MAX_TOKENS else "answer"
-                self._emit_hook(
-                    "BeforeFinal", {"kind": kind, "preview": (response.content or "")[:200]}
-                )
-                self._emit(
-                    ctx.session_id,
-                    EVENT_TURN_COMPLETED,
-                    _turn_completed_payload(
-                        kind,
-                        tool_calls_executed,
-                        budget,
-                        turn_index,
-                        requested=tool_calls_requested,
-                        rejected=tool_calls_rejected,
-                    ),
-                )
-                return TurnResult(
-                    kind=kind,
-                    content=response.content or "",
-                    tool_calls=tool_calls_executed,
-                    usage=total_usage,
-                    budget=budget.snapshot() if budget is not None else None,
-                    governor=governor.snapshot(),
+                parts = [text.strip() for _, text in standing]
+                if (response.content or "").strip():
+                    parts.append((response.content or "").strip())
+                return answer_turn(
+                    "\n\n".join(parts),
+                    call_id=model_call_id,
+                    kind="truncated" if response.stop_reason is StopReason.MAX_TOKENS else "answer",
+                    duration_ms=duration_ms,
+                    absorbed=[call_id for call_id, _ in standing],
                 )
 
             # EXECUTE: run every requested tool, feed results back as tool msgs.
@@ -926,6 +984,26 @@ class AgentLoop:
             def wire_name(call, wire_names=wire_names):
                 return wire_names.get(call.id, call.name)
 
+            # turn.finish, the turn's answer, runs last and only when the other
+            # calls of its response are bookkeeping: an answer sent along with
+            # real work was written before that work's results.
+            door_errors = dict(door_errors)
+            finish_calls = [call for call in calls if _is_finish(call.name)]
+            if finish_calls:
+                others = [call for call in calls if not _is_finish(call.name)]
+                work = sorted({call.name for call in others if not self._is_bookkeeping(call.name)})
+                for extra in finish_calls[1:]:
+                    door_errors[extra.id] = _not_finished("call turn.finish once, last")
+                if work:
+                    door_errors[finish_calls[0].id] = _not_finished(
+                        f"this response also ran {', '.join(work)}, so the answer was written "
+                        "before their results. Read them, then call turn.finish again, alone "
+                        "or with bookkeeping calls only"
+                    )
+                calls = others + finish_calls
+            round_results: list = []
+            round_nudges: list = []
+
             def prepare_call(
                 call,
                 model_call_id=model_call_id,
@@ -933,9 +1011,26 @@ class AgentLoop:
                 response=response,
                 door_errors=door_errors,
                 via_door=via_door,
+                round_results=round_results,
             ):
                 nonlocal tool_calls_requested, tool_calls_executed, tool_calls_rejected
+                nonlocal language_asked
                 cancel.throw_if_cancelled()
+                if _is_finish(call.name) and call.id not in door_errors:
+                    failed = [done.name for done, outcome in round_results if not outcome.ok]
+                    if failed:
+                        door_errors[call.id] = _not_finished(
+                            f"{', '.join(failed)} failed in this response; look at the result, "
+                            "then call turn.finish again"
+                        )
+                    elif not language_asked and _foreign_script(
+                        ctx.history, finish_answer(call.arguments)
+                    ):
+                        language_asked = True
+                        door_errors[call.id] = _not_finished(
+                            "the answer is not in the language the user writes in. Write it "
+                            "again, complete, in their language"
+                        )
                 requested_payload: dict = {
                     "tool_call_id": call.id,
                     "tool": call.name,
@@ -1142,8 +1237,7 @@ class AgentLoop:
 
             from rinari.runtime.tool_coordinator import execute_round
 
-            round_results = []
-            round_nudges = []
+            finished = None
             try:
                 for call, executed, result, group_end in execute_round(
                     calls,
@@ -1272,18 +1366,43 @@ class AgentLoop:
                             images=result.images if result.ok else (),
                         )
                     )
-                ctx.history.extend(round_nudges)
-                if ctx.checklist_reminder is not None:
-                    with contextlib.suppress(Exception):
-                        note = ctx.checklist_reminder([call.name for call, _ in round_results])
-                        if note:
-                            ctx.history.append(ChatMessage.harness(note, "checklist"))
-                if ctx.collect_agent_notices is not None:
-                    with contextlib.suppress(Exception):
-                        ctx.history.extend(
-                            ChatMessage.harness(notice, "subagents")
-                            for notice in ctx.collect_agent_notices()
-                        )
+                finished = next(
+                    (call for call, result in round_results if _is_finish(call.name) and result.ok),
+                    None,
+                )
+                if finished is None:
+                    ctx.history.extend(round_nudges)
+                    if ask_opening:
+                        ctx.history.append(ChatMessage.harness(_OPENING_REMINDER, "opening"))
+                    if ctx.checklist_reminder is not None:
+                        with contextlib.suppress(Exception):
+                            note = ctx.checklist_reminder([call.name for call, _ in round_results])
+                            if note:
+                                ctx.history.append(ChatMessage.harness(note, "checklist"))
+                    if ctx.collect_agent_notices is not None:
+                        with contextlib.suppress(Exception):
+                            ctx.history.extend(
+                                ChatMessage.harness(notice, "subagents")
+                                for notice in ctx.collect_agent_notices()
+                            )
+
+            if finished is not None:
+                answer = finish_answer(finished.arguments)
+                left = finish_left(finished.arguments)
+                # Kept as a plain reply too: what reads the conversation
+                # (a fork, an export, search, the next compaction) finds the
+                # answer as text. The model sees it once, in its call
+                # (_without_handed_answers).
+                ctx.history.append(ChatMessage.assistant(render_left(answer, left)))
+                return answer_turn(
+                    answer,
+                    call_id=f"{model_call_id}/finish",
+                    left=left,
+                    handed_in=True,
+                )
+            if any(not self._is_bookkeeping(call.name) for call, _ in round_results):
+                # Real work came after them: earlier answers were not the end.
+                standing.clear()
 
             decision = governor.after_cycle(looping=looping_detected)
             self._emit_activity(
@@ -1406,9 +1525,12 @@ class AgentLoop:
             )
 
     def _build_request(self, ctx: AgentContext, wire_tools=None) -> ModelRequest:
+        # What the model is shown of the conversation; the same list every
+        # request, so the settle boundary (an index into it) stays put.
+        visible = _without_handed_answers(ctx.history)
         context = replace(
             ctx.assembler_base,
-            history=tuple(ctx.history),
+            history=tuple(visible),
             compact_state=ctx.compact_state_text,
         )
         if ctx.connected_index is not None:
@@ -1429,12 +1551,12 @@ class AgentLoop:
         settled_before = ctx.settle_state.to_json()
         window = getattr(self._provider.capabilities(), "max_context_tokens", None)
         boundary = plan_boundary(
-            ctx.history,
+            visible,
             ctx.settle_state,
             window_tokens=window,
             fixed_tokens=estimate_tokens(system_prompt=bundle.system_prompt or ""),
         )
-        messages.extend(settle_old_observations(ctx.history, boundary=boundary))
+        messages.extend(settle_old_observations(visible, boundary=boundary))
         if ctx.session_state is not None and ctx.settle_state.to_json() != settled_before:
             ctx.session_state.put("settle", ctx.settle_state.to_json())
         # Volatile state closes the request instead of opening it: the system
@@ -1760,6 +1882,17 @@ class AgentLoop:
         except Exception:
             return False
 
+    def _is_bookkeeping(self, name: str) -> bool:
+        registry = self._tools.registry
+        tool = registry.get(name)
+        if tool is None:
+            # The spelling the tools runtime also accepts (checklist_update).
+            from rinari.tools.runtime import resolve_tool_name
+
+            resolved = resolve_tool_name(name, registry.names())
+            tool = registry.get(resolved) if resolved else None
+        return bool(getattr(tool, "bookkeeping", False))
+
     def _stop(
         self,
         session_id: str,
@@ -1854,6 +1987,124 @@ class ToolInputProgress:
         self._emit("model.tool_input", payload)
 
 
+class FinishStream:
+    """The answer of a `turn.finish` call, shown while the model writes it.
+
+    The answer travels inside the tool call's arguments, which arrive as
+    pieces of JSON. Read as they come, the `answer` string goes out as
+    `model.content.delta` under the id its final event will have, so the
+    owner watches it being written as with any other answer.
+    """
+
+    _START = re.compile(r'"answer"\s*:\s*"')
+    _ESCAPES: ClassVar[dict[str, str]] = {
+        '"': '"',
+        "\\": "\\",
+        "/": "/",
+        "b": "\b",
+        "f": "\f",
+        "n": "\n",
+        "r": "\r",
+        "t": "\t",
+    }
+
+    def __init__(self, emit, model_call_id: str) -> None:
+        self._emit = emit
+        self._call = f"{model_call_id}/finish"
+        self._lock = threading.Lock()
+        self._raw = ""
+        self._at: int | None = None  # where the answer's text starts in `_raw`
+        self._done = False
+
+    def __call__(self, name: str | None, piece: str | None) -> None:
+        if not piece or not name or not _is_finish(name):
+            return
+        with self._lock:
+            if self._done:
+                return
+            self._raw += piece
+            if self._at is None:
+                match = self._START.search(self._raw)
+                if match is None:
+                    return
+                self._at = match.end()
+            text, used, closed = _json_string_prefix(self._raw, self._at, self._ESCAPES)
+            self._at += used
+            self._done = closed
+        if text:
+            self._emit("model.content.delta", {"model_call_id": self._call, "delta": text})
+
+
+def _json_string_prefix(raw: str, start: int, escapes: dict[str, str]) -> tuple[str, int, bool]:
+    """Decode a JSON string from `start` as far as it is complete.
+
+    Returns (text, characters used, whether the closing quote was reached).
+    An escape cut between two pieces waits for the next one.
+    """
+    out: list[str] = []
+    i = start
+    while i < len(raw):
+        char = raw[i]
+        if char == '"':
+            return "".join(out), i + 1 - start, True
+        if char != "\\":
+            out.append(char)
+            i += 1
+            continue
+        if i + 1 >= len(raw):
+            break
+        code = raw[i + 1]
+        if code == "u":
+            digits = raw[i + 2 : i + 6]
+            if len(digits) < 4:
+                break
+            try:
+                value = int(digits, 16)
+            except ValueError:
+                value = 0xFFFD
+            if 0xD800 <= value <= 0xDBFF:
+                # A surrogate pair: wait for its second half.
+                tail = raw[i + 6 : i + 12]
+                if len(tail) < 6:
+                    break
+                if tail.startswith("\\u"):
+                    try:
+                        low = int(tail[2:], 16)
+                    except ValueError:
+                        low = 0
+                    if 0xDC00 <= low <= 0xDFFF:
+                        out.append(chr(0x10000 + ((value - 0xD800) << 10) + (low - 0xDC00)))
+                        i += 12
+                        continue
+                out.append("\ufffd")
+                i += 6
+                continue
+            out.append(chr(value))
+            i += 6
+            continue
+        out.append(escapes.get(code, code))
+        i += 2
+    return "".join(out), i - start, False
+
+
+def _fold(name: str) -> str:
+    return name.replace(".", "_").replace("-", "_").casefold()
+
+
+def _is_finish(name: str) -> bool:
+    """turn.finish under any spelling the tools runtime accepts for it (turn_finish)."""
+    return _fold(name) == _fold(FINISH_TOOL)
+
+
+def _both(*observers):
+    def observe(name, piece):
+        for observer in observers:
+            with contextlib.suppress(Exception):
+                observer(name, piece)
+
+    return observe
+
+
 def _invalid_arguments_message(call: ToolCall) -> str:
     """Where the arguments broke, so the retry can fix that spot.
 
@@ -1879,6 +2130,44 @@ def _invalid_arguments_message(call: ToolCall) -> str:
             "fs.patch calls, or rewrite the whole file with fs.write"
         )
     return message
+
+
+def _without_handed_answers(history: list[ChatMessage]) -> list[ChatMessage]:
+    """The history the model sees: an answer handed in with turn.finish once.
+
+    The loop also keeps that answer as a plain reply right after the call's
+    results; the model already wrote it in the call, so the copy is left out
+    of its requests (no tokens twice, and its examples stay what it did).
+    """
+    out: list[ChatMessage] = []
+    handed: str | None = None
+    for message in history:
+        if message.role == "assistant":
+            if handed is not None and not message.tool_calls and message.content == handed:
+                handed = None
+                continue
+            handed = next(
+                (
+                    render_left(finish_answer(call.arguments), finish_left(call.arguments))
+                    for call in message.tool_calls
+                    if _is_finish(call.name)
+                ),
+                None,
+            )
+        elif message.role != "tool":
+            handed = None
+        out.append(message)
+    return out
+
+
+def _not_finished(reason: str) -> ToolResult:
+    """A `turn.finish` the loop refused; the turn goes on."""
+    return ToolResult(
+        ok=False,
+        error=ToolErrorInfo(
+            code=ToolErrorCode.CONFLICT, message=f"Not finished: {reason}.", retryable=True
+        ),
+    )
 
 
 def _turn_completed_payload(
@@ -2009,20 +2298,13 @@ def _non_latin_share(text: str) -> tuple[int, float]:
 
 
 def _foreign_script(history: Any, answer: str | None) -> bool:
-    """The answer is in a language the user does not write in.
+    """The answer is in another alphabet than the user writes in.
 
-    A different script (Chinese for a Spanish speaker) shows in the letters
-    alone. Spanish and English share an alphabet, so for those the word-list
-    detector decides, and only when both the owner's message and a
-    substantial answer say clearly which language they are in.
+    Chinese for a Spanish speaker shows in the letters alone, whatever the
+    words. Between languages that share an alphabet the model judges from the
+    conversation (rinari.prompts.language): a list of words cannot, and it
+    once had Spanish summaries rewritten in English.
     """
-    from rinari.prompts.language import detect_language, owner_language
-
-    if answer and len(answer) >= 80:
-        wanted = owner_language(history)
-        written = detect_language(answer)
-        if wanted and written and wanted != written:
-            return True
     user = next(
         (
             m.content

@@ -4,8 +4,9 @@ Models often write the list once and never touch it again while they keep
 working, so the user watches step 1 «in progress» while files are written.
 After a few tool rounds without `checklist.update` on a list that is still
 active, the loop adds one harness note with where the list stands. It never
-fires on a finished or cleared list, and the count restarts after each
-reminder or update, so a long turn gets an occasional nudge, not a stream.
+fires on a finished or cleared list. The wait doubles after each reminder
+(4, 8, 16 rounds...) and goes back to the start when the list is updated: a
+long step (reading references for 40 rounds) got the same note ten times.
 """
 
 from __future__ import annotations
@@ -16,6 +17,8 @@ from collections.abc import Callable
 from rinari.checklist.service import ChecklistService
 
 REMIND_AFTER_ROUNDS = 4
+#: The longest wait between two reminders, in rounds.
+REMIND_AT_MOST_EVERY = 64
 #: Rounds without any list before suggesting one (plan 0.4.0 #48).
 START_AFTER_ROUNDS = 6
 WRITE_TOOLS = frozenset({"fs.write", "fs.patch", "fs.delete", "fs.move", "fs.mkdir"})
@@ -55,6 +58,7 @@ class ChecklistReminder:
         self._service = service
         self._session_id = session_id
         self._every = max(1, every)
+        self._wait = self._every
         self._quiet_rounds = 0
         self._mode = mode
         self._request = request
@@ -91,7 +95,8 @@ class ChecklistReminder:
             f"Checklist check before you finish: the user's list still says {listed}. "
             "If those steps are done, mark them with checklist.update and add nothing else: "
             "your answer above stands. If something really is left, update the list and say "
-            "what is left in one line."
+            "what is left in one line; it is added under your answer. Next time, end with "
+            "turn.finish."
         )
 
     def _start_note(self, tool_names: list[str]) -> str | None:
@@ -127,8 +132,10 @@ class ChecklistReminder:
             self._turn = turn
             self._bare_rounds = self._writes = self._jobs = 0
             self._suggested = False
+            self._wait = self._every
         if "checklist.update" in tool_names:
             self._quiet_rounds = 0
+            self._wait = self._every
             self._suggested = True
             return None
         try:
@@ -146,9 +153,10 @@ class ChecklistReminder:
             self._quiet_rounds = 0
             return None
         self._quiet_rounds += 1
-        if self._quiet_rounds < self._every:
+        if self._quiet_rounds < self._wait:
             return None
         self._quiet_rounds = 0
+        self._wait = min(self._wait * 2, max(self._every, REMIND_AT_MOST_EVERY))
         done = len(current.items) - len(unfinished)
         working = next((item for item in current.items if item["status"] == "in_progress"), None)
         where = f"«{working['content']}» in progress" if working else "no step in progress"

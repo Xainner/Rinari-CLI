@@ -58,6 +58,14 @@ def _git(root: Path, *args: str, timeout: float = 15) -> tuple[int, str]:
     return code, (out if code == 0 else err).strip()
 
 
+def _refused(message: str, reason: str, **data: Any) -> ConflictError:
+    """A child that cannot open, with why as data: the app says it in the
+    owner's language (`details.reason`), the model reads the message."""
+    error = ConflictError(message)
+    error.details = {"reason": reason, **data}  # type: ignore[attr-defined]
+    return error
+
+
 class ChildSessions:
     owner_quiet_s = OWNER_QUIET_S
 
@@ -106,18 +114,21 @@ class ChildSessions:
             parent = sessions.show(parent_session_id)
             store = self.store
             if store.depth(parent.id) + 1 > DEPTH_LIMIT:
-                raise ConflictError(
-                    "This conversation is already a child of a child: leave a note instead."
+                raise _refused(
+                    "This conversation is already a child of a child: leave a note instead.",
+                    "child_depth",
                 )
             working = store.working(parent.id)
             if len(working) >= ACTIVE_LIMIT:
-                raise ConflictError(
+                raise _refused(
                     f"{ACTIVE_LIMIT} child sessions are already working: "
-                    "wait for one or leave a note."
+                    "wait for one or leave a note.",
+                    "child_limit",
+                    limit=ACTIVE_LIMIT,
                 )
             project = self._services.projects.get(parent.project_id) if parent.project_id else None
             if project is not None and project.archived:
-                raise ConflictError("Restore the project before opening a child.")
+                raise _refused("Restore the project before opening a child.", "project_archived")
             root = Path(project.canonical_root) if project is not None else None
             if context == "fork":
                 record = sessions.fork(parent.id, title=title, child=True).session

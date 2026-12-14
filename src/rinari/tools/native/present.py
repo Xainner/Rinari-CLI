@@ -288,6 +288,7 @@ def present_tools() -> list[ToolDefinition]:
     return [
         ToolDefinition(
             name="file.present",
+            bookkeeping=True,
             description=DESCRIPTION,
             input_schema=INPUT_SCHEMA,
             risk=RISK_LOW,

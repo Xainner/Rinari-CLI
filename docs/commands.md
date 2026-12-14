@@ -1002,8 +1002,11 @@ running turn → `TURN_RUNNING`; always drains the turn queue and reports
 cascade also removes the session's checkpoints and session-retention
 artifacts; tasks are project-scoped and never deleted with a session).
 `session.branch` (`ref`, `title?`, `checkpoint_id?` as history upper
-bound → independent copy of conversation + compact state + checkpoints
-with `branched_from` ancestry; task graphs not copied).
+bound, `until_turn_id?` to stop after that turn's last message («Bifurcar»
+on an answer, 0.4.6; an unknown turn → `NOT_FOUND`, and a compact state that
+covers later messages is not copied) → independent copy of conversation +
+compact state + checkpoints with `branched_from` ancestry; task graphs not
+copied).
 Post-v1 projects: `project.list_recent` (`limit` 1..100 default 20,
 ordered by shared session activity, never a second store;
 `last_opened_at` falls back to record recency; `active_session_id` binds
@@ -5111,6 +5114,30 @@ card per turn (`checklist:{turn_id}`). The engine keeps it true:
 `session.checklist.clear {session_id}` dismisses it; `TURN_RUNNING` while a
 turn works on it. The CLI prints the list instead.
 
+## The turn's answer (`turn.finish`, 0.4.6)
+
+After work with tools the model hands its final answer in with the core tool
+`turn.finish {answer 1..30000, left?: [{what ≤200, why ≤300}] ≤10}`; a reply
+that needed no tools is plain text as before. The call ends the turn with no
+further model call: the answer streams while the model writes the call
+(`model.content.delta` under `{model_call_id}/finish`) and goes out once as
+`model.content.completed {output_kind: final, left?}`; the call itself is not
+work for a client to show. The CLI and channels get `left` as «- what: why»
+lines under the answer. The answer is also stored as a plain assistant reply
+after the call's result, so forks, exports and search read it; the model sees
+it once, in its call.
+
+The call is refused (retryable `CONFLICT`, «Not finished: …») when its
+response also ran work other than bookkeeping (`ToolDefinition.bookkeeping`:
+checklist, notes, presented files, verification, goal, memory), when another
+call of the response failed, or once when the answer is written in another
+alphabet than the user's. With nothing `left`, an open checklist is closed.
+
+A plain answer that the checklist note makes go on is kept: the next text is
+added under it and the final event names the earlier text in `absorbed`
+(model call ids a client removes from the work list), so a one-line «what is
+left» never replaces the summary. Only one `final` goes out per turn.
+
 ## Follow-up notes (`followup.suggest`, `followup_suggestions_v1`)
 
 While it works, the model can leave the owner a note with a worthwhile task
@@ -5133,6 +5160,11 @@ Events on the turn: `followup.suggested {suggestion}` and `followup.resolved
   BUILD, the note's title) whose first turn the engine starts with the prompt,
   `origin {kind: user, source: followup, suggestion_id, source_session_id}`.
   Accepting again returns the conversation already created.
+  With `here: true` («Hacer aquí», 0.4.6) nothing is opened: the client sends
+  the prompt as the owner's message in the note's own conversation and the
+  note is marked accepted there (`{suggestion, session, turn: null, here:
+  true, already_accepted: false}`); a note that is no longer pending →
+  `CONFLICT`.
 
 ## Projects with several folders (`project_folders_v1`)
 

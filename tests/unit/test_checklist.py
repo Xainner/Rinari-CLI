@@ -478,3 +478,75 @@ def test_the_checklist_is_closed_before_the_final_summary() -> None:
     from rinari.tools.native.checklist import DESCRIPTION
 
     assert "before your final summary" in DESCRIPTION
+
+
+# -- plan 0.4.6 §7.2: the reminder backs off, turn.finish closes the list ------------
+
+
+def test_the_reminder_waits_twice_as_long_each_time(service, session_id):
+    """A long step (40 rounds reading references) got the same note ten times."""
+    from rinari.checklist.reminder import ChecklistReminder
+
+    service.replace(session_id, _items("completed", "in_progress", "pending"))
+    reminder = ChecklistReminder(service, session_id, every=2)
+    fired = [i for i in range(1, 31) if reminder.after_round(["fs.read"]) is not None]
+    assert fired == [2, 6, 14, 30]
+    # An update starts the wait over.
+    assert reminder.after_round(["checklist.update"]) is None
+    assert [reminder.after_round(["fs.read"]) is not None for _ in range(2)] == [False, True]
+
+
+def _finish(answer, left=None, call_id="f1") -> ModelResponse:
+    arguments = {"answer": answer}
+    if left is not None:
+        arguments["left"] = left
+    return ModelResponse(
+        content="",
+        tool_calls=(ToolCall(call_id, "turn.finish", arguments),),
+        stop_reason=StopReason.TOOL_CALLS,
+    )
+
+
+def test_finishing_with_nothing_left_closes_the_list(server, tmp_path, monkeypatch):
+    session_id = _call(server, "session.create", {"cwd": str(tmp_path), "chat": True})["result"][
+        "session"
+    ]["id"]
+    model = _Model(
+        [_update(_items("completed", "in_progress", "pending")), _finish("Listo: los tres pasos.")]
+    )
+    monkeypatch.setattr(agent_runtime, "_caller_for", lambda services, rec: model)
+    seen = _turn(server, session_id, "haz tres cosas")
+    assert model.calls == 2  # no checklist note, no call after the answer
+    assert _checklist_events(seen)[-1]["checklist"]["state"] == "completed"
+    completed = next(e for e in seen if e["event"] == "turn.completed")
+    assert completed["payload"]["content"] == "Listo: los tres pasos."
+    finals = [
+        e["payload"]
+        for e in seen
+        if e["event"] == "model.content.completed" and e["payload"].get("output_kind") == "final"
+    ]
+    assert [f["content"] for f in finals] == ["Listo: los tres pasos."]
+
+
+def test_finishing_with_something_left_keeps_the_list_honest(server, tmp_path, monkeypatch):
+    session_id = _call(server, "session.create", {"cwd": str(tmp_path), "chat": True})["result"][
+        "session"
+    ]["id"]
+    left = [{"what": "Paso 2", "why": "necesita tu clave"}]
+    model = _Model(
+        [_update(_items("completed", "pending")), _finish("No está terminado: queda 1.", left)]
+    )
+    monkeypatch.setattr(agent_runtime, "_caller_for", lambda services, rec: model)
+    seen = _turn(server, session_id, "haz dos cosas")
+    assert model.calls == 2
+    assert _checklist_events(seen)[-1]["checklist"]["state"] == "open"
+    completed = next(e for e in seen if e["event"] == "turn.completed")
+    assert completed["payload"]["content"] == (
+        "No está terminado: queda 1.\n\n- Paso 2: necesita tu clave"
+    )
+    final = next(
+        e["payload"]
+        for e in seen
+        if e["event"] == "model.content.completed" and e["payload"].get("output_kind") == "final"
+    )
+    assert final["left"] == left and final["content"] == "No está terminado: queda 1."

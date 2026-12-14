@@ -364,8 +364,9 @@ def run_repl(
         elif result.kind not in ("answer", "truncated"):
             console.print(Text(result.content, style="yellow"))
         else:
-            # Non-streaming providers deliver the answer only in the result.
-            if not streamed["any"] and result.content:
+            # Non-streaming providers deliver the answer only in the result, and
+            # so does `turn.finish`: its answer travels inside the tool call.
+            if (not streamed["any"] or result.handed_in) and result.content:
                 from rich.markdown import Markdown
 
                 console.print(Text("RINARI", style="bold bright_magenta"))

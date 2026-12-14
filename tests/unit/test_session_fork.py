@@ -225,3 +225,60 @@ def test_a_fork_records_its_lineage(env) -> None:
     assert (forked.parent_session_id, forked.lineage_kind) == (source.id, "fork")
     stored = s.sessions.show(forked.id)
     assert stored.parent_session_id == source.id and stored.brief["title"]
+
+
+# -- plan 0.4.6 §7.3: fork from an answer -------------------------------------------
+
+
+def _turns(s, session_id):
+    """Two turns: «revisa» → answer, then «sigue» → answer."""
+    from dataclasses import replace
+
+    rows = [
+        ("t1", "user", "revisa el proyecto"),
+        ("t1", "assistant", "Tiene dos carpetas."),
+        ("t2", "user", "sigue"),
+        ("t2", "assistant", "Ya revisé la segunda."),
+    ]
+    messages = [
+        replace(_msg(s, session_id, i, role, text), turn_id=turn)
+        for i, (turn, role, text) in enumerate(rows, 1)
+    ]
+    s.ctx.message_repo.append_many(session_id, messages)
+    return messages
+
+
+def test_a_fork_from_an_answer_copies_up_to_that_turn(env) -> None:
+    tmp_path, _user_home, s = env
+    source = _start_chat(s, tmp_path)
+    _turns(s, source.id)
+    forked = s.sessions.fork(source.id, until_turn_id="t1").session
+    copied = s.ctx.message_repo.list(forked.id)
+    assert [m.content for m in copied] == ["revisa el proyecto", "Tiene dos carpetas."]
+    assert forked.forked_from == source.id
+    # The source keeps its whole conversation.
+    assert len(s.ctx.message_repo.list(source.id)) == 4
+
+
+def test_a_fork_from_an_unknown_turn_is_refused(env) -> None:
+    tmp_path, _user_home, s = env
+    source = _start_chat(s, tmp_path)
+    _turns(s, source.id)
+    with pytest.raises(NotFoundError):
+        s.sessions.fork(source.id, until_turn_id="t9")
+
+
+def test_a_summary_of_what_came_after_the_cut_is_left_out(env) -> None:
+    tmp_path, _user_home, s = env
+    source = _start_chat(s, tmp_path)
+    messages = _turns(s, source.id)
+    source = s.ctx.session_repo.get(source.id)
+    source.compact_state = {
+        "summary": "revisó las dos carpetas",
+        "covered_message_ids": [m.id for m in messages[:3]],
+    }
+    s.ctx.session_repo.update(source)
+    assert s.sessions.fork(source.id, until_turn_id="t1").session.compact_state is None
+    # A summary inside the cut still covers its copies.
+    kept = s.sessions.fork(source.id, until_turn_id="t2").session
+    assert kept.compact_state["summary"] == "revisó las dos carpetas"

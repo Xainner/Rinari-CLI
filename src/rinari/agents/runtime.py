@@ -389,7 +389,9 @@ class _SubagentRunner:
             # delivery. Children must not inherit it with a stale host binding.
             if tool.name == "artifact.import":
                 continue
-            if definition.allows(tool.name):
+            # turn.finish is how any agent hands its answer in (0.4.6), not a
+            # capability an allowlist grants or withholds.
+            if definition.allows(tool.name) or tool.name == "turn.finish":
                 registry.register(tool)
         # Discovery closures must search the restricted child catalog.
         from rinari.capability_search import capability_activation_tools, capability_search_tool

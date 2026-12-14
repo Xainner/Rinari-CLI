@@ -263,3 +263,22 @@ def test_dismissing_resolves_the_note(server, services, tmp_path):
     assert refused["ok"] is False and refused["error"]["code"] == "CONFLICT"
     missing = _call(server, "followup.dismiss", {"suggestion_id": "nope"})
     assert missing["ok"] is False and missing["error"]["code"] == "NOT_FOUND"
+
+
+def test_doing_a_note_here_accepts_it_in_its_own_conversation(server, services, tmp_path):
+    """Plan 0.4.6 §7.5: «Hacer aquí» starts nothing new; the app sends the task."""
+    session = services.sessions.new(tmp_path, forced_chat=True)
+    note, _ = _note(services.followups, session.id, "Limpiar el código")
+    server.drain_events()
+    done = _ok(_call(server, "followup.accept", {"suggestion_id": note.id, "here": True}))
+    assert done["here"] is True and done["turn"] is None
+    assert done["session"]["id"] == session.id
+    assert done["suggestion"]["status"] == "accepted"
+    assert done["suggestion"]["accepted_session_id"] == session.id
+    assert "followup.resolved" in [e["event"] for e in server.drain_events()]
+    # Nothing new was opened, and it cannot be done twice.
+    assert len(services.sessions.list()) == 1
+    again = _call(server, "followup.accept", {"suggestion_id": note.id, "here": True})
+    assert again["ok"] is False and again["error"]["code"] == "CONFLICT"
+    wrong = _call(server, "followup.accept", {"suggestion_id": note.id, "here": "yes"})
+    assert wrong["ok"] is False and wrong["error"]["code"] == "INVALID_PARAMS"
