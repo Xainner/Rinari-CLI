@@ -910,6 +910,8 @@ class EngineServer:
         self._services.mcp.start_background()
 
     def close(self) -> None:
+        # The Agency board ticks on its own thread and reads the database.
+        self._teams.close()
         if hasattr(self, "_library"):
             self._library.close()
         if hasattr(self, "_mcp_auth"):
