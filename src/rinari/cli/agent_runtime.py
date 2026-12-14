@@ -2588,10 +2588,11 @@ def _ensure_worktree_baseline(
 ) -> WorktreeGuard | None:
     """Session dirt-tree baseline: captured once, on first build (or resume).
 
-    Only PROJECT sessions with a git repo have one; an empty worktree yields
-    no rows and the guard is still installed (so later user dirt would be
-    caught on the next invocation, while the agent's first writes are tagged
-    new-in-session).
+    Only PROJECT sessions with a git repo have one. A clean worktree is
+    marked taken too: the desktop builds the session every turn, and a new
+    snapshot then counted the files the agent had edited as the owner's
+    uncommitted work (an approval to edit its own edits). What predates the
+    session is the owner's; what changes after it, the turn changeset can undo.
     """
     if record.kind != "PROJECT" or not record.project_root_snapshot:
         return None
@@ -2604,23 +2605,20 @@ def _ensure_worktree_baseline(
             record.git_branch = branch
             record.updated_at = now_iso(services.ctx.clock)
             services.ctx.session_repo.update(record)
+    if not services.ctx.worktree_repo.exists(record.id):
+        ts = now_iso(services.ctx.clock)
+        recs = [
+            WorktreeBaselineRecord(
+                session_id=record.id,
+                path=path,
+                git_status=status,
+                blob_sha=sha,
+                created_at=ts,
+            )
+            for path, (status, sha) in sorted(snapshot_worktree(root).items())
+        ]
+        services.ctx.worktree_repo.insert_many(record.id, recs, taken_at=ts)
     rows = services.ctx.worktree_repo.list(record.id)
-    if not rows:
-        entries = snapshot_worktree(root)
-        if entries:
-            ts = now_iso(services.ctx.clock)
-            recs = [
-                WorktreeBaselineRecord(
-                    session_id=record.id,
-                    path=path,
-                    git_status=status,
-                    blob_sha=sha,
-                    created_at=ts,
-                )
-                for path, (status, sha) in sorted(entries.items())
-            ]
-            services.ctx.worktree_repo.insert_many(record.id, recs)
-        rows = services.ctx.worktree_repo.list(record.id)
     return WorktreeGuard(root, {r.path: (r.git_status, r.blob_sha) for r in rows})
 
 

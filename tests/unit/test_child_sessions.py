@@ -316,6 +316,37 @@ def test_a_child_in_a_repo_works_in_its_worktree_and_the_owner_merges(
     assert again["ok"] is False
 
 
+def test_a_child_goes_on_from_her_mothers_baseline(server, tmp_path, routed) -> None:
+    # What the mother edited in the project is hers, not the owner's work from
+    # before: the child does not ask to edit it (a clean tree used to look
+    # dirty to a new session that took its own baseline).
+    from rinari.cli.agent_runtime import _ensure_worktree_baseline
+
+    repo = tmp_path / "shared"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "t@example.com")
+    _git(repo, "config", "user.name", "T")
+    (repo / "a.txt").write_text("uno\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "base")
+    (repo / "owner.txt").write_text("del dueño\n", encoding="utf-8")
+    created = server.handle_line(_req("p", "session.create", {"cwd": str(repo)}))
+    mother = server._services.sessions.show(created["result"]["session"]["id"])
+    assert _ensure_worktree_baseline(server._services, mother) is not None
+    (repo / "a.txt").write_text("uno\neditado por la madre\n", encoding="utf-8")
+
+    opened = server._turns.children.create(
+        mother.id, title="Revisión", prompt="Revisa a.txt.", origin="start", isolation="same"
+    )
+    child = server._services.sessions.show(opened["child_session_id"])
+    guard = _ensure_worktree_baseline(server._services, child)
+    assert guard is not None
+    assert guard.classify(repo / "a.txt") is None
+    assert guard.classify(repo / "owner.txt") == "user-dirty"
+    assert _wait(lambda: _idle(server, child.id) and _idle(server, mother.id))
+
+
 def test_integrating_over_the_mothers_uncommitted_work_names_the_files(
     server, tmp_path, routed
 ) -> None:

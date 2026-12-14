@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
+from dataclasses import replace
 
 from rinari.storage.db import Database
 from rinari.storage.records import (
@@ -564,34 +565,63 @@ class SessionMessageRepository:
         return [_message_to_record(r) for r in rows]
 
 
+#: The row that only says a session's baseline was taken. A clean tree has
+#: no other row, and without it every build took a new one that counted the
+#: agent's own edits as the owner's. Never a real path: git paths are relative.
+BASELINE_TAKEN = "/"
+
+
 class WorktreeBaselineRepository:
     def __init__(self, db: Database) -> None:
         self._db = db
 
     def exists(self, session_id: str) -> bool:
+        """Whether the session's baseline was taken, a clean one included."""
+        return self.taken_at(session_id) is not None
+
+    def taken_at(self, session_id: str) -> str | None:
+        """When the session's baseline was taken (None: not yet)."""
         row = self._db.query_one(
-            "SELECT 1 AS one FROM worktree_baselines WHERE session_id = ? LIMIT 1",
+            "SELECT MIN(created_at) AS taken_at FROM worktree_baselines WHERE session_id = ?",
             (session_id,),
         )
-        return row is not None
+        return row["taken_at"] if row is not None else None
 
-    def insert_many(self, session_id: str, records: list[WorktreeBaselineRecord]) -> None:
+    def insert_many(
+        self,
+        session_id: str,
+        records: list[WorktreeBaselineRecord],
+        *,
+        taken_at: str | None = None,
+    ) -> None:
+        """Replace the session's baseline; `taken_at` marks it taken even if empty."""
         with self._db.transaction():
             self._db.execute("DELETE FROM worktree_baselines WHERE session_id = ?", (session_id,))
-            for rec in records:
+            rows = [(rec.path, rec.git_status, rec.blob_sha, rec.created_at) for rec in records]
+            if taken_at is not None:
+                rows.append((BASELINE_TAKEN, "", None, taken_at))
+            for path, git_status, blob_sha, created_at in rows:
                 self._db.execute(
                     """
                     INSERT INTO worktree_baselines (
                         session_id, path, git_status, blob_sha, created_at
                     ) VALUES (?, ?, ?, ?, ?)
                     """,
-                    (session_id, rec.path, rec.git_status, rec.blob_sha, rec.created_at),
+                    (session_id, path, git_status, blob_sha, created_at),
                 )
+
+    def copy(self, source_id: str, target_id: str) -> None:
+        """The target goes on from the source's baseline (a fork, a child in its folder)."""
+        self.insert_many(
+            target_id,
+            [replace(rec, session_id=target_id) for rec in self.list(source_id)],
+            taken_at=self.taken_at(source_id),
+        )
 
     def list(self, session_id: str) -> list[WorktreeBaselineRecord]:
         rows = self._db.query(
-            "SELECT * FROM worktree_baselines WHERE session_id = ? ORDER BY path",
-            (session_id,),
+            "SELECT * FROM worktree_baselines WHERE session_id = ? AND path != ? ORDER BY path",
+            (session_id, BASELINE_TAKEN),
         )
         return [
             WorktreeBaselineRecord(

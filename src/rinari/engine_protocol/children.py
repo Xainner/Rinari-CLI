@@ -162,6 +162,10 @@ class ChildSessions:
                 record = sessions.show(record.id)
                 record.current_cwd = str(worktree["path"])
                 repo.update(record)
+            if record.project_root_snapshot == parent.project_root_snapshot:
+                # What her mother edited in that project is not the owner's
+                # work from before: she goes on from her mother's baseline.
+                self._services.ctx.worktree_repo.copy(parent.id, record.id)
             self._inherit_grants(parent.id, record.id, root, worktree)
             brief = {"title": title, "request": prompt, "origin": origin}
             if done_when:
