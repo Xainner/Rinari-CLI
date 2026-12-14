@@ -454,6 +454,25 @@ def _inside_write_roots(ctx: ToolContext, folder: Path) -> bool:
     return any(root in folder.parents for root in roots)
 
 
+_ENDINGS_READ_LIMIT = 8 * 1024 * 1024
+
+
+def _in_existing_endings(path: Path, content: str) -> tuple[str, str | None]:
+    """A rewrite keeps the line endings of the file it replaces
+    (`rinari.tools.line_endings`): `(content, adapted_to)`."""
+    from rinari.tools.line_endings import conform, style
+
+    try:
+        if not path.is_file() or path.stat().st_size > _ENDINGS_READ_LIMIT:
+            return content, None
+        with path.open("r", encoding="utf-8", newline="") as stream:
+            target = style(stream.read())
+    except (OSError, UnicodeDecodeError):
+        return content, None
+    written = conform(content, target)
+    return written, (target if written != content else None)
+
+
 def fs_write(input: dict, ctx: ToolContext) -> ToolResult:
     resolved, error = _resolve_write(ctx, input.get("path"))
     if error:
@@ -486,10 +505,11 @@ def fs_write(input: dict, ctx: ToolContext) -> ToolResult:
         return stale
     # Classified before the write: the write itself changes the content hash.
     pre_existing = _classify_user_work(ctx, resolved)
+    written, endings = _in_existing_endings(resolved, content)
     try:
         if missing:
             resolved.parent.mkdir(parents=True, exist_ok=True)
-        digest = replace_text(resolved, content, input.get("expected_hash"))
+        digest = replace_text(resolved, written, input.get("expected_hash"))
     except ContentConflict as exc:
         return _fail(ToolErrorCode.CONFLICT, str(exc))
     except FileNotFoundError:
@@ -503,9 +523,11 @@ def fs_write(input: dict, ctx: ToolContext) -> ToolResult:
         ctx.reads.note_sha(str(resolved), digest)
     data: dict = {
         "path": str(resolved),
-        "bytes_written": len(content.encode("utf-8")),
+        "bytes_written": len(written.encode("utf-8")),
         "sha256": digest,
     }
+    if endings is not None:
+        data["line_endings"] = endings
     if missing:
         data["created_dirs"] = [str(folder) for folder in missing]
     if pre_existing is not None:
@@ -560,6 +582,9 @@ def fs_patch(input: dict, ctx: ToolContext) -> ToolResult:
         return _fail(ToolErrorCode.INVALID_ARGUMENT, "Cannot patch a non-UTF-8 file")
     except OSError as exc:
         return _fail(ToolErrorCode.NOT_FOUND, f"Read failed: {exc.__class__.__name__}")
+    from rinari.tools.line_endings import edit as in_file_endings
+
+    old, new, adapted = in_file_endings(original, old, new)
     count = original.count(old)
     if count == 0:
         return _fail(
@@ -599,6 +624,8 @@ def fs_patch(input: dict, ctx: ToolContext) -> ToolResult:
         "replacements": count if input.get("replace_all", False) else 1,
         "sha256": digest,
     }
+    if adapted is not None:
+        data["line_endings"] = adapted
     if pre_existing is not None:
         data["user_pre_existing_changes"] = True
         data["warning"] = (
