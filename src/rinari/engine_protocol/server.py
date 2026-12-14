@@ -1264,7 +1264,9 @@ class EngineServer:
 
         Task graphs are project-scoped (shared across sessions) and are
         not copied. With checkpoint_id, only checkpoints at-or-before it
-        are copied (branch point in checkpoint history).
+        are copied (branch point in checkpoint history). With until_turn_id,
+        the conversation is copied up to the end of that turn (forking from
+        an answer).
         """
         ref = params.get("ref")
         if not isinstance(ref, str) or not ref:
@@ -1275,6 +1277,11 @@ class EngineServer:
         checkpoint_id = params.get("checkpoint_id")
         if checkpoint_id is not None and not isinstance(checkpoint_id, str):
             raise EngineProtocolError(INVALID_PARAMS, "Param 'checkpoint_id' must be a string.")
+        until_turn_id = params.get("until_turn_id")
+        if until_turn_id is not None and (not isinstance(until_turn_id, str) or not until_turn_id):
+            raise EngineProtocolError(
+                INVALID_PARAMS, "Param 'until_turn_id' must be a non-empty string."
+            )
         record = self._services.sessions.show(ref)
         if (
             checkpoint_id is not None
@@ -1284,7 +1291,7 @@ class EngineServer:
             raise EngineProtocolError(
                 INVALID_PARAMS, f"Checkpoint not found in session: {checkpoint_id}"
             )
-        started = self._services.sessions.fork(ref, title)
+        started = self._services.sessions.fork(ref, title, until_turn_id=until_turn_id)
         copied = self._services.checkpoints.duplicate_for_session(
             record.id, started.session.id, checkpoint_id
         )
@@ -2279,10 +2286,29 @@ class EngineServer:
         permission profile, BUILD, and the note's title. The engine starts the
         turn itself (as a scheduled run does), marked as the owner's. Accepting
         twice returns the conversation already created.
+
+        With `here`, the owner does it in the conversation that left the note
+        (plan 0.4.6 §7.5): the note is accepted there and nothing starts; the
+        app sends its task as the owner's message, as it sends any other.
         """
         suggestion_id = self._need_str(params, "suggestion_id")
+        here = params.get("here", False)
+        if not isinstance(here, bool):
+            raise EngineProtocolError(INVALID_PARAMS, "Param 'here' must be a boolean.")
         with self._followup_accept_lock:
             suggestion = self._followup(suggestion_id)
+            if here:
+                if suggestion.status != "pending":
+                    raise ConflictError(f"This suggestion is {suggestion.status}.")
+                accepted = self._followups().mark_accepted(suggestion.id, suggestion.session_id)
+                self._turns.emit_followup_resolution(accepted)
+                return {
+                    "suggestion": accepted.as_dict(),
+                    "session": session_to_dict(self._services.sessions.show(suggestion.session_id)),
+                    "turn": None,
+                    "here": True,
+                    "already_accepted": False,
+                }
             if suggestion.status == "accepted" and suggestion.accepted_session_id:
                 return {
                     "suggestion": suggestion.as_dict(),

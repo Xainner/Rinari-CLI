@@ -1002,8 +1002,11 @@ running turn → `TURN_RUNNING`; always drains the turn queue and reports
 cascade also removes the session's checkpoints and session-retention
 artifacts; tasks are project-scoped and never deleted with a session).
 `session.branch` (`ref`, `title?`, `checkpoint_id?` as history upper
-bound → independent copy of conversation + compact state + checkpoints
-with `branched_from` ancestry; task graphs not copied).
+bound, `until_turn_id?` to stop after that turn's last message («Bifurcar»
+on an answer, 0.4.6; an unknown turn → `NOT_FOUND`, and a compact state that
+covers later messages is not copied) → independent copy of conversation +
+compact state + checkpoints with `branched_from` ancestry; task graphs not
+copied).
 Post-v1 projects: `project.list_recent` (`limit` 1..100 default 20,
 ordered by shared session activity, never a second store;
 `last_opened_at` falls back to record recency; `active_session_id` binds
@@ -5157,6 +5160,11 @@ Events on the turn: `followup.suggested {suggestion}` and `followup.resolved
   BUILD, the note's title) whose first turn the engine starts with the prompt,
   `origin {kind: user, source: followup, suggestion_id, source_session_id}`.
   Accepting again returns the conversation already created.
+  With `here: true` («Hacer aquí», 0.4.6) nothing is opened: the client sends
+  the prompt as the owner's message in the note's own conversation and the
+  note is marked accepted there (`{suggestion, session, turn: null, here:
+  true, already_accepted: false}`); a note that is no longer pending →
+  `CONFLICT`.
 
 ## Projects with several folders (`project_folders_v1`)
 

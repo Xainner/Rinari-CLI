@@ -137,6 +137,40 @@ def test_a_child_reports_and_a_free_mother_goes_on_once(server, tmp_path, routed
     assert listed["ok"] and listed["result"]["children"][0]["title"] == "Revisar la documentación"
 
 
+def test_a_granddaughter_reports_to_her_own_mother(server, tmp_path, routed) -> None:
+    """Root → daughter → granddaughter (0.4.6, as in Claude Code): each one
+    answers to the session that opened it, never past it to the root."""
+    root = _create_chat(server, tmp_path, tag="r")
+    children = server._turns.children
+    daughter = children.create(
+        root, title="Hija", prompt="Revisa docs/ y reparte el trabajo.", origin="start"
+    )["child_session_id"]
+    assert _wait(lambda: _idle(server, daughter) and _idle(server, root))
+    asked = len(routed.requests.get(root, []))
+    granddaughter = children.create(
+        daughter, title="Nieta", prompt="Arregla los enlaces de docs/guia.md.", origin="start"
+    )["child_session_id"]
+    record = server._services.sessions.show(granddaughter)
+    assert record.parent_session_id == daughter
+    # The daughter is woken with her daughter's report.
+    assert _wait(
+        lambda: any(
+            f"hecho en {granddaughter}" in _text(request)
+            for request in routed.requests.get(daughter, [])
+        )
+    )
+    assert _wait(lambda: _idle(server, granddaughter) and _idle(server, daughter))
+    stored = ChildStore(server._services.ctx.db).get(granddaughter)
+    assert stored.parent_session_id == daughter and stored.reported is True
+    # The root hears only from her own daughter, never the granddaughter.
+    assert not any(
+        f"hecho en {granddaughter}" in _text(request) for request in routed.requests.get(root, [])
+    )
+    listed = server.handle_line(_req("l", "session.children.list", {"session_id": daughter}))
+    assert [c["child_session_id"] for c in listed["result"]["children"]] == [granddaughter]
+    assert len(routed.requests.get(root, [])) >= asked
+
+
 def test_the_owner_driving_a_child_reaches_the_mother_once_it_is_quiet(
     server, tmp_path, routed
 ) -> None:
@@ -222,10 +256,14 @@ def test_limits_and_inherited_permissions(server, tmp_path, routed) -> None:
     from rinari.shared.errors import ConflictError
 
     assert _wait(lambda: _idle(server, grandchild))
-    with pytest.raises(ConflictError):
+    with pytest.raises(ConflictError) as refused:
         children.create(
             grandchild, title="Bisnieta", prompt="Otra tarea cualquiera.", origin="start"
         )
+    # Why, as data, for the app to say in the owner's language.
+    from rinari.engine_protocol.errors import from_rinari_error
+
+    assert from_rinari_error(refused.value).details["reason"] == "child_depth"
     # Four working at once at most.
     for n in range(4):
         sid = _create_chat(server, tmp_path, tag=f"w{n}")

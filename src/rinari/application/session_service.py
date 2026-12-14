@@ -428,12 +428,21 @@ class SessionService:
 
     # -- fork -------------------------------------------------------------------
 
-    def fork(self, ref: str, title: str | None = None, *, child: bool = False) -> StartedSession:
+    def fork(
+        self,
+        ref: str,
+        title: str | None = None,
+        *,
+        child: bool = False,
+        until_turn_id: str | None = None,
+    ) -> StartedSession:
         """Create an independent session continuing from `ref`.
 
         Fork state: kind, project identity, cwd, provider/model/profile,
         mode, compact state, stored branch, and the full conversation are
-        copied. Preserve provenance: the new row keeps `forked_from` and a
+        copied. With `until_turn_id` the conversation is copied up to the end
+        of that turn: the owner forks from an answer, and the copy goes on
+        from there. Preserve provenance: the new row keeps `forked_from` and a
         `SessionForked` event. Independent continuation: the copy has its
         own id, message seq space, and active state; the source session is
         not modified in any way.
@@ -466,6 +475,21 @@ class SessionService:
             ancestor = self._ctx.session_repo.get(parent_id) if parent_id else None
         now = self._now()
         originals = self._ctx.message_repo.list(source.id)
+        compact_state = source.compact_state
+        if until_turn_id is not None:
+            last = max(
+                (i for i, message in enumerate(originals) if message.turn_id == until_turn_id),
+                default=None,
+            )
+            if last is None:
+                raise NotFoundError(f"Turn not found in this conversation: {until_turn_id}")
+            originals = originals[: last + 1]
+            kept = {message.id for message in originals}
+            covered = (compact_state or {}).get("covered_message_ids")
+            if isinstance(covered, list) and any(str(item) not in kept for item in covered):
+                # The summary tells of what came after the cut: the copy goes
+                # without it, on the messages themselves.
+                compact_state = None
         # New ids for the copies, and the summary covers the copies: with the old
         # ids it covered nothing, and the fork sent the summary and the whole
         # history it summarizes.
@@ -483,7 +507,7 @@ class SessionService:
             profile_id=source.profile_id,
             mode=source.mode,
             state=SESSION_STATE_ACTIVE,
-            compact_state=remap_compact_state(source.compact_state, new_ids),
+            compact_state=remap_compact_state(compact_state, new_ids),
             created_at=now,
             updated_at=now,
             last_active_at=now,
