@@ -226,3 +226,103 @@ def test_baseline_captured_once_and_preserved(app_ctx, tmp_path) -> None:
     assert guard2 is not None
     assert guard2.classify(repo / "a.txt") == "modified-in-session"
     assert guard2.classify(repo / "agent-file.txt") is None
+
+
+def _services(app_ctx, tmp_path):
+    user_home = tmp_path / "home"
+    user_home.mkdir()
+    s = build_services(app_ctx, user_home=user_home)
+    s.providers.add(
+        AddProviderInput(
+            alias="fake",
+            provider_type="openai",
+            endpoint="http://127.0.0.1:9/v1",
+            secret="dummy-secret-not-real",
+        )
+    )
+    s.models.add("fake", "fake-model-1", "fake-one")
+    s.providers.use("fake")
+    return s
+
+
+def _clean_repo(tmp_path) -> Path:
+    repo = tmp_path / "clean"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "test@test")
+    _git(repo, "config", "user.name", "Test")
+    _git(repo, "config", "core.autocrlf", "false")
+    (repo / "calc.py").write_text("def suma(a, b):\n    return a + b\n", encoding="utf-8")
+    _git(repo, "add", "calc.py")
+    _git(repo, "commit", "-q", "-m", "initial")
+    return repo
+
+
+def test_a_clean_tree_keeps_its_baseline_and_the_agents_edits_stay_its_own(
+    app_ctx, tmp_path
+) -> None:
+    # A real run (2026-12-14): the desktop builds the session every turn, and a
+    # clean tree left no baseline row, so turn 2 took a new one that counted
+    # turn 1's edit as the owner's and asked to edit Rinari's own work.
+    s = _services(app_ctx, tmp_path)
+    repo = _clean_repo(tmp_path)
+    record = s.sessions.start(repo).session
+    guard = _ensure_worktree_baseline(s, record)
+    assert guard is not None and guard.classify(repo / "calc.py") is None
+    assert s.ctx.worktree_repo.exists(record.id)
+    assert s.ctx.worktree_repo.list(record.id) == []
+
+    # Turn 1 edits a tracked file and creates one:
+    (repo / "calc.py").write_text(
+        'def suma(a, b):\n    """Suma."""\n    return a + b\n', encoding="utf-8"
+    )
+    (repo / "test_calc.py").write_text("import calc\n", encoding="utf-8")
+
+    # Turn 2 builds the session again: both stay the agent's.
+    again = _ensure_worktree_baseline(s, record)
+    assert again is not None
+    assert again.classify(repo / "calc.py") is None
+    assert again.classify(repo / "test_calc.py") is None
+    scope = SessionScope(
+        kind="PROJECT",
+        root=repo,
+        cwd=repo,
+        profile=normalize_profile("workspace"),
+        user_home=repo.parent,
+        worktree=again,
+    )
+    decision = PolicyEngine().decide(CAPABILITY_FS_WRITE, scope, path="calc.py")
+    assert decision.action is PolicyAction.ALLOW
+
+
+def test_a_fork_goes_on_from_its_source_baseline(app_ctx, tmp_path) -> None:
+    s = _services(app_ctx, tmp_path)
+    repo = _clean_repo(tmp_path)
+    (repo / "notes.txt").write_text("the owner's\n", encoding="utf-8")
+    source = s.sessions.start(repo).session
+    assert _ensure_worktree_baseline(s, source) is not None
+    (repo / "calc.py").write_text("# edited by the source's turn\n", encoding="utf-8")
+
+    fork = s.sessions.fork(source.id).session
+    guard = _ensure_worktree_baseline(s, fork)
+    assert guard is not None
+    assert guard.classify(repo / "calc.py") is None
+    assert guard.classify(repo / "notes.txt") == "user-dirty"
+
+
+def test_a_clean_baseline_comes_back_with_its_folder(app_ctx, tmp_path) -> None:
+    s = _services(app_ctx, tmp_path)
+    repo = _clean_repo(tmp_path)
+    record = s.sessions.start(repo).session
+    assert _ensure_worktree_baseline(s, record) is not None
+    (repo / "calc.py").write_text("# edited in the session\n", encoding="utf-8")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    project = s.projects.upsert(elsewhere)
+
+    s.sessions.move(record.id, project.id)
+    assert not s.ctx.worktree_repo.exists(record.id)  # a new folder, a new baseline
+    back = s.sessions.move(record.id, record.project_id)
+    assert s.ctx.worktree_repo.exists(back.id)
+    guard = _ensure_worktree_baseline(s, back)
+    assert guard is not None and guard.classify(repo / "calc.py") is None

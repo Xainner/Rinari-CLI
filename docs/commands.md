@@ -2774,8 +2774,10 @@ rinari undo remove ID
 
 A checkpoint snapshots the working tree dirty state at create time (content
 bytes per path, relative paths, 16MB cap per file). Each dirty path is
-classified against the session's worktree baseline (captured at session
-start):
+classified against the session's worktree baseline. It is captured once, at
+session start, a clean tree included, so what the agent edits in later turns
+never counts as the user's. A fork, and a child in the same project, go on
+from the baseline of the session they come from.
 
 ```text
 agent   dirty now, absent from baseline (the agent did it)

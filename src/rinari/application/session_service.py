@@ -545,6 +545,9 @@ class SessionService:
                 self._ctx.message_repo.append_many(record.id, messages)
             self._append_event(record.id, EVENT_SESSION_FORKED, {"from": source.id})
             inherit_agency(self._ctx, source, record)
+            # The copy goes on in the same folder: what the source's turns
+            # edited there is not the owner's work from before it.
+            self._ctx.worktree_repo.copy(source.id, record.id)
         self._announce_created(record)
         return StartedSession(session=record, created=True)
 
@@ -625,12 +628,15 @@ class SessionService:
             return record
         previous = {"cwd": record.current_cwd, "project_id": record.project_id}
         baseline = [asdict(row) for row in self._ctx.worktree_repo.list(record.id)]
+        baseline_taken_at = self._ctx.worktree_repo.taken_at(record.id)
         restored_baseline = []
+        restored_taken_at = None
         for event in self._ctx.event_repo.list(record.id):
             if event.type == "session.moved" and event.payload.get("previous", {}).get(
                 "cwd"
             ) == str(root):
                 restored_baseline = event.payload.get("baseline", [])
+                restored_taken_at = event.payload.get("baseline_taken_at")
         pins = [
             p
             for p in self._ctx.pin_repo.list(record.id)
@@ -650,8 +656,12 @@ class SessionService:
                 # A project's conversations always share its profile.
                 self._ctx.session_repo.set_rinari_profile([record.id], project.rinari_profile_id)
                 record.rinari_profile_id = project.rinari_profile_id
+            # Back in a folder it worked in, its baseline there comes back,
+            # a clean one too; a new folder gets its own on the next build.
             self._ctx.worktree_repo.insert_many(
-                record.id, [WorktreeBaselineRecord(**row) for row in restored_baseline]
+                record.id,
+                [WorktreeBaselineRecord(**row) for row in restored_baseline],
+                taken_at=restored_taken_at,
             )
             for pin in pins:
                 self._ctx.pin_repo.unpin(record.id, pin["source"], pin["pin_ref"])
@@ -663,6 +673,7 @@ class SessionService:
                     "cwd": str(root),
                     "project_id": record.project_id,
                     "baseline": baseline,
+                    "baseline_taken_at": baseline_taken_at,
                     "previous_pins": pins,
                 },
             )
