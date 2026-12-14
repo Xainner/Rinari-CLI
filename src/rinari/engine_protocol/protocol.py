@@ -336,6 +336,12 @@ CAPABILITIES: dict[str, bool] = {
     # It is a chat with lineage_kind "presence", absent from session.list, that
     # cannot be closed, archived or deleted.
     "presence_v1": True,
+    # Presencia's hands (plan 0.4.6 §9.2): her on-demand chat.* tools open,
+    # write to, stop and watch the owner's chats (origin source "presence"),
+    # a watched chat's report wakes her (source "chat_report"), and she leaves
+    # an Agency chief an errand signed Rinari. presence.get/set carry
+    # chat_permissions: "full-access" (default) | "project".
+    "presence_hands_v1": True,
     # «Arma tu equipo con Rinari»: agency.team.draft turns a description into a
     # proposal (or up to three questions) with the default or a chosen model,
     # answered by agency.team_draft.ready / .failed; agency.team.check

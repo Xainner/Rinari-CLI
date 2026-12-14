@@ -414,8 +414,12 @@ class TeamService:
         chain_id: str | None = None,
         hop: int = 0,
         external: bool = False,
+        requester_session_id: str | None = None,
     ) -> dict[str, Any]:
         """A new errand on a team's board (D-3). To nobody: the chief takes it (D-8).
+
+        `requester_session_id`: left from a conversation that is not an agent
+        (Presencia, plan 0.4.6 §9.2); its delivery wakes that conversation.
 
         `external`: it was written by a turn that read something from outside
         the machine, so the turn that does it keeps the guard on.
@@ -452,6 +456,7 @@ class TeamService:
                 "production_run_id": raw.get("production_run_id"),
                 "flow_step": raw.get("flow_step"),
                 "external": external,
+                "requester_session_id": None if from_agent_id else requester_session_id,
                 "created_at": now,
                 "updated_at": now,
             },

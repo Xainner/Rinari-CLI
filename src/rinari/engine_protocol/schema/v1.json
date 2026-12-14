@@ -4829,6 +4829,14 @@
               "type": "null"
             }
           ]
+        },
+        "chat_permissions": {
+          "type": "string",
+          "enum": [
+            "full-access",
+            "project"
+          ],
+          "description": "How a chat Presencia opens may work (plan 0.4.6 §9.2): her full access (default) or what a new chat gets in that project."
         }
       },
       "required": [

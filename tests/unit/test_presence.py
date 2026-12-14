@@ -63,6 +63,7 @@ def test_it_is_off_until_the_owner_turns_it_on(server) -> None:
     assert _call(server, "presence.get")["result"]["presence"] == {
         "enabled": False,
         "session": None,
+        "chat_permissions": "full-access",
     }
     for bad in ({}, {"enabled": "yes"}, {"enabled": 1}):
         error = _call(server, "presence.set", bad)
@@ -80,7 +81,7 @@ def test_turning_it_on_opens_one_conversation_and_keeps_it(server) -> None:
     # Asking again, or turning it off and on, finds the same conversation.
     assert _call(server, "presence.get")["result"]["presence"]["session"]["id"] == session["id"]
     off = _call(server, "presence.set", {"enabled": False})["result"]["presence"]
-    assert off == {"enabled": False, "session": None}
+    assert off == {"enabled": False, "session": None, "chat_permissions": "full-access"}
     assert _on(server)["session"]["id"] == session["id"]
 
 

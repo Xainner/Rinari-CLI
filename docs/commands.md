@@ -5179,6 +5179,41 @@ Events on the turn: `followup.suggested {suggestion}` and `followup.resolved
   No such answer or item → `NOT_FOUND`. Every note carries `origin`
   (`rinari` | `owner`) and `from_left` (`null` for Rinari's).
 
+## Presencia's hands (`presence_hands_v1`, plan 0.4.6 §9.2)
+
+Presencia (`presence_v1`) can work on the owner's chats. The tools exist only
+in her conversation, on demand (`capability.search`): `chat.projects`,
+`chat.open {title, message, project?, watch?}`, `chat.send {session_id,
+message, when?: now|after, watch?}`, `chat.stop {session_id}` and `chat.watch
+{session_id, stop?}`, plus the Agency's `teams.list`, `errand.create {title,
+to_team, body?, done_when?}` and `errand.review {errand_id, accepted,
+reason?}`.
+
+- `chat.open` creates a normal chat (`session.created` reaches every window),
+  in a project or loose, and starts it with her message. Its permissions come
+  from `presence.get/set` `chat_permissions`: `full-access` (default) or
+  `project` (what a new chat gets in that project).
+- What she writes in a chat is stored with `origin {kind: user, source:
+  presence, presence_session_id}`, with the text she wrote as
+  `display_content`. It never counts as the owner asking (memory, rules,
+  quotes). Into a running turn it goes as a steer with the same source; with
+  `when: after` it waits in the queue for that turn to end.
+- What she opens or sends is watched unless `watch: false`. When the watched
+  turn ends, its report wakes her: a turn with `origin {kind: automation,
+  source: chat_report, chats: [session_id], reports: {session_id: text}}`, or
+  a steer with that source while she works. Reports wait in `chat_watches`
+  until she reads them and survive a restart; a watched turn that died with
+  the last process is reported as `interrupted`. `chat.stop` stops a turn and
+  drops its watch.
+- She never writes to herself nor to an Agency agent's chat (an errand to its
+  team instead). An errand she leaves has `from_agent_id: null` and
+  `requester_session_id` (her conversation): the chief reads it as Rinari's,
+  the office notices it with `author_kind: "rinari"`, and its delivery
+  (`notice.to: "Rinari"`) wakes her with `origin.kind: agency_delivery` to
+  review it. She reviews only the errands she left.
+- `presence.set` takes `enabled`, `chat_permissions`, or both; neither →
+  `INVALID_PARAMS`.
+
 ## Projects with several folders (`project_folders_v1`)
 
 A project has a primary folder (`canonical_root`, which still keys memory,
