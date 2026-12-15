@@ -214,8 +214,55 @@ def foreground() -> int:
     return root(user32.GetForegroundWindow())
 
 
+GWL_EXSTYLE = -20
+WS_EX_TRANSPARENT = 0x00000020
+WS_EX_LAYERED = 0x00080000
+GW_HWNDNEXT = 2
+DWMWA_CLOAKED = 14
+user32.GetWindowLongW.argtypes = (wintypes.HWND, ctypes.c_int)
+user32.GetWindowLongW.restype = ctypes.c_long
+user32.GetWindow.argtypes = (wintypes.HWND, wintypes.UINT)
+user32.GetWindow.restype = wintypes.HWND
+user32.IsWindowVisible.argtypes = (wintypes.HWND,)
+
+
+def _click_through(hwnd: int) -> bool:
+    """A window the mouse passes through (an overlay: Rinari's own frame while
+    she uses the PC): it never covers a point."""
+    style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+    both = WS_EX_TRANSPARENT | WS_EX_LAYERED
+    return style & both == both
+
+
+def _cloaked(hwnd: int) -> bool:
+    value = wintypes.DWORD()
+    result = dwmapi.DwmGetWindowAttribute(
+        hwnd, DWMWA_CLOAKED, ctypes.byref(value), ctypes.sizeof(value)
+    )
+    return result == 0 and value.value != 0
+
+
 def window_at(x: int, y: int) -> int:
-    return root(user32.WindowFromPoint(wintypes.POINT(x, y)))
+    """The top-level window a click at x,y would reach."""
+    hwnd = root(user32.WindowFromPoint(wintypes.POINT(x, y)))
+    # Windows already lets clicks through such overlays; this only makes sure
+    # one never counts as covering the point.
+    while hwnd and _click_through(hwnd):
+        below = user32.GetWindow(hwnd, GW_HWNDNEXT)
+        hwnd = 0
+        while below:
+            rect = wintypes.RECT()
+            if (
+                user32.IsWindowVisible(below)
+                and not _cloaked(below)
+                and user32.GetWindowRect(below, ctypes.byref(rect))
+                and rect.left <= x < rect.right
+                and rect.top <= y < rect.bottom
+            ):
+                hwnd = int(below)
+                break
+            below = user32.GetWindow(below, GW_HWNDNEXT)
+    return hwnd
 
 
 def owner_pid(hwnd: int) -> int:
