@@ -770,7 +770,7 @@ class WindowsDesktop(DesktopBackend):
         try:
             return uia.focused_control()
         except DesktopError:
-            return {}
+            return {"unknown": True}
 
     def foreground(self) -> int | None:
         from rinari.desktop import win_input

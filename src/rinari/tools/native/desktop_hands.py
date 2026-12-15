@@ -580,6 +580,13 @@ def _type(host: Any, args: dict, ctx: Any) -> ToolResult:
         focused = backend.focused_control()
         if focused.get("password"):
             raise DesktopError("password", _PASSWORD)
+        if focused.get("unknown"):
+            raise DesktopError(
+                "focus",
+                "The app would not say what has the keyboard focus (it may be busy), so "
+                "nothing was typed: it could be a password field. Look again "
+                "(desktop.snapshot) and type by ref.",
+            )
 
         def still_ok() -> bool:
             return not _cancelled(ctx) and (target is None or backend.foreground() == target)

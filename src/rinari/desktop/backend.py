@@ -216,7 +216,8 @@ class DesktopBackend(ABC):
         raise DesktopError("unsupported", _NO_HANDS)
 
     def focused_control(self) -> dict:
-        """The control with the keyboard focus: {role, name, password}."""
+        """The control with the keyboard focus: {role, name, password}; {} when
+        nothing has it; {"unknown": True} when the app would not say."""
         return {}
 
     def foreground(self) -> int | None:

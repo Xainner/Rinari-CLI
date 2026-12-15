@@ -19,6 +19,7 @@ from __future__ import annotations
 import ctypes
 import sys
 import threading
+import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass
@@ -398,26 +399,40 @@ _PASSWORD = (
 )
 
 
-def focused_control() -> dict[str, Any]:
-    """The control with the keyboard focus now: its role, name and whether it hides a password."""
+# An app busy dispatching input refuses UI Automation for a moment
+# (RPC_E_CANTCALLOUT_ININPUTSYNCCALL): ask again a few times before giving up.
+_FOCUS_TRIES = 5
+_FOCUS_WAIT_S = 0.1
 
-    def look(client, _module):
+
+def focused_info(client) -> dict[str, Any]:
+    """What has the keyboard focus, read through a UI Automation client.
+
+    {role, name, password} when it could tell; {} when nothing has the focus;
+    {"unknown": True} when the app would not say whether it is a password field,
+    so a caller about to type can refuse instead of guessing.
+    """
+    for attempt in range(_FOCUS_TRIES):
+        if attempt:
+            time.sleep(_FOCUS_WAIT_S)
         try:
             element = client.GetFocusedElement()
+            if not element:
+                return {}
+            info: dict[str, Any] = {"password": bool(element.CurrentIsPassword)}
         except Exception:
-            return {}
-        if not element:
-            return {}
-        info: dict[str, Any] = {}
-        with _suppress():
-            info["password"] = bool(element.CurrentIsPassword)
+            continue
         with _suppress():
             info["name"] = str(element.CurrentName or "")
         with _suppress():
             info["role"] = CONTROL_TYPES.get(int(element.CurrentControlType), "custom")
         return info
+    return {"unknown": True}
 
-    return _the_worker().run(look, 10)
+
+def focused_control() -> dict[str, Any]:
+    """The control with the keyboard focus now (see focused_info)."""
+    return _the_worker().run(lambda client, _module: focused_info(client), 10)
 
 
-__all__ = ["CONTROL_TYPES", "Found", "act", "focused_control", "window_controls"]
+__all__ = ["CONTROL_TYPES", "Found", "act", "focused_control", "focused_info", "window_controls"]

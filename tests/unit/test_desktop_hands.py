@@ -361,6 +361,50 @@ def test_passwords_are_never_typed(tmp_path):
     )
 
 
+def test_nothing_is_typed_when_the_app_would_not_say_what_has_the_focus(tmp_path):
+    backend, _host, tools = _setup()
+    backend.focused = {"unknown": True}
+    refused = tools["desktop.type"].handler({"text": "secreto"}, _ctx(tmp_path))
+    assert not refused.ok and refused.error.details["reason"] == "focus"
+    assert "password" in refused.error.message
+    assert not any(event[0] == "type" for event in backend.events)
+
+
+class _Element:
+    def __init__(self, password):
+        self.CurrentIsPassword = password
+        self.CurrentName = "Clave"
+        self.CurrentControlType = 50004
+
+
+class _Client:
+    def __init__(self, failures, element):
+        self.failures, self.element, self.calls = failures, element, 0
+
+    def GetFocusedElement(self):
+        self.calls += 1
+        if self.calls <= self.failures:
+            raise OSError(-2147417843, "An outgoing call cannot be made (input-synchronous)")
+        return self.element
+
+
+def test_the_focus_is_asked_again_while_the_app_is_busy_and_never_guessed(monkeypatch):
+    from rinari.desktop import uia
+
+    monkeypatch.setattr(uia, "_FOCUS_WAIT_S", 0)
+    busy_then_answers = _Client(failures=2, element=_Element(password=True))
+    assert uia.focused_info(busy_then_answers) == {
+        "password": True,
+        "name": "Clave",
+        "role": "edit",
+    }
+    assert busy_then_answers.calls == 3
+    always_busy = _Client(failures=99, element=_Element(password=False))
+    assert uia.focused_info(always_busy) == {"unknown": True}
+    assert always_busy.calls == uia._FOCUS_TRIES
+    assert uia.focused_info(_Client(failures=0, element=None)) == {}
+
+
 def test_typing_without_a_ref_goes_to_the_window_in_front_never_to_rinari(tmp_path):
     backend, _host, tools = _setup()
     ok = tools["desktop.type"].handler({"text": "Hola\nadiós"}, _ctx(tmp_path))
