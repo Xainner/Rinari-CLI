@@ -157,6 +157,30 @@ _SENSITIVE_PATTERNS: tuple[re.Pattern, ...] = (
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY"),
 )
 
+# Personal data that waits for the owner even in automatic mode (whole words).
+_CONSENT_MARKERS = re.compile(
+    r"\b(?:"
+    r"salud|m[eé]dic(?:o|a|os|as|ina|inas|amento|amentos|aci[oó]n|aciones)"
+    r"|medical|medication|diab[eé]t\w*|insulin\w*|enfermedad(?:es)?|illness|disease"
+    r"|embaraz\w*|pregnan\w*|terapia|psic[oó]log\w*|psiqui[aá]tr\w*"
+    r"|salario|sueldo|salary|deudas?|debts?|dinero|money|financ\w*|hipoteca|mortgage"
+    r"|banco|bancari[oa]s?|bank account|tarjetas? de (?:cr[eé]dito|d[eé]bito)"
+    r"|credit card|debit card"
+    r"|[ií]ntim[oa]s?|intimidad|sexual\w*|pareja"
+    r"|direcci[oó]n|domicilio|home address"
+    r"|documentos? de identidad|pasaporte|passport|c[eé]dula|dni|ssn"
+    r")\b"
+)
+# Infrastructure that reads like personal data: an IP «dirección», a test
+# bench, a graphics card, pair programming.
+_CONSENT_INFRA = re.compile(
+    r"direcci[oó]n(?:es)?\s+(?:ip|mac|de\s+red|del?\s+(?:servidor|host|equipo|api|"
+    r"repositorio|servicio|proxy|gateway))"
+    r"|banco\s+de\s+pruebas"
+    r"|(?:programaci[oó]n|programar|trabajar|trabajo)\s+en\s+pareja"
+)
+
+
 # Generic long-blob candidates: matched with a character-diversity check so
 # repeated-character filler (test input, padding) does not trip the filter,
 # while a real 64+ char token/blob does. 48+ hex: 40-char git SHAs remain
@@ -1364,9 +1388,10 @@ class MemoryService:
     # -- learned facts ---------------------------------------------------------
 
     def learned_facts_mode(self) -> str:
-        """`ask` (default): learned facts wait for approval. `auto`: saved."""
+        """`auto` (default since 0.4.6): learned facts are saved, with «Deshacer»
+        in the chat. `ask`: each one waits for the owner's approval."""
         value = self._ctx.config_repo.get(LEARNED_FACTS_KEY)
-        return value if value in LEARNED_FACTS_MODES else "ask"
+        return value if value in LEARNED_FACTS_MODES else "auto"
 
     def set_learned_facts_mode(self, mode: str) -> str:
         from rinari.storage.records import ConfigValue
@@ -1397,21 +1422,8 @@ class MemoryService:
 
     @staticmethod
     def learned_needs_consent(topic: str, text: str) -> bool:
-        """Personal-data check for learned facts.
-
-        The owner-consent markers include `dirección`, which in Spanish is
-        also how an IP or server address is named, and `documento`, the
-        Documents folder: those infrastructure phrasings are not personal data.
-        """
-        value = f"{topic} {text}".casefold()
-        value = re.sub(
-            r"direcci[oó]n(?:es)?\s+(?:ip|mac|de\s+red|del?\s+(?:servidor|host|equipo|"
-            r"api|repositorio|servicio|proxy|gateway))",
-            " ",
-            value,
-        )
-        value = re.sub(r"documentos?[\\/]|[\\/]documentos?\b", " ", value)
-        return MemoryService.requires_owner_consent("", value)
+        """Personal-data check for learned facts: the same as for the owner's own."""
+        return MemoryService.requires_owner_consent(topic, text)
 
     def _learned_store_rows(
         self, scope: str, project_root: str | None, session_id: str | None = None
@@ -1439,8 +1451,8 @@ class MemoryService:
     ) -> dict:
         """Keep a fact learned while working, or propose it to the owner.
 
-        `ask` mode, sensitive personal data and untrusted turns (external
-        content read, not started by the owner) produce a pending candidate;
+        `ask` mode, sensitive personal data and untrusted turns (another
+        agent's message) produce a pending candidate;
         `auto` mode saves the rest at once with `learned:` provenance, which
         the owner can undo. Duplicates, declined and forgotten facts are
         reported, never stored again.
@@ -1603,39 +1615,16 @@ class MemoryService:
 
     @staticmethod
     def requires_owner_consent(topic: str, text: str) -> bool:
+        """Personal data only the owner decides to keep: health, money, intimacy, identity.
+
+        Whole words, so «medición», «tarjeta gráfica», «banco de pruebas» or
+        «exportar diagnóstico» are not personal data. A password or a token
+        named in passing («ssh sin contraseña», «tokens de salida») is not
+        either: a secret's value is refused by the credential patterns.
+        """
         value = f"{topic} {text}".casefold()
-        markers = (
-            "salud",
-            "médic",
-            "medic",
-            "diabet",
-            "insulin",
-            "enfermed",
-            "diagnóst",
-            "diagnost",
-            "salario",
-            "sueldo",
-            "deuda",
-            "banco",
-            "financ",
-            "tarjeta",
-            "dinero",
-            "intim",
-            "sexual",
-            "pareja",
-            "embaraz",
-            "dirección",
-            "direccion",
-            "documento",
-            "pasaporte",
-            "contraseña",
-            "contrasena",
-            "password",
-            "token",
-            "private key",
-            "clave privada",
-        )
-        return any(marker in value for marker in markers)
+        value = _CONSENT_INFRA.sub(" ", value)
+        return _CONSENT_MARKERS.search(value) is not None
 
     def delete_conversation(self, session_id: str) -> dict:
         """Remove conversation-derived data before the session rows disappear."""

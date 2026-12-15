@@ -3213,8 +3213,8 @@ memory.propose
   → same/similar live record (≥ 0.9 similarity)   → "already_known"
   → same/similar pending | declined proposal      → "already_proposed" | "declined"
   → setting learned_facts = auto
-      and not personal-sensitive
-      and turn started by the owner, nothing external read
+      and not personal-sensitive (health, money, intimacy, identity; whole words)
+      and not another agent's message (origin peer)
                                                  → saved, provenance learned:session/<id>,
                                                    activity memory.remembered
   → otherwise                                    → pending candidate (classification
@@ -3223,7 +3223,13 @@ memory.propose
 ```
 
 - Setting: `memory.settings.get` / `memory.settings.set {learned_facts: "ask"|"auto"}`,
-  default `ask`, stored per installation in `config_values` (`memory.learned_facts`).
+  default `auto` since 0.4.6 (it was `ask`), stored per installation in
+  `config_values` (`memory.learned_facts`). In `auto`, reading a page or a
+  connector, an errand's report, a schedule, a flow or a child's brief no
+  longer holds a fact back: the owner decided (2026-12-15) that memory should
+  not ask more than other agents do, and the chat shows each save with
+  «Deshacer». A password or token named in passing is not personal data; a
+  secret's value is refused by the credential patterns.
 - Cards: `memory.candidate.created {candidate_id, topic, text, kind, scope, reason,
   sensitive}`, `memory.remembered {memory_id, topic, text, kind, scope}` and
   `memory.candidate.resolved {candidate_id, status: approved|denied, memory_id?}`

@@ -50,6 +50,8 @@ def _tool_ctx(app_ctx, tmp_path, *, project: bool = False, events: list | None =
     root = tmp_path / "project"
     root.mkdir(exist_ok=True)
     memory = MemoryService(app_ctx)
+    # The card flow: tests that need automatic mode set it themselves.
+    memory.set_learned_facts_mode("ask")
     _session(app_ctx, root=root if project else None)
     sink = (lambda name, payload: events.append((name, payload))) if events is not None else None
     ctx = replace(
@@ -68,11 +70,12 @@ def _propose(ctx, **kwargs):
 # -- A. setting ------------------------------------------------------------------
 
 
-def test_learned_facts_setting_defaults_to_ask_and_persists(app_ctx) -> None:
+def test_learned_facts_setting_defaults_to_auto_and_persists(app_ctx) -> None:
+    """The owner, 15-dic: memory should not ask the way it did; «Preguntar» stays a choice."""
     memory = MemoryService(app_ctx)
-    assert memory.learned_facts_mode() == "ask"
-    assert memory.set_learned_facts_mode("auto") == "auto"
-    assert MemoryService(app_ctx).learned_facts_mode() == "auto"
+    assert memory.learned_facts_mode() == "auto"
+    assert memory.set_learned_facts_mode("ask") == "ask"
+    assert MemoryService(app_ctx).learned_facts_mode() == "ask"
     with pytest.raises(Exception, match="ask or auto"):
         memory.set_learned_facts_mode("always")
 
@@ -145,36 +148,64 @@ def test_sensitive_learned_fact_waits_even_in_auto(app_ctx, tmp_path) -> None:
     assert memory.learned_needs_consent("casa", "La dirección de su casa es Calle 5")
 
 
-def test_untrusted_turns_propose_instead_of_saving(app_ctx, tmp_path) -> None:
+def test_auto_mode_saves_after_the_web_and_in_the_owners_automations(app_ctx, tmp_path) -> None:
+    """The owner, 15-dic: reading the web or a connector, or an errand's report,
+    does not hold a learned fact back in automatic mode; the chat offers «Deshacer»."""
     memory, ctx, _ = _tool_ctx(app_ctx, tmp_path)
     memory.set_learned_facts_mode("auto")
     state = TurnState()
     state.mark_external("web.fetch")
-    external = _propose(replace(ctx, turn_state=state))
-    assert external.data["status"] == "pending"
+    assert _propose(replace(ctx, turn_state=state)).data["status"] == "saved"
+    facts = {
+        "automation": "The nightly backup writes to E:/Copias",
+        "schedule": "Blender 5.2 runs inside a container on saturno",
+        "flow": "The gallery uploads go through casa3090",
+        "child_brief": "pytest on Windows needs the venv activated first",
+        "environment": "The reports live in D:/Informes",
+    }
+    for origin, text in facts.items():
+        result = memory_propose(
+            {"topic": origin, "text": text}, replace(ctx, origin_kind=origin, owner_text="")
+        )
+        assert result.data["status"] == "saved", origin
+    assert memory.list_candidates() == []
+
+
+def test_another_agents_message_still_waits(app_ctx, tmp_path) -> None:
+    memory, ctx, _ = _tool_ctx(app_ctx, tmp_path)
+    memory.set_learned_facts_mode("auto")
     peer = memory_propose(
         {"topic": "otro", "text": "Port 8080 serves the API"}, replace(ctx, origin_kind="peer")
     )
     assert peer.data["status"] == "pending"
-    reasons = {row["reason"] for row in memory.list_candidates()}
-    assert any("outside this machine" in reason for reason in reasons)
-    assert any("did not start" in reason for reason in reasons)
+    [candidate] = memory.list_candidates()
+    assert "did not start" in candidate["reason"]
 
 
-def test_an_errand_counts_as_the_owner_only_with_their_own_message(app_ctx, tmp_path) -> None:
-    """Plan «Entornos», D17: an errand's turn trusts the owner's words, not Rinari's instruction."""
-    memory, ctx, _ = _tool_ctx(app_ctx, tmp_path)
-    memory.set_learned_facts_mode("auto")
-    asked = memory_propose(
-        {"topic": "pc", "text": "The reports live in D:/Informes"},
-        replace(ctx, origin_kind="environment", owner_text="Guarda dónde están los informes"),
-    )
-    assert asked.data["status"] == "saved"
-    unasked = memory_propose(
-        {"topic": "pc2", "text": "The backups live in E:/Copias"},
-        replace(ctx, origin_kind="environment", owner_text=""),
-    )
-    assert unasked.data["status"] == "pending"
+def test_only_real_personal_data_waits(app_ctx, tmp_path) -> None:
+    """Hallazgos 15-dic: «ssh sin contraseña» and «los documentos del harness»
+    were held back as personal data."""
+    needs = MemoryService.requires_owner_consent
+    for topic, text in (
+        ("hangar-models", "Blender corre en saturno; se entra a server2 por ssh sin contraseña."),
+        ("office tooling", "Conviene usar los documentos del harness en vez de scripts propios."),
+        ("gpu", "La tarjeta gráfica de saturno es una 3090 y el banco de pruebas está en server2."),
+        ("tokens", "Los tokens de salida van en el composer; el token del bot, en el keyring."),
+        ("diagnóstico", "Exportar diagnóstico deja un ZIP; la medición de rendimiento va aparte."),
+        ("equipo", "Hacemos programación en pareja los viernes."),
+        ("red", "La dirección IP del servidor es 10.0.0.7"),
+    ):
+        assert not needs(topic, text), text
+    for topic, text in (
+        ("salud", "El dueño se inyecta insulina antes de almorzar"),
+        ("médico", "Su médico es el Dr. Rojas"),
+        ("finanzas", "Su salario sube en enero y tiene una deuda con el banco"),
+        ("casa", "La dirección de su casa es Calle 5"),
+        ("identidad", "Su número de pasaporte empieza con C"),
+        ("pareja", "Su pareja se llama Ana"),
+        ("money", "He keeps a credit card for the servers"),
+    ):
+        assert needs(topic, text), text
 
 
 def test_secrets_are_refused_including_redactor_shapes(app_ctx, tmp_path) -> None:
@@ -469,11 +500,11 @@ def _call(server, method, params=None):
 
 
 def test_protocol_settings_roundtrip(server) -> None:
-    assert _call(server, "memory.settings.get")["result"] == {"learned_facts": "ask"}
-    assert _call(server, "memory.settings.set", {"learned_facts": "auto"})["result"] == {
-        "learned_facts": "auto"
-    }
     assert _call(server, "memory.settings.get")["result"] == {"learned_facts": "auto"}
+    assert _call(server, "memory.settings.set", {"learned_facts": "ask"})["result"] == {
+        "learned_facts": "ask"
+    }
+    assert _call(server, "memory.settings.get")["result"] == {"learned_facts": "ask"}
     bad = _call(server, "memory.settings.set", {"learned_facts": "sometimes"})
     assert bad["error"]["code"] == "INVALID_PARAMS"
     info = _call(server, "engine.info")
@@ -484,6 +515,7 @@ def test_protocol_resolves_a_learned_card_during_a_turn_and_records_it(
     server, app_ctx, monkeypatch
 ) -> None:
     memory = server._services.memory
+    memory.set_learned_facts_mode("ask")
     _session(app_ctx)
     proposed = memory.propose_learned(SESSION, text="Saturno is at 10.0.0.7", topic="saturno")
     candidate_id = proposed["candidate"]["id"]
