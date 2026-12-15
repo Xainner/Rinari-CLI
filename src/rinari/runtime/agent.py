@@ -1505,17 +1505,23 @@ class AgentLoop:
                         else {}
                     ),
                     # A child's report read mid-turn: which children, and what each said (#100);
-                    # an errand's: which errands, what each said and where it was done (E6a).
+                    # an errand's: which errands, what each said and where it was done (E6a);
+                    # a watched chat's (plan 0.4.6 §9.2): which chats.
                     **{
                         key: (message.origin or {})[key]
                         # `via`: the window it was written from («desde Telegram»).
+                        # `parent_session_id` / `presence_session_id`: who wrote it, when
+                        # it was the mother conversation or Presencia, not the owner.
                         for key in (
                             "children",
                             "errands",
+                            "chats",
                             "reports",
                             "environments",
                             "report_files",
                             "via",
+                            "parent_session_id",
+                            "presence_session_id",
                         )
                         if (message.origin or {}).get(key)
                     },

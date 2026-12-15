@@ -974,6 +974,87 @@ def test_a_direct_chat_leaves_an_errand_to_a_team_and_reviews_its_delivery(serve
     assert len(office_after) == len(office)  # its answer stays in its own chat
 
 
+def test_presencia_leaves_a_chief_an_errand_signed_rinari_and_reviews_it(server, turns) -> None:
+    """Plan 0.4.6 §9.2: Presencia is no agent; her errand is Rinari's, and its
+    delivery wakes her conversation to review it."""
+    from rinari.agency.tools import TeamToolHost, presence_tools
+
+    writer = _agent(server, "Writer")
+    team = _team(server, "Canal infantil", [writer], purpose="Videos")
+    me = _ok(_call(server, "presence.set", {"enabled": True}))["presence"]["session"]["id"]
+    tools = {t.name: t for t in presence_tools(TeamToolHost(server._services, me))}
+    assert all(not t.always_loaded and t.manifest["source"] == "presence" for t in tools.values())
+    listed = tools["teams.list"].handler({}, None)
+    assert [item["name"] for item in listed.data["teams"]] == ["Canal infantil"]
+    made = tools["errand.create"].handler(
+        {"title": "Un video del cliente", "to_team": "canal infantil", "done_when": ["30 s"]}, None
+    )
+    assert made.ok, made.error
+    errand = server._services.ctx.team_repo.errand(made.data["errand_id"])
+    assert errand["from_agent_id"] is None and errand["requester_session_id"] == me
+    assert errand["to_agent_id"] == writer["id"]
+    # The chief reads it as Rinari's, never the owner's word.
+    assert turns[-1]["session_id"] == _post(team, writer)
+    assert "From ⟦Rinari⟧" in turns[-1]["message"]
+    assert turns[-1]["origin"]["from_label"] == "Rinari"
+    office = _ok(_call(server, "agency.office.list", {"team_id": team["id"]}))["messages"]
+    assert office[-1]["author_kind"] == "rinari" and office[-1]["notice"]["kind"] == "errand"
+    _finish(server, _post(team, writer), "Video listo")
+    office = _ok(_call(server, "agency.office.list", {"team_id": team["id"]}))["messages"]
+    assert office[-1]["notice"] == {
+        "kind": "delivered",
+        "title": "Un video del cliente",
+        "to": "Rinari",
+    }
+    assert turns[-1]["session_id"] == me
+    assert "[Errand delivered]" in turns[-1]["message"] and "Video listo" in turns[-1]["message"]
+    assert turns[-1]["origin"]["kind"] == "agency_delivery"
+    reviewed = tools["errand.review"].handler({"errand_id": errand["id"], "accepted": True}, None)
+    assert reviewed.ok and reviewed.data["status"] == "reviewed"
+
+
+def test_presencia_never_reviews_the_owners_errands(server, turns) -> None:
+    from rinari.agency.tools import TeamToolHost, _errand_review, presence_tools
+
+    writer = _agent(server, "Writer")
+    team = _team(server, "Canal infantil", [writer])
+    owner = _ok(
+        _call(server, "agency.errand.create", {"team_id": team["id"], "errand": {"title": "Mío"}})
+    )["errand"]
+    _finish(server, _post(team, writer), "Hecho")
+    me = _ok(_call(server, "presence.set", {"enabled": True}))["presence"]["session"]["id"]
+    host = TeamToolHost(server._services, me)
+    review = {t.name: t for t in presence_tools(host)}["errand.review"]
+    refused = review.handler({"errand_id": owner["id"], "accepted": True}, None)
+    assert refused.ok is False and refused.error.code.value == "NOT_FOUND"
+    # Nor does a caller with no agent: None never matches the owner's errands.
+    assert _errand_review(host, None, {"errand_id": owner["id"], "accepted": True}).ok is False
+    assert server._services.ctx.team_repo.errand(owner["id"])["status"] == "delivered"
+
+
+def test_a_delivery_presencia_missed_is_told_to_her_after_a_restart(
+    server, services, turns, tmp_path
+) -> None:
+    from rinari.agency.tools import TeamToolHost, presence_tools
+
+    writer = _agent(server, "Writer")
+    team = _team(server, "Canal infantil", [writer])
+    me = _ok(_call(server, "presence.set", {"enabled": True}))["presence"]["session"]["id"]
+    tools = {t.name: t for t in presence_tools(TeamToolHost(server._services, me))}
+    made = tools["errand.create"].handler({"title": "Un guion", "to_team": "Canal infantil"}, None)
+    errand = server._services.ctx.team_repo.errand(made.data["errand_id"])
+    server._services.ctx.team_repo.save_errand(
+        errand["id"], {**errand, "status": "delivered", "result": {"summary": "Guion listo"}}
+    )
+    again = EngineServer(services, user_home=tmp_path / "home")
+    try:
+        with again._teams._lock:
+            again._teams._recover()  # what its first tick does
+        assert again._teams._direct.get(me) == [{"team_id": team["id"], "errand_id": errand["id"]}]
+    finally:
+        again.close()
+
+
 def test_the_agency_tools_work_in_a_read_only_post_or_chat(server) -> None:
     # Read-only agents use them: they only touch the Agency's own state.
     from rinari.agency.tools import TeamToolHost, direct_tools, team_tools

@@ -156,6 +156,8 @@ _ERRAND_COLUMNS = (
     "external",
     "halted_json",
     "flow_step",
+    # Left from a conversation that is not an agent (Presencia, plan 0.4.6 §9.2).
+    "requester_session_id",
 )
 
 

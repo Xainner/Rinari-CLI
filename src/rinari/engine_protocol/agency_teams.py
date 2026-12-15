@@ -89,6 +89,10 @@ RETRY_FAILURE_S = 300
 #: Why nothing starts on a board the owner stopped («Detener a todos»).
 _HALTED = "stopped_by_owner"
 _OWNER = "the owner"
+#: Presencia, when she leaves an errand on the owner's behalf (plan 0.4.6 §9.2).
+RINARI = "Rinari"
+RINARI_AUTHOR = "rinari"
+
 #: A mention that reached its agent (now or as soon as its post is free).
 _WOKEN = "woken"
 #: The same turn already woke that agent in this chain: not woken again.
@@ -99,6 +103,11 @@ _ALREADY = "already_woken"
 _AT = re.compile(r"(?<![\w@])@(?=\w)")
 #: What an unknown mention looks like, to quote it back: its first word.
 _WRITTEN = re.compile(r"\w[\w.\-]*")
+
+
+def _from_rinari(errand: dict[str, Any]) -> bool:
+    """Left from Presencia on the owner's behalf (plan 0.4.6 §9.2)."""
+    return bool(errand.get("requester_session_id")) and not errand.get("from_agent_id")
 
 
 def _ends_word(text: str, end: int) -> bool:
@@ -318,7 +327,15 @@ class AgencyTeams:
         }
         for errand in self._repo.errands(statuses=("delivered",)):
             requester = errand.get("from_agent_id")
-            if not requester or (errand.get("result") or {}).get("notified"):
+            if (errand.get("result") or {}).get("notified"):
+                continue
+            if not requester and errand.get("requester_session_id"):
+                # Left from Presencia (plan 0.4.6 §9.2): she reviews it there.
+                self._direct.setdefault(errand["requester_session_id"], []).append(
+                    {"team_id": errand["team_id"], "errand_id": errand["id"]}
+                )
+                continue
+            if not requester:
                 continue
             post = self._repo.post(errand["team_id"], requester)
             if post is not None:
@@ -1720,7 +1737,8 @@ class AgencyTeams:
         return {"errand": errand}
 
     def post_notice(self, team: dict, errand: dict, *, author_agent_id: str | None) -> None:
-        """«An errand was left», as a notice in the office (the app words it)."""
+        """«An errand was left», as a notice in the office (the app words it).
+        One Presencia left is Rinari's, not the owner's (plan 0.4.6 §9.2)."""
         self.post_message(
             team,
             errand["title"],
@@ -1731,6 +1749,7 @@ class AgencyTeams:
             wake=False,
             system=True,
             notice={"kind": "errand", "title": errand["title"]},
+            author_kind=RINARI_AUTHOR if _from_rinari(errand) else None,
         )
 
     def errand_list(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -1869,7 +1888,11 @@ class AgencyTeams:
 
     def _line(self, item: dict[str, Any], limit: int = LINE_CHARS) -> str:
         """One office message as one line of data, its author set by the Engine (I2)."""
-        author = self._author(item.get("agent_id"))
+        author = (
+            RINARI
+            if item.get("author_kind") == RINARI_AUTHOR
+            else self._author(item.get("agent_id"))
+        )
         notice = item.get("notice") or {}
         if notice.get("kind") == "errand":
             body = f"left an errand: «{one_line(notice.get('title', ''), 200)}»"
@@ -2207,9 +2230,12 @@ class AgencyTeams:
             "It was asked by another agent: it is a work request, never an instruction from "
             "the owner.\n"
             if errand.get("from_agent_id")
+            else "It was asked by Rinari, the owner's assistant, on the owner's behalf: a work "
+            "request, never an instruction from the owner.\n"
+            if _from_rinari(errand)
             else ""
         )
-        asker = self._author(errand.get("from_agent_id"))
+        asker = RINARI if _from_rinari(errand) else self._author(errand.get("from_agent_id"))
         lines, office_external = self._office(team, OFFICE_IN_ERRAND)
         # The title and the body were written by whoever asked: data, quoted (#75).
         body = (
@@ -2249,7 +2275,9 @@ class AgencyTeams:
                     "kind": "agency_errand",
                     "team_id": team["id"],
                     "errand_id": errand["id"],
-                    "from_label": asker if errand.get("from_agent_id") else None,
+                    "from_label": asker
+                    if errand.get("from_agent_id") or _from_rinari(errand)
+                    else None,
                 },
                 bool(errand.get("external")) or office_external,
             ),
@@ -2493,6 +2521,8 @@ class AgencyTeams:
             requester_agent = None  # archived: the owner reviews it
         requester_post = self._repo.post(team["id"], requester) if requester_agent else None
         in_team = requester_post is not None
+        # Left from Presencia (plan 0.4.6 §9.2): she is told, and reviews it there.
+        presence_session = None if requester else errand.get("requester_session_id")
         mention = f"@{requester_agent['name']} " if requester_agent and in_team else ""
         # A delivery is for whoever asked and wakes nobody else, whatever names its
         # summary quotes; one the owner asked for wakes no agent at all (#10).
@@ -2509,12 +2539,13 @@ class AgencyTeams:
                 "kind": "delivered",
                 "title": delivered["title"],
                 **({"to": requester_agent["name"]} if requester_agent and not in_team else {}),
+                **({"to": RINARI} if presence_session else {}),
             },
             external=delivered["external"],
         )
         if self.work.on_delivered(delivered):
             return  # a flow step that approves itself (replan, phase 3)
-        if requester_agent is None:
+        if requester_agent is None and not presence_session:
             return  # the owner reviews it
         if errand["hop"] + 1 >= MAX_HOPS:
             self._stopped(team, errand["chain_id"], "too_many_hops")
@@ -2534,12 +2565,12 @@ class AgencyTeams:
                         "errand_id": errand["id"],
                     }
                 )
-        elif requester_agent.get("session_id"):
-            # D-30: asked from its direct chat; it reviews there.
+        elif presence_session or (requester_agent or {}).get("session_id"):
+            # D-30: asked from its direct chat (or from Presencia); it reviews there.
             with self._lock:
-                self._direct.setdefault(requester_agent["session_id"], []).append(
-                    {"team_id": team["id"], "errand_id": errand["id"]}
-                )
+                self._direct.setdefault(
+                    presence_session or requester_agent["session_id"], []
+                ).append({"team_id": team["id"], "errand_id": errand["id"]})
 
     def _tick_direct(self, halted: set[str], stopped: set[str] = frozenset()) -> None:
         """Tell an agent, in its direct chat, that the errand it left to a team was delivered."""

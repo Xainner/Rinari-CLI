@@ -1399,6 +1399,7 @@ def build_agent_session(
     remote_target: dict | None = None,
     channel_host=None,
     children_host=None,
+    presence_host=None,
     origin_kind: str = "user",
     session_grants: list | None = None,
     owner_host=None,
@@ -1521,6 +1522,7 @@ def build_agent_session(
         remote_target=remote_target,
         channel_host=channel_host,
         children_host=children_host,
+        presence_host=presence_host,
         session_grants=session_grants,
         network_policy=network_policy,
         root=root,
@@ -1842,6 +1844,7 @@ def _build_tools(
     channel_host=None,
     children_host=None,
     session_grants: list | None = None,
+    presence_host=None,
 ) -> ToolRuntime:
     from rinari.application.ssh_targets import TargetStore
     from rinari.tools.native.ssh import ssh_tools
@@ -1934,6 +1937,19 @@ def _build_tools(
                 from rinari.tools.native.children import child_tools
 
                 registry.register_all(child_tools(children_host))
+        if presence_host is not None:
+            # Presencia's hands on the owner's chats (plan 0.4.6 §9.2): on
+            # demand, and only in her conversation (the host is hers).
+            with registry.loading("presence"):
+                from rinari.tools.native.chat_hands import chat_hand_tools
+
+                registry.register_all(chat_hand_tools(presence_host))
+            if getattr(services, "teams", None) is not None:
+                # The owner's Agency: she leaves a team's chief an errand.
+                with registry.loading("agency"):
+                    from rinari.agency.tools import TeamToolHost, presence_tools
+
+                    registry.register_all(presence_tools(TeamToolHost(services, record.id)))
         # Unified capability search sees whatever is registered above it, so it
         # is added last (harness.md: search across native/plugin/MCP/OpenAPI/browser).
         from rinari.capability_search import capability_activation_tools, capability_search_tool

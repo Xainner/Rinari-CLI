@@ -311,6 +311,8 @@ class EngineServer:
         # is interrupted, and the host learns it with environment.errand.get.
         self._turns.errands.here = self._errand_here
         self._turns.errands.recover()
+        # Presencia opens chats the way session.create does (plan 0.4.6 §9.2).
+        self._turns.hands.create_session = self._session_create
         # Every window lists a conversation as soon as it exists, whoever made it.
         services.sessions.created_listeners.append(
             lambda record: self._turns.emit_external(
@@ -907,6 +909,8 @@ class EngineServer:
         self._schedule.start()
         self._teams.start()
         self._resume.start()
+        # What the chats Presencia watched reported while the Engine was down.
+        self._turns.hands.recover()
         # Connect the MCP servers now, in parallel; no turn waits for them (C2).
         self._services.mcp.start_background()
 
@@ -3728,6 +3732,7 @@ class EngineServer:
         return {
             "enabled": on,
             "session": session_to_dict(self._presence_session()) if on else None,
+            "chat_permissions": presence.chat_permissions(self._services.ctx),
         }
 
     def _presence_get(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -3735,10 +3740,26 @@ class EngineServer:
         return {"presence": self._presence_view()}
 
     def _presence_set(self, params: dict[str, Any]) -> dict[str, Any]:
-        value = (params or {}).get("enabled")
-        if not isinstance(value, bool):
+        """`enabled` turns the mode on or off; `chat_permissions` says how the
+        chats Presencia opens may work (plan 0.4.6 §9.2). One of them, or both."""
+        params = params or {}
+        value = params.get("enabled")
+        permissions = params.get("chat_permissions")
+        if value is None and permissions is None:
+            raise EngineProtocolError(INVALID_PARAMS, "Give 'enabled' or 'chat_permissions'.")
+        if value is not None and not isinstance(value, bool):
             raise EngineProtocolError(INVALID_PARAMS, "Param 'enabled' must be a boolean.")
-        presence.set_enabled(self._services.ctx, value)
+        if permissions is not None and permissions not in presence.CHAT_PERMISSIONS:
+            raise EngineProtocolError(
+                INVALID_PARAMS,
+                "Param 'chat_permissions' must be one of "
+                + ", ".join(presence.CHAT_PERMISSIONS)
+                + ".",
+            )
+        if permissions is not None:
+            presence.set_chat_permissions(self._services.ctx, permissions)
+        if value is not None:
+            presence.set_enabled(self._services.ctx, value)
         return {"presence": self._presence_view()}
 
     # -- souls ----------------------------------------------------------------

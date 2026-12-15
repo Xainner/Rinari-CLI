@@ -483,6 +483,9 @@ class ChildSessions:
                 text,
                 prefix=PARENT_PREFIX,
                 source="parent",
+                # Whose message it is, kept with it: the child's chat shows it as
+                # the mother's, never as the owner's.
+                origin_extra={"parent_session_id": parent_session_id},
                 queued_origin={
                     "kind": "user",
                     "source": "parent_message",

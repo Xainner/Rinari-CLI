@@ -6,7 +6,9 @@ and `team.members`. An agent's direct chat has the Agency's teams:
 `teams.list`, `office.say` (in the office of one of its teams), `errand.create`
 (to a team) and `errand.review`. `office.say` says which mentions woke their
 agent and which did not, and why (D-31), so the agent never claims it told
-someone it did not.
+someone it did not. Presencia (plan 0.4.6 §9.2) has `teams.list`,
+`errand.create` (to a team's chief, signed Rinari) and `errand.review` (only
+the errands she left), on demand.
 
 What they do is counted by the Engine from the turn that runs, never from
 the model's arguments (D-2): the chain and the hop come from the work the
@@ -141,13 +143,30 @@ def _teams_directory(
     return out
 
 
-def _errand_review(host: TeamToolHost, agent_id: str, arguments, external: bool = False):
+def _errand_review(
+    host: TeamToolHost,
+    agent_id: str | None,
+    arguments,
+    external: bool = False,
+    *,
+    requester_session_id: str | None = None,
+):
+    """Accept or return a delivered errand: an agent's own, or (with
+    `requester_session_id`) one Presencia left. Never the owner's."""
     from rinari.agency import AgencyError
 
     _, _, ToolErrorCode, _, _ = _defs()
     args = arguments or {}
     errand = host.services.ctx.team_repo.errand(str(args.get("errand_id") or ""))
-    if errand is None or errand.get("from_agent_id") != agent_id:
+    if requester_session_id:
+        mine = (
+            errand is not None
+            and not errand.get("from_agent_id")
+            and errand.get("requester_session_id") == requester_session_id
+        )
+    else:
+        mine = errand is not None and bool(agent_id) and errand.get("from_agent_id") == agent_id
+    if not mine:
         return _fail(ToolErrorCode.NOT_FOUND, "You can only review an errand you asked for.")
     accepted = args.get("accepted")
     if not isinstance(accepted, bool):
@@ -167,7 +186,16 @@ def _errand_review(host: TeamToolHost, agent_id: str, arguments, external: bool 
 
 
 def _leave_errand(
-    host, board, target_team, args, *, from_agent_id, from_team_id, work, external=False
+    host,
+    board,
+    target_team,
+    args,
+    *,
+    from_agent_id,
+    from_team_id,
+    work,
+    external=False,
+    requester_session_id=None,
 ):
     """Leave an errand on a board, one hop further in the chain of the running work (D-2)."""
     from rinari.agency import AgencyError
@@ -190,6 +218,7 @@ def _leave_errand(
             chain_id=work.get("chain_id"),
             hop=hop,
             external=external,
+            requester_session_id=requester_session_id,
         )
     except AgencyError as exc:
         return _fail(ToolErrorCode.INVALID_ARGUMENT, str(exc))
@@ -914,4 +943,105 @@ def direct_tools(host: TeamToolHost):
     ]
 
 
-__all__ = ["TeamToolHost", "direct_tools", "team_tools"]
+def presence_tools(host: TeamToolHost):
+    """Presencia (plan 0.4.6 §9.2): the owner's teams, to leave a chief an errand.
+
+    She is no agent and in no team: the errand is signed Rinari, its chain
+    starts with her, and its delivery wakes her conversation to review it.
+    On demand (her pack «agency»), unlike an agent's.
+    """
+    _, ToolDefinition, ToolErrorCode, _, _ = _defs()
+    write, read = _kinds()
+    write = {**write, "always_loaded": False}
+    read = {**read, "always_loaded": False}
+
+    def context():
+        board = getattr(host.services.teams, "board", None)
+        if board is None:
+            return None
+        record = host.services.sessions.show(host.session_id)
+        return record.rinari_profile_id, board
+
+    def teams_list(arguments, ctx):
+        found = context()
+        if found is None:
+            return _fail(ToolErrorCode.DEPENDENCY_ERROR, "The Agency is not available here.")
+        teams = _teams_directory(host, found[0])
+        return _ok(
+            {
+                "teams": teams,
+                "note": "Leave a team's chief an errand with errand.create."
+                if teams
+                else "The owner has no Agency teams yet.",
+            }
+        )
+
+    def create(arguments, ctx):
+        found = context()
+        if found is None:
+            return _fail(ToolErrorCode.DEPENDENCY_ERROR, "The Agency is not available here.")
+        profile, board = found
+        args = dict(arguments or {})
+        target = _team_named(host.services.ctx.team_repo, profile, args.pop("to_team", None))
+        if target is None:
+            return _fail(ToolErrorCode.NOT_FOUND, "No team with that name: see teams.list.")
+        return _leave_errand(
+            host,
+            board,
+            target,
+            args,
+            from_agent_id=None,
+            from_team_id=None,
+            work=_work_of(board, host.session_id),
+            external=_external(ctx),
+            requester_session_id=host.session_id,
+        )
+
+    def review(arguments, ctx):
+        return _errand_review(
+            host, None, arguments, _external(ctx), requester_session_id=host.session_id
+        )
+
+    manifest = {"manifest": {"source": "presence"}, "namespace": "agency"}
+    return [
+        ToolDefinition(
+            name="teams.list",
+            description=(
+                "The owner's Agency teams: what each is for, its chief and its agents. Pass "
+                "work to one with errand.create."
+            ),
+            input_schema={"type": "object", "properties": {}, "additionalProperties": False},
+            handler=teams_list,
+            **read,
+            **manifest,
+        ),
+        ToolDefinition(
+            name="errand.create",
+            description=(
+                "Leave an errand to a team of the owner's Agency (to_team: its name); its chief "
+                "takes it and shares it out. Say what to do and how to know it is done "
+                "(done_when). It is signed Rinari. When it is delivered you are woken here to "
+                "review it: end your turn instead of waiting."
+            ),
+            input_schema={
+                "type": "object",
+                "properties": {**_ERRAND_PROPS, "to_team": {"type": "string"}},
+                "required": ["title", "to_team"],
+                "additionalProperties": False,
+            },
+            handler=create,
+            **write,
+            **manifest,
+        ),
+        ToolDefinition(
+            name="errand.review",
+            description=_REVIEW_DESCRIPTION,
+            input_schema=_REVIEW_SCHEMA,
+            handler=review,
+            **write,
+            **manifest,
+        ),
+    ]
+
+
+__all__ = ["TeamToolHost", "direct_tools", "presence_tools", "team_tools"]

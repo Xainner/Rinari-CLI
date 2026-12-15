@@ -101,6 +101,18 @@ FIELDS = {
         "sessions_total:i note:s"
     ),
     "rinari.sessions": "sessions:a total:i truncated:b note:s",
+    # Presencia's hands on the owner's chats (plan 0.4.6 §9.2).
+    "chat.projects": "projects:a truncated:b note:s",
+    "chat.open": (
+        "session_id:s title:s project:s? permission_profile:s? turn_id:s? watching:b note:s"
+    ),
+    "chat.send": "session_id:s title:s delivery:s turn_id:s? watching:b",
+    "chat.stop": "session_id:s status:s note:s?",
+    "chat.watch": "session_id:s watching:b title:s? turn_id:s? note:s?",
+    # The Agency's errands, from an agent or from Presencia (plan 0.4.6 §9.2).
+    "teams.list": "teams:a note:s?",
+    "errand.create": "errand_id:s status:s team:s reason:s?",
+    "errand.review": "status:s reason:s?",
     "rinari.session": "session:o turns:a turns_total:i turns_shown:i note:s",
     "rinari.turn": "id:s outcome:s session_id:s tools:a? events:a? note:s",
     "skills.deactivate": "name:s active:b removed:b",

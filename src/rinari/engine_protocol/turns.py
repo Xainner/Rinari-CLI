@@ -76,11 +76,16 @@ def _origin_kind(origin: dict[str, Any] | None) -> str:
 
     A child's brief and its mother's messages are shown as the owner's
     (`kind: user`), but the model wrote them: they never count as the owner
-    asking (a rule, a quote to keep, a memory).
+    asking (a rule, a quote to keep, a memory). Neither does what Presencia
+    writes in a chat on the owner's behalf (plan 0.4.6 §9.2).
     """
     origin = origin or {}
     kind = origin.get("kind") or "user"
-    if kind == "user" and origin.get("source") in ("child_brief", "parent_message"):
+    if kind == "user" and origin.get("source") in (
+        "child_brief",
+        "parent_message",
+        "presence",
+    ):
         return "child_brief"
     return kind
 
@@ -349,6 +354,10 @@ class TurnManager:
         from rinari.engine_protocol.children import ChildSessions
 
         self.children = ChildSessions(self)
+        # Presencia's hands on the owner's chats (plan 0.4.6 §9.2).
+        from rinari.engine_protocol.chat_hands import ChatHands
+
+        self.hands = ChatHands(self)
         from rinari.engine_protocol.errands import Errands
 
         # Errands between environments (plan «Entornos», E6a).
@@ -1546,9 +1555,11 @@ class TurnManager:
             # The child's report first: a queued or goal turn that starts next
             # must not be overwritten as finished (#100).
             self.children.report_turn(turn)
+            self.hands.report_turn(turn)
             self._start_next_queued(turn.session_id)
             self._goal_after_turn(turn)
             self.children.after_turn(turn)
+            self.hands.after_turn(turn)
             self.errands.after_turn(turn)
 
     def _watch_processes(self, turn: _ActiveTurn, context: Any, processes: Any) -> None:
@@ -1682,6 +1693,17 @@ class TurnManager:
                     **(
                         {"owner_host": lambda args, ctx: self.deliver_to_owner(turn, args, ctx)}
                         if not turn.remote_target
+                        else {}
+                    ),
+                    **(
+                        {
+                            "presence_host": lambda tool, args, ctx: self.hands.call(
+                                turn, tool, args, ctx
+                            )
+                        }
+                        if getattr(record, "lineage_kind", None) == "presence"
+                        and not turn.remote_target
+                        and not turn.channel
                         else {}
                     ),
                     **(
@@ -2042,7 +2064,8 @@ class TurnManager:
         leftover = [
             m
             for m in leftover
-            if (m.origin or {}).get("source") not in ("child_report", "errand_report")
+            if (m.origin or {}).get("source")
+            not in ("child_report", "errand_report", "chat_report")
         ]
         if not leftover:
             return
@@ -2050,8 +2073,12 @@ class TurnManager:
         if turn.terminal_event == "turn.completed":
             # A mother's message keeps its origin, so the child's turn reports
             # back at once and not as if the owner had written it (#100).
+            # Presencia's too (plan 0.4.6 §9.2).
             parents = [m for m in leftover if (m.origin or {}).get("source") == "parent"]
-            owners = [m for m in leftover if (m.origin or {}).get("source") != "parent"]
+            presences = [m for m in leftover if (m.origin or {}).get("source") == "presence"]
+            owners = [
+                m for m in leftover if (m.origin or {}).get("source") not in ("parent", "presence")
+            ]
             queued = []
             if owners:
                 queued.append(
@@ -2068,6 +2095,22 @@ class TurnManager:
                             m.display_content or m.content for m in parents
                         ),
                         origin={"kind": "user", "source": "parent_message"},
+                    )
+                )
+            if presences:
+                queued.append(
+                    _QueuedPrompt(
+                        message="\n\n".join(m.content for m in presences),
+                        display_message="\n\n".join(
+                            m.display_content or m.content for m in presences
+                        ),
+                        origin={
+                            "kind": "user",
+                            "source": "presence",
+                            "presence_session_id": (presences[0].origin or {}).get(
+                                "presence_session_id"
+                            ),
+                        },
                     )
                 )
             with self._lock:
@@ -2404,6 +2447,9 @@ class TurnManager:
             if event_name == "steer.applied" and payload.get("source") == "child_report":
                 # The mother read the reports inside her turn (#100).
                 self.children.reports_read(turn.session_id, payload.get("children") or [])
+            if event_name == "steer.applied" and payload.get("source") == "chat_report":
+                # Presencia read the reports of the chats she watched (§9.2).
+                self.hands.reports_read(turn.session_id, payload.get("chats") or [])
             if event_name == "steer.applied" and payload.get("source") == "errand_report":
                 self.errands.reports_read(turn.session_id, payload.get("errands") or [])
             effective = (

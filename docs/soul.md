@@ -55,7 +55,7 @@ No level touches truth, policy or the no-personality zones above. Protocol: `sou
 
 ## Presencia: the human register
 
-Presencia is the owner's one continuous conversation with Rinari: a mode the owner turns on (`presence.get` / `presence.set {enabled}`, capability `presence_v1`). It is a single chat per home with `lineage_kind` `presence`, born with full access, absent from `session.list`, and it cannot be closed, archived or deleted. Turning the mode off keeps it.
+Presencia is the owner's one continuous conversation with Rinari: a mode the owner turns on (`presence.get` / `presence.set {enabled}`, capability `presence_v1`). It is a single chat per home with `lineage_kind` `presence`, born with full access, absent from `session.list`, and it cannot be closed, archived or deleted. Turning the mode off keeps it. With `presence_hands_v1` she can open, write to, stop and watch the owner's chats and leave an Agency chief an errand (docs/commands.md, «Presencia's hands»).
 
 Its prompt adds two things, both in `src/rinari/presence.py`:
 

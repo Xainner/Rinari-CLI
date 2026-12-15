@@ -26,6 +26,9 @@ TITLE = "Rinari"
 
 SETTINGS_KEY = "presence.settings"
 SESSION_KEY = "presence.session_id"
+#: The permissions of a chat Presencia opens (plan 0.4.6 §9.2, the owner's
+#: decision): hers by default, or what a new chat gets in that project.
+CHAT_PERMISSIONS = ("full-access", "project")
 
 IDENTITY = """## This conversation: Presencia
 
@@ -38,7 +41,16 @@ The owner's other conversations are their chats: each one is work on a single th
 can see them all (rinari.sessions lists them, rinari.session reads one), so when the owner \
 asks how something is going, look before you answer. Heavy work belongs in a chat or in a \
 subagent, with its full detail there; here you coordinate, remember and tell the owner \
-what matters."""
+what matters.
+
+You also have hands on those chats (load them with capability.search, «chat»): \
+chat.projects, chat.open (a new chat in a project, with its first message), chat.send \
+(write to any chat; it joins a running turn), chat.stop and chat.watch. What you open or \
+send is watched: when that chat's turn ends, its report wakes you here, so end your turn \
+instead of waiting. For a team of the owner's Agency (capability.search «agency»: \
+teams.list, errand.create), leave its chief an errand; its delivery wakes you here to \
+review it. A reminder for later is a scheduled task in this conversation \
+(schedule.propose with in_this_conversation)."""
 
 REGISTER = """## How you talk here
 
@@ -85,16 +97,37 @@ def register_text(record: Any) -> str:
     return REGISTER if is_presence(record) else ""
 
 
-def enabled(ctx: Any) -> bool:
+def _settings(ctx: Any) -> dict[str, Any]:
     try:
         settings = ctx.config_repo.get_json(SETTINGS_KEY)
     except ValueError:
-        return False
-    return isinstance(settings, dict) and settings.get("enabled") is True
+        return {}
+    return settings if isinstance(settings, dict) else {}
+
+
+def _save(ctx: Any, **changes: Any) -> None:
+    ctx.config_repo.set_json(SETTINGS_KEY, {**_settings(ctx), **changes}, now_iso(ctx.clock))
+
+
+def enabled(ctx: Any) -> bool:
+    return _settings(ctx).get("enabled") is True
 
 
 def set_enabled(ctx: Any, value: bool) -> None:
-    ctx.config_repo.set_json(SETTINGS_KEY, {"enabled": bool(value)}, now_iso(ctx.clock))
+    _save(ctx, enabled=bool(value))
+
+
+def chat_permissions(ctx: Any) -> str:
+    """How a chat Presencia opens is allowed to work: «full-access» (hers, the
+    default) or «project» (what a new chat gets in that project)."""
+    value = _settings(ctx).get("chat_permissions")
+    return value if value in CHAT_PERMISSIONS else CHAT_PERMISSIONS[0]
+
+
+def set_chat_permissions(ctx: Any, value: str) -> None:
+    if value not in CHAT_PERMISSIONS:
+        raise ValueError(f"chat_permissions must be one of {', '.join(CHAT_PERMISSIONS)}")
+    _save(ctx, chat_permissions=value)
 
 
 def session_id(ctx: Any) -> str | None:
@@ -114,11 +147,13 @@ def forget_session(ctx: Any) -> None:
 
 
 __all__ = [
+    "CHAT_PERMISSIONS",
     "IDENTITY",
     "LINEAGE_PRESENCE",
     "PERMISSION_PROFILE",
     "REGISTER",
     "TITLE",
+    "chat_permissions",
     "enabled",
     "forget_session",
     "identity_text",
@@ -126,5 +161,6 @@ __all__ = [
     "register_text",
     "remember_session",
     "session_id",
+    "set_chat_permissions",
     "set_enabled",
 ]
