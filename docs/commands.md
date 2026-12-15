@@ -5233,6 +5233,11 @@ has). Nothing here reads the screen or moves the mouse.
   use esta PC», on by default; off, no conversation gets the tools.
   `available` is false where there is no desktop (a server without a
   display).
+- `desktop.screen` → `{screen: {fullscreen: {x, y, width, height} | null}}`:
+  the monitor an app fills right now (a game, a video, a slideshow), in
+  physical pixels. The desktop app asks while Rinari's orb is on screen and
+  hides it on that monitor. A maximized window keeps its frame and does not
+  count. It is the host asking, so the owner's switch does not apply.
 - Policy: `desktop.read` (list), `desktop.act` (open, media, focus and size)
   and `desktop.close`. Read-only has none of them. Closing asks once per
   session in Proyecto, since the window may hold unsaved work. Opening a web

@@ -21,7 +21,7 @@ from rinari.application.provider_service import AddProviderInput
 from rinari.application.services import build_services
 from rinari.cli import agent_runtime
 from rinari.desktop import AppEntry, DesktopBackend, DesktopError, WindowInfo
-from rinari.desktop.backend import match_apps, normalize
+from rinari.desktop.backend import ScreenRect, match_apps, normalize
 from rinari.engine_protocol.server import EngineServer
 from rinari.models.types import (
     ModelRequest,
@@ -72,6 +72,13 @@ class FakeDesktop(DesktopBackend):
     def window_action(self, window_id, action):
         self.calls.append(("window", window_id, action))
         return self.focus_ok if action == "focus" else True
+
+    filled: ScreenRect | None = None
+
+    def fullscreen(self):
+        if isinstance(self.filled, Exception):
+            raise self.filled
+        return self.filled
 
 
 APPS = [
@@ -440,3 +447,33 @@ def test_the_windows_backend_builds_its_input_the_size_windows_expects():
     assert ctypes.sizeof(INPUT) == (40 if ctypes.sizeof(ctypes.c_void_p) == 8 else 28)
     rows = WindowsDesktop().windows()
     assert all(isinstance(row.id, int) and row.title for row in rows)
+
+
+def test_the_desktop_app_asks_which_monitor_an_app_fills(server):
+    """The orb hides where a game or a video fills the screen (idea-orbe.md §3)."""
+    backend = FakeDesktop()
+    server._turns.desktop_backend = backend
+    assert _ok(_call(server, "desktop.screen"))["screen"] == {"fullscreen": None}
+    backend.filled = ScreenRect(1920, 0, 2560, 1440)
+    assert _ok(_call(server, "desktop.screen"))["screen"]["fullscreen"] == {
+        "x": 1920,
+        "y": 0,
+        "width": 2560,
+        "height": 1440,
+    }
+    # The switch is for the model's hands, not for the host asking.
+    _ok(_call(server, "desktop.set", {"allowed": False}))
+    assert _ok(_call(server, "desktop.screen"))["screen"]["fullscreen"]["width"] == 2560
+    # A system call that fails only means «cannot tell».
+    backend.filled = OSError("access denied")
+    assert _ok(_call(server, "desktop.screen"))["screen"] == {"fullscreen": None}
+    server._turns.desktop_backend = None
+    assert _ok(_call(server, "desktop.screen"))["screen"] == {"fullscreen": None}
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="the Windows backend")
+def test_the_windows_backend_reads_the_foreground_without_failing():
+    from rinari.desktop.windows import WindowsDesktop
+
+    filled = WindowsDesktop().fullscreen()
+    assert filled is None or (filled.width > 0 and filled.height > 0)

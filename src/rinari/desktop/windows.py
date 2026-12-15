@@ -24,7 +24,7 @@ import winreg
 from ctypes import wintypes
 from pathlib import Path
 
-from rinari.desktop.backend import AppEntry, DesktopBackend, DesktopError, WindowInfo
+from rinari.desktop.backend import AppEntry, DesktopBackend, DesktopError, ScreenRect, WindowInfo
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -44,6 +44,15 @@ MEDIA_VK = {
     "mute": 0xAD,
 }
 GWL_EXSTYLE = -20
+GWL_STYLE = -16
+WS_CAPTION = 0x00C00000
+MONITOR_DEFAULTTONEAREST = 2
+# SHQueryUserNotificationState: a Direct3D game in exclusive full screen, a slideshow.
+QUNS_RUNNING_D3D_FULL_SCREEN = 3
+QUNS_PRESENTATION_MODE = 4
+DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+# The desktop and the taskbar are the foreground when the owner clicks them: they fill nothing.
+SHELL_CLASSES = frozenset({"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"})
 WS_EX_TOOLWINDOW = 0x00000080
 WS_EX_NOACTIVATE = 0x08000000
 GW_OWNER = 4
@@ -123,6 +132,23 @@ kernel32.QueryFullProcessImageNameW.argtypes = (
     ctypes.POINTER(wintypes.DWORD),
 )
 kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+user32.GetForegroundWindow.restype = wintypes.HWND
+user32.GetClassNameW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
+user32.GetWindowRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
+user32.MonitorFromWindow.argtypes = (wintypes.HWND, wintypes.DWORD)
+user32.MonitorFromWindow.restype = wintypes.HMONITOR
+
+
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("rcMonitor", wintypes.RECT),
+        ("rcWork", wintypes.RECT),
+        ("dwFlags", wintypes.DWORD),
+    ]
+
+
+user32.GetMonitorInfoW.argtypes = (wintypes.HMONITOR, ctypes.POINTER(MONITORINFO))
 
 _apps_lock = threading.Lock()
 _apps_cache: tuple[float, list[AppEntry]] | None = None
@@ -245,6 +271,43 @@ def _is_app_window(hwnd: int) -> bool:
     return not _cloaked(hwnd)
 
 
+@contextlib.contextmanager
+def _physical_pixels():
+    """Read rectangles in physical pixels on every monitor, then restore the thread.
+
+    Without it a process that never declared DPI awareness gets coordinates
+    scaled to 96 DPI, and a monitor at 150 % reports the wrong size.
+    """
+    setter = getattr(user32, "SetThreadDpiAwarenessContext", None)
+    previous = None
+    if setter is not None:
+        setter.argtypes = (ctypes.c_void_p,)
+        setter.restype = ctypes.c_void_p
+        previous = setter(ctypes.c_void_p(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))
+    try:
+        yield
+    finally:
+        if setter is not None and previous:
+            setter(ctypes.c_void_p(previous))
+
+
+def _class_name(hwnd) -> str:
+    buffer = ctypes.create_unicode_buffer(256)
+    user32.GetClassNameW(hwnd, buffer, 256)
+    return buffer.value
+
+
+def _notification_state() -> int:
+    try:
+        shell32 = ctypes.WinDLL("shell32")
+        state = ctypes.c_int(0)
+        if shell32.SHQueryUserNotificationState(ctypes.byref(state)) == 0:
+            return state.value
+    except (OSError, AttributeError):
+        pass
+    return 0
+
+
 class WindowsDesktop(DesktopBackend):
     platform = "windows"
 
@@ -346,6 +409,44 @@ class WindowsDesktop(DesktopBackend):
             user32.ShowWindowAsync(hwnd, SHOW[action])
             return True
         return self._focus(hwnd, window_id)
+
+    def fullscreen(self) -> ScreenRect | None:
+        """The monitor of the foreground window when it fills it without a frame.
+
+        A maximized window keeps its title bar and is not full screen, even
+        with the taskbar hidden. A game in exclusive full screen or a
+        slideshow is caught by the system's own notification state.
+        """
+        with _physical_pixels():
+            hwnd = user32.GetForegroundWindow()
+            if not hwnd or _class_name(hwnd) in SHELL_CLASSES:
+                return None
+            monitor = user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+            info = MONITORINFO()
+            info.cbSize = ctypes.sizeof(MONITORINFO)
+            if not monitor or not user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+                return None
+            screen = info.rcMonitor
+            rect = wintypes.RECT()
+            fills = bool(user32.GetWindowRect(hwnd, ctypes.byref(rect))) and (
+                rect.left <= screen.left
+                and rect.top <= screen.top
+                and rect.right >= screen.right
+                and rect.bottom >= screen.bottom
+            )
+            framed = (_get_long(hwnd, GWL_STYLE) & WS_CAPTION) == WS_CAPTION
+            borderless = fills and not framed and not user32.IsZoomed(hwnd)
+            if borderless or _notification_state() in (
+                QUNS_RUNNING_D3D_FULL_SCREEN,
+                QUNS_PRESENTATION_MODE,
+            ):
+                return ScreenRect(
+                    screen.left,
+                    screen.top,
+                    screen.right - screen.left,
+                    screen.bottom - screen.top,
+                )
+        return None
 
     def _focus(self, hwnd, window_id: int) -> bool:
         if user32.IsIconic(hwnd):

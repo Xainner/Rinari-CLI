@@ -61,6 +61,19 @@ class WindowInfo:
         }
 
 
+@dataclass(frozen=True, slots=True)
+class ScreenRect:
+    """A monitor's area in physical pixels, as the system reports it."""
+
+    x: int
+    y: int
+    width: int
+    height: int
+
+    def as_dict(self) -> dict:
+        return {"x": self.x, "y": self.y, "width": self.width, "height": self.height}
+
+
 class DesktopBackend(ABC):
     """One platform's desktop. Every method raises DesktopError, never an OS error."""
 
@@ -98,6 +111,14 @@ class DesktopBackend(ABC):
     @abstractmethod
     def window_action(self, window_id: int, action: str) -> bool:
         """Act on a window. False when the system refused (focus can be refused)."""
+
+    def fullscreen(self) -> ScreenRect | None:
+        """The monitor an app fills right now (a game, a video, a slideshow).
+
+        The desktop app hides Rinari's orb on that monitor. None when nothing
+        fills a screen, or where the platform cannot tell.
+        """
+        return None
 
 
 def normalize(text: str) -> str:
@@ -166,6 +187,7 @@ __all__ = [
     "AppEntry",
     "DesktopBackend",
     "DesktopError",
+    "ScreenRect",
     "WindowInfo",
     "default_backend",
     "has_display",

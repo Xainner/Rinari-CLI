@@ -637,6 +637,7 @@ class EngineServer:
         self._dispatcher.register("presence.set", self._presence_set)
         self._dispatcher.register("desktop.get", self._desktop_get)
         self._dispatcher.register("desktop.set", self._desktop_set)
+        self._dispatcher.register("desktop.screen", self._desktop_screen)
         self._dispatcher.register("session.soul.clear", self._session_soul_clear)
         # MCP connections (connectors plan, C2): the Engine connects servers in
         # the background; each change of state reaches the clients as an event.
@@ -3797,6 +3798,23 @@ class EngineServer:
 
         set_allowed(self._services.ctx.config_repo, value, now_iso(self._services.ctx.clock))
         return {"desktop": self._desktop_view()}
+
+    def _desktop_screen(self, params: dict[str, Any]) -> dict[str, Any]:
+        """What the desktop app needs to place Rinari's orb (idea-orbe.md §3).
+
+        `fullscreen` is the monitor an app fills right now (a game, a video),
+        in physical pixels, or null. The app hides the orb there. It is the
+        host asking, not a model: the owner's switch does not apply.
+        """
+        _ = params
+        backend = self._turns.desktop_backend_now()
+        rect = None
+        if backend is not None:
+            try:
+                rect = backend.fullscreen()
+            except Exception:  # a system call that fails only means «cannot tell»
+                rect = None
+        return {"screen": {"fullscreen": rect.as_dict() if rect is not None else None}}
 
     # -- souls ----------------------------------------------------------------
 

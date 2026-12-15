@@ -2397,19 +2397,24 @@ class TurnManager:
         """
         if turn.remote_target or turn.channel:
             return None
-        from rinari.desktop import allowed, default_backend
+        from rinari.desktop import allowed
 
         if not allowed(self._services.ctx.config_repo):
             return None
-        if self.desktop_backend is _UNSET_DESKTOP:
-            self.desktop_backend = default_backend()
-        if self.desktop_backend is None:
+        backend = self.desktop_backend_now()
+        if backend is None:
             return None
         from rinari.tools.native.desktop import DesktopHost
 
-        return DesktopHost(
-            self.desktop_backend, loaded=getattr(record, "lineage_kind", None) == "presence"
-        )
+        return DesktopHost(backend, loaded=getattr(record, "lineage_kind", None) == "presence")
+
+    def desktop_backend_now(self) -> Any:
+        """This PC's desktop, made the first time it is needed; None without one."""
+        if self.desktop_backend is _UNSET_DESKTOP:
+            from rinari.desktop import default_backend
+
+            self.desktop_backend = default_backend()
+        return self.desktop_backend
 
     def _start_next_queued(self, session_id: str) -> None:
         if self._closing:
