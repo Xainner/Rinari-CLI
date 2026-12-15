@@ -377,6 +377,21 @@ _PAUSED = (
 )
 
 
+def _settled(backend: Any, limit_s: float = 0.5) -> Any:
+    """The system's last-input mark once Rinari's own input is in: Windows takes
+    it in a little after SendInput returns, later with the CPU busy. Marking too
+    early would read her own click as the owner's touch."""
+    last = backend.last_input()
+    deadline = time.monotonic() + limit_s
+    while time.monotonic() < deadline:
+        time.sleep(0.04)
+        now = backend.last_input()
+        if now == last:
+            return now
+        last = now
+    return last
+
+
 def _real(host: Any, ctx: Any, window_id: int | None, action):
     """Run one move of the real mouse or keyboard, if the owner has not taken them back."""
     backend = host.backend
@@ -407,8 +422,7 @@ def _real(host: Any, ctx: Any, window_id: int | None, action):
         try:
             return action()
         finally:
-            time.sleep(0.06)
-            hands.mark = backend.last_input()
+            hands.mark = _settled(backend)
     finally:
         HANDS_LOCK.release()
 

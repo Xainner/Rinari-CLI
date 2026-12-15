@@ -10,7 +10,6 @@ keyboard on a window on screen, so it runs only where nobody is using the PC
 
 from __future__ import annotations
 
-import ctypes
 import os
 import subprocess
 import sys
@@ -178,7 +177,7 @@ def test_the_real_mouse_and_keyboard_on_a_window_on_screen(lab, hands):
     assert hands.host.backend.window_action(lab, "focus")
     look = hands.call("desktop.snapshot", window=str(lab), grid=True)
     assert look.ok and "beyond every screen" not in look.data["note"]
-    canvas = look.host_canvas = _ref(look, "pane «Lienzo»")
+    canvas = _ref(look, "pane «Lienzo»")
     clicked = hands.call("desktop.click", ref=canvas)
     assert clicked.ok and clicked.data["via"] == "mouse"
     assert _status(hands, lab).startswith("Lienzo: ")
@@ -204,4 +203,3 @@ def test_the_real_mouse_and_keyboard_on_a_window_on_screen(lab, hands):
     assert not paused.ok and paused.error.details["reason"] == "paused"
     # Through the controls she can go on.
     assert hands.call("desktop.click", ref=_ref(look, "button «Enviar»")).ok
-    _ = ctypes  # the input structures come from ctypes; nothing else to check here
