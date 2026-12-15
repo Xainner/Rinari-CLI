@@ -88,10 +88,17 @@ _CHOICES_SHOWN = 8
 
 @dataclass(slots=True)
 class DesktopHost:
-    """The desktop a turn may use. `loaded`: its tools are in the fixed list."""
+    """The desktop a turn may use. `loaded`: its tools are in the fixed list.
+
+    `confirm`: what cannot be undone beyond this PC (send, buy, publish,
+    delete) asks the owner first (RC-2, on by default). `hands`: the turn's
+    last look and whether the owner took the mouse back (level 3).
+    """
 
     backend: DesktopBackend
     loaded: bool = False
+    confirm: bool = True
+    hands: Any = None
 
 
 def _looks_like_path(text: str) -> bool:
@@ -439,11 +446,25 @@ def _classify_windows(args: dict) -> ClassifiedAction:
 
 
 def desktop_tools(host: DesktopHost | None) -> list[ToolDefinition]:
+    """Level 1 (open, media, windows) and level 3 (look and act: `desktop_hands`)."""
+    from rinari.tools.native.desktop_hands import hands_tools
+
+    return [*_level_one(host), *hands_tools(host)]
+
+
+def desktop_note() -> str:
+    """The desktop pack's one line in the list of tools on demand (both levels)."""
+    from rinari.tools.native.desktop_hands import HANDS_NOTE
+
+    return f"{PACK_NOTE} {HANDS_NOTE}"
+
+
+def _level_one(host: DesktopHost | None) -> list[ToolDefinition]:
     loaded = bool(getattr(host, "loaded", False))
     common: dict[str, Any] = {
         "namespace": "desktop",
         "always_loaded": loaded,
-        "manifest": {"source": "desktop", "pack_note": PACK_NOTE},
+        "manifest": {"source": "desktop", "pack_note": desktop_note()},
     }
 
     def bound(run):

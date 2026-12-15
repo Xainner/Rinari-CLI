@@ -111,9 +111,13 @@ CAPABILITY_MCP_WRITE = "mcp.call"
 #   desktop.act    opens an app, a page or a file (with its app or one named),
 #                  presses a media key, plays or pauses, focuses or resizes a window
 #   desktop.close  asks a window to close (it may hold unsaved work)
+#   desktop.commit what cannot be undone beyond this PC, as the model declares
+#                  it (send, buy, publish, delete): asks in every profile while
+#                  the owner keeps that confirmation on (RC-2, level 3)
 CAPABILITY_DESKTOP_READ = "desktop.read"
 CAPABILITY_DESKTOP_ACT = "desktop.act"
 CAPABILITY_DESKTOP_CLOSE = "desktop.close"
+CAPABILITY_DESKTOP_COMMIT = "desktop.commit"
 
 
 @dataclass(frozen=True, slots=True)
@@ -971,11 +975,15 @@ class PolicyEngine:
             CAPABILITY_DESKTOP_READ,
             CAPABILITY_DESKTOP_ACT,
             CAPABILITY_DESKTOP_CLOSE,
+            CAPABILITY_DESKTOP_COMMIT,
         ):
-            # The owner's PC, level 1 of the hands (plan 0.4.6 §8): open an
-            # app, a page or a file, media keys, windows. Read-only has no
-            # hands, like the browser. Closing a window can lose what is
-            # unsaved in it: Proyecto asks once per session.
+            # The owner's PC (plan 0.4.6 §8): open an app, a page or a file,
+            # media keys, windows, and look and act in apps (level 3). No
+            # grants per window or app (CU-4). Read-only has no hands, like
+            # the browser. Closing a window can lose what is unsaved in it:
+            # Proyecto asks once per session. What cannot be undone beyond
+            # this PC asks in every profile; the tool only classifies it so
+            # while the owner keeps that confirmation on (RC-2).
             if read_only:
                 return self._deny(
                     capability,
@@ -983,6 +991,16 @@ class PolicyEngine:
                     target=target,
                     risk=risk,
                     risk_class=risk_class,
+                )
+            if capability == CAPABILITY_DESKTOP_COMMIT:
+                return self._ask(
+                    capability,
+                    "it cannot be undone beyond this PC",
+                    target=target,
+                    risk="high",
+                    risk_class=risk_class,
+                    rule_id="desktop_commit",
+                    choices=CHOICES_SESSION,
                 )
             if (
                 capability == CAPABILITY_DESKTOP_CLOSE

@@ -366,8 +366,12 @@ class SkillService:
         not only the native ones: validating against less flagged real tools."""
         try:
             from rinari.tools.catalog import builtin_catalog
+            from rinari.tools.native.desktop import desktop_tools
 
-            return set(builtin_catalog().names())
+            # The desktop pack (open, media, windows and the hands) is given
+            # to local turns only, so it is not in the catalog; its tools are
+            # still real for a skill that needs them (computer-use).
+            return set(builtin_catalog().names()) | {tool.name for tool in desktop_tools(None)}
         except Exception:
             return set()
 

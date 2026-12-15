@@ -2404,9 +2404,14 @@ class TurnManager:
         backend = self.desktop_backend_now()
         if backend is None:
             return None
+        from rinari.desktop import confirm_irreversible
         from rinari.tools.native.desktop import DesktopHost
 
-        return DesktopHost(backend, loaded=getattr(record, "lineage_kind", None) == "presence")
+        return DesktopHost(
+            backend,
+            loaded=getattr(record, "lineage_kind", None) == "presence",
+            confirm=confirm_irreversible(self._services.ctx.config_repo),
+        )
 
     def desktop_backend_now(self) -> Any:
         """This PC's desktop, made the first time it is needed; None without one."""

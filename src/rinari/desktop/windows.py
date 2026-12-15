@@ -488,6 +488,15 @@ def _notification_state() -> int:
     return 0
 
 
+def _overlap(a: ScreenRect, b: ScreenRect) -> bool:
+    return (
+        a.x < b.x + b.width
+        and a.x + a.width > b.x
+        and a.y < b.y + b.height
+        and a.y + a.height > b.y
+    )
+
+
 class WindowsDesktop(DesktopBackend):
     platform = "windows"
 
@@ -624,6 +633,7 @@ class WindowsDesktop(DesktopBackend):
                                 minimized=bool(user32.IsIconic(hwnd)),
                                 maximized=bool(user32.IsZoomed(hwnd)),
                                 focused=int(hwnd) == int(foreground),
+                                extra={"pid": int(pid.value)},
                             )
                         )
             except Exception:
@@ -681,6 +691,145 @@ class WindowsDesktop(DesktopBackend):
                     screen.bottom - screen.top,
                 )
         return None
+
+    # -- level 3 (idea-orbe.md §4.3): captures, controls, mouse and keyboard --
+
+    def window_info(self, window_id: int) -> WindowInfo:
+        for row in self.windows():
+            if row.id == window_id:
+                return row
+        hwnd = wintypes.HWND(window_id)
+        if not user32.IsWindow(hwnd) or not user32.IsWindowVisible(hwnd):
+            raise DesktopError("not_found", "No open window has that id; list the windows again.")
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        return WindowInfo(
+            id=window_id,
+            title=_title(hwnd),
+            app=_app_name(hwnd, pid.value),
+            minimized=bool(user32.IsIconic(hwnd)),
+            maximized=bool(user32.IsZoomed(hwnd)),
+            focused=int(user32.GetForegroundWindow() or 0) == window_id,
+            extra={"pid": int(pid.value)},
+        )
+
+    def window_rect(self, window_id: int) -> ScreenRect:
+        from rinari.desktop import win_input
+
+        with _physical_pixels():
+            return win_input.window_rect(window_id)
+
+    def screens(self) -> list[ScreenRect]:
+        found: list[ScreenRect] = []
+        monitor_proc = ctypes.WINFUNCTYPE(
+            wintypes.BOOL,
+            wintypes.HMONITOR,
+            wintypes.HDC,
+            ctypes.POINTER(wintypes.RECT),
+            wintypes.LPARAM,
+        )
+
+        def collect(monitor, _hdc, _rect, _param):
+            info = MONITORINFO()
+            info.cbSize = ctypes.sizeof(MONITORINFO)
+            if user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+                r = info.rcMonitor
+                found.append(ScreenRect(r.left, r.top, r.right - r.left, r.bottom - r.top))
+            return True
+
+        with _physical_pixels():
+            user32.EnumDisplayMonitors(None, None, monitor_proc(collect), 0)
+        return found
+
+    def capture(self, area: ScreenRect, window_id: int | None = None) -> bytes:
+        from rinari.desktop import win_input
+
+        with _physical_pixels():
+            on_screen = any(_overlap(area, screen) for screen in self.screens())
+            return win_input.capture(area, window_id, on_screen)
+
+    def controls(
+        self, window_id: int, area: ScreenRect, on_screen: bool, limit: int
+    ) -> tuple[list, int]:
+        from rinari.desktop import uia
+
+        return uia.window_controls(
+            window_id, (area.x, area.y, area.width, area.height), on_screen, limit
+        )
+
+    def control_action(
+        self, handle, action: str, value: str = "", direction: str = "", amount: int = 1
+    ) -> dict:
+        from rinari.desktop import uia
+
+        return uia.act(handle, action, value, direction, amount)
+
+    def focused_control(self) -> dict:
+        from rinari.desktop import uia
+
+        try:
+            return uia.focused_control()
+        except DesktopError:
+            return {}
+
+    def foreground(self) -> int | None:
+        from rinari.desktop import win_input
+
+        return win_input.foreground() or None
+
+    def window_at(self, x: int, y: int) -> int | None:
+        from rinari.desktop import win_input
+
+        with _physical_pixels():
+            return win_input.window_at(x, y) or None
+
+    def owner_pid(self, window_id: int) -> int | None:
+        from rinari.desktop import win_input
+
+        return win_input.owner_pid(window_id) or None
+
+    def click(self, x: int, y: int, button: str = "left", count: int = 1) -> None:
+        from rinari.desktop import win_input
+
+        with _physical_pixels():
+            win_input.click(x, y, button, count)
+
+    def wheel(self, x: int, y: int, direction: str, amount: int) -> None:
+        from rinari.desktop import win_input
+
+        with _physical_pixels():
+            win_input.wheel(x, y, direction, amount)
+
+    def drag(self, start: tuple[int, int], end: tuple[int, int]) -> None:
+        from rinari.desktop import win_input
+
+        with _physical_pixels():
+            win_input.drag(start, end)
+
+    def type_text(self, text: str, still_ok=None) -> int:
+        from rinari.desktop import win_input
+
+        return win_input.type_text(text, still_ok)
+
+    def press(self, keys: list[str], times: int = 1) -> None:
+        from rinari.desktop import win_input
+
+        win_input.press(keys, times)
+
+    def last_input(self) -> int | None:
+        from rinari.desktop import win_input
+
+        return win_input.last_input()
+
+    def clipboard_read(self) -> str:
+        from rinari.desktop import win_input
+
+        return win_input.clipboard_read()
+
+    def clipboard_write(self, text: str) -> None:
+        from rinari.desktop import win_input
+
+        win_input.clipboard_write(text)
 
     def _focus(self, hwnd, window_id: int) -> bool:
         if user32.IsIconic(hwnd):

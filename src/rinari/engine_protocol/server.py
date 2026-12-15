@@ -3770,7 +3770,7 @@ class EngineServer:
     def _desktop_view(self) -> dict[str, Any]:
         import sys
 
-        from rinari.desktop import allowed
+        from rinari.desktop import allowed, confirm_irreversible
         from rinari.desktop.backend import has_display
 
         backend = getattr(self._turns, "desktop_backend", None)
@@ -3780,6 +3780,7 @@ class EngineServer:
         }.get(sys.platform, "linux")
         return {
             "allowed": allowed(self._services.ctx.config_repo),
+            "confirm_irreversible": confirm_irreversible(self._services.ctx.config_repo),
             "available": has_display(),
             "platform": platform,
         }
@@ -3789,14 +3790,27 @@ class EngineServer:
         return {"desktop": self._desktop_view()}
 
     def _desktop_set(self, params: dict[str, Any]) -> dict[str, Any]:
-        """The owner's switch «Permitir que Rinari use esta PC» (CU-4, on by default)."""
-        value = (params or {}).get("allowed")
-        if not isinstance(value, bool):
-            raise EngineProtocolError(INVALID_PARAMS, "Param 'allowed' must be a boolean.")
-        from rinari.desktop import set_allowed
+        """The owner's switches: «Permitir que Rinari use esta PC» (CU-4, on by
+        default) and whether what cannot be undone beyond this PC asks first
+        (RC-2, on by default). Either one, or both."""
+        params = params or {}
+        allowed = params.get("allowed")
+        confirm = params.get("confirm_irreversible")
+        if allowed is None and confirm is None:
+            raise EngineProtocolError(
+                INVALID_PARAMS, "Give 'allowed' or 'confirm_irreversible' (booleans)."
+            )
+        for name, value in (("allowed", allowed), ("confirm_irreversible", confirm)):
+            if value is not None and not isinstance(value, bool):
+                raise EngineProtocolError(INVALID_PARAMS, f"Param '{name}' must be a boolean.")
+        from rinari.desktop import set_allowed, set_confirm_irreversible
         from rinari.shared.clock import now_iso
 
-        set_allowed(self._services.ctx.config_repo, value, now_iso(self._services.ctx.clock))
+        stamp = now_iso(self._services.ctx.clock)
+        if allowed is not None:
+            set_allowed(self._services.ctx.config_repo, allowed, stamp)
+        if confirm is not None:
+            set_confirm_irreversible(self._services.ctx.config_repo, confirm, stamp)
         return {"desktop": self._desktop_view()}
 
     def _desktop_screen(self, params: dict[str, Any]) -> dict[str, Any]:

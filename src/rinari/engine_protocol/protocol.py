@@ -343,6 +343,9 @@ CAPABILITIES: dict[str, bool] = {
     # chat_permissions: "full-access" (default) | "project".
     "presence_hands_v1": True,
     "desktop_v1": True,
+    # Level 3 of the hands (computer use): desktop.snapshot/click/type/key/
+    # scroll/drag/clipboard, and desktop.set confirm_irreversible.
+    "desktop_hands_v1": True,
     # «Arma tu equipo con Rinari»: agency.team.draft turns a description into a
     # proposal (or up to three questions) with the default or a chosen model,
     # answered by agency.team_draft.ready / .failed; agency.team.check

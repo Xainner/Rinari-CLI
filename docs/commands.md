@@ -5244,9 +5244,12 @@ screen or moves the mouse.
 - They are given to a local turn only: not to a turn that runs elsewhere
   (environments) or came from a channel. Any chat finds them with
   `capability.search`; in Presencia's conversation they are loaded.
-- `desktop.get` → `{desktop: {allowed, available, platform}}`; `desktop.set
-  {allowed}` → the same. `allowed` is the owner's switch «Permitir que Rinari
-  use esta PC», on by default; off, no conversation gets the tools.
+- `desktop.get` → `{desktop: {allowed, available, platform,
+  confirm_irreversible}}`; `desktop.set {allowed?, confirm_irreversible?}`
+  (one or both; neither → `INVALID_PARAMS`) → the same. `allowed` is the
+  owner's switch «Permitir que Rinari use esta PC», on by default; off, no
+  conversation gets the tools. `confirm_irreversible` (on by default) is
+  whether what cannot be undone in the owner's apps asks (level 3 below).
   `available` is false where there is no desktop (a server without a
   display).
 - `desktop.screen` → `{screen: {fullscreen: {x, y, width, height} | null}}`:
@@ -5263,6 +5266,61 @@ screen or moves the mouse.
   candidates in `details.choices`. On Windows, `focus` may be refused by the
   system while the owner uses another app: the result says `done: false` with
   a note, never a false success.
+
+## Looking at and using the owner's apps (`desktop_hands_v1`, level 3)
+
+Seven more tools in the same `desktop` namespace, on demand everywhere (also
+in Presencia), behind the same switch and nothing else: no grants per app or
+window (idea-orbe.md §4.3-4.6). The skill `computer-use` has the method.
+
+- `desktop.snapshot {window?, screen?, grid?, question?}` looks at the window in front
+  (never Rinari's own), one named by id or by a piece of its title, or the
+  whole screen. It returns the capture with every control outlined and
+  numbered (`images`, the same capture as an artifact) and the list as text:
+  `[12] button «Enviar»`, `[2] field «Para» = "ana@"`, `[3] field «Clave»
+  (password: the owner types it)`, with state (on/off, expanded, selected,
+  disabled). `grid: true` adds lettered cells (`C4`) for what has no control
+  (a canvas, a game). Windows reads the controls through UI Automation
+  (UIAutomationCore, in-process on its own thread) and captures with
+  `PrintWindow`, so a window behind others or beyond the screens still works.
+  Captures wider than 1600 px are scaled; `x,y` in the other tools are pixels
+  of the capture and are mapped back. A model that cannot see gets the capture
+  through the vision model (CU-6), which answers `question` (where something
+  is: its number, cell or x,y).
+- `desktop.click {ref | cell | x,y, button?, double?, via?, effect?}`,
+  `desktop.type {text, ref?, replace?, submit?, via?, effect?}`,
+  `desktop.key {keys, window?, times?, effect?}` (`ctrl+shift+s`, Spanish
+  names too), `desktop.scroll {direction, amount?, ref | cell | x,y}`,
+  `desktop.drag {from_*, to_*}` and `desktop.clipboard {action: read|write,
+  text?}`. Refs come from the last look of the same chat.
+- A control is used through UI Automation when it can be (invoke, toggle,
+  select an item, expand, set a value, scroll): no mouse, no focus, nothing
+  the owner notices. A list or tree item is selected, never invoked (that is
+  a double click that opens it). Otherwise, or with `via: mouse|keyboard`,
+  the real mouse and keyboard act (SendInput), after bringing the window to
+  the front and checking that the point is not covered by another window.
+- Never a password: typing into a password field (by ref, or the focused one)
+  is `PERMISSION_DENIED`. Typing without a ref refuses Rinari's own window in
+  front and stops if the focus moves.
+- Shared hands (CU-2): one chat at a time uses the real mouse and keyboard
+  (`CONFLICT`, `reason: busy`). If the owner touched the mouse or keyboard
+  since her last real move, the next one does not start: `CANCELLED` with
+  `reason: paused`, and every real move in that turn stays paused; control
+  actions still work. Failures carry `details.reason` and
+  `presentation.data.reason`.
+- Policy: `desktop.read` (look; the screen is outside content, like a page)
+  and `desktop.act` (the rest), with no prompts in Proyecto or Acceso total;
+  read-only has no hands. `effect: send|buy|publish|delete` marks an action
+  that cannot be undone beyond this PC: while `confirm_irreversible` is on it
+  is `desktop.commit` (target `effect|what it does`, «send|click «Enviar»
+  (button) — OUTLOOK»), which asks in every profile, once per session at
+  most.
+- Results carry `presentation.data` (`did`, `via`, `control`, `window`...)
+  so the app says what was done; the look's presentation is the marked image.
+- Lab: `tests/lab` opens a real WinForms window; `RINARI_DESKTOP_LAB=1` runs
+  the control-only checks with the window beyond the screens (no focus, no
+  mouse), `RINARI_DESKTOP_LAB_INPUT=1` adds the real mouse, keyboard and
+  clipboard (Windows CI).
 
 ## Projects with several folders (`project_folders_v1`)
 
