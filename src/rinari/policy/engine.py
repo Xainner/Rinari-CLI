@@ -106,6 +106,14 @@ CAPABILITY_BROWSER_WRITE = "browser.mutate"
 #   mcp.call  any other MCP tool call; external side effects require consent
 CAPABILITY_MCP_READ = "mcp.read"
 CAPABILITY_MCP_WRITE = "mcp.call"
+# The owner's desktop (plan 0.4.6 §8, level 1 of the hands):
+#   desktop.read   lists the open windows, says what is playing
+#   desktop.act    opens an app, a page or a file (with its app or one named),
+#                  presses a media key, plays or pauses, focuses or resizes a window
+#   desktop.close  asks a window to close (it may hold unsaved work)
+CAPABILITY_DESKTOP_READ = "desktop.read"
+CAPABILITY_DESKTOP_ACT = "desktop.act"
+CAPABILITY_DESKTOP_CLOSE = "desktop.close"
 
 
 @dataclass(frozen=True, slots=True)
@@ -958,6 +966,39 @@ class PolicyEngine:
                 "browsing and read-only MCP calls (navigation is network-gated)",
                 risk,
                 risk_class,
+            )
+        if capability in (
+            CAPABILITY_DESKTOP_READ,
+            CAPABILITY_DESKTOP_ACT,
+            CAPABILITY_DESKTOP_CLOSE,
+        ):
+            # The owner's PC, level 1 of the hands (plan 0.4.6 §8): open an
+            # app, a page or a file, media keys, windows. Read-only has no
+            # hands, like the browser. Closing a window can lose what is
+            # unsaved in it: Proyecto asks once per session.
+            if read_only:
+                return self._deny(
+                    capability,
+                    _READ_ONLY_SAYS.format(what="use the apps and windows of this PC"),
+                    target=target,
+                    risk=risk,
+                    risk_class=risk_class,
+                )
+            if (
+                capability == CAPABILITY_DESKTOP_CLOSE
+                and scope.profile is PermissionProfile.WORKSPACE
+            ):
+                return self._ask(
+                    capability,
+                    "closing a window can lose what is unsaved in it",
+                    target=target,
+                    risk=risk,
+                    risk_class=risk_class,
+                    rule_id="desktop_close",
+                    choices=CHOICES_SESSION,
+                )
+            return self._allow(
+                capability, "opening things and handling windows on this PC", risk, risk_class
             )
         if capability == CAPABILITY_MCP_WRITE:
             if read_only:

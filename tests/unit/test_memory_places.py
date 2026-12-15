@@ -68,6 +68,7 @@ def test_move_between_places_and_into_a_project(app_ctx, tmp_path) -> None:
 
 def test_the_model_chooses_chat_and_the_owner_changes_it_on_the_card(app_ctx, tmp_path) -> None:
     memory, ctx, _ = _tool_ctx(app_ctx, tmp_path)
+    memory.set_learned_facts_mode("ask")
     proposed = _propose_chat(ctx)
     assert proposed.ok and proposed.data["status"] == "pending"
     assert proposed.data["place"] == "chat"

@@ -190,8 +190,7 @@ def _remember_for_owner(
             ToolErrorCode.PERMISSION_DENIED,
             "personal memory is written only in a turn the owner started or wrote "
             "into, never on its own from a subagent, a scheduled run or another "
-            "session. Propose it with memory.propose instead (the owner approves it); "
-            "do not retry memory.remember.",
+            "session. Use memory.propose instead; do not retry memory.remember.",
         )
     kind = input.get("kind", "fact")
     if kind not in _USER_KINDS:
@@ -399,20 +398,15 @@ def memory_propose(input: dict, ctx: ToolContext) -> ToolResult:
                 else ("this session has no project: proposed as a user fact",)
             )
             scope = "user"
-    turn_state = getattr(ctx, "turn_state", None)
     trusted = True
     untrusted_reason = ""
-    origin_kind = getattr(ctx, "origin_kind", "user")
-    # An errand that the owner's own message asked for in another environment (D17).
-    errand_by_owner = origin_kind == "environment" and bool(getattr(ctx, "owner_text", ""))
-    if origin_kind != "user" and not errand_by_owner:
+    # Only another agent's message is not the owner's: what it says waits. The
+    # owner's turns, their errands and automations, and what was learned after
+    # reading the web or a connector are saved in automatic mode, as the owner
+    # chose (15-dic): the chat shows each one with «Deshacer».
+    if getattr(ctx, "origin_kind", "user") == "peer":
         trusted = False
         untrusted_reason = "learned in a turn the owner did not start"
-    if trusted and turn_state is not None and getattr(turn_state, "external_content", False):
-        # Text read from the web or an MCP server may be steering the model:
-        # what it learned after that waits for the owner even in auto mode.
-        trusted = False
-        untrusted_reason = "learned after reading content from outside this machine"
     try:
         result = service.propose_learned(
             ctx.session_id,

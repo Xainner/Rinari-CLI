@@ -76,6 +76,8 @@
     "mcpToolPermissions",
     "soulSettings",
     "presenceState",
+    "desktopState",
+    "desktopScreen",
     "networkSettings",
     "networkEffective",
     "networkTestResult",
@@ -449,6 +451,9 @@
         "soul.settings.set",
         "presence.get",
         "presence.set",
+        "desktop.get",
+        "desktop.set",
+        "desktop.screen",
         "session.soul.set",
         "session.soul.clear",
         "mcp.reconnect",
@@ -4812,6 +4817,69 @@
         "results",
         "effective"
       ]
+    },
+    "desktopState": {
+      "type": "object",
+      "description": "desktop.get/set: the owner's switch «Permitir que Rinari use esta PC» (plan 0.4.6 §8, on by default) and whether this Engine runs where there is a desktop to use.",
+      "properties": {
+        "allowed": {
+          "type": "boolean"
+        },
+        "available": {
+          "type": "boolean"
+        },
+        "platform": {
+          "type": "string",
+          "enum": [
+            "windows",
+            "macos",
+            "linux"
+          ]
+        }
+      },
+      "required": [
+        "allowed",
+        "available",
+        "platform"
+      ],
+      "additionalProperties": false
+    },
+    "desktopScreen": {
+      "type": "object",
+      "description": "desktop.screen: what the desktop app needs to place Rinari's orb. `fullscreen` is the monitor an app fills right now (a game, a video, a slideshow), in physical pixels, or null; the app hides the orb there.",
+      "properties": {
+        "fullscreen": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "properties": {
+            "x": {
+              "type": "integer"
+            },
+            "y": {
+              "type": "integer"
+            },
+            "width": {
+              "type": "integer"
+            },
+            "height": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "x",
+            "y",
+            "width",
+            "height"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "fullscreen"
+      ],
+      "additionalProperties": false
     },
     "presenceState": {
       "type": "object",

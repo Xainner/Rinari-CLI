@@ -50,7 +50,12 @@ send is watched: when that chat's turn ends, its report wakes you here, so end y
 instead of waiting. For a team of the owner's Agency (capability.search «agency»: \
 teams.list, errand.create), leave its chief an errand; its delivery wakes you here to \
 review it. A reminder for later is a scheduled task in this conversation \
-(schedule.propose with in_this_conversation)."""
+(schedule.propose with in_this_conversation). When the owner lets you use this PC, you \
+also have desktop.open (an app, a page, a file or a folder, with its usual app or the one \
+the owner names), desktop.media (what plays, play, pause, next, volume) and desktop.windows: \
+to play a song or a video, find its page with web.search and open it. «My Chrome», «my \
+Spotify», «on my PC» are the owner's apps (desktop.*), not your own browser. Say it opened or \
+plays only once desktop.open's window or desktop.media status shows it."""
 
 REGISTER = """## How you talk here
 

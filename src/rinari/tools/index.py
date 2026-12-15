@@ -218,6 +218,7 @@ def deferred_index(
     groups: dict[str, list[str]] = defaultdict(list)
     by_server: dict[str, list[str]] = defaultdict(list)
     notes: dict[str, str] = {}
+    pack_notes: dict[str, str] = {}
     for name in sorted(registry.names()):
         tool = registry.get(name)
         if tool is None or tool.always_loaded:
@@ -233,9 +234,15 @@ def deferred_index(
         note = (tool.manifest or {}).get("server_instructions")
         if isinstance(note, str) and note.strip() and group not in notes:
             notes[group] = note
+        # A native pack's own line (Rinari's words, not a server's): when to reach for it.
+        pack = (tool.manifest or {}).get("pack_note") if not connected else None
+        if isinstance(pack, str) and pack.strip() and group not in pack_notes:
+            pack_notes[group] = pack.strip()
     entries: dict[str, list[str]] = {}
     for group, names in groups.items():
         entries[group] = [f"- {group}: {_names(names)}"]
+        if group in pack_notes:
+            entries[group].append(f"  {pack_notes[group]}")
         if group in notes:
             entries[group].append(_note(notes[group]))
     for connector in known.values():
