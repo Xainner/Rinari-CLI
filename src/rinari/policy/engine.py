@@ -107,9 +107,9 @@ CAPABILITY_BROWSER_WRITE = "browser.mutate"
 CAPABILITY_MCP_READ = "mcp.read"
 CAPABILITY_MCP_WRITE = "mcp.call"
 # The owner's desktop (plan 0.4.6 §8, level 1 of the hands):
-#   desktop.read   lists the open windows
-#   desktop.act    opens an app, a page or a file, presses a media key,
-#                  focuses or resizes a window
+#   desktop.read   lists the open windows, says what is playing
+#   desktop.act    opens an app, a page or a file (with its app or one named),
+#                  presses a media key, plays or pauses, focuses or resizes a window
 #   desktop.close  asks a window to close (it may hold unsaved work)
 CAPABILITY_DESKTOP_READ = "desktop.read"
 CAPABILITY_DESKTOP_ACT = "desktop.act"

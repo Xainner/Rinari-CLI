@@ -12,6 +12,7 @@ and says honestly when the window still did not come to the front.
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import ctypes
 import json
@@ -24,7 +25,15 @@ import winreg
 from ctypes import wintypes
 from pathlib import Path
 
-from rinari.desktop.backend import AppEntry, DesktopBackend, DesktopError, ScreenRect, WindowInfo
+from rinari.desktop.backend import (
+    AppEntry,
+    DesktopBackend,
+    DesktopError,
+    MediaSession,
+    ScreenRect,
+    WindowInfo,
+    refuse_interpreter,
+)
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -61,6 +70,8 @@ PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 WM_CLOSE = 0x0010
 SHOW = {"minimize": 6, "maximize": 3, "restore": 9}
 CREATE_NO_WINDOW = 0x08000000
+DETACHED_PROCESS = 0x00000008
+CREATE_NEW_PROCESS_GROUP = 0x00000200
 APPS_TTL_S = 300.0
 # Windows' own apps that live in System32 and that the Start menu may list
 # under a localized name only («Bloc de notas»): opened by their file name.
@@ -197,6 +208,142 @@ def _start_apps() -> list[AppEntry]:
     return found
 
 
+def _powershell(script: str, env: dict[str, str] | None = None, timeout: float = 30) -> str:
+    """Run a Windows PowerShell script with no window; its standard output, or raise."""
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    done = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+        capture_output=True,
+        timeout=timeout,
+        creationflags=CREATE_NO_WINDOW,
+        env={**os.environ, **(env or {})},
+        check=False,
+    )
+    if done.returncode != 0:
+        raise RuntimeError(_error_text(done.stderr.decode("utf-8", "replace"))[:300])
+    return done.stdout.decode("utf-8", "replace").strip()
+
+
+def _error_text(stderr: str) -> str:
+    """PowerShell's error, readable: with -EncodedCommand it comes as CLIXML."""
+    text = stderr.strip()
+    if not text.startswith("#< CLIXML"):
+        return text
+    import html
+    import re
+
+    parts = re.findall(r'<S S="Error">(.*?)</S>', text, flags=re.S)
+    joined = "".join(parts).replace("_x000D_", "").replace("_x000A_", " ")
+    return " ".join(html.unescape(joined).split())
+
+
+# The Start menu's shortcut called like the app, and the program it starts.
+_SHORTCUT_SCRIPT = (
+    "[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
+    "$name=$env:RINARI_APP_NAME;$shell=New-Object -ComObject WScript.Shell;"
+    "$roots=@([Environment]::GetFolderPath('CommonPrograms'),[Environment]::GetFolderPath('Programs'));"
+    "Get-ChildItem -Path $roots -Filter *.lnk -Recurse -ErrorAction SilentlyContinue|"
+    "Where-Object{$_.BaseName -eq $name}|"
+    "ForEach-Object{$shell.CreateShortcut($_.FullName).TargetPath}|"
+    "Where-Object{$_ -like '*.exe'}|Select-Object -First 1"
+)
+
+# Windows' media controls (the panel by the volume flyout): who plays what,
+# and play or pause one of them. PowerShell 5.1 reads WinRT; Python alone
+# cannot without a package.
+_MEDIA_SCRIPT = r"""
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$asTask = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+  $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and
+  $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+} | Select-Object -First 1
+function Wait-Op($op, [Type]$type) {
+  $task = $asTask.MakeGenericMethod($type).Invoke($null, @($op))
+  if (-not $task.Wait(5000)) { throw 'The media controls did not answer.' }
+  $task.Result
+}
+# PowerShell names are case-insensitive: the types get names of their own.
+$ns = 'Windows.Media.Control.GlobalSystemMediaTransportControlsSession'
+$winrt = ', Windows.Media.Control, ContentType=WindowsRuntime'
+$managerType = [type]($ns + 'Manager' + $winrt)
+$propsType = [type]($ns + 'MediaProperties' + $winrt)
+$manager = Wait-Op ($managerType::RequestAsync()) $managerType
+function Read-Sessions {
+  $current = $manager.GetCurrentSession()
+  $currentId = if ($current) { $current.SourceAppUserModelId } else { '' }
+  foreach ($session in $manager.GetSessions()) {
+    $title = ''; $artist = ''
+    try {
+      $props = Wait-Op ($session.TryGetMediaPropertiesAsync()) $propsType
+      $title = [string]$props.Title; $artist = [string]$props.Artist
+    } catch {}
+    [pscustomobject]@{
+      app_id = [string]$session.SourceAppUserModelId
+      title = $title
+      artist = $artist
+      status = $session.GetPlaybackInfo().PlaybackStatus.ToString().ToLowerInvariant()
+      current = ($session.SourceAppUserModelId -eq $currentId)
+    }
+  }
+}
+$done = $null
+if ($env:RINARI_MEDIA_ACTION -in @('play', 'pause')) {
+  $target = $manager.GetSessions() |
+    Where-Object { $_.SourceAppUserModelId -eq $env:RINARI_MEDIA_APP } |
+    Select-Object -First 1
+  if (-not $target) { throw 'That app no longer shows media controls.' }
+  $op = if ($env:RINARI_MEDIA_ACTION -eq 'play') { $target.TryPlayAsync() }
+    else { $target.TryPauseAsync() }
+  $done = [bool](Wait-Op $op ([bool]))
+  Start-Sleep -Milliseconds 600
+}
+ConvertTo-Json -Compress -Depth 4 @{ sessions = @(Read-Sessions); done = $done }
+"""
+
+
+def _friendly(app_id: str, apps: list[AppEntry]) -> str:
+    """A media session's app by the Start menu's name, else from its id."""
+    for app in apps:
+        if app.app_id.lower() == app_id.lower():
+            return app.name
+    name = app_id.rsplit("!", 1)[-1]
+    name = name[:-4] if name.lower().endswith(".exe") else name
+    if "." in name and " " not in name:
+        name = name.rsplit(".", 1)[-1]
+    return name or app_id
+
+
+def _parse_sessions(text: str, apps: list[AppEntry]) -> tuple[list[MediaSession], bool | None]:
+    try:
+        payload = json.loads(text or "{}")
+    except ValueError as exc:
+        raise DesktopError(
+            "failed", "Windows' media controls answered something unreadable."
+        ) from exc
+    rows = payload.get("sessions") if isinstance(payload, dict) else None
+    if isinstance(rows, dict):
+        rows = [rows]
+    found = []
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict) or not row.get("app_id"):
+            continue
+        app_id = str(row["app_id"])
+        found.append(
+            MediaSession(
+                app_id=app_id,
+                app=_friendly(app_id, apps),
+                title=str(row.get("title") or ""),
+                artist=str(row.get("artist") or ""),
+                status=str(row.get("status") or "unknown"),
+                current=bool(row.get("current")),
+            )
+        )
+    done = payload.get("done") if isinstance(payload, dict) else None
+    return found, done if isinstance(done, bool) else None
+
+
 def _app_paths(name: str) -> str | None:
     """A program registered in App Paths (chrome.exe, excel.exe...)."""
     exe = name if name.lower().endswith(".exe") else name + ".exe"
@@ -207,6 +354,39 @@ def _app_paths(name: str) -> str | None:
             path = str(value).strip().strip('"')
             if path and Path(path).is_file():
                 return path
+    return None
+
+
+def _shortcut_target(name: str) -> str | None:
+    try:
+        found = _powershell(_SHORTCUT_SCRIPT, {"RINARI_APP_NAME": name}, timeout=20)
+    except (OSError, subprocess.SubprocessError, RuntimeError):
+        return None
+    path = found.splitlines()[0].strip().strip('"') if found else ""
+    return path if path and Path(path).is_file() else None
+
+
+def _program_for(app: AppEntry | None, name: str) -> str | None:
+    """The program file behind an app the owner named: App Paths, then its Start menu
+    shortcut, then App Paths by one of its words («Google Chrome» → chrome.exe)."""
+    names = list(dict.fromkeys(n.strip() for n in (name, app.name if app else "") if n.strip()))
+    for candidate in names:
+        if not any(ch in candidate for ch in '\\/:*?"<>|'):
+            found = _app_paths(candidate)
+            if found:
+                return found
+    if app is not None:
+        found = _shortcut_target(app.name)
+        if found:
+            return found
+        if app.app_id.lower().endswith(".exe") and Path(app.app_id).is_file():
+            return app.app_id
+    for candidate in names:
+        for word in sorted(set(candidate.replace("-", " ").split()), key=len, reverse=True):
+            if len(word) >= 3 and word.isalnum():
+                found = _app_paths(word)
+                if found:
+                    return found
     return None
 
 
@@ -362,6 +542,60 @@ class WindowsDesktop(DesktopBackend):
             os.startfile(path)  # type: ignore[attr-defined]
         except OSError as exc:
             raise DesktopError("failed", f"Windows could not open it: {exc.strerror}") from exc
+
+    def open_with(self, app: AppEntry | None, name: str, target: str) -> str:
+        label = app.name if app else name
+        program = _program_for(app, name)
+        if program is None:
+            raise DesktopError(
+                "not_found",
+                f"Could not find the program behind «{label}» to hand it this (a Store app "
+                "takes no file or page). Open it without app (its default app) or name another "
+                "app.",
+            )
+        refuse_interpreter(program)
+        try:
+            subprocess.Popen(
+                [program, target],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+                close_fds=True,
+            )
+        except OSError as exc:
+            raise DesktopError(
+                "failed", f"Windows could not start {label}: {exc.strerror}"
+            ) from exc
+        return label
+
+    def media_sessions(self) -> list[MediaSession]:
+        sessions, _ = self._media({"RINARI_MEDIA_ACTION": "status"})
+        return sessions
+
+    def media_control(self, session: MediaSession, action: str) -> list[MediaSession]:
+        sessions, done = self._media(
+            {"RINARI_MEDIA_ACTION": action, "RINARI_MEDIA_APP": session.app_id}
+        )
+        if done is False:
+            raise DesktopError(
+                "failed", f"{session.app} did not take {action} (it may not allow it now)."
+            )
+        return sessions
+
+    def _media(self, env: dict[str, str]) -> tuple[list[MediaSession], bool | None]:
+        try:
+            text = _powershell(_MEDIA_SCRIPT, env, timeout=20)
+        except subprocess.TimeoutExpired as exc:
+            raise DesktopError("failed", "Windows' media controls did not answer in time.") from exc
+        except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
+            message = str(exc)
+            if "no longer shows" in message:
+                raise DesktopError("not_found", "That app no longer shows media controls.") from exc
+            raise DesktopError(
+                "unsupported", f"This Windows did not say what is playing ({message[:160]})."
+            ) from exc
+        return _parse_sessions(text, self.apps())
 
     def media_key(self, action: str, times: int = 1) -> None:
         vk = MEDIA_VK[action]

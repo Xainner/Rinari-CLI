@@ -1,9 +1,9 @@
 """Linux and macOS desktops, with the tools those systems already bring.
 
-Opening uses `xdg-open` (Linux) or `open` (macOS). Media and windows use
-`playerctl`, `pactl` and `wmctrl` on Linux, and `osascript` for the volume on
-macOS; where the tool is missing the action says so instead of failing in
-the dark.
+Opening uses `xdg-open` (Linux) or `open` (macOS), and `gtk-launch` or
+`open -a` with an app the owner named. Media and windows use `playerctl`,
+`pactl` and `wmctrl` on Linux, and `osascript` for the volume on macOS; where
+the tool is missing the action says so instead of failing in the dark.
 """
 
 from __future__ import annotations
@@ -15,7 +15,14 @@ import subprocess
 import sys
 from pathlib import Path
 
-from rinari.desktop.backend import AppEntry, DesktopBackend, DesktopError, WindowInfo
+from rinari.desktop.backend import (
+    AppEntry,
+    DesktopBackend,
+    DesktopError,
+    MediaSession,
+    WindowInfo,
+    refuse_interpreter,
+)
 
 _LINUX_MEDIA = {
     "play_pause": ["playerctl", "play-pause"],
@@ -102,6 +109,51 @@ class PosixDesktop(DesktopBackend):
 
     def open_path(self, path: str) -> None:
         _run(["open" if self.platform == "macos" else "xdg-open", path], wait=False)
+
+    def open_with(self, app: AppEntry | None, name: str, target: str) -> str:
+        if self.platform == "macos":
+            where = app.app_id if app else name
+            refuse_interpreter(Path(where).stem)
+            _run(["open", "-a", where, target])
+            return app.name if app else name
+        if app is not None:
+            refuse_interpreter(app.app_id)
+            _run(["gtk-launch", app.app_id, target], wait=False)
+            return app.name
+        program = shutil.which(name.strip())
+        if program is None:
+            raise DesktopError("not_found", f"No installed app is called «{name}».")
+        refuse_interpreter(program)
+        _run([program, target], wait=False)
+        return name
+
+    def media_sessions(self) -> list[MediaSession]:
+        if self.platform == "macos":
+            raise DesktopError("unsupported", "macOS does not say what is playing here yet.")
+        if shutil.which("playerctl") is None:
+            raise DesktopError("unsupported", "This system lacks playerctl, which says what plays.")
+        fmt = "{{playerName}}\t{{lc(status)}}\t{{title}}\t{{artist}}"
+        done = subprocess.run(
+            ["playerctl", "-a", "metadata", "--format", fmt],
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+        found: list[MediaSession] = []
+        for line in done.stdout.decode("utf-8", "replace").splitlines():
+            parts = [*line.split("\t"), "", "", "", ""][:4]
+            if parts[0]:
+                found.append(MediaSession(parts[0], parts[0], parts[2], parts[3], parts[1]))
+        playing = next((row for row in found if row.status == "playing"), None)
+        current = playing or (found[0] if found else None)
+        return [
+            MediaSession(row.app_id, row.app, row.title, row.artist, row.status, row is current)
+            for row in found
+        ]
+
+    def media_control(self, session: MediaSession, action: str) -> list[MediaSession]:
+        _run(["playerctl", "-p", session.app_id, action])
+        return self.media_sessions()
 
     def media_key(self, action: str, times: int = 1) -> None:
         for _ in range(max(1, times)):

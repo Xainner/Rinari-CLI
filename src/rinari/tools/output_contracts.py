@@ -109,8 +109,8 @@ FIELDS = {
     "chat.send": "session_id:s title:s delivery:s turn_id:s? watching:b",
     "chat.stop": "session_id:s status:s note:s?",
     "chat.watch": "session_id:s watching:b title:s? turn_id:s? note:s?",
-    "desktop.open": "opened:s kind:s",
-    "desktop.media": "action:s steps:i",
+    "desktop.open": "opened:s kind:s app:s? window:o? note:s?",
+    "desktop.media": "action:s steps:i? sessions:a? playing:o? session:o? already:b? note:s?",
     "desktop.windows": "windows:a? count:i? window:o? action:s? done:b? note:s?",
     # The Agency's errands, from an agent or from Presencia (plan 0.4.6 §9.2).
     "teams.list": "teams:a note:s?",

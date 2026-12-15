@@ -1,8 +1,9 @@
 """What a desktop backend does, and how an app name is found among the installed ones.
 
 A backend only talks to the system: list the installed apps, launch one,
-hand a URI or a path to the system's default handler, press a media key,
-list the windows and act on one. Choosing what the owner meant (matching a
+hand a URI or a path to the system's default handler (or to an app the owner
+named), press a media key, read and drive what is playing, list the windows
+and act on one. Choosing what the owner meant (matching a
 name, telling apart a page from a file) is done once, above it, so every
 platform behaves the same.
 """
@@ -17,6 +18,8 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 
 MEDIA_ACTIONS = ("play_pause", "next", "previous", "volume_up", "volume_down", "mute")
+# Through the system's media controls, not a key: they know what is playing.
+MEDIA_CONTROLS = ("status", "play", "pause")
 WINDOW_ACTIONS = ("focus", "minimize", "maximize", "restore", "close")
 
 
@@ -62,6 +65,30 @@ class WindowInfo:
 
 
 @dataclass(frozen=True, slots=True)
+class MediaSession:
+    """An app showing media controls (a song, a video), as the system reports it.
+
+    `status`: playing, paused, stopped, changing, opened, closed or unknown.
+    `current`: the one the system's media keys act on now.
+    """
+
+    app_id: str
+    app: str
+    title: str
+    artist: str
+    status: str
+    current: bool = False
+
+    def as_dict(self) -> dict:
+        row: dict = {"app": self.app, "title": self.title, "status": self.status}
+        if self.artist:
+            row["artist"] = self.artist
+        if self.current:
+            row["current"] = True
+        return row
+
+
+@dataclass(frozen=True, slots=True)
 class ScreenRect:
     """A monitor's area in physical pixels, as the system reports it."""
 
@@ -78,6 +105,8 @@ class DesktopBackend(ABC):
     """One platform's desktop. Every method raises DesktopError, never an OS error."""
 
     platform: str = "unknown"
+    # How long an opened app or page may take to show its window or new title.
+    settle_s: float = 4.0
 
     @abstractmethod
     def apps(self) -> list[AppEntry]:
@@ -101,8 +130,30 @@ class DesktopBackend(ABC):
     def open_path(self, path: str) -> None:
         """A file with its default app, or a folder in the file explorer."""
 
+    def open_with(self, app: AppEntry | None, name: str, target: str) -> str:
+        """`target` (a link, or an absolute path that exists) with the app the owner named.
+
+        `app` is the installed app that matched `name`, if any. Returns the
+        app's name as it was used.
+        """
+        raise DesktopError(
+            "unsupported",
+            "This system cannot choose the app here: open it without app and it goes to "
+            "its default one.",
+        )
+
     @abstractmethod
     def media_key(self, action: str, times: int = 1) -> None: ...
+
+    def media_sessions(self) -> list[MediaSession]:
+        """What shows media controls now, the current one marked."""
+        raise DesktopError("unsupported", "This system does not say what is playing.")
+
+    def media_control(self, session: MediaSession, action: str) -> list[MediaSession]:
+        """`play` or `pause` on that session; returns the sessions right after."""
+        raise DesktopError(
+            "unsupported", "This system cannot play or pause one app; press play_pause."
+        )
 
     @abstractmethod
     def windows(self) -> list[WindowInfo]:
@@ -161,6 +212,34 @@ def match_apps(query: str, apps: list[AppEntry]) -> list[AppEntry]:
     return found
 
 
+# Programs that run what they are handed: opening a page or a file «with» one of
+# them would run it. Running things is shell.exec, judged as a command.
+INTERPRETERS = frozenset(
+    {
+        "cmd", "powershell", "pwsh", "wt", "windowsterminal", "conhost", "bash", "sh", "zsh",
+        "fish", "wsl", "python", "pythonw", "py", "pyw", "node", "deno", "bun", "ruby", "perl",
+        "php", "java", "javaw", "wscript", "cscript", "mshta", "rundll32", "regsvr32", "msiexec",
+        "reg", "regedit", "schtasks", "sc", "certutil", "bitsadmin", "msbuild", "installutil",
+        "forfiles", "explorer", "osascript", "open", "xdg-open", "env", "sudo", "doas",
+        "gnome-terminal", "konsole", "xterm", "terminal",
+    }
+)  # fmt: skip
+
+
+def refuse_interpreter(program: str) -> None:
+    """Raise when `program` (a path or a name) runs what it is handed."""
+    stem = os.path.basename(program.replace("\\", "/")).lower()
+    stem = stem[:-4] if stem.endswith((".exe", ".com", ".bat", ".cmd")) else stem
+    # python3.12, php8, node18: the same program with its version.
+    plain = re.sub(r"[\d.]+$", "", stem)
+    if stem in INTERPRETERS or plain in INTERPRETERS:
+        raise DesktopError(
+            "invalid",
+            f"{os.path.basename(program)} runs what it is handed: that is a command "
+            "(shell.exec), not opening something with an app.",
+        )
+
+
 def has_display() -> bool:
     """Whether this process runs where someone sees a desktop."""
     if sys.platform in ("win32", "darwin"):
@@ -182,15 +261,19 @@ def default_backend() -> DesktopBackend | None:
 
 
 __all__ = [
+    "INTERPRETERS",
     "MEDIA_ACTIONS",
+    "MEDIA_CONTROLS",
     "WINDOW_ACTIONS",
     "AppEntry",
     "DesktopBackend",
     "DesktopError",
+    "MediaSession",
     "ScreenRect",
     "WindowInfo",
     "default_backend",
     "has_display",
     "match_apps",
     "normalize",
+    "refuse_interpreter",
 ]
