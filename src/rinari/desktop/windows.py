@@ -1,0 +1,373 @@
+"""Windows desktop: Start menu apps, the shell's default handlers, media keys and windows.
+
+User-mode calls only: no elevation, hooks or injection into other processes.
+
+Lessons from the September lab (ADR 0001 on `feat/computer-use`) that apply:
+Windows 11 does not hand the foreground to a background process. `focus`
+asks the documented way first; if that is refused it presses Alt the way the
+documentation allows («the system enables SetForegroundWindow if the user
+presses the ALT key»), with an unassigned key in between so no menu opens,
+and says honestly when the window still did not come to the front.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import ctypes
+import json
+import os
+import shutil
+import subprocess
+import threading
+import time
+import winreg
+from ctypes import wintypes
+from pathlib import Path
+
+from rinari.desktop.backend import AppEntry, DesktopBackend, DesktopError, WindowInfo
+
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+dwmapi = ctypes.WinDLL("dwmapi")
+
+INPUT_KEYBOARD = 1
+KEYEVENTF_EXTENDEDKEY = 0x0001
+KEYEVENTF_KEYUP = 0x0002
+VK_MENU = 0x12
+VK_UNASSIGNED = 0x07
+MEDIA_VK = {
+    "play_pause": 0xB3,
+    "next": 0xB0,
+    "previous": 0xB1,
+    "volume_up": 0xAF,
+    "volume_down": 0xAE,
+    "mute": 0xAD,
+}
+GWL_EXSTYLE = -20
+WS_EX_TOOLWINDOW = 0x00000080
+WS_EX_NOACTIVATE = 0x08000000
+GW_OWNER = 4
+DWMWA_CLOAKED = 14
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+WM_CLOSE = 0x0010
+SHOW = {"minimize": 6, "maximize": 3, "restore": 9}
+CREATE_NO_WINDOW = 0x08000000
+APPS_TTL_S = 300.0
+# Windows' own apps that live in System32 and that the Start menu may list
+# under a localized name only («Bloc de notas»): opened by their file name.
+SYSTEM_APPS = frozenset({"notepad", "calc", "mspaint", "explorer", "taskmgr", "control", "write"})
+
+
+class MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", ctypes.c_long),
+        ("dy", ctypes.c_long),
+        ("mouseData", wintypes.DWORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ctypes.c_void_p),
+    ]
+
+
+class KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", wintypes.WORD),
+        ("wScan", wintypes.WORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ctypes.c_void_p),
+    ]
+
+
+class _INPUT_UNION(ctypes.Union):
+    # The mouse member makes the union as large as the system expects.
+    _fields_ = [("mi", MOUSEINPUT), ("ki", KEYBDINPUT)]  # noqa: RUF012
+
+
+class INPUT(ctypes.Structure):
+    _fields_ = [("type", wintypes.DWORD), ("u", _INPUT_UNION)]
+
+
+user32.SendInput.argtypes = (wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int)
+user32.SendInput.restype = wintypes.UINT
+user32.GetForegroundWindow.restype = wintypes.HWND
+user32.SetForegroundWindow.argtypes = (wintypes.HWND,)
+user32.SetForegroundWindow.restype = wintypes.BOOL
+user32.IsWindow.argtypes = (wintypes.HWND,)
+user32.IsWindowVisible.argtypes = (wintypes.HWND,)
+user32.IsIconic.argtypes = (wintypes.HWND,)
+user32.IsZoomed.argtypes = (wintypes.HWND,)
+user32.GetWindow.argtypes = (wintypes.HWND, wintypes.UINT)
+user32.GetWindow.restype = wintypes.HWND
+user32.GetWindowTextLengthW.argtypes = (wintypes.HWND,)
+user32.GetWindowTextW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
+user32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
+user32.ShowWindowAsync.argtypes = (wintypes.HWND, ctypes.c_int)
+user32.PostMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+user32.PostMessageW.restype = wintypes.BOOL
+_get_long = getattr(user32, "GetWindowLongPtrW", None) or user32.GetWindowLongW
+_get_long.argtypes = (wintypes.HWND, ctypes.c_int)
+_get_long.restype = ctypes.c_ssize_t
+dwmapi.DwmGetWindowAttribute.argtypes = (
+    wintypes.HWND,
+    wintypes.DWORD,
+    ctypes.c_void_p,
+    wintypes.DWORD,
+)
+kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+kernel32.OpenProcess.restype = wintypes.HANDLE
+kernel32.QueryFullProcessImageNameW.argtypes = (
+    wintypes.HANDLE,
+    wintypes.DWORD,
+    wintypes.LPWSTR,
+    ctypes.POINTER(wintypes.DWORD),
+)
+kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+
+_apps_lock = threading.Lock()
+_apps_cache: tuple[float, list[AppEntry]] | None = None
+
+
+def _send_keys(events: list[tuple[int, bool, bool]]) -> None:
+    """Press keys in order: (virtual key, key up, extended)."""
+    batch = (INPUT * len(events))()
+    for i, (vk, up, extended) in enumerate(events):
+        flags = (KEYEVENTF_EXTENDEDKEY if extended else 0) | (KEYEVENTF_KEYUP if up else 0)
+        batch[i].type = INPUT_KEYBOARD
+        batch[i].u.ki = KEYBDINPUT(wVk=vk, wScan=0, dwFlags=flags, time=0, dwExtraInfo=None)
+    sent = user32.SendInput(len(events), batch, ctypes.sizeof(INPUT))
+    if sent != len(events):
+        raise DesktopError(
+            "failed",
+            "Windows did not take the key presses (an app running as administrator, or the "
+            "lock screen, blocks them).",
+        )
+
+
+def _start_apps() -> list[AppEntry]:
+    script = (
+        "[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
+        "Get-StartApps | Select-Object Name,AppID | ConvertTo-Json -Compress"
+    )
+    try:
+        done = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True,
+            timeout=30,
+            creationflags=CREATE_NO_WINDOW,
+            check=False,
+        )
+        rows = json.loads(done.stdout.decode("utf-8", "replace").strip() or "[]")
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return []
+    if isinstance(rows, dict):
+        rows = [rows]
+    found = []
+    for row in rows if isinstance(rows, list) else []:
+        name = str((row or {}).get("Name") or "").strip()
+        app_id = str((row or {}).get("AppID") or "").strip()
+        if name and app_id:
+            found.append(AppEntry(name=name, app_id=app_id))
+    return found
+
+
+def _app_paths(name: str) -> str | None:
+    """A program registered in App Paths (chrome.exe, excel.exe...)."""
+    exe = name if name.lower().endswith(".exe") else name + ".exe"
+    key = r"Software\Microsoft\Windows\CurrentVersion\App Paths" + "\\" + exe
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        with contextlib.suppress(OSError), winreg.OpenKey(hive, key) as handle:
+            value, _ = winreg.QueryValueEx(handle, None)
+            path = str(value).strip().strip('"')
+            if path and Path(path).is_file():
+                return path
+    return None
+
+
+def _process_name(pid: int) -> str:
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return ""
+    try:
+        size = wintypes.DWORD(1024)
+        buffer = ctypes.create_unicode_buffer(size.value)
+        if kernel32.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(size)):
+            return Path(buffer.value).stem
+        return ""
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _app_name(hwnd: int, pid: int) -> str:
+    """The app behind a window. Store apps live inside ApplicationFrameHost:
+    their own process owns the inner core window."""
+    name = _process_name(pid)
+    if name.lower() != "applicationframehost":
+        return name
+    inner: list[str] = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def child(found, _param):
+        owner = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(found, ctypes.byref(owner))
+        if owner.value and owner.value != pid:
+            inner.append(_process_name(owner.value))
+            return False
+        return True
+
+    user32.EnumChildWindows(hwnd, child, 0)
+    return next((value for value in inner if value), name)
+
+
+def _title(hwnd: int) -> str:
+    length = user32.GetWindowTextLengthW(hwnd)
+    if length <= 0:
+        return ""
+    buffer = ctypes.create_unicode_buffer(length + 1)
+    user32.GetWindowTextW(hwnd, buffer, length + 1)
+    return buffer.value.strip()
+
+
+def _cloaked(hwnd: int) -> bool:
+    value = ctypes.c_int(0)
+    result = dwmapi.DwmGetWindowAttribute(
+        hwnd, DWMWA_CLOAKED, ctypes.byref(value), ctypes.sizeof(value)
+    )
+    return result == 0 and value.value != 0
+
+
+def _is_app_window(hwnd: int) -> bool:
+    if not user32.IsWindowVisible(hwnd) or user32.GetWindow(hwnd, GW_OWNER):
+        return False
+    style = _get_long(hwnd, GWL_EXSTYLE)
+    if style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE):
+        return False
+    return not _cloaked(hwnd)
+
+
+class WindowsDesktop(DesktopBackend):
+    platform = "windows"
+
+    def apps(self) -> list[AppEntry]:
+        global _apps_cache
+        with _apps_lock:
+            if _apps_cache is not None and time.monotonic() - _apps_cache[0] < APPS_TTL_S:
+                return list(_apps_cache[1])
+            found = _start_apps()
+            if found:
+                _apps_cache = (time.monotonic(), found)
+            return list(found)
+
+    def launch_app(self, app: AppEntry) -> None:
+        try:
+            os.startfile("shell:AppsFolder\\" + app.app_id)  # type: ignore[attr-defined]
+        except OSError as exc:
+            raise DesktopError(
+                "failed", f"Windows could not start {app.name}: {exc.strerror}"
+            ) from exc
+
+    def launch_name(self, name: str) -> bool:
+        plain = name.strip()
+        if not plain or any(ch in plain for ch in '\\/:*?"<>|'):
+            return False
+        target = _app_paths(plain)
+        if target is None and plain.lower().removesuffix(".exe") in SYSTEM_APPS:
+            found = shutil.which(plain.lower().removesuffix(".exe"))
+            windir = os.environ.get("SYSTEMROOT", r"C:\Windows").lower()
+            if found and found.lower().startswith(windir):
+                target = found
+        if target is None:
+            return False
+        try:
+            os.startfile(target)  # type: ignore[attr-defined]
+        except OSError as exc:
+            raise DesktopError(
+                "failed", f"Windows could not start {plain}: {exc.strerror}"
+            ) from exc
+        return True
+
+    def open_uri(self, uri: str) -> None:
+        try:
+            os.startfile(uri)  # type: ignore[attr-defined]
+        except OSError as exc:
+            raise DesktopError(
+                "failed", f"No app on this PC opens that link ({exc.strerror})."
+            ) from exc
+
+    def open_path(self, path: str) -> None:
+        try:
+            os.startfile(path)  # type: ignore[attr-defined]
+        except OSError as exc:
+            raise DesktopError("failed", f"Windows could not open it: {exc.strerror}") from exc
+
+    def media_key(self, action: str, times: int = 1) -> None:
+        vk = MEDIA_VK[action]
+        events: list[tuple[int, bool, bool]] = []
+        for _ in range(max(1, times)):
+            events += [(vk, False, True), (vk, True, True)]
+        _send_keys(events)
+
+    def windows(self) -> list[WindowInfo]:
+        found: list[WindowInfo] = []
+        foreground = user32.GetForegroundWindow() or 0
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def collect(hwnd, _param):
+            try:
+                if _is_app_window(hwnd):
+                    title = _title(hwnd)
+                    if title:
+                        pid = wintypes.DWORD()
+                        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                        found.append(
+                            WindowInfo(
+                                id=int(hwnd),
+                                title=title,
+                                app=_app_name(hwnd, pid.value),
+                                minimized=bool(user32.IsIconic(hwnd)),
+                                maximized=bool(user32.IsZoomed(hwnd)),
+                                focused=int(hwnd) == int(foreground),
+                            )
+                        )
+            except Exception:
+                pass
+            return True
+
+        user32.EnumWindows(collect, 0)
+        return found
+
+    def window_action(self, window_id: int, action: str) -> bool:
+        hwnd = wintypes.HWND(window_id)
+        if not user32.IsWindow(hwnd):
+            raise DesktopError("not_found", "That window is gone; list the windows again.")
+        if action == "close":
+            return bool(user32.PostMessageW(hwnd, WM_CLOSE, 0, 0))
+        if action in SHOW:
+            user32.ShowWindowAsync(hwnd, SHOW[action])
+            return True
+        return self._focus(hwnd, window_id)
+
+    def _focus(self, hwnd, window_id: int) -> bool:
+        if user32.IsIconic(hwnd):
+            user32.ShowWindowAsync(hwnd, SHOW["restore"])
+            time.sleep(0.15)
+        for attempt in range(2):
+            if attempt:
+                # Alt down, an unassigned key (so no menu opens), Alt up.
+                _send_keys(
+                    [
+                        (VK_MENU, False, False),
+                        (VK_UNASSIGNED, False, False),
+                        (VK_UNASSIGNED, True, False),
+                        (VK_MENU, True, False),
+                    ]
+                )
+            user32.SetForegroundWindow(hwnd)
+            for _ in range(10):
+                if int(user32.GetForegroundWindow() or 0) == window_id:
+                    return True
+                time.sleep(0.03)
+        return False
+
+
+__all__ = ["WindowsDesktop"]

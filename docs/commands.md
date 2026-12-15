@@ -5214,6 +5214,35 @@ reason?}`.
 - `presence.set` takes `enabled`, `chat_permissions`, or both; neither →
   `INVALID_PARAMS`.
 
+## The owner's desktop (`desktop_v1`, plan 0.4.6 §8, level 1)
+
+Rinari can open things and handle windows on the PC the Engine runs on. Three
+tools, in the `desktop` namespace: `desktop.open {target, kind?:
+auto|app|url|path}` (an installed app by its name, a page or a link with its
+default app, a file or a folder), `desktop.media {action:
+play_pause|next|previous|volume_up|volume_down|mute, steps?}` and
+`desktop.windows {action: list|focus|minimize|maximize|restore|close,
+window?}` (`window` is an id from `list` or a piece of a title only one window
+has). Nothing here reads the screen or moves the mouse.
+
+- They are given to a local turn only: not to a turn that runs elsewhere
+  (environments) or came from a channel. Any chat finds them with
+  `capability.search`; in Presencia's conversation they are loaded.
+- `desktop.get` → `{desktop: {allowed, available, platform}}`; `desktop.set
+  {allowed}` → the same. `allowed` is the owner's switch «Permitir que Rinari
+  use esta PC», on by default; off, no conversation gets the tools.
+  `available` is false where there is no desktop (a server without a
+  display).
+- Policy: `desktop.read` (list), `desktop.act` (open, media, focus and size)
+  and `desktop.close`. Read-only has none of them. Closing asks once per
+  session in Proyecto, since the window may hold unsaved work. Opening a web
+  page is also `network.outbound`; opening a file that runs (`.exe`, `.bat`,
+  `.ps1`...) is judged as `shell.exec`.
+- An app name that fits several apps returns `INVALID_ARGUMENT` with the
+  candidates in `details.choices`. On Windows, `focus` may be refused by the
+  system while the owner uses another app: the result says `done: false` with
+  a note, never a false success.
+
 ## Projects with several folders (`project_folders_v1`)
 
 A project has a primary folder (`canonical_root`, which still keys memory,

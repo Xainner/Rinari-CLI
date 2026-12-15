@@ -71,6 +71,9 @@ def _errand_owner_text(origin: dict[str, Any] | None) -> str:
     return str(origin.get("owner_message") or "")
 
 
+_UNSET_DESKTOP = object()
+
+
 def _origin_kind(origin: dict[str, Any] | None) -> str:
     """Who a turn's message comes from, for the tools that only trust the owner.
 
@@ -358,6 +361,9 @@ class TurnManager:
         from rinari.engine_protocol.chat_hands import ChatHands
 
         self.hands = ChatHands(self)
+        # The owner's desktop (plan 0.4.6 §8): the platform's backend, found
+        # on first use; None where this system has no desktop. Tests set it.
+        self.desktop_backend: Any = _UNSET_DESKTOP
         from rinari.engine_protocol.errands import Errands
 
         # Errands between environments (plan «Entornos», E6a).
@@ -1706,6 +1712,7 @@ class TurnManager:
                         and not turn.channel
                         else {}
                     ),
+                    desktop_host=self._desktop_host(turn, record),
                     **(
                         {"errand_host": lambda args, ctx: self.errands.request(turn, args, ctx)}
                         if not turn.remote_target and self.errands.announce(turn)
@@ -2381,6 +2388,28 @@ class TurnManager:
     def kick_queue(self, session_id: str) -> None:
         """Run the session's queue now if nothing holds it."""
         self._start_next_queued(session_id)
+
+    def _desktop_host(self, turn: Any, record: Any) -> Any:
+        """The owner's PC for a local turn, when the owner's switch allows it.
+
+        Not for a turn that runs elsewhere or came from a channel: using the
+        PC from outside is for later (idea-orbe.md CU-7).
+        """
+        if turn.remote_target or turn.channel:
+            return None
+        from rinari.desktop import allowed, default_backend
+
+        if not allowed(self._services.ctx.config_repo):
+            return None
+        if self.desktop_backend is _UNSET_DESKTOP:
+            self.desktop_backend = default_backend()
+        if self.desktop_backend is None:
+            return None
+        from rinari.tools.native.desktop import DesktopHost
+
+        return DesktopHost(
+            self.desktop_backend, loaded=getattr(record, "lineage_kind", None) == "presence"
+        )
 
     def _start_next_queued(self, session_id: str) -> None:
         if self._closing:

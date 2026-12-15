@@ -342,6 +342,7 @@ CAPABILITIES: dict[str, bool] = {
     # an Agency chief an errand signed Rinari. presence.get/set carry
     # chat_permissions: "full-access" (default) | "project".
     "presence_hands_v1": True,
+    "desktop_v1": True,
     # «Arma tu equipo con Rinari»: agency.team.draft turns a description into a
     # proposal (or up to three questions) with the default or a chosen model,
     # answered by agency.team_draft.ready / .failed; agency.team.check

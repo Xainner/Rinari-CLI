@@ -635,6 +635,8 @@ class EngineServer:
         self._dispatcher.register("session.soul.set", self._session_soul_set)
         self._dispatcher.register("presence.get", self._presence_get)
         self._dispatcher.register("presence.set", self._presence_set)
+        self._dispatcher.register("desktop.get", self._desktop_get)
+        self._dispatcher.register("desktop.set", self._desktop_set)
         self._dispatcher.register("session.soul.clear", self._session_soul_clear)
         # MCP connections (connectors plan, C2): the Engine connects servers in
         # the background; each change of state reaches the clients as an event.
@@ -3761,6 +3763,40 @@ class EngineServer:
         if value is not None:
             presence.set_enabled(self._services.ctx, value)
         return {"presence": self._presence_view()}
+
+    # -- the owner's desktop (plan 0.4.6 §8) -----------------------------------
+
+    def _desktop_view(self) -> dict[str, Any]:
+        import sys
+
+        from rinari.desktop import allowed
+        from rinari.desktop.backend import has_display
+
+        backend = getattr(self._turns, "desktop_backend", None)
+        platform = getattr(backend, "platform", None) or {
+            "win32": "windows",
+            "darwin": "macos",
+        }.get(sys.platform, "linux")
+        return {
+            "allowed": allowed(self._services.ctx.config_repo),
+            "available": has_display(),
+            "platform": platform,
+        }
+
+    def _desktop_get(self, params: dict[str, Any]) -> dict[str, Any]:
+        _ = params
+        return {"desktop": self._desktop_view()}
+
+    def _desktop_set(self, params: dict[str, Any]) -> dict[str, Any]:
+        """The owner's switch «Permitir que Rinari use esta PC» (CU-4, on by default)."""
+        value = (params or {}).get("allowed")
+        if not isinstance(value, bool):
+            raise EngineProtocolError(INVALID_PARAMS, "Param 'allowed' must be a boolean.")
+        from rinari.desktop import set_allowed
+        from rinari.shared.clock import now_iso
+
+        set_allowed(self._services.ctx.config_repo, value, now_iso(self._services.ctx.clock))
+        return {"desktop": self._desktop_view()}
 
     # -- souls ----------------------------------------------------------------
 

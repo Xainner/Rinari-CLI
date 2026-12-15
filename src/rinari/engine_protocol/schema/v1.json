@@ -76,6 +76,7 @@
     "mcpToolPermissions",
     "soulSettings",
     "presenceState",
+    "desktopState",
     "networkSettings",
     "networkEffective",
     "networkTestResult",
@@ -449,6 +450,8 @@
         "soul.settings.set",
         "presence.get",
         "presence.set",
+        "desktop.get",
+        "desktop.set",
         "session.soul.set",
         "session.soul.clear",
         "mcp.reconnect",
@@ -4812,6 +4815,32 @@
         "results",
         "effective"
       ]
+    },
+    "desktopState": {
+      "type": "object",
+      "description": "desktop.get/set: the owner's switch «Permitir que Rinari use esta PC» (plan 0.4.6 §8, on by default) and whether this Engine runs where there is a desktop to use.",
+      "properties": {
+        "allowed": {
+          "type": "boolean"
+        },
+        "available": {
+          "type": "boolean"
+        },
+        "platform": {
+          "type": "string",
+          "enum": [
+            "windows",
+            "macos",
+            "linux"
+          ]
+        }
+      },
+      "required": [
+        "allowed",
+        "available",
+        "platform"
+      ],
+      "additionalProperties": false
     },
     "presenceState": {
       "type": "object",

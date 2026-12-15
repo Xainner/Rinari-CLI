@@ -1400,6 +1400,7 @@ def build_agent_session(
     channel_host=None,
     children_host=None,
     presence_host=None,
+    desktop_host=None,
     origin_kind: str = "user",
     session_grants: list | None = None,
     owner_host=None,
@@ -1523,6 +1524,7 @@ def build_agent_session(
         channel_host=channel_host,
         children_host=children_host,
         presence_host=presence_host,
+        desktop_host=desktop_host,
         session_grants=session_grants,
         network_policy=network_policy,
         root=root,
@@ -1845,6 +1847,7 @@ def _build_tools(
     children_host=None,
     session_grants: list | None = None,
     presence_host=None,
+    desktop_host=None,
 ) -> ToolRuntime:
     from rinari.application.ssh_targets import TargetStore
     from rinari.tools.native.ssh import ssh_tools
@@ -1950,6 +1953,13 @@ def _build_tools(
                     from rinari.agency.tools import TeamToolHost, presence_tools
 
                     registry.register_all(presence_tools(TeamToolHost(services, record.id)))
+        if desktop_host is not None:
+            # The owner's PC, level 1 of the hands (plan 0.4.6 §8): on demand
+            # in any local chat, loaded in Presencia's (the owner's CU-5).
+            with registry.loading("desktop"):
+                from rinari.tools.native.desktop import desktop_tools
+
+                registry.register_all(desktop_tools(desktop_host))
         # Unified capability search sees whatever is registered above it, so it
         # is added last (harness.md: search across native/plugin/MCP/OpenAPI/browser).
         from rinari.capability_search import capability_activation_tools, capability_search_tool

@@ -29,6 +29,7 @@ def _host_tools():
     from rinari.skills.tools import SkillToolHost, skill_tools
     from rinari.tools.native.chat_hands import chat_hand_tools
     from rinari.tools.native.children import child_tools
+    from rinari.tools.native.desktop import desktop_tools
     from rinari.tools.native.image_create import image_create_tools
     from rinari.tools.native.rinari_state import RinariStateHost, rinari_state_tools
 
@@ -41,6 +42,7 @@ def _host_tools():
         *agent_tools(AgentToolHost(orchestrator=None)),
         *child_tools(None),
         *chat_hand_tools(None),
+        *desktop_tools(None),
     ]
 
 
