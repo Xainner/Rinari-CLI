@@ -73,7 +73,7 @@ class VoiceService:
         self.services, self.emit, self.turns, self.autonomy = services, emit, turns, autonomy
         self.settings = VoiceSettings(services)
         self.store = VoiceStore(services.ctx)
-        self.transport = transport or GptLiveTransport()
+        self.transport = transport or GptLiveTransport(home=services.ctx.home)
         self._lock = threading.RLock()
         self._connections: dict[str, Connection] = {}
         self._unwritten: set[str] = set()

@@ -10,12 +10,16 @@ from __future__ import annotations
 
 import json
 import re
+import urllib.request
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import quote
 
 import httpx
 
+from rinari.browser.ws import WebSocketClient, WsError
+from rinari.net.http import client as net_client
+from rinari.net.http import settings_for, ssl_context
 from rinari.shared.errors import InvalidUsageError
 
 
@@ -107,9 +111,11 @@ class GptLiveTransport:
 
     API = "https://api.openai.com/v1"
 
-    def __init__(self, client: Any = None, connect: Any = None) -> None:
+    def __init__(self, client: Any = None, connect: Any = None, *, home: Any = None) -> None:
         self.client = client
         self.connect = connect
+        #: The Engine's home: its network settings (proxy, certificates) apply.
+        self.home = home
 
     def _post(self, path: str, secret: str, **kwargs: Any) -> httpx.Response:
         headers = {"Authorization": f"Bearer {secret}", **kwargs.pop("headers", {})}
@@ -117,7 +123,7 @@ class GptLiveTransport:
             if self.client is not None:
                 response = self.client.post(self.API + path, headers=headers, timeout=15, **kwargs)
             else:
-                with httpx.Client(timeout=15, follow_redirects=False) as client:
+                with net_client(self.home, timeout=15, follow_redirects=False) as client:
                     response = client.post(self.API + path, headers=headers, **kwargs)
         except httpx.HTTPError:
             raise VoiceTransportError("The voice service could not be reached.") from None
@@ -177,20 +183,24 @@ class GptLiveTransport:
         return remote_id, answer
 
     def attach(self, secret: str, remote_id: str) -> Any:
-        from websockets.sync.client import connect
-
+        """The control connection, over the Engine's own WebSocket client with
+        the user's network settings. Returns something with send/recv/close."""
+        url = f"wss://api.openai.com/v1/live/sessions/{quote(remote_id, safe='')}/attach"
+        headers = {"Authorization": f"Bearer {secret}"}
+        if self.connect is not None:
+            return self.connect(url, headers)
+        settings, _ = settings_for(self.home)
+        client = WebSocketClient(timeout_s=5.0)
         try:
-            return (self.connect or connect)(
-                f"wss://api.openai.com/v1/live/sessions/{quote(remote_id, safe='')}/attach",
-                additional_headers={"Authorization": f"Bearer {secret}"},
-                open_timeout=5,
-                close_timeout=1,
-                max_size=2 * 1024 * 1024,
-                max_queue=16,
-                proxy=None,
+            client.connect(
+                url,
+                headers=headers,
+                ssl_context=ssl_context(settings),
+                proxy=proxy_for(settings, "api.openai.com"),
             )
-        except Exception:
+        except WsError:
             raise VoiceTransportError("The voice control connection could not attach.") from None
+        return LiveSocket(client)
 
     def design_voice(self, secret: str, name: str, prompt: str) -> dict[str, Any]:
         """A voice designed from a description (prompt-to-voice). Free to create."""
@@ -203,6 +213,51 @@ class GptLiveTransport:
         if not isinstance(voice_id, str) or not _VOICE_ID.match(voice_id):
             raise VoiceTransportError("The voice service answered something unexpected.")
         return {"id": voice_id, "name": name[:80]}
+
+
+class LiveSocket:
+    """Text frames of a control connection. `recv` raises TimeoutError when
+    nothing arrived in time and ConnectionError when the peer closed."""
+
+    def __init__(self, client: WebSocketClient) -> None:
+        self._client = client
+
+    def send(self, text: str) -> None:
+        try:
+            self._client.send(text)
+        except WsError as exc:
+            raise ConnectionError(exc.code) from None
+
+    def recv(self, timeout: float) -> str:
+        try:
+            message = self._client.recv(timeout_s=timeout)
+        except WsError as exc:
+            if exc.code == "WS_TIMEOUT":
+                raise TimeoutError from None
+            raise ConnectionError(exc.code) from None
+        if message is None:
+            raise ConnectionError("closed")
+        return message
+
+    def close(self) -> None:
+        self._client.close()
+
+
+def proxy_for(settings: Any, host: str) -> str | None:
+    """The proxy a WebSocket to `host` goes through, as the user set it: none,
+    their manual http proxy (unless bypassed) or the system's https proxy."""
+    if settings.proxy == "none":
+        return None
+    if settings.proxy == "manual":
+        if not settings.proxy_url or host in settings.proxy_bypass:
+            return None
+        return (
+            settings.proxy_url if settings.proxy_url.startswith(("http://", "https://")) else None
+        )
+    if urllib.request.proxy_bypass(host):
+        return None
+    found = urllib.request.getproxies().get("https")
+    return found if found and found.startswith(("http://", "https://")) else None
 
 
 def send(socket: Any, message: dict[str, Any]) -> None:

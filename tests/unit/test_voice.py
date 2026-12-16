@@ -541,3 +541,153 @@ def test_the_voices_own_echo_or_an_old_word_never_approves():
     late = VoiceChallenge(pending, 4, clock=lambda: clock[0])
     clock[0] = 31.0
     assert late.consume(_words("sí"), pending=pending, last_output_ms=0) is None
+
+
+# -- the control connection ------------------------------------------------------------------
+
+
+class _TinyWsServer:
+    """Answers one WebSocket upgrade, keeps the request and sends one text frame."""
+
+    def __init__(self) -> None:
+        import socket as socket_module
+        import threading
+
+        self.listener = socket_module.create_server(("127.0.0.1", 0))
+        self.port = self.listener.getsockname()[1]
+        self.request = b""
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _serve(self) -> None:
+        import base64
+        import hashlib
+
+        conn, _ = self.listener.accept()
+        with conn:
+            while b"\r\n\r\n" not in self.request:
+                self.request += conn.recv(4096)
+            key = next(
+                line.split(b":", 1)[1].strip()
+                for line in self.request.split(b"\r\n")
+                if line.lower().startswith(b"sec-websocket-key:")
+            )
+            accept = base64.b64encode(
+                hashlib.sha1(key + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest()
+            )
+            conn.sendall(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                b"Connection: Upgrade\r\nSec-WebSocket-Accept: " + accept + b"\r\n\r\n\x81\x02ok"
+            )
+            conn.recv(64)
+
+    def close(self) -> None:
+        self.listener.close()
+
+
+class _TinyProxy:
+    """An HTTP CONNECT proxy that keeps the CONNECT line and relays both ways."""
+
+    def __init__(self) -> None:
+        import socket as socket_module
+        import threading
+
+        self.listener = socket_module.create_server(("127.0.0.1", 0))
+        self.port = self.listener.getsockname()[1]
+        self.connect_line = b""
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self) -> None:
+        import socket as socket_module
+        import threading
+
+        conn, _ = self.listener.accept()
+        head = b""
+        while b"\r\n\r\n" not in head:
+            head += conn.recv(4096)
+        self.connect_line = head.split(b"\r\n", 1)[0]
+        host, port = self.connect_line.split()[1].decode().rsplit(":", 1)
+        upstream = socket_module.create_connection((host, int(port)))
+        conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+
+        def pipe(src, dst):
+            try:
+                while data := src.recv(4096):
+                    dst.sendall(data)
+            except OSError:
+                pass
+
+        threading.Thread(target=pipe, args=(conn, upstream), daemon=True).start()
+        pipe(upstream, conn)
+
+    def close(self) -> None:
+        self.listener.close()
+
+
+def test_the_websocket_client_sends_headers_and_goes_through_a_proxy():
+    from rinari.browser.ws import WebSocketClient
+
+    server = _TinyWsServer()
+    proxy = _TinyProxy()
+    client = WebSocketClient(timeout_s=3)
+    try:
+        client.connect(
+            f"ws://127.0.0.1:{server.port}/v1/live/sessions/x/attach",
+            headers={"Authorization": "Bearer synthetic"},
+            proxy=f"http://user:pa%40ss@127.0.0.1:{proxy.port}",
+        )
+        assert client.recv(timeout_s=3) == "ok"
+        assert proxy.connect_line == f"CONNECT 127.0.0.1:{server.port} HTTP/1.1".encode()
+        assert b"Authorization: Bearer synthetic\r\n" in server.request
+        assert server.request.startswith(b"GET /v1/live/sessions/x/attach HTTP/1.1")
+    finally:
+        client.close()
+        server.close()
+        proxy.close()
+
+
+def test_the_control_connection_says_timeout_and_closed_plainly():
+    from rinari.browser.ws import WsError
+    from rinari.voice.layers import LiveSocket
+
+    class Client:
+        def __init__(self, outcome):
+            self.outcome = outcome
+
+        def recv(self, timeout_s):
+            if isinstance(self.outcome, Exception):
+                raise self.outcome
+            return self.outcome
+
+    with pytest.raises(TimeoutError):
+        LiveSocket(Client(WsError("WS_TIMEOUT", "idle"))).recv(0.1)
+    with pytest.raises(ConnectionError):
+        LiveSocket(Client(None)).recv(0.1)
+    with pytest.raises(ConnectionError):
+        LiveSocket(Client(WsError("WS_CLOSED", "gone"))).recv(0.1)
+    assert LiveSocket(Client('{"type":"x"}')).recv(0.1) == '{"type":"x"}'
+
+
+def test_the_control_connection_follows_the_users_proxy_setting():
+    from rinari.net.http import NetworkSettings
+    from rinari.voice.layers import proxy_for
+
+    assert proxy_for(NetworkSettings(proxy="none"), "api.openai.com") is None
+    manual = NetworkSettings(proxy="manual", proxy_url="http://proxy.test:3128")
+    assert proxy_for(manual, "api.openai.com") == "http://proxy.test:3128"
+    bypassed = NetworkSettings(
+        proxy="manual", proxy_url="http://proxy.test:3128", proxy_bypass=("api.openai.com",)
+    )
+    assert proxy_for(bypassed, "api.openai.com") is None
+
+
+def test_gpt_live_attaches_with_the_key_only_in_the_header():
+    seen = []
+    transport = GptLiveTransport(
+        connect=lambda url, headers: seen.append((url, headers)) or "socket"
+    )
+    assert transport.attach("synthetic-secret", "live/1") == "socket"
+    url, headers = seen[0]
+    assert url == "wss://api.openai.com/v1/live/sessions/live%2F1/attach"
+    assert headers == {"Authorization": "Bearer synthetic-secret"}
+    assert "synthetic-secret" not in url
