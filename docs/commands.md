@@ -5358,7 +5358,8 @@ Presencia to another environment (`presence.adopt` / `presence.release`)
 leaves them here, asleep with the mode off.
 
 Events: `presence.autonomy.changed {what: inbox|orders|actions|settings|messages}`
-(the client reads again) and `presence.attention {kind: event|action|proposal,
+(the client reads again; `settings` also when Presencia turns on or off, or is
+adopted or released) and `presence.attention {kind: event|action|proposal,
 item | action | proposal}`.
 
 ### «Rinari atiende tus mensajes» (plan 0.4.6 §11.2)

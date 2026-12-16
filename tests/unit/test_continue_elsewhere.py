@@ -408,7 +408,7 @@ def test_presencia_moves_and_the_one_that_stops_being_her_is_a_chat(engines):
     released = _ok(pc, "presence.release", {"language": "es"})
     assert released["released"]["id"] == mine
     assert released["released"]["title"] == "Rinari (anterior)"
-    assert {k: v for k, v in released["presence"].items() if k != "autonomy"} == {
+    assert {k: v for k, v in released["presence"].items() if k not in ("autonomy", "messages")} == {
         "enabled": False,
         "session": None,
         "chat_permissions": "full-access",

@@ -442,3 +442,17 @@ def test_a_connector_inbox_wakes_her_only_when_its_result_changes(
     assert len(started) == 1
     assert "Leo: ¿y el informe?" in started[0]["message"]
     assert "mail · unread" in started[0]["message"]
+
+
+def test_turning_her_on_or_off_tells_the_host(server) -> None:
+    seen: list[dict] = []
+    server._turns.add_observer(
+        lambda frame: (
+            seen.append(frame["payload"])
+            if frame.get("event") == "presence.autonomy.changed"
+            else None
+        )
+    )
+    _presence(server)
+    _ok(_call(server, "presence.set", {"enabled": False}))
+    assert seen == [{"what": "settings"}, {"what": "settings"}]

@@ -546,8 +546,12 @@ class EngineServer:
         self._dispatcher.register("session.import", self._elsewhere.import_)
         self._dispatcher.register("session.import.check", self._elsewhere.import_check)
         self._dispatcher.register("session.continued", self._elsewhere.continued)
-        self._dispatcher.register("presence.adopt", self._elsewhere.presence_adopt)
-        self._dispatcher.register("presence.release", self._elsewhere.presence_release)
+        self._dispatcher.register(
+            "presence.adopt", self._presence_moved(self._elsewhere.presence_adopt)
+        )
+        self._dispatcher.register(
+            "presence.release", self._presence_moved(self._elsewhere.presence_release)
+        )
         self._dispatcher.register("command.list", self._command_list)
         self._dispatcher.register(
             "operation.start",
@@ -3857,7 +3861,20 @@ class EngineServer:
             self._turns.emit_external(event("presence.autonomy.changed", {"what": "settings"}))
         if value is not None:
             presence.set_enabled(self._services.ctx, value)
+            # The host watches her inboxes only while she is on (plan 0.4.6 §11.2).
+            self._turns.emit_external(event("presence.autonomy.changed", {"what": "settings"}))
         return {"presence": self._presence_view()}
+
+    def _presence_moved(self, handler: Any) -> Any:
+        """Adopting or releasing Presencia turns her on or off here: the host
+        reads again (her inboxes open or close)."""
+
+        def run(params: dict[str, Any]) -> dict[str, Any]:
+            result = handler(params)
+            self._turns.emit_external(event("presence.autonomy.changed", {"what": "settings"}))
+            return result
+
+        return run
 
     # -- the owner's desktop (plan 0.4.6 §8) -----------------------------------
 
