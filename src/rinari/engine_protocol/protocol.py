@@ -342,6 +342,12 @@ CAPABILITIES: dict[str, bool] = {
     # an Agency chief an errand signed Rinari. presence.get/set carry
     # chat_permissions: "full-access" (default) | "project".
     "presence_hands_v1": True,
+    # Presencia's autonomy (idea-presencia §5): presence.orders.list,
+    # presence.order.update/delete, presence.inbox.list/seen,
+    # presence.actions.list, presence.action.undo; presence.get/set carry
+    # autonomy (paused, quiet_hours, caps, pulse); events
+    # presence.autonomy.changed and presence.attention.
+    "presence_autonomy_v1": True,
     "desktop_v1": True,
     # Level 3 of the hands (computer use): desktop.snapshot/click/type/key/
     # scroll/drag/clipboard, and desktop.set confirm_irreversible.

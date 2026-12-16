@@ -20,6 +20,11 @@ def main():
     response.raise_for_status()
     snapshot = public_snapshot(response.json())
     path = Path(__file__).resolve().parents[1] / "src/rinari/providers/model_metadata.json"
+    # A model the public list no longer names keeps its last entry: someone may
+    # still have it saved, and its window and prices still apply.
+    previous = json.loads(path.read_text(encoding="utf-8"))["models"]
+    for product, entries in previous.items():
+        snapshot["models"][product] = {**entries, **snapshot["models"].get(product, {})}
     path.write_text(
         json.dumps(snapshot, ensure_ascii=False, separators=(",", ":")) + "\n",
         encoding="utf-8",

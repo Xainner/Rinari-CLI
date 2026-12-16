@@ -5211,8 +5211,129 @@ reason?}`.
   the office notices it with `author_kind: "rinari"`, and its delivery
   (`notice.to: "Rinari"`) wakes her with `origin.kind: agency_delivery` to
   review it. She reviews only the errands she left.
-- `presence.set` takes `enabled`, `chat_permissions`, or both; neither →
-  `INVALID_PARAMS`.
+- `presence.set` takes `enabled`, `chat_permissions`, `autonomy` (below), or
+  any of them; none → `INVALID_PARAMS`.
+
+## Presencia's autonomy (`presence_autonomy_v1`, idea-presencia §5)
+
+Presencia acts on her own only because an event came in or because a
+standing order of the owner's asks for it. Without an order she never acts.
+
+- **Inbox.** While the mode is on, the Engine keeps the events of the catalog
+  in `presence_inbox`:
+  - `chat_finished`: `turn.completed`;
+  - `chat_failed`: `turn.failed`;
+  - `chat_waiting`: `approval.requested`, `question.requested`;
+  - `schedule`: `schedule.run.completed`, `schedule.run.needs_you`;
+  - `channel`: `channel.requested`;
+  - `repo`: `repo.pr.created`, `repo.pr.failed`, `repo.status.updated`;
+  - `agency`: `agency.chain.stopped`;
+  - `system`: `mcp.status.changed` (only `error` or `reauth_required`),
+    `model.failed`, `model.fallback`, `provider.usage.updated`;
+  - `proposals`: `memory.candidate.created`, `skill.proposed`,
+    `followup.suggested`.
+
+  `turn.completed`, `repo.status.updated`, `model.fallback` and
+  `provider.usage.updated` come often: they are kept only while an active
+  order watches their category. Some events are left out:
+  - her own conversation's;
+  - those of a chat she watches with `chat.watch`, whose report wakes her
+    already;
+  - for the chat categories, those of a conversation that reports elsewhere
+    (a child, an errand, a scheduled run, an Agency post), and those of a turn
+    her own message started (`chat.open`, `chat.send`): her work never wakes
+    her.
+
+  The same event of the same conversation within a minute is one row
+  (`repeats`). Rows live 30 days.
+- **Attention without an order.** These interrupt the owner (`now`):
+  `repo.pr.failed`, `schedule.run.needs_you` and `channel.requested`. A
+  failed turn, a chat waiting, an Agency chain that stopped, a connector down
+  and a failed model are kept for later (`later`). The rest is only logged
+  (`log`). During `quiet_hours`, `now` becomes `later`. A `now` goes out as
+  `presence.attention {kind: "event", item}`.
+- **Standing orders** (`presence_orders`). She makes them from the owner's
+  words with the on-demand tool `orders.create {text, categories, words?}`.
+  An event meets an order when its category is one of the order's and its
+  event, title and detail hold all the words (case and accents aside). When
+  the owner set an auxiliary model, it confirms with YES/NO that the events
+  meet the order's text: it reads what each category means and judges only
+  how the order narrows it. When there is none, or it fails, the categories
+  and words decide.
+- **Waking.** Events that meet an active order start a turn in her
+  conversation, all at once (up to 20), with `origin {kind: automation,
+  source: autonomy, action_id, order_id, trigger: order, events: [inbox
+  ids]}` and `autonomy.note` loaded. The message tells her that her autonomy
+  is on, because a pause she remembers may have been lifted from the app.
+  - If she is busy they wait (`matched`): she never cuts into another turn.
+  - At most 10 wakes an hour.
+  - Paused, with the mode off or with the day's cap reached, they are kept
+    for the owner instead (`filed`, `later`).
+- **Who may do what.** Only the owner's own message, typed or from a channel
+  of theirs, may make, change, resume or remove an order, or turn her
+  autonomy back on (`autonomy.pause {paused: false}`). Any turn of hers may
+  pause an order or pause herself (`autonomy.pause`).
+- **Attention of what she did.** `autonomy.note {attention: now|later|log,
+  summary}` closes a turn an order, the pulse or a scheduled task of hers
+  started. Without a note the action is `later`. A `now` goes out as
+  `presence.attention {kind: "action", action}`.
+- **«Hice sola»** (`presence_actions`). One row per autonomous turn: an
+  order, the pulse, or a scheduled task in her conversation (`trigger:
+  schedule`, `reason` its name). Each row holds:
+  - `summary`: her note, or else her final answer;
+  - `input_tokens`, `output_tokens` and `cost_usd`, from the model calls
+    stored in her conversation while the turn ran (`ModelInvoked` carries no
+    turn), priced with cache rates when the catalog has them (`null` without
+    a price);
+  - `status`: `running`, `done`, `failed`, `cancelled`, `stopped`,
+    `over_budget`, or `interrupted` (left running by the last process);
+  - `undo`: `archive_chat` for a chat she opened with `chat.open`, and
+    `forget_memory` for a memory she saved.
+- **Brake and caps.**
+  - `presence.set {autonomy: {paused: true}}` stops her autonomous turn in
+    flight. Paused, nothing wakes her, and the inbox still records.
+  - `budget_turn_usd` stops a turn whose cost goes over it (`over_budget`).
+  - `budget_day_usd` stops wakes once the actions since local midnight
+    reach it.
+  - No caps by default.
+- **Pulse.** `pulse_minutes` (0, 15, 30, 60, 120, 240; 0 by default) wakes
+  her every so often with what was kept for the owner (`now` or `later`)
+  since the last pulse, and only if there is something (`trigger: pulse`).
+
+Methods:
+
+- `presence.get/set` carry `autonomy {paused, quiet_hours: {start, end} |
+  null, budget_turn_usd, budget_day_usd, pulse_minutes, spent_today_usd,
+  running, orders}`. `presence.set {autonomy}` takes any of the first five.
+  - Times are local `HH:MM` and may cross midnight; `start` and `end` must
+    differ.
+  - A cap is a number above 0 and up to 10000, or `null` for none.
+  - Anything else → `INVALID_PARAMS`.
+- `presence.orders.list` → `{orders: [presenceOrder]}`.
+- `presence.order.update {id, status?: active|paused, text?, categories?,
+  words?}` → `{order}`.
+- `presence.order.delete {id}` → `{deleted}`. An unknown id → `NOT_FOUND`.
+- `presence.inbox.list {attention?, unseen?, since?, limit?=100}` → `{items:
+  [presenceInboxItem]}`, newest first. Item `status` is one of:
+  - `matched`: an order wants her;
+  - `woke`: a turn of hers took it;
+  - `filed`: kept for the owner;
+  - `seen`.
+- `presence.inbox.seen {ids?} | {all: true}` → `{ok}`: filed items become
+  `seen`.
+- `presence.actions.list {before?, limit?=50}` → `{actions:
+  [presenceAction], spent_today_usd}`, newest first.
+- `presence.action.undo {id}` → `{action}`. It undoes each step still `can`
+  (archiving the chat, forgetting the memory), and a step that fails says
+  why (`state: failed`, `error`).
+
+Orders, inbox and actions belong to the Engine that keeps them: moving
+Presencia to another environment (`presence.adopt` / `presence.release`)
+leaves them here, asleep with the mode off.
+
+Events: `presence.autonomy.changed {what: inbox|orders|actions|settings}`
+(the client reads again) and `presence.attention {kind: event|action, item |
+action}`.
 
 ## The owner's desktop (`desktop_v1`, plan 0.4.6 §8, level 1)
 

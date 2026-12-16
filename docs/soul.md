@@ -55,11 +55,11 @@ No level touches truth, policy or the no-personality zones above. Protocol: `sou
 
 ## Presencia: the human register
 
-Presencia is the owner's one continuous conversation with Rinari: a mode the owner turns on (`presence.get` / `presence.set {enabled}`, capability `presence_v1`). It is a single chat per home with `lineage_kind` `presence`, born with full access, absent from `session.list`, and it cannot be closed, archived or deleted. Turning the mode off keeps it. With `presence_hands_v1` she can open, write to, stop and watch the owner's chats and leave an Agency chief an errand (docs/commands.md, «Presencia's hands»).
+Presencia is the owner's one continuous conversation with Rinari: a mode the owner turns on (`presence.get` / `presence.set {enabled}`, capability `presence_v1`). It is a single chat per home with `lineage_kind` `presence`, born with full access, absent from `session.list`, and it cannot be closed, archived or deleted. Turning the mode off keeps it. With `presence_hands_v1` she can open, write to, stop and watch the owner's chats and leave an Agency chief an errand (docs/commands.md, «Presencia's hands»). With `presence_autonomy_v1` a standing order of the owner's wakes her when an event of its kind comes in, and what she does alone is logged with its cost (docs/commands.md, «Presencia's autonomy»).
 
 Its prompt adds two things, both in `src/rinari/presence.py`:
 
-- what the conversation is, in the session-cached part of the prompt: it does not end, the owner's other conversations are chats she can read, and heavy work belongs in a chat or a subagent;
+- what the conversation is, in the session-cached part of the prompt: it does not end, the owner's other conversations are chats she can read, heavy work belongs in a chat or a subagent, and what the owner asks her to keep an eye on is a standing order;
 - the human register, after the intensity level: short spoken replies, no assistant filler, reports like a colleague's, a view of her own, honesty in plain words.
 
 The register is a third layer next to the Soul (who she is) and the intensity (how much of the character shows). It applies at every level, Minimal included, and with any Soul, and only in this conversation. The invariants below hold in it unchanged.

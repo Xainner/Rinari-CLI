@@ -635,6 +635,19 @@ class EngineServer:
         self._dispatcher.register("session.soul.set", self._session_soul_set)
         self._dispatcher.register("presence.get", self._presence_get)
         self._dispatcher.register("presence.set", self._presence_set)
+        # Her autonomy (idea-presencia §5): standing orders, inbox, «Hice sola».
+        autonomy = self._turns.autonomy
+        autonomy.undoers = {
+            "archive_chat": lambda ref: self._session_archive({"ref": ref}),
+            "forget_memory": lambda ref: self._memory_forget({"id": ref}),
+        }
+        self._dispatcher.register("presence.orders.list", autonomy.orders_list)
+        self._dispatcher.register("presence.order.update", autonomy.order_update)
+        self._dispatcher.register("presence.order.delete", autonomy.order_delete)
+        self._dispatcher.register("presence.inbox.list", autonomy.inbox_list)
+        self._dispatcher.register("presence.inbox.seen", autonomy.inbox_seen)
+        self._dispatcher.register("presence.actions.list", autonomy.actions_list)
+        self._dispatcher.register("presence.action.undo", autonomy.action_undo)
         self._dispatcher.register("desktop.get", self._desktop_get)
         self._dispatcher.register("desktop.set", self._desktop_set)
         self._dispatcher.register("desktop.screen", self._desktop_screen)
@@ -914,6 +927,8 @@ class EngineServer:
         self._resume.start()
         # What the chats Presencia watched reported while the Engine was down.
         self._turns.hands.recover()
+        # Presencia's autonomy: what waited in her inbox, then the live events.
+        self._turns.autonomy.start()
         # Connect the MCP servers now, in parallel; no turn waits for them (C2).
         self._services.mcp.start_background()
 
@@ -926,6 +941,7 @@ class EngineServer:
             self._mcp_auth.close()
         self._schedule.close()
         self._resume.close()
+        self._turns.autonomy.close()
         if self._services.job_watches is not None:
             self._services.job_watches.close()
         self._services.mcp.stop_background()
@@ -3736,6 +3752,7 @@ class EngineServer:
             "enabled": on,
             "session": session_to_dict(self._presence_session()) if on else None,
             "chat_permissions": presence.chat_permissions(self._services.ctx),
+            "autonomy": self._turns.autonomy.view(),
         }
 
     def _presence_get(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -3748,8 +3765,13 @@ class EngineServer:
         params = params or {}
         value = params.get("enabled")
         permissions = params.get("chat_permissions")
-        if value is None and permissions is None:
-            raise EngineProtocolError(INVALID_PARAMS, "Give 'enabled' or 'chat_permissions'.")
+        autonomy = params.get("autonomy")
+        if value is None and permissions is None and autonomy is None:
+            raise EngineProtocolError(
+                INVALID_PARAMS, "Give 'enabled', 'chat_permissions' or 'autonomy'."
+            )
+        if autonomy is not None and not isinstance(autonomy, dict):
+            raise EngineProtocolError(INVALID_PARAMS, "Param 'autonomy' must be an object.")
         if value is not None and not isinstance(value, bool):
             raise EngineProtocolError(INVALID_PARAMS, "Param 'enabled' must be a boolean.")
         if permissions is not None and permissions not in presence.CHAT_PERMISSIONS:
@@ -3761,6 +3783,14 @@ class EngineServer:
             )
         if permissions is not None:
             presence.set_chat_permissions(self._services.ctx, permissions)
+        if autonomy:
+            try:
+                settings = presence.set_autonomy(self._services.ctx, autonomy)
+            except ValueError as exc:
+                raise EngineProtocolError(INVALID_PARAMS, str(exc)) from None
+            if settings["paused"]:
+                self._turns.autonomy.paused()
+            self._turns.emit_external(event("presence.autonomy.changed", {"what": "settings"}))
         if value is not None:
             presence.set_enabled(self._services.ctx, value)
         return {"presence": self._presence_view()}
