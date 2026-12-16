@@ -167,7 +167,13 @@ class VoiceService:
     def _secret(self, config: dict[str, Any]) -> tuple[Any, str]:
         spec = layer_for(config["layer"])
         ref = config["provider_id"]
-        if not ref:
+        if not ref or (spec.own_key and not self.settings.key_ref(spec.id)):
+            if spec.own_key:
+                raise refused(
+                    f"Save your {spec.product_name} key in Settings → Conversation.",
+                    "voice_no_layer_key",
+                    product=spec.product_name,
+                )
             raise refused(
                 f"Choose a {spec.product_name} connection in Settings → Conversation.",
                 "voice_no_connection",

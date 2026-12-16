@@ -449,7 +449,7 @@ def test_without_its_key_an_elevenlabs_call_says_so(voice_env):
     voice = VoiceService(services, [].append, turns=Turns(), elevenlabs=FakeElevenLabs())
     with pytest.raises(InvalidUsageError) as refused:
         voice.start({"request_id": "req_1", "session_id": session.id})
-    assert refused.value.details["reason"] == "voice_no_connection"
+    assert refused.value.details["reason"] == "voice_no_layer_key"
 
 
 # -- V4: a voice description from the Soul --------------------------------------

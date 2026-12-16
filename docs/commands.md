@@ -5451,6 +5451,7 @@ A refusal carries why as `details.reason`, so the app says it in the owner's
 language:
 - `voice_off`;
 - `voice_no_connection` and `voice_no_key`, both with `product`;
+- `voice_no_layer_key`, with `product`: an `own_key` layer without its key;
 - `voice_cap_reached`, with `cap`;
 - `voice_busy`;
 - `voice_no_target`;
