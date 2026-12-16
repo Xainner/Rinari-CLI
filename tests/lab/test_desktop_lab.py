@@ -197,8 +197,16 @@ def test_the_real_mouse_and_keyboard_on_a_window_on_screen(lab, hands):
     assert wheel.ok and wheel.data["via"] == "mouse"
     assert _status(hands, lab) == "Rueda: -120"
 
-    # The owner moves the mouse: the next real move does not start.
+    # The owner moves the mouse: the next real move waits until it is still and
+    # asks for a new look; after it she goes on.
     win_input.move(5, 5)
+    moved = hands.call("desktop.click", ref=_ref(look, "pane «Lienzo»"))
+    assert not moved.ok and moved.error.details["reason"] == "moved"
+    look = hands.call("desktop.snapshot", window=str(lab))
+    again = hands.call("desktop.click", ref=_ref(look, "pane «Lienzo»"))
+    assert again.ok and again.data["via"] == "mouse"
+    # A key with the pointer where she left it (the owner typing): she stops.
+    win_input.press(["shift"])
     paused = hands.call("desktop.click", ref=_ref(look, "pane «Lienzo»"))
     assert not paused.ok and paused.error.details["reason"] == "paused"
     # Through the controls she can go on.

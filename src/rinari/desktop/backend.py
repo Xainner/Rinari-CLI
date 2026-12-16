@@ -252,6 +252,14 @@ class DesktopBackend(ABC):
         """The system's mark of the last mouse or keyboard input, anyone's."""
         return None
 
+    def idle_ms(self) -> int | None:
+        """How long no one has touched the mouse or the keyboard; None when unknown."""
+        return None
+
+    def cursor(self) -> tuple[int, int] | None:
+        """Where the mouse pointer is, in physical pixels; None when unknown."""
+        return None
+
     def clipboard_read(self) -> str:
         raise DesktopError("unsupported", _NO_HANDS)
 

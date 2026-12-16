@@ -167,11 +167,16 @@ class Hands:
     """A turn's hands: its last look and whether the owner took the mouse back."""
 
     look: Look | None = None
-    # The owner touched the mouse or the keyboard after Rinari's last real
+    # The owner took the mouse or the keyboard back after Rinari's last real
     # input: no more real input in this turn (CU-2). Their answer starts a new one.
     paused: bool = False
     # The system's last-input mark right after Rinari's own last input.
     mark: int | None = None
+    # Where she left the pointer: if it moved, the owner touched the mouse (not
+    # only the keyboard), and she waits for them to let go instead of stopping.
+    cursor: tuple[int, int] | None = None
+    # How often she waited in this turn; past OWNER_WAITS she stops and asks.
+    waits: int = 0
 
 
 def grid_size(width: int, height: int) -> tuple[int, int]:
