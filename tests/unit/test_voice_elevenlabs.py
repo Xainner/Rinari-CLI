@@ -19,6 +19,7 @@ from rinari.voice.layers import (
     ElevenLabsTransport,
     MissingAgent,
     VoiceTransportError,
+    failure_reason,
 )
 from rinari.voice.relay import MARK, RULES, RelaySocket, history_text
 from rinari.voice.service import ELEVENLABS_AGENT, VoiceService
@@ -481,3 +482,21 @@ def test_the_voice_description_is_drafted_from_the_soul(voice_env, monkeypatch):
     with pytest.raises(InvalidUsageError) as refused:
         voice.suggest_voice({"language": "en"})
     assert refused.value.details["reason"] == "voice_no_model"
+
+
+def test_a_refused_layer_key_points_to_the_key_not_to_providers():
+    """401/402/403 from the layer is about its own key or credits."""
+    for status in (401, 402, 403):
+        transport = ElevenLabsTransport(
+            httpx.Client(transport=httpx.MockTransport(lambda _r, s=status: httpx.Response(s)))
+        )
+        with pytest.raises(VoiceTransportError) as failed:
+            transport.voices("sk_test")
+        assert failed.value.reason == "layer_key"
+        assert failure_reason("error", str(failed.value)) == "layer_key"
+    transport = ElevenLabsTransport(
+        httpx.Client(transport=httpx.MockTransport(lambda _r: httpx.Response(500)))
+    )
+    with pytest.raises(VoiceTransportError) as failed:
+        transport.voices("sk_test")
+    assert failed.value.reason == "rejected"

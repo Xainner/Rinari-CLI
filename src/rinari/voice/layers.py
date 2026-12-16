@@ -29,6 +29,8 @@ from rinari.shared.errors import InvalidUsageError
 FAILURES = {
     "unreachable": "The voice service could not be reached.",
     "rejected": "The voice service rejected the request",
+    # A layer whose key lives in Settings → Conversation (ElevenLabs).
+    "layer_key": "The voice layer refused its key or has no credits",
     "unexpected": "The voice service answered something unexpected.",
     "attach": "The voice control connection could not attach.",
     "timeout": "The call did not connect in time.",
@@ -349,6 +351,8 @@ class ElevenLabsTransport:
             raise VoiceTransportError("unreachable") from None
         if response.status_code == 404 and "/convai/" in url:
             raise MissingAgent
+        if response.status_code in (401, 402, 403):
+            raise VoiceTransportError("layer_key", f" (HTTP {response.status_code}).")
         if not response.is_success:
             raise VoiceTransportError("rejected", f" (HTTP {response.status_code}).")
         return response

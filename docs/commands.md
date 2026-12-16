@@ -5411,9 +5411,12 @@ A call:
   - One call at a time.
   - A call that ends in `error` or `interrupted` says why in `reason`, a code
     the app words in the user's language: `unreachable`, `rejected`,
-    `unexpected`, `attach`, `timeout`, `service`, `interrupted`, `no_usage`,
-    `final_usage` or `restarted`. `detail` keeps the English sentence for the
-    log. `voice.voice.design` refuses with `details.reason: "voice_<code>"`.
+    `layer_key` (an `own_key` layer answered 401, 402 or 403: its key, kept in
+    Settings → Conversation, or its credits), `unexpected`, `attach`,
+    `timeout`, `service`, `interrupted`, `no_usage`, `final_usage` or
+    `restarted`. `detail` keeps the English sentence for the log.
+    `voice.voice.design`, `voice.voices.list` and `voice.voices.preview` refuse
+    with `details.reason: "voice_<code>"`.
   - It is refused when voice is off, without a connection, or when today's
     voice cost has reached the cap.
 - `voice.call.signaling.get {call_id, request_id}` → `{call, sdp}`, the SDP
