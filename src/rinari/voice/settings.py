@@ -29,7 +29,11 @@ DEFAULTS: dict[str, Any] = {
     "brain_model_id": None,
     "brain_reasoning": None,
     "wake_enabled": False,
-    "wake_threshold": 0.995,
+    # How sure the local «Oye Rinari» detector must be. Measured on 81 spoken
+    # phrases (2026-12-16): ordinary speech stays under 0.02 and the phrase
+    # lands either above 0.9 or far below, so 0.9 hears 14 of 24 where 0.98
+    # hears 8, with no false wake.
+    "wake_threshold": 0.9,
     "spoken_approvals": True,
     "idle_hangup_seconds": 120,
     # US$ per day for the voice layer; None means no cap.
@@ -39,12 +43,19 @@ DEFAULTS: dict[str, Any] = {
 }
 
 
+# The default until the detector was measured: every save stored it with the
+# rest, so a stored 0.995 is read as «never chosen» and follows the default.
+_FIRST_WAKE_DEFAULT = 0.995
+
+
 class VoiceSettings:
     def __init__(self, services: Any) -> None:
         self.services = services
 
     def get(self) -> dict[str, Any]:
         stored = self.services.ctx.config_repo.get_json(KEY) or {}
+        if stored.get("wake_threshold") == _FIRST_WAKE_DEFAULT:
+            stored = {k: v for k, v in stored.items() if k != "wake_threshold"}
         value = {**DEFAULTS, **{k: v for k, v in stored.items() if k in DEFAULTS}}
         if value["voice"] is None:
             value["voice"] = layer_for(value["layer"]).default_voice

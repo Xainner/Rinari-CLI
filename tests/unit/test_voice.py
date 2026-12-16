@@ -20,7 +20,7 @@ from rinari.voice import identity
 from rinari.voice.approvals import VoiceChallenge
 from rinari.voice.layers import GPT_LIVE, GptLiveTransport, VoiceTransportError
 from rinari.voice.service import VoiceService
-from rinari.voice.settings import VoiceSettings
+from rinari.voice.settings import KEY, VoiceSettings
 
 
 @pytest.fixture
@@ -179,6 +179,7 @@ def test_settings_start_off_and_only_take_what_the_user_may_choose(voice_env):
     assert first["layer"] == "gpt-live" and first["model"] == "gpt-live-1.1"
     assert first["voice"] == "marin" and first["daily_cap_usd"] is None
     assert first["spoken_approvals"] is True and first["idle_hangup_seconds"] == 120
+    assert first["wake_threshold"] == 0.9
     saved = settings.update(
         {"enabled": True, "provider_id": openai.id, "daily_cap_usd": 2, "voice": "luciernaga"}
     )
@@ -210,6 +211,18 @@ def test_settings_start_off_and_only_take_what_the_user_may_choose(voice_env):
         with pytest.raises(InvalidUsageError):
             settings.update(patch)
     assert settings.get()["voice"] == {"id": "voice_abc123"}
+
+
+def test_the_first_wake_default_saved_with_other_settings_follows_the_new_one(voice_env):
+    services, _, _ = voice_env
+    settings = VoiceSettings(services)
+    # Saving anything stored the whole set, the old default included.
+    services.ctx.config_repo.set_json(
+        KEY, {**settings.get(), "wake_threshold": 0.995}, "2026-12-16T00:00:00Z"
+    )
+    assert settings.get()["wake_threshold"] == 0.9
+    assert settings.update({"wake_threshold": 0.98})["wake_threshold"] == 0.98
+    assert settings.get()["wake_threshold"] == 0.98
 
 
 # -- the GPT-Live layer ----------------------------------------------------------------
