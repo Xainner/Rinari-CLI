@@ -87,7 +87,14 @@ class MessageDesk:
         with self._lock:
             before = self._counts.get(inbox_id, 0)
             self._counts[inbox_id] = count
-        if count <= before or not inbox["enabled"] or not presence.enabled(self._ctx):
+        # `baseline`: what was unread when the host began to watch the page is
+        # the mark, not news (opening the app does not wake her for old ones).
+        if (
+            params.get("baseline") is True
+            or count <= before
+            or not inbox["enabled"]
+            or not presence.enabled(self._ctx)
+        ):
             return {"news": False}
         self._autonomy._emit(
             EVENT,

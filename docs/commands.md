@@ -5389,8 +5389,10 @@ when it looks important). A group is answered only by a rule that names it.
 - `presence.messages.set {inboxes?, rules?, unknown?, max_in_row?}` →
   `{messages}`. Lists replace the whole list, and removing an inbox removes
   its own rules. Anything that does not hold up is refused.
-- `presence.inbox.signal {inbox_id, count, title?}` → `{news}` (the host). Only
-  a rise in a page's unread count is news; a fall only lowers the mark.
+- `presence.inbox.signal {inbox_id, count, title?, baseline?}` → `{news}` (the
+  host). Only a rise in a page's unread count is news; a fall only lowers the
+  mark. `baseline: true`, for when the host starts watching a page, sets the
+  mark without news.
 - `presence.proposal.resolve {proposal_id, action: send|discard, text?}` →
   `{proposal}`. `text` replaces her reply before it goes out.
 

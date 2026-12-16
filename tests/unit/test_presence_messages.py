@@ -217,6 +217,9 @@ def test_a_rise_in_the_counter_wakes_her_with_the_inboxs_rules(server) -> None:
     started = _record_starts(server)
     inbox_id = _page(server, {"who": "Ana", "mode": "propose", "instructions": "formal"})
     autonomy = server._turns.autonomy
+    # What was unread when the host began to watch is the mark, not news.
+    baseline = {"inbox_id": inbox_id, "count": 1, "baseline": True}
+    assert _ok(_call(server, "presence.inbox.signal", baseline)) == {"news": False}
     assert _ok(_call(server, "presence.inbox.signal", {"inbox_id": inbox_id, "count": 2}))["news"]
     # The same count again, or a fall (the owner read them), is not news.
     for count in (2, 1):
