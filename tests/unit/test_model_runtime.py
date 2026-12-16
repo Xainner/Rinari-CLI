@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 
 import httpx
 import pytest
@@ -1742,3 +1743,60 @@ def test_anthropic_cache_lives_an_hour_for_a_conversation_on_its_own_api(
     assert body["tools"][-1]["cache_control"] == marker
     assert body["system"][0]["cache_control"] == marker
     assert body["messages"][-1]["content"][-1]["cache_control"] == marker
+
+
+def _marked(payload) -> list[str]:
+    """Where the request puts its cache breakpoints, by block."""
+    found = [f"tool:{tool['name']}" for tool in payload.get("tools", []) if "cache_control" in tool]
+    system = payload.get("system")
+    if isinstance(system, list):
+        found += ["system" for block in system if "cache_control" in block]
+    for message in payload["messages"]:
+        content = message["content"]
+        for block in content if isinstance(content, list) else ():
+            if "cache_control" in block:
+                found.append(f"{message['role']}:{block['type']}:{block.get('id') or ''}")
+    return found
+
+
+@pytest.mark.parametrize("retired", [False, True])
+def test_anthropic_keeps_a_read_point_before_the_newest_tool_images(retired) -> None:
+    from types import SimpleNamespace
+
+    shot = SimpleNamespace(uri="artifact://s/media/1.png", sha256="1", encoded=lambda: "AAAA")
+    look = ChatMessage.assistant(
+        "", tool_calls=(ToolCall(id="look_1", name="desktop.snapshot", arguments={}),)
+    )
+    seen = replace(
+        ChatMessage.tool_result("look_1", "desktop.snapshot", "the window"),
+        **({"retired_images": (shot,)} if retired else {"images": (shot,)}),
+    )
+    request = _request(
+        messages=(
+            ChatMessage.system("sys"),
+            ChatMessage.user("mira mi pantalla"),
+            look,
+            seen,
+            *((ChatMessage.assistant("listo"), ChatMessage.user("y ahora?")) if retired else ()),
+        ),
+        tools=(ToolSchema(name="fs.read", description="lee", parameters={"type": "object"}),),
+    )
+    marks = _marked(AnthropicAdapter()._payload(request, stream=True))
+    # Retiring the pixels edits the tool result; the call before it stays a
+    # read point, so the cache keeps everything up to there.
+    assert "assistant:tool_use:look_1" in marks
+    assert len(marks) == 4
+
+
+def test_anthropic_without_tool_images_keeps_three_breakpoints() -> None:
+    marks = _marked(
+        AnthropicAdapter()._payload(
+            _request(
+                tools=(
+                    ToolSchema(name="fs.read", description="lee", parameters={"type": "object"}),
+                )
+            ),
+            stream=True,
+        )
+    )
+    assert marks == ["tool:fs_read", "system", "user:text:"]

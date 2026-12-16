@@ -397,7 +397,9 @@ class AnthropicAdapter(ProviderAdapter):
         # json_response: Anthropic has no native JSON mode; the runtime checks
         # capabilities.structured_output before requesting it.
         if self.prompt_caching:
-            _mark_cache_breakpoints(payload, _ONE_HOUR if hour else _EPHEMERAL)
+            _mark_cache_breakpoints(
+                payload, _ONE_HOUR if hour else _EPHEMERAL, _image_batch_call(conversation)
+            )
         # After the breakpoints: the note changes on every call, so the cached
         # prefix must end before it for the next call to read it back.
         _append_turn_context(payload, notes)
@@ -431,7 +433,23 @@ def _hour_cache(request: ModelRequest, url: str) -> bool:
 _CACHEABLE_BLOCKS = frozenset({"text", "image", "document", "tool_use", "tool_result"})
 
 
-def _mark_cache_breakpoints(payload: dict[str, Any], marker: dict[str, str] = _EPHEMERAL) -> None:
+def _image_batch_call(messages) -> str | None:
+    """The call whose result brought the newest tool images, shown or already retired."""
+    for message in reversed(messages):
+        if (
+            message.role == "tool"
+            and message.tool_call_id
+            and (message.images or message.retired_images)
+        ):
+            return message.tool_call_id
+    return None
+
+
+def _mark_cache_breakpoints(
+    payload: dict[str, Any],
+    marker: dict[str, str] = _EPHEMERAL,
+    image_call: str | None = None,
+) -> None:
     """Ask Anthropic to cache the prompt prefix: tools, system and history.
 
     Anthropic caches nothing without `cache_control`, so every call paid for
@@ -440,6 +458,12 @@ def _mark_cache_breakpoints(payload: dict[str, Any], marker: dict[str, str] = _E
     last block of the newest message; each call then reads the prefix the
     previous one wrote. Copies what it marks: message blocks can belong to
     a stored continuation.
+
+    The fourth goes on the call that brought the newest tool images. Once the
+    model has answered after seeing them, the next request sends them as a
+    note instead, which edits a message the cache already holds; this read
+    point sits just before it, so only what follows is written again, not
+    the whole conversation (a 485k-token chat paid it in full, 16-dic).
     """
     tools = payload.get("tools")
     if tools:
@@ -452,19 +476,39 @@ def _mark_cache_breakpoints(payload: dict[str, Any], marker: dict[str, str] = _E
         return
     last = messages[-1]
     content = last.get("content")
-    if isinstance(content, str):
-        if content:
-            blocks = [{"type": "text", "text": content, "cache_control": marker}]
-            messages[-1] = {**last, "content": blocks}
-        return
-    if not isinstance(content, list):
-        return
-    for index in range(len(content) - 1, -1, -1):
-        block = content[index]
+    if isinstance(content, str) and content:
+        messages[-1] = {
+            **last,
+            "content": [{"type": "text", "text": content, "cache_control": marker}],
+        }
+    if isinstance(content, list):
+        _mark_last_block(messages, len(messages) - 1, marker)
+    if image_call:
+        for index, message in enumerate(messages[:-1]):
+            blocks = message.get("content")
+            if (
+                message.get("role") == "assistant"
+                and isinstance(blocks, list)
+                and any(
+                    isinstance(block, dict)
+                    and block.get("type") == "tool_use"
+                    and block.get("id") == image_call
+                    for block in blocks
+                )
+            ):
+                _mark_last_block(messages, index, marker)
+                return
+
+
+def _mark_last_block(messages: list[dict[str, Any]], index: int, marker: dict[str, str]) -> None:
+    message = messages[index]
+    content = message.get("content")
+    for position in range(len(content) - 1, -1, -1):
+        block = content[position]
         if isinstance(block, dict) and block.get("type") in _CACHEABLE_BLOCKS:
             marked = list(content)
-            marked[index] = {**block, "cache_control": marker}
-            messages[-1] = {**last, "content": marked}
+            marked[position] = {**block, "cache_control": marker}
+            messages[index] = {**message, "content": marked}
             return
 
 

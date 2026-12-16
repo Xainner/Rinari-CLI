@@ -160,3 +160,24 @@ def test_redact_value_leaves_opaque_provider_blobs_untouched():
     assert redact_value(blob, skip_keys=frozenset({"signature"}))["signature"] == (
         "token=FakeFakeFake"
     )
+
+
+def test_a_tool_result_enters_the_chat_as_it_is_stored() -> None:
+    """The model never sees a password a tool printed, and the next turn,
+    rebuilt from the database, sends exactly the same text (prompt cache)."""
+    from rinari.cli.agent_runtime import _stored_form
+    from rinari.models.types import ToolCall
+    from rinari.runtime.agent import tool_message
+    from rinari.tools.definition import ToolResult
+
+    call = ToolCall(id="look_1", name="desktop.snapshot", arguments={})
+    printed = ToolResult(
+        ok=True,
+        data={"url": "https://riot:Zq3vXk9LmP2wQr7T@127.0.0.1:50394/index.html", "title": "LoL"},
+    )
+    message = tool_message(call, "desktop_snapshot", printed)
+    assert "Zq3vXk9LmP2wQr7T" not in message.content
+    assert "127.0.0.1:50394" in message.content
+    assert message.name == "desktop_snapshot" and message.tool_call_id == "look_1"
+    stored, _calls, _continuation = _stored_form(message)
+    assert stored == message.content
