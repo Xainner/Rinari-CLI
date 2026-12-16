@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 
 import httpx
 import pytest
@@ -1710,3 +1711,92 @@ def test_opencode_new_address_404_falls_back_to_the_saved_one_and_remembers(
     finally:
         forget()
         ctx.close()
+
+
+@pytest.mark.parametrize(
+    ("session_id", "endpoint", "marker"),
+    [
+        # A conversation on Anthropic's API keeps its prefix an hour: coming back
+        # after six minutes no longer pays the whole conversation again.
+        ("ses_1", None, {"type": "ephemeral", "ttl": "1h"}),
+        ("ses_1", "https://api.anthropic.com", {"type": "ephemeral", "ttl": "1h"}),
+        # A one-off call is not read back; a gateway may not know `ttl`.
+        (None, None, {"type": "ephemeral"}),
+        ("ses_1", "https://gateway.example/anthropic", {"type": "ephemeral"}),
+    ],
+)
+def test_anthropic_cache_lives_an_hour_for_a_conversation_on_its_own_api(
+    session_id, endpoint, marker
+) -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={"content": [], "stop_reason": "end_turn", "usage": {}})
+
+    request = _request(
+        session_id=session_id,
+        tools=(ToolSchema(name="fs.read", description="lee", parameters={"type": "object"}),),
+    )
+    AnthropicAdapter(client=_client(handler)).invoke(request, "key", endpoint)
+    body = json.loads(seen[0].content)
+    assert body["tools"][-1]["cache_control"] == marker
+    assert body["system"][0]["cache_control"] == marker
+    assert body["messages"][-1]["content"][-1]["cache_control"] == marker
+
+
+def _marked(payload) -> list[str]:
+    """Where the request puts its cache breakpoints, by block."""
+    found = [f"tool:{tool['name']}" for tool in payload.get("tools", []) if "cache_control" in tool]
+    system = payload.get("system")
+    if isinstance(system, list):
+        found += ["system" for block in system if "cache_control" in block]
+    for message in payload["messages"]:
+        content = message["content"]
+        for block in content if isinstance(content, list) else ():
+            if "cache_control" in block:
+                found.append(f"{message['role']}:{block['type']}:{block.get('id') or ''}")
+    return found
+
+
+@pytest.mark.parametrize("retired", [False, True])
+def test_anthropic_keeps_a_read_point_before_the_newest_tool_images(retired) -> None:
+    from types import SimpleNamespace
+
+    shot = SimpleNamespace(uri="artifact://s/media/1.png", sha256="1", encoded=lambda: "AAAA")
+    look = ChatMessage.assistant(
+        "", tool_calls=(ToolCall(id="look_1", name="desktop.snapshot", arguments={}),)
+    )
+    seen = replace(
+        ChatMessage.tool_result("look_1", "desktop.snapshot", "the window"),
+        **({"retired_images": (shot,)} if retired else {"images": (shot,)}),
+    )
+    request = _request(
+        messages=(
+            ChatMessage.system("sys"),
+            ChatMessage.user("mira mi pantalla"),
+            look,
+            seen,
+            *((ChatMessage.assistant("listo"), ChatMessage.user("y ahora?")) if retired else ()),
+        ),
+        tools=(ToolSchema(name="fs.read", description="lee", parameters={"type": "object"}),),
+    )
+    marks = _marked(AnthropicAdapter()._payload(request, stream=True))
+    # Retiring the pixels edits the tool result; the call before it stays a
+    # read point, so the cache keeps everything up to there.
+    assert "assistant:tool_use:look_1" in marks
+    assert len(marks) == 4
+
+
+def test_anthropic_without_tool_images_keeps_three_breakpoints() -> None:
+    marks = _marked(
+        AnthropicAdapter()._payload(
+            _request(
+                tools=(
+                    ToolSchema(name="fs.read", description="lee", parameters={"type": "object"}),
+                )
+            ),
+            stream=True,
+        )
+    )
+    assert marks == ["tool:fs_read", "system", "user:text:"]

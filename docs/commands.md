@@ -5342,6 +5342,107 @@ Events: `presence.autonomy.changed {what: inbox|orders|actions|settings}`
 (the client reads again) and `presence.attention {kind: event|action, item |
 action}`.
 
+## Conversation by voice (`voice_conversation_v1`, idea-conversacion.md)
+
+A voice layer listens and speaks full duplex. Every task it hears goes to the
+chat through delegation, with that chat's model, tools and permissions. The
+first layer is GPT-Live (`gpt-live-1.1`). The renderer carries only the media
+(WebRTC); the Engine holds the key and the control connection.
+
+Settings (Ajustes → Conversación, all the user's choice):
+- `voice.catalog.get` → `{layers: [{id, name, product, models, default_voice,
+  voices: {es: [...], en: [...]}, price_per_minute: {active, standby},
+  designed_voices, full_duplex, connections: [{id, name}]}]}`.
+  `connections` lists the user's API-key connections of that layer's product.
+- `voice.settings.get` / `voice.settings.update {settings}` →
+  `{enabled, layer, provider_id, model, voice, brain_model_id, brain_reasoning,
+  wake_enabled, wake_threshold, spoken_approvals, idle_hangup_seconds,
+  daily_cap_usd, language}`.
+  - Starts with `enabled: false` and `wake_enabled: false`.
+  - `wake_threshold` (0.5–1, default 0.9) is how sure «Oye Rinari» must be
+    before it wakes; the app runs the detector on the user's PC.
+  - `voice` is a built-in name or `{"id": "voice_…"}`, a voice designed with
+    `voice.voice.design`.
+  - `brain_model_id: null` means the chat's own model. With a model set, the
+    chat runs on it during the call (`session.model.changed`) and gets its own
+    model back after the call, unless the user changed it meanwhile.
+  - `daily_cap_usd: null` means no cap.
+  - `language: "app"` follows the app's language (`voice.call.start language`).
+- `voice.voice.design {name, description}` → `{id, name}`. GPT-Live designs
+  the voice from the description; creating it is free.
+- `voice.usage.get` → `{spent_today_usd, daily_cap_usd}`. The day is the
+  local day.
+
+A call:
+- `voice.target.resolve {focused_session_id?}` → `{session_id, presence}`.
+  - With a chat open, it is that chat.
+  - Otherwise it is Presencia: the app shows only the orb, the tray or the
+    home.
+- `voice.call.start {request_id, session_id, sdp, language?}` → the call
+  `{id, session_id, state: "connecting", layer, model, voice, provider_id,
+  brain_model_id, usage, cost_usd, detail, reason, …}`.
+  - One call at a time.
+  - A call that ends in `error` or `interrupted` says why in `reason`, a code
+    the app words in the user's language: `unreachable`, `rejected`,
+    `unexpected`, `attach`, `timeout`, `service`, `interrupted`, `no_usage`,
+    `final_usage` or `restarted`. `detail` keeps the English sentence for the
+    log. `voice.voice.design` refuses with `details.reason: "voice_<code>"`.
+  - It is refused when voice is off, without a connection, or when today's
+    voice cost has reached the cap.
+- `voice.call.signaling.get {call_id, request_id}` → `{call, sdp}`, the SDP
+  answer once the layer has it.
+- `voice.call.client_ready {call_id, request_id}`: the renderer plays audio. The
+  voice greets, and the call is `active`.
+- `voice.call.control {call_id, request_id, action}`, where `action` is one of:
+  - `heartbeat`: every few seconds. Without one for 15 s, the call ends.
+  - `mute` / `unmute`.
+  - `language` (`es` / `en`).
+  - `speech_ended`: the owner stopped talking. A spoken approval, an answer to
+    the chat's one question, or «cuelga» is taken here.
+  - `cancel_work`: stops the chat's running turn.
+- `voice.call.hang_up {call_id, request_id}`.
+- `voice.transcript.list {session_id, cursor?, limit?}` → `{items, next_cursor}`.
+
+Only the window that started a call (`request_id`) controls it.
+
+A refusal carries why as `details.reason`, so the app says it in the owner's
+language:
+- `voice_off`;
+- `voice_no_connection` and `voice_no_key`, both with `product`;
+- `voice_cap_reached`, with `cap`;
+- `voice_busy`;
+- `voice_no_target`;
+- `voice_not_owner`;
+- `voice_ended`.
+
+The schema defines `voiceSettings`, `voiceLayer`, `voiceCall` and
+`voiceFragment` for the generated types.
+
+What the Engine does during a call:
+- **Speaking as the chat.** The voice's instructions are the chat's Soul plus
+  the rules of talking aloud. In Presencia they also carry her own register,
+  and the call opens knowing what happened while the owner was away. The
+  opening history is the chat's visible dialogue.
+- **Delegation.** A delegation of the layer becomes a turn of the chat, or a
+  steer of its running turn. The message is the owner's words, with
+  `origin.voice.call_id`. When that work ends, its result goes back to the
+  voice in at most 500 tokens. Work the voice did not start stays the
+  chat's.
+- **Approvals.** With `spoken_approvals`, the voice asks the question on the
+  card (`voice.approval.asked`). A clear yes or no from the owner answers that
+  one approval once, within 30 s. It counts only when it is said after the
+  question and after the voice stopped talking. The card keeps working.
+- **Hanging up on its own.** After `idle_hangup_seconds` with no talk, no work
+  and no approval waiting. Also when today's cost reaches the cap.
+- **After the call.** What was said and not delegated becomes messages of the
+  chat, written when no turn holds it.
+- **Cost.** Talking time and standby are priced apart (`voice.usage.updated`).
+- **Data.** Audio is never kept. SDP and keys never reach the store.
+
+Events: `voice.call.updated` (the call), `voice.transcript.updated` (a piece of
+the owner's or the voice's words), `voice.usage.updated`,
+`voice.delegation.updated` and `voice.approval.asked`.
+
 ## The owner's desktop (`desktop_v1`, plan 0.4.6 §8, level 1)
 
 Rinari can open things and handle windows on the PC the Engine runs on. Three

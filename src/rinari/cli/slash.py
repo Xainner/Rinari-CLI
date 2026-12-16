@@ -281,6 +281,8 @@ def handle(session: AgentSession, console: Console, message: str) -> SlashOutcom
         return _do_undo(session, console)
     if command == "/compact":
         return _do_compact(session, console)
+    if command == "/autocompact":
+        return _do_autocompact(session, console, rest)
     if command == "/context":
         _print_context(session, console)
         return _STAY
@@ -450,6 +452,41 @@ def _do_undo(session: AgentSession, console: Console) -> SlashOutcome:
         return _STAY
     result = session.services.checkpoints.restore(root, checkpoint_id=None, preview=False)
     console.print(f"restored {result['checkpoint_id']}: {len(result['applied'])} path(s)")
+    return _STAY
+
+
+def _do_autocompact(session: AgentSession, console: Console, text: str) -> SlashOutcome:
+    """See or set when this model's conversations compact (`/autocompact 500k | off`)."""
+    from rinari.context.settings import destination, load, parse_token_amount, save
+    from rinari.shared.errors import ConfigurationError
+
+    services = session.services
+    model_id = getattr(destination(session.loop._provider), "model_id", None)
+    if not model_id:
+        console.print("this conversation has no saved model to set it for")
+        return _STAY
+    value = load(services.ctx)
+    if text.strip():
+        try:
+            amount = parse_token_amount(text)
+        except ConfigurationError as error:
+            console.print(str(error))
+            return _STAY
+        if amount is None:
+            value["model_compact_at"].pop(model_id, None)
+        else:
+            value["model_compact_at"][model_id] = amount
+        value = save(services, value)
+    own = value["model_compact_at"].get(model_id)
+    general = value.get("compact_at_tokens")
+    if own:
+        console.print(
+            f"this model compacts at {own:,} tokens (or at {value['compact_at_percent']}%)"
+        )
+    elif general:
+        console.print(f"compacts at {general:,} tokens, the amount for every model")
+    else:
+        console.print(f"compacts at {value['compact_at_percent']}% of the model's window")
     return _STAY
 
 

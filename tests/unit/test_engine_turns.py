@@ -1991,7 +1991,7 @@ def test_model_changed_notice_follows_the_models_that_wrote(
     assert not [e for e in again if e["event"] == "model.changed"]
 
 
-def test_command_secret_runs_for_real_but_is_hidden_from_storage_ui_and_later_turns(
+def test_command_secret_runs_for_real_but_is_hidden_from_the_model_storage_and_ui(
     server, services, tmp_path, monkeypatch
 ):
     from rinari.models.types import ToolCall
@@ -2030,9 +2030,11 @@ def test_command_secret_runs_for_real_but_is_hidden_from_storage_ui_and_later_tu
     events = _collect_until(server, sid)
     assert any(e["event"] == "turn.completed" for e in events)
 
-    # The command ran with the real value: its output reached this turn.
+    # The command ran with the real value; what it printed reaches the model
+    # already hidden, as it is stored: the provider never receives it and the
+    # next turn sends the same text (prompt cache).
     observation = next(m for m in first.requests[-1].messages if m.role == "tool")
-    assert secret in observation.content
+    assert secret not in observation.content and "PASSWORD=[REDACTED]" in observation.content
     # The desktop never received it.
     assert secret not in json.dumps(events)
     requested = next(e for e in events if e["event"] == "tool.requested")

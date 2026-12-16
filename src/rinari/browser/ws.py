@@ -1,4 +1,5 @@
-"""Minimal RFC 6455 WebSocket client for the CDP driver (phase 5).
+"""Minimal RFC 6455 WebSocket client for the CDP driver (phase 5) and for a
+voice layer's control connection (`wss`, idea-conversacion.md).
 
 CDP only needs text frames over `ws://`, so a raw-socket client is the
 smallest auditable way to get it without new dependencies (phase 5
@@ -16,10 +17,11 @@ import hashlib
 import os
 import select
 import socket
+import ssl
 import struct
 import threading
 import time
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 _GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 MAX_MESSAGE_BYTES = 8 * 1024 * 1024
@@ -60,12 +62,25 @@ class WebSocketClient:
 
     # -- connection --------------------------------------------------------
 
-    def connect(self, url: str) -> None:
+    def connect(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        ssl_context: ssl.SSLContext | None = None,
+        proxy: str | None = None,
+    ) -> None:
+        """Open `ws://` (CDP) or `wss://` (a provider's control connection).
+
+        `headers` go in the upgrade request and are never logged; `wss`
+        verifies with `ssl_context` (the Engine's network settings); `proxy`
+        is an `http://[user:pass@]host:port` tunnel (CONNECT)."""
         parsed = urlparse(url)
-        if parsed.scheme != "ws" or not parsed.hostname:
+        secure = parsed.scheme == "wss"
+        if parsed.scheme not in ("ws", "wss") or not parsed.hostname:
             raise WsError("WS_PROTOCOL", f"Unsupported WebSocket URL: {url!r}")
         host = parsed.hostname
-        port = parsed.port or 80
+        port = parsed.port or (443 if secure else 80)
         path = parsed.path or "/"
         if parsed.query:
             path += "?" + parsed.query
@@ -74,18 +89,33 @@ class WebSocketClient:
         self._message_opcode = None
         key = base64.b64encode(os.urandom(16)).decode("ascii")
         try:
-            sock = socket.create_connection((host, port), timeout=self._timeout_s)
+            sock = self._open(host, port, proxy)
+        except WsError:
+            raise
         except (TimeoutError, OSError) as exc:
             raise WsError(
                 "WS_CONNECT", f"Could not reach {host}:{port}: {exc}", retryable=True
             ) from exc
+        if secure:
+            try:
+                sock = (ssl_context or ssl.create_default_context()).wrap_socket(
+                    sock, server_hostname=host
+                )
+            except (TimeoutError, OSError) as exc:
+                sock.close()
+                raise WsError(
+                    "WS_CONNECT", f"TLS with {host}:{port} failed: {exc}", retryable=True
+                ) from exc
+        authority = host if secure and port == 443 else f"{host}:{port}"
+        extra = "".join(f"{name}: {value}\r\n" for name, value in (headers or {}).items())
         request = (
             f"GET {path} HTTP/1.1\r\n"
-            f"Host: {host}:{port}\r\n"
+            f"Host: {authority}\r\n"
             "Upgrade: websocket\r\n"
             "Connection: Upgrade\r\n"
             f"Sec-WebSocket-Key: {key}\r\n"
             "Sec-WebSocket-Version: 13\r\n"
+            f"{extra}"
             "\r\n"
         )
         sock.settimeout(self._timeout_s)
@@ -106,6 +136,35 @@ class WebSocketClient:
             raise WsError("WS_PROTOCOL", f"Handshake rejected (HTTP {status}, bad accept key)")
         self._sock = sock
         self._closed = False
+
+    def _open(self, host: str, port: int, proxy: str | None) -> socket.socket:
+        """A TCP socket to `host:port`, straight or through an HTTP CONNECT tunnel."""
+        if not proxy:
+            return socket.create_connection((host, port), timeout=self._timeout_s)
+        through = urlparse(proxy)
+        if through.scheme not in ("http", "https") or not through.hostname:
+            raise WsError("WS_CONNECT", "Only an http:// proxy can carry a WebSocket.")
+        sock = socket.create_connection(
+            (through.hostname, through.port or 80), timeout=self._timeout_s
+        )
+        auth = ""
+        if through.username:
+            pair = f"{unquote(through.username)}:{unquote(through.password or '')}"
+            auth = f"Proxy-Authorization: Basic {base64.b64encode(pair.encode()).decode()}\r\n"
+        try:
+            sock.sendall(
+                f"CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n{auth}\r\n".encode()
+            )
+            status, _headers = self._read_http_response(sock)
+        except (TimeoutError, OSError, WsError) as exc:
+            sock.close()
+            raise WsError("WS_CONNECT", f"The proxy did not open a tunnel: {exc}") from exc
+        # The tunnel carries only what comes next: nothing of the proxy's answer.
+        self._incoming.clear()
+        if status != 200:
+            sock.close()
+            raise WsError("WS_CONNECT", f"The proxy refused the tunnel (HTTP {status}).")
+        return sock
 
     def close(self) -> None:
         sock = None
@@ -236,7 +295,9 @@ class WebSocketClient:
     def _fill(self, sock: socket.socket, n: int) -> None:
         while len(self._incoming) < n:
             remaining = max(0, (self._read_deadline or time.monotonic()) - time.monotonic())
-            if not select.select([sock], [], [], remaining)[0]:
+            # TLS may already hold decrypted bytes the socket no longer shows.
+            pending = sock.pending() if isinstance(sock, ssl.SSLSocket) else 0
+            if not pending and not select.select([sock], [], [], remaining)[0]:
                 raise TimeoutError("No frame data before read deadline")
             chunk = sock.recv(n - len(self._incoming))
             if not chunk:

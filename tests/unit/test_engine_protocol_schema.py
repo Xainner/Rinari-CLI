@@ -56,6 +56,8 @@ def test_protocol_schema_matches_server_method_inventory() -> None:
     registered.update(re.findall(r'dispatcher\.register\(\s*"([^"]+)"', library_source))
     secret_source = (root / "src/rinari/engine_protocol/secret_copy.py").read_text(encoding="utf-8")
     registered.update(re.findall(r'dispatcher\.register\(\s*"([^"]+)"', secret_source))
+    voice_source = (root / "src/rinari/voice/service.py").read_text(encoding="utf-8")
+    registered.update(re.findall(r'dispatcher\.register\(\s*"([^"]+)"', voice_source))
     assert set(schema["$defs"]["method"]["enum"]) == registered
 
 

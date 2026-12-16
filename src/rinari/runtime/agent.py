@@ -388,6 +388,23 @@ def _with_schema(result: ToolResult, tool) -> ToolResult:
     return replace(add(result), full_observation=full)
 
 
+def tool_message(call: ToolCall, name: str, result: ToolResult) -> ChatMessage:
+    """A tool's result as it enters the conversation, with credentials hidden.
+
+    What a tool printed (a URL with a password, a token in a config file) is
+    hidden before the model sees it, as the stored history hides it: the
+    provider never receives it, and the next turn, rebuilt from the database,
+    sends exactly what this one sent, so the prompt cache holds. A secret the
+    model needs stays where it lives (a file, a variable), never in the chat.
+    """
+    from rinari.shared.redaction import redact_text
+
+    return replace(
+        ChatMessage.tool_result(call.id, name, redact_text(result.to_model_text(call.name))),
+        images=result.images if result.ok else (),
+    )
+
+
 class AgentLoop:
     def __init__(
         self,
@@ -1346,26 +1363,10 @@ class AgentLoop:
                     # Keep them when final allocation/storage fails, then surface
                     # the failure without sending an oversized provider request.
                     for call, result in round_results:
-                        ctx.history.append(
-                            replace(
-                                ChatMessage.tool_result(
-                                    call.id,
-                                    wire_name(call),
-                                    result.to_model_text(call.name),
-                                ),
-                                images=result.images if result.ok else (),
-                            )
-                        )
+                        ctx.history.append(tool_message(call, wire_name(call), result))
                     raise
                 for (call, _), result in zip(round_results, outputs, strict=True):
-                    ctx.history.append(
-                        replace(
-                            ChatMessage.tool_result(
-                                call.id, wire_name(call), result.to_model_text(call.name)
-                            ),
-                            images=result.images if result.ok else (),
-                        )
-                    )
+                    ctx.history.append(tool_message(call, wire_name(call), result))
                 finished = next(
                     (call for call, result in round_results if _is_finish(call.name) and result.ok),
                     None,

@@ -7,6 +7,7 @@ import json
 import time
 from collections.abc import Callable
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
@@ -139,7 +140,9 @@ class AnthropicAdapter(ProviderAdapter):
             "POST",
             url,
             headers=headers,
-            json_body=self._payload(request, stream=False, tool_aliases=tool_aliases),
+            json_body=self._payload(
+                request, stream=False, tool_aliases=tool_aliases, hour=_hour_cache(request, url)
+            ),
             timeout=MODEL_CALL_TIMEOUT,
         )
         if response.status_code in (401, 403):
@@ -191,7 +194,9 @@ class AnthropicAdapter(ProviderAdapter):
                 stream_started_at,
                 "POST",
                 url,
-                json=self._payload(request, stream=True, tool_aliases=tool_aliases),
+                json=self._payload(
+                    request, stream=True, tool_aliases=tool_aliases, hour=_hour_cache(request, url)
+                ),
                 headers=headers,
             ) as response:
                 headers_received = True
@@ -345,6 +350,7 @@ class AnthropicAdapter(ProviderAdapter):
         *,
         stream: bool,
         tool_aliases: dict[str, str] | None = None,
+        hour: bool = False,
     ) -> dict[str, Any]:
         conversation, notes = _split_turn_context(request.messages)
         system, messages = _convert_to_anthropic(conversation, tool_aliases)
@@ -391,7 +397,9 @@ class AnthropicAdapter(ProviderAdapter):
         # json_response: Anthropic has no native JSON mode; the runtime checks
         # capabilities.structured_output before requesting it.
         if self.prompt_caching:
-            _mark_cache_breakpoints(payload)
+            _mark_cache_breakpoints(
+                payload, _ONE_HOUR if hour else _EPHEMERAL, _image_batch_call(conversation)
+            )
         # After the breakpoints: the note changes on every call, so the cached
         # prefix must end before it for the next call to read it back.
         _append_turn_context(payload, notes)
@@ -401,11 +409,47 @@ class AnthropicAdapter(ProviderAdapter):
 # -- helpers -----------------------------------------------------------------
 
 _EPHEMERAL = {"type": "ephemeral"}
+# A chat comes back after the person reads, thinks or steps away for a while,
+# and with five minutes the next turn paid the whole conversation again: in a
+# long chat that is the slowest call of the turn and most of its price. On
+# Anthropic's own API a conversation's breakpoints live an hour: writing what
+# is new costs 2x instead of 1.25x, and a turn within the hour reads the rest.
+_ONE_HOUR = {"type": "ephemeral", "ttl": "1h"}
+
+
+def _hour_cache(request: ModelRequest, url: str) -> bool:
+    """An hour for a conversation on Anthropic's own API; other calls keep five minutes.
+
+    One-off calls (a title, a summary, a look at an image) are not read back,
+    so the longer write would only cost more. A gateway or compatible endpoint
+    may not know `ttl`, so it keeps the default.
+    """
+    if not request.session_id:
+        return False
+    return (urlparse(url).hostname or "").lower() == "api.anthropic.com"
+
+
 # Blocks that may carry a cache breakpoint (thinking blocks may not).
 _CACHEABLE_BLOCKS = frozenset({"text", "image", "document", "tool_use", "tool_result"})
 
 
-def _mark_cache_breakpoints(payload: dict[str, Any]) -> None:
+def _image_batch_call(messages) -> str | None:
+    """The call whose result brought the newest tool images, shown or already retired."""
+    for message in reversed(messages):
+        if (
+            message.role == "tool"
+            and message.tool_call_id
+            and (message.images or message.retired_images)
+        ):
+            return message.tool_call_id
+    return None
+
+
+def _mark_cache_breakpoints(
+    payload: dict[str, Any],
+    marker: dict[str, str] = _EPHEMERAL,
+    image_call: str | None = None,
+) -> None:
     """Ask Anthropic to cache the prompt prefix: tools, system and history.
 
     Anthropic caches nothing without `cache_control`, so every call paid for
@@ -414,31 +458,57 @@ def _mark_cache_breakpoints(payload: dict[str, Any]) -> None:
     last block of the newest message; each call then reads the prefix the
     previous one wrote. Copies what it marks: message blocks can belong to
     a stored continuation.
+
+    The fourth goes on the call that brought the newest tool images. Once the
+    model has answered after seeing them, the next request sends them as a
+    note instead, which edits a message the cache already holds; this read
+    point sits just before it, so only what follows is written again, not
+    the whole conversation (a 485k-token chat paid it in full, 16-dic).
     """
     tools = payload.get("tools")
     if tools:
-        tools[-1] = {**tools[-1], "cache_control": _EPHEMERAL}
+        tools[-1] = {**tools[-1], "cache_control": marker}
     system = payload.get("system")
     if isinstance(system, str) and system:
-        payload["system"] = [{"type": "text", "text": system, "cache_control": _EPHEMERAL}]
+        payload["system"] = [{"type": "text", "text": system, "cache_control": marker}]
     messages = payload.get("messages") or []
     if not messages:
         return
     last = messages[-1]
     content = last.get("content")
-    if isinstance(content, str):
-        if content:
-            blocks = [{"type": "text", "text": content, "cache_control": _EPHEMERAL}]
-            messages[-1] = {**last, "content": blocks}
-        return
-    if not isinstance(content, list):
-        return
-    for index in range(len(content) - 1, -1, -1):
-        block = content[index]
+    if isinstance(content, str) and content:
+        messages[-1] = {
+            **last,
+            "content": [{"type": "text", "text": content, "cache_control": marker}],
+        }
+    if isinstance(content, list):
+        _mark_last_block(messages, len(messages) - 1, marker)
+    if image_call:
+        for index, message in enumerate(messages[:-1]):
+            blocks = message.get("content")
+            if (
+                message.get("role") == "assistant"
+                and isinstance(blocks, list)
+                and any(
+                    isinstance(block, dict)
+                    and block.get("type") == "tool_use"
+                    and block.get("id") == image_call
+                    for block in blocks
+                )
+            ):
+                _mark_last_block(messages, index, marker)
+                return
+
+
+def _mark_last_block(messages: list[dict[str, Any]], index: int, marker: dict[str, str]) -> None:
+    message = messages[index]
+    content = message.get("content")
+    for position in range(len(content) - 1, -1, -1):
+        block = content[position]
         if isinstance(block, dict) and block.get("type") in _CACHEABLE_BLOCKS:
             marked = list(content)
-            marked[index] = {**block, "cache_control": _EPHEMERAL}
-            messages[-1] = {**last, "content": marked}
+            marked[position] = {**block, "cache_control": marker}
+            messages[index] = {**message, "content": marked}
             return
 
 

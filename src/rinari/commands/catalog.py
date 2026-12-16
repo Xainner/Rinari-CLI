@@ -108,6 +108,12 @@ COMMANDS: tuple[CommandSpec, ...] = (
     ),
     CommandSpec("compact", "ui", "Compact the context now"),
     CommandSpec(
+        "autocompact",
+        "ui",
+        "When this model's conversations compact: an amount (500k), off, or nothing to see it",
+        "[tokens | off]",
+    ),
+    CommandSpec(
         "init", "ui", "Get to know the project and propose its RINARI.md", clients=("desktop",)
     ),
     CommandSpec(

@@ -467,3 +467,112 @@ def test_a_compactions_model_calls_reach_durable_usage_and_live_cost(app_ctx):
     # Cost of the turn, but not the size of the conversation.
     assert snapshot["input_tokens"] >= 1200
     assert snapshot["context_tokens"] == 0
+
+
+def test_an_amount_compacts_before_the_percentage_and_aims_below_it():
+    from rinari.context.accounting import thresholds
+
+    assert thresholds(1_000_000, 80) == {
+        "compact_at_percent": 80,
+        "compact_at_tokens": 800_000,
+        "compact_at_source": "percent",
+        "compact_at_limit_tokens": None,
+        "target_tokens": 600_000,
+    }
+    # 500k on a 1M model: it compacts at 500k and aims for three quarters of it.
+    points = thresholds(1_000_000, 80, 500_000, "model")
+    assert points["compact_at_tokens"] == 500_000
+    assert points["target_tokens"] == 375_000
+    assert points["compact_at_source"] == "model"
+    # An amount above the percentage changes nothing: whichever comes first.
+    later = thresholds(200_000, 80, 500_000, "settings")
+    assert later["compact_at_tokens"] == 160_000
+    assert later["compact_at_source"] == "percent"
+    assert later["compact_at_limit_tokens"] == 500_000
+
+
+def test_context_settings_keep_amounts_an_older_client_does_not_send(app_ctx):
+    from rinari.context.settings import compact_limit, load, save
+    from rinari.shared.errors import ConfigurationError
+
+    service = SimpleNamespace(
+        ctx=app_ctx, models=SimpleNamespace(resolve=lambda ref: SimpleNamespace(id=ref))
+    )
+    base = {"enabled": True, "compact_at_percent": 80, "model_id": None, "model_windows": {}}
+    saved = save(
+        service, {**base, "compact_at_tokens": 500_000, "model_compact_at": {"opus": 300_000}}
+    )
+    assert saved["compact_at_tokens"] == 500_000
+    assert saved["model_compact_at"] == {"opus": 300_000}
+    # The app from before this change sends only the old fields.
+    assert save(service, {**base, "compact_at_percent": 75})["model_compact_at"] == {
+        "opus": 300_000
+    }
+    assert load(app_ctx)["compact_at_tokens"] == 500_000
+    # The model's own amount (/autocompact) wins; the others use the general one.
+    assert compact_limit(app_ctx, SimpleNamespace(model_id="opus")) == (300_000, "model")
+    assert compact_limit(app_ctx, SimpleNamespace(model_id="otro")) == (500_000, "settings")
+    cleared = save(service, {**base, "compact_at_tokens": None, "model_compact_at": {}})
+    assert compact_limit(app_ctx, SimpleNamespace(model_id="opus")) == (None, None)
+    assert cleared["compact_at_tokens"] is None
+    with pytest.raises(ConfigurationError):
+        save(service, {**base, "compact_at_tokens": 500})
+    with pytest.raises(ConfigurationError):
+        save(service, {**base, "model_compact_at": {"opus": "500k"}})
+
+
+def test_the_preflight_compacts_at_the_amount_on_a_big_window(app_ctx):
+    from rinari.context.settings import save
+
+    service, ctx, _caller, calls, rebuild = setup(app_ctx)
+    ctx.history[:] = [
+        ChatMessage(role=m.role, content=m.content * 40) for m in ctx.history[:-1]
+    ] + [ctx.history[-1]]
+
+    def invoke(request):
+        calls.append(request)
+        return ModelResponse(content="Goal: continue. Earlier decision: keep the existing design.")
+
+    big = SimpleNamespace(
+        capabilities=lambda: ProviderCapabilities(max_context_tokens=1_000_000), invoke=invoke
+    )
+    # Far below 80% of a million tokens: nothing happens.
+    _run(service, ctx, big, rebuild)
+    assert calls == []
+    settings = SimpleNamespace(
+        ctx=app_ctx, models=SimpleNamespace(resolve=lambda ref: SimpleNamespace(id=ref))
+    )
+    save(
+        settings,
+        {
+            "enabled": True,
+            "compact_at_percent": 80,
+            "model_id": None,
+            "model_windows": {},
+            "compact_at_tokens": 10_000,
+        },
+    )
+    result, events = _run(service, ctx, big, rebuild)
+    assert [e["status"] for e in events] == ["started", "completed"]
+    assert request_size(result) < 10_000
+
+
+@pytest.mark.parametrize(
+    ("text", "tokens"),
+    [("500k", 500_000), ("1.2M", 1_200_000), ("500000", 500_000), ("500 000", 500_000)],
+)
+def test_amounts_read_the_way_people_write_them(text, tokens):
+    from rinari.context.settings import parse_token_amount
+
+    assert parse_token_amount(text) == tokens
+
+
+def test_off_clears_and_a_tiny_or_unreadable_amount_is_refused():
+    from rinari.context.settings import parse_token_amount
+    from rinari.shared.errors import ConfigurationError
+
+    assert parse_token_amount("off") is None
+    assert parse_token_amount("0") is None
+    for bad in ("2k", "mucho"):
+        with pytest.raises(ConfigurationError):
+            parse_token_amount(bad)
