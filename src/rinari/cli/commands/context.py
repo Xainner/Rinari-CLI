@@ -135,9 +135,14 @@ def context_settings(
     model: str | None = typer.Option(None, "--model"),
     window: int | None = typer.Option(None, "--window", help="0 restores automatic detection."),
     threshold: int | None = typer.Option(None, "--threshold"),
+    compact_at: str | None = typer.Option(
+        None,
+        "--compact-at",
+        help="Compact at this many tokens (500k, 1.2M); with --model only that model. 0 clears.",
+    ),
 ) -> None:
     """Inspect or configure the shared context policy."""
-    from rinari.context.settings import load, save
+    from rinari.context.settings import load, parse_token_amount, save
 
     with services(ctx) as s:
         value = load(s.ctx)
@@ -155,7 +160,15 @@ def context_settings(
                 value["model_windows"][ref] = window
         if threshold is not None:
             value["compact_at_percent"] = threshold
-        if any(v is not None for v in (summarizer, window, threshold)):
+        if compact_at is not None:
+            amount = parse_token_amount(compact_at)
+            if model is None:
+                value["compact_at_tokens"] = amount
+            elif amount is None:
+                value["model_compact_at"].pop(s.models.resolve(model).id, None)
+            else:
+                value["model_compact_at"][s.models.resolve(model).id] = amount
+        if any(v is not None for v in (summarizer, window, threshold, compact_at)):
             value = save(s, value)
         if is_json(ctx):
             emit_json(success_envelope("context.settings", value))
@@ -167,3 +180,7 @@ def context_settings(
             typer.echo(f"Summarizer: {value['model_id'] or 'conversation model'}")
             for ref, size in value["model_windows"].items():
                 typer.echo(f"{ref}: {size} tokens (manual)")
+            if value.get("compact_at_tokens"):
+                typer.echo(f"Compact at: {value['compact_at_tokens']} tokens (every model)")
+            for ref, size in (value.get("model_compact_at") or {}).items():
+                typer.echo(f"{ref}: compacts at {size} tokens")

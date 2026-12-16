@@ -7,7 +7,7 @@ about how full the context is or where compaction starts.
 
 from __future__ import annotations
 
-from rinari.context.settings import input_budget, output_reserve
+from rinari.context.settings import compact_limit, input_budget, output_reserve
 from rinari.context.tokens import estimate_tokens
 from rinari.models.types import ModelRequest
 
@@ -35,13 +35,26 @@ def measure(request, anchor, model_ref):
     return max(used, anchor["actual"] + used - anchor["estimated"]), "provider_anchored_estimate"
 
 
-def thresholds(usable, compact_at_percent):
-    """Where compaction starts and what it aims for, in tokens of usable input."""
+def thresholds(usable, compact_at_percent, limit=None, source=None):
+    """Where compaction starts and what it aims for, in tokens of usable input.
+
+    `limit` is an amount the owner set (in Settings or with `/autocompact`):
+    compaction starts at whichever comes first, the percentage or the amount,
+    and aims for three quarters of it.
+    """
     threshold = compact_at_percent / 100
+    at = int(usable * threshold)
+    target = int(usable * min(0.60, threshold * 0.75))
+    if limit and limit < at:
+        at, target = limit, min(target, int(limit * 0.75))
+    else:
+        source = "percent"
     return {
         "compact_at_percent": compact_at_percent,
-        "compact_at_tokens": int(usable * threshold),
-        "target_tokens": int(usable * min(0.60, threshold * 0.75)),
+        "compact_at_tokens": at,
+        "compact_at_source": source or "percent",
+        "compact_at_limit_tokens": limit,
+        "target_tokens": target,
     }
 
 
@@ -52,5 +65,7 @@ def limits(ctx, caller, resolved, request=None):
     return {
         "usable_input_tokens": usable,
         "output_reserve_tokens": output_reserve(ctx, caller, request) or 0,
-        **thresholds(usable, ctx.config.config.context.compact_at_percent),
+        **thresholds(
+            usable, ctx.config.config.context.compact_at_percent, *compact_limit(ctx, caller)
+        ),
     }

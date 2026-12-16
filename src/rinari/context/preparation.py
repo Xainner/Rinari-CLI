@@ -23,7 +23,7 @@ from rinari.context.projection import (
     render,
     select_tail,
 )
-from rinari.context.settings import input_budget, summarizer
+from rinari.context.settings import compact_limit, input_budget, summarizer
 from rinari.context.settings import window as resolve_window
 from rinari.context.tokens import estimate_message_tokens, estimate_tokens
 from rinari.models.types import ChatMessage, ModelRequest, StopReason
@@ -96,13 +96,14 @@ def prepare(service, ctx, request, caller, rebuild, emit, cancel):
             "The configured output budget leaves no space for model input."
         )
     used, usage_source = measure(request, ctx.context_usage, ctx.model_ref)
-    points = thresholds(window, config.context.compact_at_percent)
-    threshold = config.context.compact_at_percent / 100
+    points = thresholds(
+        window, config.context.compact_at_percent, *compact_limit(service._ctx, caller)
+    )
     force = getattr(ctx, "force_compaction", False)
     calls = getattr(ctx, "prepared_calls", 0) + 1
     with contextlib.suppress(AttributeError):
         ctx.prepared_calls = calls
-    if used < window * threshold and not force:
+    if used < points["compact_at_tokens"] and not force:
         return request
     last = getattr(ctx, "compacted_at_call", None)
     if (

@@ -2158,6 +2158,22 @@
             "type": "integer",
             "minimum": 1
           }
+        },
+        "compact_at_tokens": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 10000,
+          "description": "Compact every model's conversations at this many tokens when it comes before the percentage; null uses only the percentage."
+        },
+        "model_compact_at": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 10000
+          },
+          "description": "A model's own compaction point in tokens (set with /autocompact); wins over compact_at_tokens."
         }
       }
     },
@@ -2378,6 +2394,22 @@
               "type": "string"
             }
           }
+        },
+        "compact_at_source": {
+          "type": "string",
+          "enum": [
+            "percent",
+            "settings",
+            "model"
+          ],
+          "description": "What decides compact_at_tokens: the percentage, the amount for every model or this model's own amount."
+        },
+        "compact_at_limit_tokens": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "description": "The amount the owner set for this model, if any (it applies when it comes before the percentage)."
         }
       }
     },

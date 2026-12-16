@@ -9,7 +9,12 @@ from rinari.shared.errors import ConfigurationError
 
 def load(ctx):
     path = ctx.home / "context-policy.json"
-    defaults = {"model_id": None, "model_windows": {}}
+    defaults = {
+        "model_id": None,
+        "model_windows": {},
+        "compact_at_tokens": None,
+        "model_compact_at": {},
+    }
     if path.exists():
         defaults.update(json.loads(path.read_text(encoding="utf-8")))
     defaults.update(
@@ -32,6 +37,22 @@ def save(services, value):
     model_id = value.get("model_id")
     if model_id:
         model_id = services.models.resolve(model_id).id
+    stored = load(ctx := services.ctx)
+    # A client that does not know these fields (an older app) keeps what is set.
+    limit = value.get("compact_at_tokens", stored["compact_at_tokens"])
+    if limit is not None and (type(limit) is not int or limit < MIN_COMPACT_AT_TOKENS):
+        raise ConfigurationError(
+            f"compact_at_tokens must be empty or at least {MIN_COMPACT_AT_TOKENS} tokens."
+        )
+    per_model = value.get("model_compact_at", stored["model_compact_at"])
+    if not isinstance(per_model, dict):
+        raise ConfigurationError("model_compact_at must map saved model IDs to token amounts.")
+    per_model = {services.models.resolve(ref).id: amount for ref, amount in per_model.items()}
+    for amount in per_model.values():
+        if type(amount) is not int or amount < MIN_COMPACT_AT_TOKENS:
+            raise ConfigurationError(
+                f"A model's compaction point must be at least {MIN_COMPACT_AT_TOKENS} tokens."
+            )
     windows = value.get("model_windows", {})
     if not isinstance(windows, dict):
         raise ConfigurationError("model_windows must map saved model IDs to context windows.")
@@ -39,7 +60,6 @@ def save(services, value):
         services.models.resolve(ref)
         if type(window) is not int or window < 1:
             raise ConfigurationError("Context windows must be positive integers.")
-    ctx = services.ctx
     data = read_user_data(ctx.layout)
     data = set_dotted(data, "runtime.safeguards.context_compaction", value["enabled"])
     data = set_dotted(data, "context.compact_at_percent", value["compact_at_percent"])
@@ -48,7 +68,15 @@ def save(services, value):
     fd, temp = tempfile.mkstemp(dir=ctx.home, suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump({"model_id": model_id, "model_windows": windows}, stream)
+            json.dump(
+                {
+                    "model_id": model_id,
+                    "model_windows": windows,
+                    "compact_at_tokens": limit,
+                    "model_compact_at": per_model,
+                },
+                stream,
+            )
         os.replace(temp, path)
     finally:
         if os.path.exists(temp):
@@ -56,6 +84,49 @@ def save(services, value):
     project_layers = [layer for layer in ctx.config.layers if layer.name == "project"]
     ctx.config = EffectiveConfig([*load_effective_config(ctx.layout).layers, *project_layers])
     return load(ctx)
+
+
+# Below this a compaction would leave almost nothing to work with.
+MIN_COMPACT_AT_TOKENS = 10_000
+
+
+def parse_token_amount(text):
+    """`500k`, `1.2M`, `500000` or `500 000` → tokens; `off`, `0` or empty → None."""
+    raw = str(text or "").strip().lower().replace(" ", "").replace("_", "").replace(",", ".")
+    if raw in ("", "0", "off", "no", "none", "reset"):
+        return None
+    scale = 1
+    if raw[-1:] in ("k", "m"):
+        scale = 1_000 if raw[-1] == "k" else 1_000_000
+        raw = raw[:-1]
+    try:
+        amount = round(float(raw) * scale)
+    except ValueError:
+        raise ConfigurationError(
+            f"Write an amount of tokens such as 500k, 1.2M or 500000, or off: {text!r}."
+        ) from None
+    if amount < MIN_COMPACT_AT_TOKENS:
+        raise ConfigurationError(
+            f"The compaction point must be at least {MIN_COMPACT_AT_TOKENS // 1000}k tokens."
+        )
+    return amount
+
+
+def compact_limit(ctx, caller):
+    """Tokens at which this model's conversations compact, if the owner set an amount.
+
+    The model's own amount (`/autocompact`) wins over the one for every model
+    in Settings > Context. Returns ``(tokens, source)``; ``(None, None)`` when
+    only the percentage applies.
+    """
+    policy = load(ctx)
+    model_id = getattr(destination(caller), "model_id", None)
+    own = (policy.get("model_compact_at") or {}).get(model_id) if model_id else None
+    if own:
+        return own, "model"
+    if policy.get("compact_at_tokens"):
+        return policy["compact_at_tokens"], "settings"
+    return None, None
 
 
 def destination(caller):
