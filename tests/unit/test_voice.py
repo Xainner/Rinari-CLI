@@ -691,3 +691,28 @@ def test_gpt_live_attaches_with_the_key_only_in_the_header():
     assert url == "wss://api.openai.com/v1/live/sessions/live%2F1/attach"
     assert headers == {"Authorization": "Bearer synthetic-secret"}
     assert "synthetic-secret" not in url
+
+
+def test_the_protocol_server_answers_voice_and_says_why_it_refuses(voice_env, tmp_path):
+    from rinari.engine_protocol.protocol import CAPABILITIES
+    from rinari.engine_protocol.server import EngineServer
+
+    services, openai, session = voice_env
+    server = EngineServer(services, user_home=tmp_path / "home")
+    try:
+
+        def call(method, params=None):
+            line = {"id": method, "method": method, "params": params or {}}
+            return server.handle_line(json.dumps(line))
+
+        assert CAPABILITIES["voice_conversation_v1"] is True
+        catalog = call("voice.catalog.get")["result"]
+        assert catalog["layers"][0]["connections"] == [{"id": openai.id, "name": "openai"}]
+        assert call("voice.settings.get")["result"]["enabled"] is False
+        refused = call(
+            "voice.call.start", {"request_id": "r", "session_id": session.id, "sdp": "v=0\r\n"}
+        )
+        assert refused["ok"] is False
+        assert refused["error"]["details"]["reason"] == "voice_off"
+    finally:
+        server.close()
