@@ -104,7 +104,8 @@ FIELDS = {
     # Presencia's hands on the owner's chats (plan 0.4.6 §9.2).
     "chat.projects": "projects:a truncated:b note:s",
     "chat.open": (
-        "session_id:s title:s project:s? permission_profile:s? turn_id:s? watching:b note:s"
+        "session_id:s title:s project:s? permission_profile:s? turn_id:s? watching:b note:s "
+        "model:s?"
     ),
     "chat.send": "session_id:s title:s delivery:s turn_id:s? watching:b",
     "chat.stop": "session_id:s status:s note:s?",

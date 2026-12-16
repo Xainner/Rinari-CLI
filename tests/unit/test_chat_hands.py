@@ -12,6 +12,7 @@ import json
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -29,6 +30,7 @@ from rinari.models.types import (
     ToolCall,
 )
 from rinari.shared.errors import InvalidUsageError, NotFoundError
+from rinari.tools.native.chat_hands import chat_hand_tools
 
 
 @pytest.fixture
@@ -225,6 +227,59 @@ def test_with_the_project_setting_the_chat_gets_the_projects_permissions(
     assert services.sessions.show(loose["session_id"]).kind == "CHAT"
     assert _call(server, "presence.set", {"chat_permissions": "all"})["ok"] is False
     assert _call(server, "presence.set", {})["ok"] is False
+
+
+def test_she_opens_a_chat_on_the_model_the_owner_names(server, services):
+    """«Ábreme un chat con mi Qwen»: the chat runs on that model, and a wrong name
+    says which ones exist and leaves no empty chat."""
+    services.providers.add(
+        AddProviderInput(
+            alias="lan",
+            provider_type="openai",
+            endpoint="http://127.0.0.1:9/v1",
+            secret="dummy-secret-not-real",
+        )
+    )
+    qwen = services.models.add("lan", "qwen-uncensored", "qwen-uncensored")
+    services.models.add("lan", "fake-model-1", "fake-one")  # the same alias on two providers
+    me = _presence(server)
+    hands = server._turns.hands
+    server.drain_events()
+    opened = hands.open(
+        me,
+        {
+            "title": "Charla con Qwen",
+            "message": "Hola.",
+            "model": "qwen-uncensored",
+            "watch": False,
+        },
+    )
+    chat = services.sessions.show(opened["session_id"])
+    assert (chat.model_id, chat.provider_id) == (qwen.id, qwen.provider_id)
+    assert opened["model"] == "lan/qwen-uncensored"
+    changed = [e for e in server.drain_events() if e.get("event") == "session.model.changed"]
+    assert changed and changed[0]["payload"]["model_id"] == qwen.id
+
+    # The alias on two providers needs the provider.
+    with pytest.raises(InvalidUsageError):
+        hands.open(me, {"title": "Ambiguo", "message": "Hola.", "model": "fake-one"})
+    opened = hands.open(
+        me,
+        {"title": "Con proveedor", "message": "Hola.", "model": "fake-one", "provider": "lan"},
+    )
+    assert services.sessions.show(opened["session_id"]).provider_id == qwen.provider_id
+
+    # A wrong name: the tool says which models the provider has, and no chat is left.
+    before = len(services.sessions.list())
+    result = chat_hand_tools(
+        lambda tool, args, ctx: hands.call(SimpleNamespace(session_id=me), tool, args, ctx)
+    )
+    open_tool = next(tool for tool in result if tool.name == "chat.open")
+    failed = open_tool.handler(
+        {"title": "Nada", "message": "Hola.", "model": "no-such", "provider": "lan"}, None
+    )
+    assert failed.ok is False and "qwen-uncensored" in failed.error.message
+    assert len(services.sessions.list()) == before
 
 
 def test_she_writes_into_a_running_turn_stops_it_and_is_not_woken_by_it(

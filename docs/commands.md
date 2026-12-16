@@ -5183,7 +5183,7 @@ Events on the turn: `followup.suggested {suggestion}` and `followup.resolved
 
 Presencia (`presence_v1`) can work on the owner's chats. The tools exist only
 in her conversation, on demand (`capability.search`): `chat.projects`,
-`chat.open {title, message, project?, watch?}`, `chat.send {session_id,
+`chat.open {title, message, project?, model?, provider?, watch?}`, `chat.send {session_id,
 message, when?: now|after, watch?}`, `chat.stop {session_id}` and `chat.watch
 {session_id, stop?}`, plus the Agency's `teams.list`, `errand.create {title,
 to_team, body?, done_when?}` and `errand.review {errand_id, accepted,
@@ -5193,6 +5193,13 @@ reason?}`.
   in a project or loose, and starts it with her message. Its permissions come
   from `presence.get/set` `chat_permissions`: `full-access` (default) or
   `project` (what a new chat gets in that project).
+- With `model` (an alias, provider model id or model id; `provider` when the
+  alias is on more than one) the chat runs on that model, and
+  `session.model.changed` tells the windows. It is resolved before the chat is
+  created: a wrong name fails with the provider's models and leaves no chat.
+  The result says `model` as `provider/alias`. A model its provider did not
+  list at the last refresh still opens, and the note warns that its turn may
+  fail. Without `model` the chat takes the owner's default.
 - What she writes in a chat is stored with `origin {kind: user, source:
   presence, presence_session_id}`, with the text she wrote as
   `display_content`. It never counts as the owner asking (memory, rules,
