@@ -7,6 +7,8 @@ when to hang up and the daily spending cap. Nothing is fixed to one owner.
 
 from __future__ import annotations
 
+import contextlib
+from types import SimpleNamespace
 from typing import Any
 
 from rinari.providers.catalog import product_for
@@ -15,12 +17,16 @@ from rinari.shared.errors import InvalidUsageError
 from rinari.voice.layers import LAYERS, layer_for
 
 KEY = "voice.settings.v2"
+#: Where a layer that keeps its own key (ElevenLabs) finds it: a reference to
+#: the credential store, never the key.
+KEYS = "voice.keys.v1"
 
 DEFAULTS: dict[str, Any] = {
     # Voice conversation is off until the user turns it on.
     "enabled": False,
     "layer": "gpt-live",
-    # The layer's connection in Providers (an API key); None until chosen.
+    # The layer's connection: an API key in Providers, or `key:<layer>` for a
+    # layer whose key is kept here. None until chosen.
     "provider_id": None,
     "model": "gpt-live-1.1",
     # A built-in voice name, or {"id": "voice_…"} for a designed one.
@@ -61,9 +67,65 @@ class VoiceSettings:
             value["voice"] = layer_for(value["layer"]).default_voice
         return value
 
+    # -- a layer's own key (Ajustes → Conversación) ---------------------------
+
+    @staticmethod
+    def key_connection(layer: str) -> str:
+        return f"key:{layer}"
+
+    def _keys(self) -> dict[str, str]:
+        stored = self.services.ctx.config_repo.get_json(KEYS) or {}
+        return {k: v for k, v in stored.items() if isinstance(v, str) and v}
+
+    def key_ref(self, layer: str) -> str | None:
+        ref = self._keys().get(layer)
+        if not ref:
+            return None
+        with contextlib.suppress(Exception):
+            if not self.services.credentials.exists(ref):
+                return None
+        return ref
+
+    def set_key(self, layer: Any, secret: Any) -> dict[str, Any]:
+        spec = layer_for(layer if isinstance(layer, str) else "")
+        if not spec.own_key:
+            raise InvalidUsageError(f"{spec.name} uses a connection from Providers.")
+        if not isinstance(secret, str) or not secret.strip() or len(secret) > 512:
+            raise InvalidUsageError("Invalid API key.")
+        ref = self.services.credentials.store_secret(f"voice-{spec.id}", secret.strip())
+        keys = {**self._keys(), spec.id: ref}
+        self.services.ctx.config_repo.set_json(KEYS, keys, iso_utc(self.services.ctx.clock.now()))
+        config = self.get()
+        if config["layer"] == spec.id and not config["provider_id"]:
+            self.update({"provider_id": self.key_connection(spec.id)})
+        return {"layer": spec.id, "has_key": True}
+
+    def clear_key(self, layer: Any) -> dict[str, Any]:
+        spec = layer_for(layer if isinstance(layer, str) else "")
+        keys = self._keys()
+        ref = keys.pop(spec.id, None)
+        if ref:
+            with contextlib.suppress(Exception):
+                self.services.credentials.delete(ref)
+        self.services.ctx.config_repo.set_json(KEYS, keys, iso_utc(self.services.ctx.clock.now()))
+        stored = self.services.ctx.config_repo.get_json(KEY) or {}
+        if stored.get("provider_id") == self.key_connection(spec.id):
+            stored = {**stored, "provider_id": None}
+            self.services.ctx.config_repo.set_json(
+                KEY, stored, iso_utc(self.services.ctx.clock.now())
+            )
+        return {"layer": spec.id, "has_key": False}
+
     def connections(self, layer: str) -> list[dict[str, str]]:
         """The user's connections a layer can use (an API key of its product)."""
-        product = layer_for(layer).product
+        spec = layer_for(layer)
+        if spec.own_key:
+            return (
+                [{"id": self.key_connection(spec.id), "name": spec.product_name}]
+                if self.key_ref(spec.id)
+                else []
+            )
+        product = spec.product
         return [
             {"id": p.id, "name": p.alias}
             for p in self.services.providers.list()
@@ -71,8 +133,12 @@ class VoiceSettings:
         ]
 
     def provider(self, layer: str, ref: str) -> Any:
-        provider = self.services.providers.get(ref)
         spec = layer_for(layer)
+        if spec.own_key:
+            if ref != self.key_connection(spec.id):
+                raise InvalidUsageError(f"{spec.name} uses its own key, set in this section.")
+            return SimpleNamespace(id=ref, own_key=True, layer=spec.id)
+        provider = self.services.providers.get(ref)
         if product_for(provider) != spec.product or provider.auth_method != "api-key":
             raise InvalidUsageError(
                 f"{spec.name} needs an API key connection of {spec.product_name}, "
@@ -83,10 +149,20 @@ class VoiceSettings:
     def update(self, patch: Any) -> dict[str, Any]:
         if not isinstance(patch, dict) or set(patch) - DEFAULTS.keys():
             raise InvalidUsageError("Unknown voice setting.")
-        value = {**self.get(), **patch}
+        current = self.get()
+        value = {**current, **patch}
         if value["layer"] not in LAYERS:
             raise InvalidUsageError("Unknown voice layer.")
         spec = layer_for(value["layer"])
+        if value["layer"] != current["layer"]:
+            # Another layer: what belonged to the old one starts from the new one's.
+            if "model" not in patch:
+                value["model"] = spec.models[0]
+            if "voice" not in patch:
+                value["voice"] = spec.default_voice
+            if "provider_id" not in patch:
+                found = self.connections(spec.id)
+                value["provider_id"] = found[0]["id"] if found else None
         if value["model"] not in spec.models:
             raise InvalidUsageError(f"{spec.name} has no model {value['model']!r}.")
         value["voice"] = spec.voice(value["voice"])
