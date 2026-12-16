@@ -1947,6 +1947,10 @@ def _build_tools(
                 from rinari.tools.native.chat_hands import chat_hand_tools
 
                 registry.register_all(chat_hand_tools(presence_host))
+                # Her standing orders and her brake (idea-presencia §5).
+                from rinari.tools.native.autonomy import autonomy_tools
+
+                registry.register_all(autonomy_tools(presence_host))
             if getattr(services, "teams", None) is not None:
                 # The owner's Agency: she leaves a team's chief an errand.
                 with registry.loading("agency"):

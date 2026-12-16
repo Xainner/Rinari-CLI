@@ -50,7 +50,11 @@ send is watched: when that chat's turn ends, its report wakes you here, so end y
 instead of waiting. For a team of the owner's Agency (capability.search «agency»: \
 teams.list, errand.create), leave its chief an errand; its delivery wakes you here to \
 review it. A reminder for later is a scheduled task in this conversation \
-(schedule.propose with in_this_conversation). When the owner lets you use this PC, you \
+(schedule.propose with in_this_conversation). When the owner asks you to keep an eye on \
+something or to act when it happens («cuando falle un chat, mira por qué»), make it a \
+standing order (capability.search «orders»: orders.create, orders.list): it wakes you here \
+when such an event comes in. When the owner tells you to stop acting on your own, call \
+autonomy.pause. When the owner lets you use this PC, you \
 also have desktop.open (an app, a page, a file or a folder, with its usual app or the one \
 the owner names), desktop.media (what plays, play, pause, next, volume) and desktop.windows: \
 to play a song or a video, find its page with web.search and open it. «My Chrome», «my \
@@ -135,6 +139,105 @@ def set_chat_permissions(ctx: Any, value: str) -> None:
     _save(ctx, chat_permissions=value)
 
 
+#: Autonomy (idea-presencia §5): the owner's brake, quiet hours, spending
+#: caps and the periodic pulse. No cap and no pulse by default (RC-5, RC-6).
+AUTONOMY_DEFAULTS: dict[str, Any] = {
+    "paused": False,
+    "quiet_hours": None,
+    "budget_turn_usd": None,
+    "budget_day_usd": None,
+    "pulse_minutes": 0,
+}
+PULSE_MINUTES = (0, 15, 30, 60, 120, 240)
+MAX_BUDGET_USD = 10_000.0
+
+
+def _clock_time(value: Any) -> str | None:
+    text = str(value or "").strip()
+    parts = text.split(":")
+    if len(parts) != 2 or not all(part.isdigit() for part in parts):
+        return None
+    hours, minutes = int(parts[0]), int(parts[1])
+    if not (0 <= hours <= 23 and 0 <= minutes <= 59):
+        return None
+    return f"{hours:02d}:{minutes:02d}"
+
+
+def _quiet_hours(value: Any) -> dict[str, str] | None:
+    if not isinstance(value, dict):
+        return None
+    start, end = _clock_time(value.get("start")), _clock_time(value.get("end"))
+    if start is None or end is None or start == end:
+        return None
+    return {"start": start, "end": end}
+
+
+def _budget(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value) if 0 < value <= MAX_BUDGET_USD else None
+
+
+def autonomy(ctx: Any) -> dict[str, Any]:
+    """The autonomy settings, with the defaults for what was never set."""
+    stored = _settings(ctx).get("autonomy")
+    stored = stored if isinstance(stored, dict) else {}
+    pulse = stored.get("pulse_minutes")
+    return {
+        "paused": stored.get("paused") is True,
+        "quiet_hours": _quiet_hours(stored.get("quiet_hours")),
+        "budget_turn_usd": _budget(stored.get("budget_turn_usd")),
+        "budget_day_usd": _budget(stored.get("budget_day_usd")),
+        "pulse_minutes": pulse if pulse in PULSE_MINUTES else 0,
+    }
+
+
+def set_autonomy(ctx: Any, changes: dict[str, Any]) -> dict[str, Any]:
+    """Change some autonomy settings. null clears quiet hours and caps."""
+    unknown = sorted(set(changes) - set(AUTONOMY_DEFAULTS))
+    if unknown:
+        raise ValueError(f"Unknown autonomy setting: {', '.join(unknown)}.")
+    current = autonomy(ctx)
+    if "paused" in changes:
+        if not isinstance(changes["paused"], bool):
+            raise ValueError("paused must be true or false.")
+        current["paused"] = changes["paused"]
+    if "quiet_hours" in changes:
+        value = changes["quiet_hours"]
+        hours = _quiet_hours(value)
+        if value is not None and hours is None:
+            raise ValueError("quiet_hours needs start and end as HH:MM, and they must differ.")
+        current["quiet_hours"] = hours
+    for key in ("budget_turn_usd", "budget_day_usd"):
+        if key in changes:
+            value = changes[key]
+            budget = _budget(value)
+            if value is not None and budget is None:
+                raise ValueError(f"{key} must be a number above 0 and up to {MAX_BUDGET_USD:g}.")
+            current[key] = budget
+    if "pulse_minutes" in changes:
+        if changes["pulse_minutes"] not in PULSE_MINUTES:
+            raise ValueError(
+                f"pulse_minutes must be one of {', '.join(str(m) for m in PULSE_MINUTES)}."
+            )
+        current["pulse_minutes"] = changes["pulse_minutes"]
+    _save(ctx, autonomy=current)
+    return current
+
+
+def in_quiet_hours(settings: dict[str, Any], minute_of_day: int) -> bool:
+    """Whether a local minute of the day (0..1439) falls in the quiet hours,
+    which may cross midnight (22:00 to 07:00)."""
+    hours = settings.get("quiet_hours")
+    if not hours:
+        return False
+    start = int(hours["start"][:2]) * 60 + int(hours["start"][3:])
+    end = int(hours["end"][:2]) * 60 + int(hours["end"][3:])
+    if start < end:
+        return start <= minute_of_day < end
+    return minute_of_day >= start or minute_of_day < end
+
+
 def session_id(ctx: Any) -> str | None:
     return ctx.config_repo.get(SESSION_KEY) or None
 
@@ -152,20 +255,24 @@ def forget_session(ctx: Any) -> None:
 
 
 __all__ = [
+    "AUTONOMY_DEFAULTS",
     "CHAT_PERMISSIONS",
     "IDENTITY",
     "LINEAGE_PRESENCE",
     "PERMISSION_PROFILE",
     "REGISTER",
     "TITLE",
+    "autonomy",
     "chat_permissions",
     "enabled",
     "forget_session",
     "identity_text",
+    "in_quiet_hours",
     "is_presence",
     "register_text",
     "remember_session",
     "session_id",
+    "set_autonomy",
     "set_chat_permissions",
     "set_enabled",
 ]

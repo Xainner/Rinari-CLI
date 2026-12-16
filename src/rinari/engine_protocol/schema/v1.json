@@ -76,6 +76,12 @@
     "mcpToolPermissions",
     "soulSettings",
     "presenceState",
+    "presenceQuietHours",
+    "presenceAutonomy",
+    "presenceOrder",
+    "presenceInboxItem",
+    "presenceAction",
+    "presenceUndoStep",
     "desktopState",
     "desktopScreen",
     "networkSettings",
@@ -451,6 +457,13 @@
         "soul.settings.set",
         "presence.get",
         "presence.set",
+        "presence.orders.list",
+        "presence.order.update",
+        "presence.order.delete",
+        "presence.inbox.list",
+        "presence.inbox.seen",
+        "presence.actions.list",
+        "presence.action.undo",
         "desktop.get",
         "desktop.set",
         "desktop.screen",
@@ -898,7 +911,9 @@
         "channel.delivery.updated",
         "session.unread.changed",
         "environment.errand.updated",
-        "environment.errand.finished"
+        "environment.errand.finished",
+        "presence.autonomy.changed",
+        "presence.attention"
       ]
     },
     "attachment": {
@@ -4909,6 +4924,9 @@
             "project"
           ],
           "description": "How a chat Presencia opens may work (plan 0.4.6 §9.2): her full access (default) or what a new chat gets in that project."
+        },
+        "autonomy": {
+          "$ref": "#/$defs/presenceAutonomy"
         }
       },
       "required": [
@@ -7558,6 +7576,422 @@
           "type": "string"
         }
       },
+      "additionalProperties": false
+    },
+    "presenceAutonomy": {
+      "type": "object",
+      "description": "Presencia's autonomy (idea-presencia §5): the brake, quiet hours (local HH:MM, may cross midnight), spending caps in USD (null: no cap) and the periodic pulse in minutes (0: off). presence.set {autonomy} changes any of the first five.",
+      "properties": {
+        "paused": {
+          "type": "boolean"
+        },
+        "quiet_hours": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/presenceQuietHours"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "budget_turn_usd": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "budget_day_usd": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "pulse_minutes": {
+          "type": "integer",
+          "enum": [
+            0,
+            15,
+            30,
+            60,
+            120,
+            240
+          ]
+        },
+        "spent_today_usd": {
+          "type": "number"
+        },
+        "running": {
+          "type": "boolean",
+          "description": "A turn she started on her own is running."
+        },
+        "orders": {
+          "type": "integer",
+          "description": "Active standing orders."
+        }
+      },
+      "required": [
+        "paused",
+        "quiet_hours",
+        "budget_turn_usd",
+        "budget_day_usd",
+        "pulse_minutes",
+        "spent_today_usd",
+        "running",
+        "orders"
+      ],
+      "additionalProperties": false
+    },
+    "presenceOrder": {
+      "type": "object",
+      "description": "A standing order: it wakes Presencia when an event of its categories comes in containing all its words.",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "trigger": {
+          "type": "string",
+          "enum": [
+            "event"
+          ]
+        },
+        "categories": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "chat_finished",
+              "chat_failed",
+              "chat_waiting",
+              "schedule",
+              "channel",
+              "repo",
+              "agency",
+              "system",
+              "proposals"
+            ]
+          }
+        },
+        "words": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "active",
+            "paused"
+          ]
+        },
+        "fired_count": {
+          "type": "integer"
+        },
+        "last_fired_at": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "created_at": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "text",
+        "trigger",
+        "categories",
+        "words",
+        "status",
+        "fired_count",
+        "last_fired_at",
+        "created_at"
+      ],
+      "additionalProperties": false
+    },
+    "presenceInboxItem": {
+      "type": "object",
+      "description": "An event Presencia kept. title is who it is about (a chat, a task, a server) and detail the line worth keeping: the client words the rest. status: matched (an order wants her), woke (a turn of hers took it), filed (kept for the owner) or seen.",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "event": {
+          "type": "string"
+        },
+        "category": {
+          "type": "string",
+          "enum": [
+            "chat_finished",
+            "chat_failed",
+            "chat_waiting",
+            "schedule",
+            "channel",
+            "repo",
+            "agency",
+            "system",
+            "proposals"
+          ]
+        },
+        "session_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "title": {
+          "type": "string"
+        },
+        "detail": {
+          "type": "string"
+        },
+        "attention": {
+          "type": "string",
+          "enum": [
+            "now",
+            "later",
+            "log"
+          ]
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "matched",
+            "woke",
+            "filed",
+            "seen"
+          ]
+        },
+        "order_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "action_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "repeats": {
+          "type": "integer"
+        },
+        "created_at": {
+          "type": "string"
+        },
+        "updated_at": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "event",
+        "category",
+        "session_id",
+        "title",
+        "detail",
+        "attention",
+        "status",
+        "order_id",
+        "action_id",
+        "repeats",
+        "created_at",
+        "updated_at"
+      ],
+      "additionalProperties": false
+    },
+    "presenceUndoStep": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "archive_chat",
+            "forget_memory"
+          ]
+        },
+        "label": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "can",
+            "undone",
+            "failed"
+          ]
+        },
+        "error": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "label",
+        "state"
+      ],
+      "additionalProperties": false
+    },
+    "presenceAction": {
+      "type": "object",
+      "description": "Something Presencia did on her own («Hice sola»): what woke her (an order, a scheduled task, the pulse), what she said, the turn's tokens and cost (null when the model has no price) and what can be undone.",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "turn_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "trigger": {
+          "type": "string",
+          "enum": [
+            "order",
+            "schedule",
+            "pulse"
+          ]
+        },
+        "order_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reason": {
+          "type": "string"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "attention": {
+          "type": "string",
+          "enum": [
+            "now",
+            "later",
+            "log"
+          ]
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "running",
+            "done",
+            "failed",
+            "cancelled",
+            "stopped",
+            "over_budget",
+            "interrupted"
+          ]
+        },
+        "input_tokens": {
+          "type": "integer"
+        },
+        "output_tokens": {
+          "type": "integer"
+        },
+        "cost_usd": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "undo": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/presenceUndoStep"
+          }
+        },
+        "started_at": {
+          "type": "string"
+        },
+        "ended_at": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "turn_id",
+        "trigger",
+        "order_id",
+        "reason",
+        "summary",
+        "attention",
+        "status",
+        "input_tokens",
+        "output_tokens",
+        "cost_usd",
+        "undo",
+        "started_at",
+        "ended_at"
+      ],
+      "additionalProperties": false
+    },
+    "presenceQuietHours": {
+      "type": "object",
+      "description": "Local HH:MM; end may be before start (the hours cross midnight).",
+      "properties": {
+        "start": {
+          "type": "string"
+        },
+        "end": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "start",
+        "end"
+      ],
       "additionalProperties": false
     }
   }

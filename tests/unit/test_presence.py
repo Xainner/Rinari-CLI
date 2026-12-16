@@ -58,12 +58,26 @@ def _on(server) -> dict:
     return response["result"]["presence"]
 
 
+#: A fresh install: no brake, no quiet hours, no caps, no pulse (RC-5, RC-6).
+AUTONOMY_DEFAULT = {
+    "paused": False,
+    "quiet_hours": None,
+    "budget_turn_usd": None,
+    "budget_day_usd": None,
+    "pulse_minutes": 0,
+    "spent_today_usd": 0.0,
+    "running": False,
+    "orders": 0,
+}
+
+
 def test_it_is_off_until_the_owner_turns_it_on(server) -> None:
     assert CAPABILITIES["presence_v1"] is True
     assert _call(server, "presence.get")["result"]["presence"] == {
         "enabled": False,
         "session": None,
         "chat_permissions": "full-access",
+        "autonomy": AUTONOMY_DEFAULT,
     }
     for bad in ({}, {"enabled": "yes"}, {"enabled": 1}):
         error = _call(server, "presence.set", bad)
@@ -81,7 +95,12 @@ def test_turning_it_on_opens_one_conversation_and_keeps_it(server) -> None:
     # Asking again, or turning it off and on, finds the same conversation.
     assert _call(server, "presence.get")["result"]["presence"]["session"]["id"] == session["id"]
     off = _call(server, "presence.set", {"enabled": False})["result"]["presence"]
-    assert off == {"enabled": False, "session": None, "chat_permissions": "full-access"}
+    assert off == {
+        "enabled": False,
+        "session": None,
+        "chat_permissions": "full-access",
+        "autonomy": AUTONOMY_DEFAULT,
+    }
     assert _on(server)["session"]["id"] == session["id"]
 
 

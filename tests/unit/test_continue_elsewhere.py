@@ -408,11 +408,13 @@ def test_presencia_moves_and_the_one_that_stops_being_her_is_a_chat(engines):
     released = _ok(pc, "presence.release", {"language": "es"})
     assert released["released"]["id"] == mine
     assert released["released"]["title"] == "Rinari (anterior)"
-    assert released["presence"] == {
+    assert {k: v for k, v in released["presence"].items() if k != "autonomy"} == {
         "enabled": False,
         "session": None,
         "chat_permissions": "full-access",
     }
+    # Her standing orders and her log belong to this Engine: asleep here.
+    assert released["presence"]["autonomy"]["orders"] == 0
     listed = {s["id"] for s in _ok(pc, "session.list", {})["sessions"]}
     assert mine in listed
     # Adopting again is the same thing, not a new move.

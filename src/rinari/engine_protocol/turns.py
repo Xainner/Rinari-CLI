@@ -361,6 +361,11 @@ class TurnManager:
         from rinari.engine_protocol.chat_hands import ChatHands
 
         self.hands = ChatHands(self)
+        # Presencia's autonomy (idea-presencia §5): her inbox, standing orders
+        # and «Hice sola». It watches every event from here on.
+        from rinari.engine_protocol.autonomy import Autonomy
+
+        self.autonomy = Autonomy(self)
         # The owner's desktop (plan 0.4.6 §8): the platform's backend, found
         # on first use; None where this system has no desktop. Tests set it.
         self.desktop_backend: Any = _UNSET_DESKTOP
@@ -519,6 +524,15 @@ class TurnManager:
             {"kind": "automation", "source": "process_exit", "source_label": names[:200]},
             message,
         )
+
+    def _presence_call(self, turn: Any, tool: str, args: dict[str, Any], ctx: Any) -> Any:
+        """Presencia's own tools: her hands on the chats and her autonomy."""
+        if tool.startswith(("orders.", "autonomy.")):
+            return self.autonomy.call(turn, tool, args, ctx)
+        result = self.hands.call(turn, tool, args, ctx)
+        if tool == "chat.open":
+            self.autonomy.chat_opened(turn, result)
+        return result
 
     def has_active_turn(self, session_id: str) -> bool:
         self._settle(session_id)
@@ -1703,7 +1717,7 @@ class TurnManager:
                     ),
                     **(
                         {
-                            "presence_host": lambda tool, args, ctx: self.hands.call(
+                            "presence_host": lambda tool, args, ctx: self._presence_call(
                                 turn, tool, args, ctx
                             )
                         }

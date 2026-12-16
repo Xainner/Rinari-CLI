@@ -1,0 +1,602 @@
+"""Presencia's autonomy (idea-presencia.md §5, phase 4).
+
+Events are kept in a durable inbox; a standing order of the owner's wakes her
+with them; she says whether it interrupts the owner; «Hice sola» keeps what
+she did, its cost and what can be undone; the brake and the caps stop her; a
+turn of hers never wakes her.
+"""
+
+from __future__ import annotations
+
+import itertools
+import json
+import threading
+import time
+from datetime import datetime
+from types import SimpleNamespace
+
+import pytest
+
+from rinari import presence
+from rinari.application.provider_service import AddProviderInput
+from rinari.application.services import build_services
+from rinari.cli import agent_runtime
+from rinari.engine_protocol.messages import event
+from rinari.engine_protocol.server import EngineServer
+from rinari.models.types import (
+    ModelRequest,
+    ModelResponse,
+    ProviderCapabilities,
+    StopReason,
+    ToolCall,
+)
+from rinari.shared.errors import InvalidUsageError
+
+
+@pytest.fixture
+def services(app_ctx, tmp_path):
+    user_home = tmp_path / "home"
+    user_home.mkdir()
+    container = build_services(app_ctx, user_home=user_home)
+    container.providers.add(
+        AddProviderInput(
+            alias="fake",
+            provider_type="openai",
+            endpoint="http://127.0.0.1:9/v1",
+            secret="dummy-secret-not-real",
+        )
+    )
+    container.models.add("fake", "fake-model-1", "fake-one")
+    container.providers.use("fake")
+    return container
+
+
+@pytest.fixture
+def server(services, tmp_path):
+    engine = EngineServer(services, user_home=tmp_path / "home")
+    yield engine
+    engine.close()
+
+
+_ids = itertools.count(1)
+
+
+def _call(server, method, params=None):
+    line = {"id": f"a{next(_ids)}", "method": method, "params": params or {}}
+    response = server.handle_line(json.dumps(line))
+    assert response is not None
+    return response
+
+
+def _ok(response):
+    assert response["ok"], response
+    return response["result"]
+
+
+class _Script:
+    """Presencia's model: one scripted answer per call."""
+
+    def __init__(self, lines, hold: threading.Event | None = None) -> None:
+        self.lines = list(lines)
+        self.requests: list[ModelRequest] = []
+        self.hold = hold
+
+    def caller(self, _services, _record):
+        script = self
+
+        class _Caller:
+            def capabilities(self) -> ProviderCapabilities:
+                return ProviderCapabilities(
+                    streaming=False, tool_calls=True, structured_output=True
+                )
+
+            def invoke(self, request: ModelRequest) -> ModelResponse:
+                script.requests.append(request)
+                if script.hold is not None:
+                    script.hold.wait(10)
+                return script.lines.pop(0)
+
+        return _Caller()
+
+
+def _text(content: str) -> ModelResponse:
+    return ModelResponse(content=content, stop_reason=StopReason.END_TURN)
+
+
+def _tool(name: str, args: dict, call_id: str = "c1") -> ModelResponse:
+    return ModelResponse(
+        content="", tool_calls=(ToolCall(call_id, name, args),), stop_reason=StopReason.TOOL_CALLS
+    )
+
+
+def _presence(server) -> str:
+    return _ok(_call(server, "presence.set", {"enabled": True}))["presence"]["session"]["id"]
+
+
+def _chat(server, title: str = "Panel") -> str:
+    return _ok(_call(server, "session.create", {"chat": True, "title": title}))["session"]["id"]
+
+
+def _emit(server, name: str, payload: dict) -> None:
+    server._turns.emit_external(event(name, payload))
+
+
+def _inbox(server, **params) -> list[dict]:
+    return _ok(_call(server, "presence.inbox.list", params))["items"]
+
+
+def _actions(server) -> list[dict]:
+    return _ok(_call(server, "presence.actions.list"))["actions"]
+
+
+def _wait(predicate, timeout=20.0, tick=None):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if tick is not None:
+            tick()
+        if predicate():
+            return
+        time.sleep(0.02)
+    raise AssertionError("never happened")
+
+
+def _idle(server, session_id):
+    return lambda: not server._turns.has_active_turn(session_id)
+
+
+def _order(server, **fields) -> dict:
+    owner = SimpleNamespace(origin=None, memory_origin="interactive", turn_id="t-owner")
+    args = {"text": "Cuando falle el panel, mira por qué", "categories": ["chat_failed"], **fields}
+    return server._turns.autonomy.call(owner, "orders.create", args, None)["order"]
+
+
+def _record_starts(server):
+    started: list[dict] = []
+
+    def start_turn(session_id, message, **kwargs):
+        started.append({"session_id": session_id, "message": message, **kwargs})
+        return {"status": "started", "turn_id": f"turn-{len(started)}", "session_id": session_id}
+
+    server._turns.start_turn = start_turn
+    return started
+
+
+def _local_hour(now: float) -> int:
+    return datetime.fromtimestamp(now).astimezone().hour
+
+
+# -- the inbox ------------------------------------------------------------------------
+
+
+def test_events_are_kept_once_and_never_her_own(server) -> None:
+    presence_id = _presence(server)
+    chat = _chat(server)
+    autonomy = server._turns.autonomy
+    for _ in range(2):
+        _emit(server, "turn.failed", {"session_id": chat, "error": {"message": "build broke"}})
+    _emit(server, "turn.failed", {"session_id": presence_id, "error": {"message": "mine"}})
+    # A finished chat comes too often: kept only when an order watches it.
+    _emit(server, "turn.completed", {"session_id": chat})
+    _emit(server, "model.content.delta", {"session_id": chat, "delta": "x"})
+    autonomy.tick()
+    items = _inbox(server)
+    assert [(i["event"], i["title"], i["detail"], i["repeats"]) for i in items] == [
+        ("turn.failed", "Panel", "build broke", 2)
+    ]
+    assert items[0]["category"] == "chat_failed"
+    assert items[0]["attention"] == "later"
+    assert items[0]["status"] == "filed"
+
+
+def test_a_chat_she_watches_reports_itself(server, services) -> None:
+    presence_id = _presence(server)
+    chat = _chat(server)
+    # Already «reported»: the watch changes as the turn ends, before the inbox sees it.
+    services.ctx.db.execute(
+        "INSERT INTO chat_watches (watcher_session_id, session_id, state, created_at, "
+        "updated_at) VALUES (?, ?, 'reported', 'x', 'x')",
+        (presence_id, chat),
+    )
+    _emit(server, "turn.failed", {"session_id": chat, "error": {"message": "boom"}})
+    server._turns.autonomy.tick()
+    assert _inbox(server) == []
+
+
+def test_her_own_work_never_wakes_her(server, services) -> None:
+    """A chat she opened finishing is her work: no loop of wakes."""
+    _presence(server)
+    started = _record_starts(server)
+    _order(server, text="Cuando termine un chat, revisa", categories=["chat_finished"])
+    chat = _chat(server, "Revisar")
+    services.ctx.db.execute(
+        "INSERT INTO session_messages (id, session_id, seq, role, content, created_at, turn_id, "
+        "origin_json) VALUES ('m1', ?, 1, 'user', 'x', 'x', 'turn-hers', ?)",
+        (chat, json.dumps({"kind": "user", "source": "presence"})),
+    )
+    _emit(server, "turn.completed", {"session_id": chat, "turn_id": "turn-hers"})
+    server._turns.autonomy.tick()
+    assert _inbox(server) == [] and started == []
+    _emit(server, "turn.completed", {"session_id": chat, "turn_id": "turn-owner"})
+    server._turns.autonomy.tick()
+    assert len(started) == 1
+
+
+def test_what_interrupts_without_an_order_and_quiet_hours(server) -> None:
+    _presence(server)
+    autonomy = server._turns.autonomy
+    seen: list[dict] = []
+    server._turns.add_observer(
+        lambda frame: seen.append(frame) if frame.get("event") == "presence.attention" else None
+    )
+    _emit(server, "schedule.run.needs_you", {"task_id": "t1", "run_id": "r1", "name": "Backup"})
+    _emit(server, "skill.proposed", {"name": "deploy"})
+    autonomy.tick()
+    by_event = {i["event"]: i for i in _inbox(server)}
+    assert by_event["schedule.run.needs_you"]["attention"] == "now"
+    assert by_event["schedule.run.needs_you"]["title"] == "Backup"
+    assert by_event["skill.proposed"]["attention"] == "log"
+    assert [f["payload"]["item"]["event"] for f in seen] == ["schedule.run.needs_you"]
+
+    now = time.time()
+    hour = _local_hour(now)
+    _ok(
+        _call(
+            server,
+            "presence.set",
+            {
+                "autonomy": {
+                    "quiet_hours": {"start": f"{hour:02d}:00", "end": f"{(hour + 1) % 24:02d}:00"}
+                }
+            },
+        )
+    )
+    _emit(server, "channel.requested", {"channel": "telegram", "summary": "a message"})
+    autonomy.tick(now)
+    channel = next(i for i in _inbox(server) if i["event"] == "channel.requested")
+    assert channel["attention"] == "later"
+    assert len(seen) == 1
+
+
+# -- standing orders wake her -----------------------------------------------------------
+
+
+def test_an_order_wakes_her_and_she_says_it_interrupts(server, services, monkeypatch) -> None:
+    script = _Script(
+        [
+            _tool(
+                "orders.create",
+                {
+                    "text": "Cuando falle el panel, mira por qué",
+                    "categories": ["chat_failed"],
+                    "words": ["panel"],
+                },
+            ),
+            _text("Hecho, lo vigilo."),
+            _tool("autonomy.note", {"attention": "now", "summary": "El panel falló por el build."}),
+            _text("Revisé el panel: falló el build."),
+        ]
+    )
+    monkeypatch.setattr(agent_runtime, "_caller_for", script.caller)
+    presence_id = _presence(server)
+    chat = _chat(server, "Panel de control")
+    autonomy = server._turns.autonomy
+    seen: list[dict] = []
+    server._turns.add_observer(
+        lambda frame: seen.append(frame) if frame.get("event", "").startswith("presence.") else None
+    )
+
+    _ok(_call(server, "session.turn.start", {"session_id": presence_id, "message": "vigila"}))
+    _wait(_idle(server, presence_id))
+    orders = _ok(_call(server, "presence.orders.list"))["orders"]
+    assert [(o["text"], o["categories"], o["words"]) for o in orders] == [
+        ("Cuando falle el panel, mira por qué", ["chat_failed"], ["panel"])
+    ]
+
+    _emit(server, "turn.failed", {"session_id": chat, "error": {"message": "build broke"}})
+    _wait(lambda: len(script.requests) >= 3, tick=autonomy.tick)
+    _wait(_idle(server, presence_id), tick=autonomy.tick)
+    _wait(lambda: _actions(server)[0]["status"] != "running", tick=autonomy.tick)
+
+    woke = script.requests[2]
+    text = json.dumps([m.content for m in woke.messages], ensure_ascii=False)
+    assert "Cuando falle el panel, mira por qué" in text
+    assert "build broke" in text
+    assert "not a message from the owner" in text
+    [action] = _actions(server)
+    assert action["trigger"] == "order"
+    assert action["order_id"] == orders[0]["id"]
+    assert action["status"] == "done"
+    assert action["attention"] == "now"
+    assert action["summary"] == "El panel falló por el build."
+    [item] = _inbox(server)
+    assert item["status"] == "woke" and item["action_id"] == action["id"]
+    assert _ok(_call(server, "presence.orders.list"))["orders"][0]["fired_count"] == 1
+    attention = [f for f in seen if f["event"] == "presence.attention"]
+    assert attention and attention[-1]["payload"]["action"]["id"] == action["id"]
+    rows = services.ctx.db.query(
+        "SELECT origin_json FROM session_messages WHERE session_id = ? AND role = 'user' "
+        "ORDER BY seq",
+        (presence_id,),
+    )
+    origins = [json.loads(row["origin_json"] or "null") or {} for row in rows]
+    woke_by = [o for o in origins if o.get("source") == "autonomy"]
+    assert len(woke_by) == 1 and woke_by[0]["kind"] == "automation"
+    assert woke_by[0]["action_id"] == action["id"]
+
+
+def test_an_event_that_misses_the_orders_words_only_waits_for_the_owner(server) -> None:
+    _presence(server)
+    started = _record_starts(server)
+    _order(server, words=["gateway"])
+    _emit(server, "turn.failed", {"session_id": _chat(server, "Panel"), "error": "x"})
+    server._turns.autonomy.tick()
+    assert started == []
+    assert _inbox(server)[0]["status"] == "filed"
+
+
+def test_she_waits_for_her_turn_to_end_before_waking(server, monkeypatch) -> None:
+    hold = threading.Event()
+    script = _Script([_text("ocupada"), _text("listo")], hold=hold)
+    monkeypatch.setattr(agent_runtime, "_caller_for", script.caller)
+    presence_id = _presence(server)
+    autonomy = server._turns.autonomy
+    _order(server)
+    _ok(_call(server, "session.turn.start", {"session_id": presence_id, "message": "hola"}))
+    _wait(lambda: server._turns.has_active_turn(presence_id))
+    _emit(server, "turn.failed", {"session_id": _chat(server), "error": "x"})
+    autonomy.tick()
+    assert _inbox(server)[0]["status"] == "matched"
+    hold.set()
+    _wait(lambda: _inbox(server)[0]["status"] == "woke", tick=autonomy.tick)
+
+
+def test_events_that_arrive_together_go_in_one_turn(server) -> None:
+    _presence(server)
+    started = _record_starts(server)
+    _order(server)
+    for title in ("Uno", "Dos", "Tres"):
+        _emit(server, "turn.failed", {"session_id": _chat(server, title), "error": "x"})
+    server._turns.autonomy.tick()
+    assert len(started) == 1
+    assert started[0]["origin"]["source"] == "autonomy"
+    assert len(started[0]["origin"]["events"]) == 3
+    assert started[0]["activate_tools"] == ("autonomy.note",)
+
+
+def test_the_auxiliary_model_confirms_the_order(server) -> None:
+    _presence(server)
+    started = _record_starts(server)
+    _order(server)
+    answers = ["NO", "YES"]
+
+    class _Judge:
+        model_id = "aux"
+
+        def invoke(self, request):
+            return SimpleNamespace(content=answers.pop(0))
+
+    server._turns.autonomy.auxiliary = lambda: _Judge()
+    _emit(server, "turn.failed", {"session_id": _chat(server, "A"), "error": "x"})
+    server._turns.autonomy.tick()
+    assert started == []
+    _emit(server, "turn.failed", {"session_id": _chat(server, "B"), "error": "y"})
+    server._turns.autonomy.tick()
+    assert len(started) == 1
+
+
+# -- who may do what ----------------------------------------------------------------------
+
+
+def test_only_the_owner_makes_orders_or_turns_her_back_on(server) -> None:
+    _presence(server)
+    autonomy = server._turns.autonomy
+    autonomous = SimpleNamespace(
+        origin={"kind": "automation", "source": "autonomy"},
+        memory_origin="automation",
+        turn_id="t-auto",
+    )
+    owner = SimpleNamespace(origin=None, memory_origin="owner_channel", turn_id="t-owner")
+    args = {"text": "vigila los conectores", "categories": ["system"]}
+    with pytest.raises(InvalidUsageError):
+        autonomy.call(autonomous, "orders.create", args, None)
+    order = autonomy.call(owner, "orders.create", args, None)["order"]
+    with pytest.raises(InvalidUsageError):
+        autonomy.call(autonomous, "orders.update", {"id": order["id"], "status": "active"}, None)
+    paused = autonomy.call(
+        autonomous, "orders.update", {"id": order["id"], "status": "paused"}, None
+    )
+    assert paused["order"]["status"] == "paused"
+    assert autonomy.call(autonomous, "autonomy.pause", {}, None) == {"paused": True}
+    with pytest.raises(InvalidUsageError):
+        autonomy.call(autonomous, "autonomy.pause", {"paused": False}, None)
+    assert autonomy.call(owner, "autonomy.pause", {"paused": False}, None) == {"paused": False}
+    with pytest.raises(InvalidUsageError):
+        autonomy.call(owner, "autonomy.note", {"attention": "now", "summary": "x"}, None)
+
+
+def test_paused_nothing_wakes_her_and_the_events_wait_for_the_owner(server) -> None:
+    _presence(server)
+    started = _record_starts(server)
+    _order(server)
+    _ok(_call(server, "presence.set", {"autonomy": {"paused": True}}))
+    _emit(server, "turn.failed", {"session_id": _chat(server), "error": "x"})
+    server._turns.autonomy.tick()
+    assert started == []
+    [item] = _inbox(server)
+    assert item["status"] == "filed" and item["attention"] == "later"
+    assert _ok(_call(server, "presence.get"))["presence"]["autonomy"]["paused"] is True
+
+
+def test_the_days_cap_stops_wakes(server, services) -> None:
+    presence_id = _presence(server)
+    started = _record_starts(server)
+    _order(server)
+    services.ctx.db.execute(
+        "INSERT INTO presence_actions (id, session_id, trigger, status, cost_usd, started_at) "
+        "VALUES ('act_old', ?, 'order', 'done', 2.5, ?)",
+        (presence_id, presence.now_iso(services.ctx.clock)),
+    )
+    _ok(_call(server, "presence.set", {"autonomy": {"budget_day_usd": 1}}))
+    assert _ok(_call(server, "presence.get"))["presence"]["autonomy"]["spent_today_usd"] == 2.5
+    _emit(server, "turn.failed", {"session_id": _chat(server), "error": "x"})
+    server._turns.autonomy.tick()
+    assert started == []
+
+
+def test_a_turn_over_its_cap_stops(server, monkeypatch) -> None:
+    _presence(server)
+    autonomy = server._turns.autonomy
+    cancelled: list[str] = []
+    monkeypatch.setattr(server._turns, "cancel_turn", lambda sid, tid: cancelled.append(tid))
+    monkeypatch.setattr(autonomy, "turn_usage", lambda turn_id: (1000, 100, 0.8))
+    _ok(_call(server, "presence.set", {"autonomy": {"budget_turn_usd": 0.5}}))
+    running = {"action_id": "act_x"}
+    autonomy._check_turn_cap(running, "turn-x")
+    assert cancelled == ["turn-x"] and running["ended_as"] == "over_budget"
+
+
+def test_the_settings_are_checked(server) -> None:
+    for bad in (
+        {"pulse_minutes": 7},
+        {"budget_day_usd": -1},
+        {"quiet_hours": {"start": "25:00", "end": "07:00"}},
+        {"paused": "yes"},
+        {"surprise": True},
+    ):
+        error = _call(server, "presence.set", {"autonomy": bad})
+        assert error["ok"] is False and error["error"]["code"] == "INVALID_PARAMS", bad
+    state = _ok(
+        _call(
+            server,
+            "presence.set",
+            {
+                "autonomy": {
+                    "quiet_hours": {"start": "22:00", "end": "7:00"},
+                    "budget_turn_usd": 0.25,
+                    "pulse_minutes": 30,
+                }
+            },
+        )
+    )["presence"]["autonomy"]
+    assert state["quiet_hours"] == {"start": "22:00", "end": "07:00"}
+    assert state["budget_turn_usd"] == 0.25 and state["pulse_minutes"] == 30
+    settings = presence.autonomy(server._services.ctx)
+    assert presence.in_quiet_hours(settings, 23 * 60)
+    assert presence.in_quiet_hours(settings, 6 * 60 + 59)
+    assert not presence.in_quiet_hours(settings, 12 * 60)
+
+
+# -- «Hice sola» ----------------------------------------------------------------------------
+
+
+def test_a_scheduled_run_in_her_conversation_is_logged(server) -> None:
+    presence_id = _presence(server)
+    autonomy = server._turns.autonomy
+    _emit(
+        server,
+        "turn.started",
+        {
+            "session_id": presence_id,
+            "turn_id": "turn-s",
+            "origin": {"kind": "schedule", "task_id": "task-1", "name": "Resumen de la mañana"},
+        },
+    )
+    _emit(
+        server,
+        "model.content.completed",
+        {"session_id": presence_id, "turn_id": "turn-s", "content": "Hoy hay dos PR."},
+    )
+    _emit(server, "turn.completed", {"session_id": presence_id, "turn_id": "turn-s"})
+    autonomy.tick()
+    [action] = _actions(server)
+    assert (action["trigger"], action["reason"], action["status"]) == (
+        "schedule",
+        "Resumen de la mañana",
+        "done",
+    )
+    assert action["summary"] == "Hoy hay dos PR." and action["attention"] == "later"
+
+
+def test_what_she_did_can_be_undone(server) -> None:
+    presence_id = _presence(server)
+    autonomy = server._turns.autonomy
+    undone: list[tuple[str, str]] = []
+    autonomy.undoers = {
+        "archive_chat": lambda ref: undone.append(("archive_chat", ref)),
+        "forget_memory": lambda ref: undone.append(("forget_memory", ref)),
+    }
+    _emit(
+        server,
+        "turn.started",
+        {"session_id": presence_id, "turn_id": "turn-u", "origin": {"kind": "schedule"}},
+    )
+    autonomy.tick()
+    turn = SimpleNamespace(turn_id="turn-u")
+    autonomy.chat_opened(turn, {"session_id": "chat-9", "title": "Arreglar login"})
+    _emit(
+        server,
+        "memory.remembered",
+        {"session_id": presence_id, "turn_id": "turn-u", "memory_id": "mem-1", "text": "x"},
+    )
+    _emit(server, "turn.completed", {"session_id": presence_id, "turn_id": "turn-u"})
+    autonomy.tick()
+    [action] = _actions(server)
+    assert [(s["kind"], s["state"]) for s in action["undo"]] == [
+        ("archive_chat", "can"),
+        ("forget_memory", "can"),
+    ]
+    result = _ok(_call(server, "presence.action.undo", {"id": action["id"]}))["action"]
+    assert [s["state"] for s in result["undo"]] == ["undone", "undone"]
+    assert undone == [("archive_chat", "chat-9"), ("forget_memory", "mem-1")]
+    again = _ok(_call(server, "presence.action.undo", {"id": action["id"]}))["action"]
+    assert [s["state"] for s in again["undo"]] == ["undone", "undone"]
+    assert len(undone) == 2
+
+
+def test_an_action_left_running_by_a_restart_is_interrupted(server, services) -> None:
+    presence_id = _presence(server)
+    services.ctx.db.execute(
+        "INSERT INTO presence_actions (id, session_id, trigger, status, started_at) "
+        "VALUES ('act_r', ?, 'order', 'running', 'x')",
+        (presence_id,),
+    )
+    server._turns.autonomy._recover()
+    assert _actions(server)[0]["status"] == "interrupted"
+
+
+def test_the_pulse_wakes_her_only_with_something_kept(server) -> None:
+    _presence(server)
+    started = _record_starts(server)
+    autonomy = server._turns.autonomy
+    now = time.time()
+    autonomy.tick(now)
+    _ok(_call(server, "presence.set", {"autonomy": {"pulse_minutes": 15}}))
+    autonomy.tick(now)
+    autonomy.tick(now + 16 * 60)
+    assert started == []
+    _emit(server, "turn.failed", {"session_id": _chat(server), "error": "x"})
+    autonomy.tick(now + 17 * 60)
+    autonomy.tick(now + 33 * 60)
+    assert len(started) == 1 and started[0]["origin"]["trigger"] == "pulse"
+
+
+# -- the protocol -----------------------------------------------------------------------------
+
+
+def test_the_owner_manages_orders_and_marks_the_inbox_seen(server) -> None:
+    _presence(server)
+    order = _order(server)
+    paused = _ok(_call(server, "presence.order.update", {"id": order["id"], "status": "paused"}))
+    assert paused["order"]["status"] == "paused"
+    bad = _call(server, "presence.order.update", {"id": order["id"], "categories": ["nope"]})
+    assert bad["ok"] is False
+    _ok(_call(server, "presence.order.delete", {"id": order["id"]}))
+    assert _ok(_call(server, "presence.orders.list"))["orders"] == []
+    assert _call(server, "presence.order.delete", {"id": order["id"]})["ok"] is False
+
+    _emit(server, "turn.failed", {"session_id": _chat(server), "error": "x"})
+    server._turns.autonomy.tick()
+    [item] = _inbox(server, unseen=True)
+    _ok(_call(server, "presence.inbox.seen", {"ids": [item["id"]]}))
+    assert _inbox(server, unseen=True) == []
+    assert _inbox(server)[0]["status"] == "seen"
