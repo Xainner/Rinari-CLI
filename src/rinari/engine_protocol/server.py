@@ -648,6 +648,14 @@ class EngineServer:
         self._dispatcher.register("presence.inbox.seen", autonomy.inbox_seen)
         self._dispatcher.register("presence.actions.list", autonomy.actions_list)
         self._dispatcher.register("presence.action.undo", autonomy.action_undo)
+        # Conversation by voice (idea-conversacion.md): the voice layer listens and
+        # speaks; the chat does the work through delegation.
+        from rinari.voice.service import VoiceService
+
+        self._voice = VoiceService(
+            self._services, self._turns.emit_external, turns=self._turns, autonomy=autonomy
+        )
+        self._voice.register(self._dispatcher)
         self._dispatcher.register("desktop.get", self._desktop_get)
         self._dispatcher.register("desktop.set", self._desktop_set)
         self._dispatcher.register("desktop.screen", self._desktop_screen)
@@ -942,6 +950,8 @@ class EngineServer:
         self._schedule.close()
         self._resume.close()
         self._turns.autonomy.close()
+        if hasattr(self, "_voice"):
+            self._voice.close()
         if self._services.job_watches is not None:
             self._services.job_watches.close()
         self._services.mcp.stop_background()

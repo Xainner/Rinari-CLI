@@ -1,0 +1,543 @@
+"""Conversation by voice (idea-conversacion.md): settings, the GPT-Live layer,
+who speaks, and a call with a fake layer and fake turns. No network, no audio."""
+
+from __future__ import annotations
+
+import json
+import queue
+import time
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+from rinari import presence
+from rinari.application.provider_service import AddProviderInput
+from rinari.application.services import build_services
+from rinari.shared.errors import InvalidUsageError
+from rinari.storage.records import SessionMessageRecord
+from rinari.voice import identity
+from rinari.voice.approvals import VoiceChallenge
+from rinari.voice.layers import GPT_LIVE, GptLiveTransport, VoiceTransportError
+from rinari.voice.service import VoiceService
+from rinari.voice.settings import VoiceSettings
+
+
+@pytest.fixture
+def voice_env(app_ctx, tmp_path):
+    services = build_services(app_ctx)
+    openai = services.providers.add(
+        AddProviderInput(
+            alias="openai",
+            provider_type="openai",
+            auth_method="api-key",
+            secret="synthetic-secret",
+            endpoint="https://api.openai.com/v1",
+        )
+    )
+    model = services.models.add(openai.id, "brain-a", "brain-a")
+    services.models.use(model.id)
+    session = services.sessions.new(tmp_path, forced_chat=True)
+    return services, openai, session
+
+
+def _turn_on(services, provider, **extra):
+    return VoiceSettings(services).update({"enabled": True, "provider_id": provider.id, **extra})
+
+
+def _say(services, session_id, role, text):
+    services.ctx.message_repo.append_many(
+        session_id,
+        [
+            SessionMessageRecord(
+                id=services.ctx.ids.new("msg"),
+                session_id=session_id,
+                seq=0,
+                role=role,
+                content=text,
+                tool_calls=None,
+                tool_call_id=None,
+                name=None,
+                created_at="2026-12-16T00:00:00Z",
+            )
+        ],
+    )
+
+
+class Socket:
+    def __init__(self) -> None:
+        self.events: queue.Queue = queue.Queue()
+        self.sent: list[dict] = []
+
+    def send(self, raw: str) -> None:
+        data = json.loads(raw)
+        self.sent.append(data)
+        if data["type"] == "session.close":
+            self.events.put({"type": "session.closed", "usage": {"seconds": 120}})
+
+    def recv(self, timeout: float) -> str:
+        try:
+            return json.dumps(self.events.get(timeout=timeout))
+        except queue.Empty:
+            raise TimeoutError from None
+
+    def close(self) -> None:
+        pass
+
+    def types(self) -> list[str]:
+        return [item["type"] for item in self.sent]
+
+
+class Layer:
+    def __init__(self) -> None:
+        self.socket = Socket()
+        self.opened: list[dict] = []
+
+    def open(self, secret, **kwargs):
+        self.opened.append({"secret": secret, **kwargs})
+        return "live_1", "v=0\r\nanswer"
+
+    def attach(self, secret, remote_id):
+        return self.socket
+
+
+class Turns:
+    """Just enough of the turn manager: what a call starts, steers and hears."""
+
+    def __init__(self) -> None:
+        self.observers: list = []
+        self.active: set[str] = set()
+        self.started: list[dict] = []
+        self.steered: list[dict] = []
+        self.approvals: list[dict] = []
+        self.resolved: list[tuple] = []
+        self.questions = SimpleNamespace(list=lambda _sid: {"questions": []})
+
+    def add_observer(self, observer) -> None:
+        self.observers.append(observer)
+
+    def emit(self, name: str, payload: dict) -> None:
+        for observer in self.observers:
+            observer({"event": name, "payload": payload})
+
+    def has_active_turn(self, session_id: str) -> bool:
+        return session_id in self.active
+
+    def start_turn(self, session_id, message, reasoning=None, **kwargs):
+        self.started.append({"session_id": session_id, "message": message, **kwargs})
+        self.active.add(session_id)
+        return {"turn_id": f"turn_{len(self.started)}"}
+
+    def steer(self, session_id, message, **kwargs):
+        self.steered.append({"session_id": session_id, "message": message, **kwargs})
+        return {"turn_id": "turn_1", "steer_id": "turn_1:steer_1", "delivery": "steer"}
+
+    def runtime_state(self):
+        return {"active_turns": [], "pending_approvals": list(self.approvals)}
+
+    def resolve_approval(self, approval_id, decision):
+        self.resolved.append((approval_id, decision))
+        return {"approval_id": approval_id, "decision": decision}
+
+    def emit_persisted_activity(self, *args, **kwargs):
+        pass
+
+    def cancel_turn(self, session_id, turn_id=None):
+        return {"cancelled": True}
+
+
+def until(predicate, seconds: float = 3.0):
+    deadline = time.monotonic() + seconds
+    while not predicate():
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(0.01)
+
+
+def _call(services, session, layer=None, turns=None, emitted=None):
+    layer = layer or Layer()
+    turns = turns or Turns()
+    voice = VoiceService(
+        services, (emitted if emitted is not None else []).append, turns=turns, transport=layer
+    )
+    call = voice.start(
+        {"request_id": "req_1", "session_id": session.id, "sdp": "v=0\r\noffer", "language": "es"}
+    )
+    owner = {"call_id": call["id"], "request_id": "req_1"}
+    until(lambda: voice.signaling(owner)["sdp"] == "v=0\r\nanswer")
+    voice.client_ready(owner)
+    return voice, layer, turns, owner
+
+
+# -- settings ------------------------------------------------------------------------
+
+
+def test_settings_start_off_and_only_take_what_the_user_may_choose(voice_env):
+    services, openai, _ = voice_env
+    settings = VoiceSettings(services)
+    first = settings.get()
+    assert first["enabled"] is False and first["wake_enabled"] is False
+    assert first["layer"] == "gpt-live" and first["model"] == "gpt-live-1.1"
+    assert first["voice"] == "marin" and first["daily_cap_usd"] is None
+    assert first["spoken_approvals"] is True and first["idle_hangup_seconds"] == 120
+    saved = settings.update(
+        {"enabled": True, "provider_id": openai.id, "daily_cap_usd": 2, "voice": "luciernaga"}
+    )
+    assert saved["daily_cap_usd"] == 2 and saved["voice"] == "luciernaga"
+    assert settings.update({"voice": {"id": "voice_abc123"}})["voice"] == {"id": "voice_abc123"}
+    assert settings.catalog()["layers"][0]["connections"] == [{"id": openai.id, "name": "openai"}]
+    other = services.providers.add(
+        AddProviderInput(
+            alias="gateway",
+            provider_type="custom",
+            auth_method="api-key",
+            secret="other",
+            endpoint="https://example.test/v1",
+        )
+    )
+    for patch in (
+        {"provider_id": other.id},
+        {"api_key": "no"},
+        {"daily_cap_usd": 0},
+        {"daily_cap_usd": "2"},
+        {"idle_hangup_seconds": 5},
+        {"wake_threshold": float("nan")},
+        {"wake_enabled": "true"},
+        {"model": "gpt-live-1"},
+        {"voice": "Not A Voice!"},
+        {"voice": {"id": "nope"}},
+        {"language": "fr"},
+    ):
+        with pytest.raises(InvalidUsageError):
+            settings.update(patch)
+    assert settings.get()["voice"] == {"id": "voice_abc123"}
+
+
+# -- the GPT-Live layer ----------------------------------------------------------------
+
+
+def test_gpt_live_opens_with_client_delegation_and_a_media_only_renderer():
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(
+            201, json={"session": {"id": "live_1"}, "transport": {"sdp": "v=0\r\nanswer"}}
+        )
+
+    transport = GptLiveTransport(httpx.Client(transport=httpx.MockTransport(handler)))
+    remote, answer = transport.open(
+        "synthetic-secret",
+        model="gpt-live-1.1",
+        sdp="v=0\r\noffer",
+        instructions="soul",
+        voice={"id": "voice_x"},
+        history=[{"type": "message", "role": "user", "content": []}],
+    )
+    assert (remote, answer) == ("live_1", "v=0\r\nanswer")
+    body = json.loads(requests[0].content)
+    session = body["session"]
+    assert session["model"] == "gpt-live-1.1" and session["store"] is False
+    assert session["delegation"] == {"type": "client"}
+    assert session["audio"]["output"]["voice"] == {"id": "voice_x"}
+    assert session["client"]["data_channel"]["allowed_client_events"] == []
+    assert body["transport"] == {"type": "webrtc", "sdp": "v=0\r\noffer"}
+    assert requests[0].headers["authorization"] == "Bearer synthetic-secret"
+
+
+def test_gpt_live_errors_never_carry_the_providers_body():
+    transport = GptLiveTransport(
+        httpx.Client(
+            transport=httpx.MockTransport(
+                lambda request: httpx.Response(400, json={"error": "secret prompt text"})
+            )
+        )
+    )
+    with pytest.raises(VoiceTransportError) as caught:
+        transport.open(
+            "k", model="gpt-live-1.1", sdp="v=0", instructions="x", voice="marin", history=[]
+        )
+    assert "secret prompt" not in str(caught.value) and "400" in str(caught.value)
+
+
+def test_a_layer_prices_talking_and_standby_apart():
+    assert GPT_LIVE.cost(60) == 0.05
+    assert GPT_LIVE.cost(60, 60) == 0.07
+
+
+# -- who speaks --------------------------------------------------------------------------
+
+
+def test_the_voice_speaks_as_the_chat_and_as_presencia_in_hers(voice_env, tmp_path):
+    services, _openai, session = voice_env
+    plain = identity.instructions(services, session, "es")
+    assert "Talking aloud" in plain and "Speak Spanish" in plain
+    assert "Presencia" not in plain
+    services.ctx.session_repo.set_lineage(session.id, None, presence.LINEAGE_PRESENCE, None)
+    hers = services.sessions.show(session.id)
+    spoken = identity.instructions(services, hers, "en")
+    assert "This conversation: Presencia" in spoken and "How you talk here" in spoken
+    assert "Speak English" in spoken and "¿En qué puedo ayudarte?" in spoken
+
+
+def test_the_call_opens_knowing_the_chat(voice_env):
+    services, _openai, session = voice_env
+    _say(services, session.id, "user", "arregla la CI")
+    _say(services, session.id, "assistant", "Listo, pasó.")
+    notes = identity.opening_notes(services, session, busy=True)
+    items = identity.history(services, session, notes)
+    roles = [item["role"] for item in items]
+    assert roles == ["user", "assistant", "developer"]
+    assert items[1]["content"][0] == {"type": "output_text", "text": "Listo, pasó."}
+    assert "working on something right now" in items[2]["content"][0]["text"]
+
+
+# -- a call --------------------------------------------------------------------------------
+
+
+def test_a_call_needs_voice_on_a_connection_and_room_in_the_cap(voice_env):
+    services, openai, session = voice_env
+    voice = VoiceService(services, [].append, turns=Turns(), transport=Layer())
+    start = {"request_id": "r", "session_id": session.id, "sdp": "v=0\r\noffer"}
+    with pytest.raises(InvalidUsageError, match="off"):
+        voice.start(start)
+    VoiceSettings(services).update({"enabled": True})
+    with pytest.raises(InvalidUsageError, match="connection"):
+        voice.start(start)
+    _turn_on(services, openai, daily_cap_usd=1)
+    services.ctx.db.execute(
+        "INSERT INTO conversation_calls (id,session_id,request_id,state,layer,model,provider_id,"
+        "created_at,updated_at,cost_usd) VALUES ('voice_old',?,'old','closed','gpt-live',"
+        "'gpt-live-1.1',?,?,?,1.5)",
+        (session.id, openai.id, voice._day_start(), voice._day_start()),
+    )
+    with pytest.raises(InvalidUsageError, match="cap"):
+        voice.start(start)
+
+
+def test_what_the_owner_asks_by_voice_becomes_the_chats_work_and_comes_back(voice_env):
+    services, openai, session = voice_env
+    _turn_on(services, openai)
+    emitted: list = []
+    voice, layer, turns, owner = _call(services, session, emitted=emitted)
+    opened = layer.opened[0]
+    assert opened["model"] == "gpt-live-1.1" and opened["voice"] == "marin"
+    assert "Talking aloud" in opened["instructions"]
+    until(lambda: "session.instructions.append" in layer.socket.types())  # the greeting
+
+    layer.socket.events.put(
+        {
+            "type": "session.input_transcript.delta",
+            "event_id": "e1",
+            "delta": "revisa si pasó la CI",
+            "start_ms": 1000,
+            "end_ms": 2000,
+        }
+    )
+    layer.socket.events.put(
+        {
+            "type": "session.delegation.created",
+            "event_id": "e2",
+            "delegation": {"id": "d1", "target": "client"},
+        }
+    )
+    until(lambda: turns.started)
+    started = turns.started[0]
+    assert started["display_message"] == "revisa si pasó la CI"
+    assert (
+        started["message"].startswith("revisa si pasó la CI")
+        and "Said by voice" in started["message"]
+    )
+    assert started["origin"]["voice"]["call_id"] == owner["call_id"]
+
+    turns.emit(
+        "turn.completed",
+        {"session_id": session.id, "turn_id": "turn_1", "content": "Pasó, todo verde."},
+    )
+    until(
+        lambda: any(
+            item.get("content", "").startswith("Result: Pasó") for item in layer.socket.sent
+        )
+    )
+    result = next(
+        item for item in layer.socket.sent if item.get("content", "").startswith("Result")
+    )
+    assert result["type"] == "session.commentary.append" and result["delegation_id"] == "d1"
+    assert any(e["event"] == "voice.transcript.updated" for e in emitted)
+
+    # A replayed event (the control connection repeats its last seconds) counts once.
+    layer.socket.events.put(
+        {
+            "type": "session.delegation.created",
+            "event_id": "e2",
+            "delegation": {"id": "d1", "target": "client"},
+        }
+    )
+    voice.hang_up_request(owner)
+    until(lambda: voice.get(owner)["state"] == "closed")
+    assert len(turns.started) == 1
+    call = voice.get(owner)
+    assert call["usage"]["seconds"] == 120 and call["cost_usd"] == pytest.approx(0.1)
+
+
+def test_speech_while_the_chat_works_steers_it(voice_env):
+    services, openai, session = voice_env
+    _turn_on(services, openai)
+    turns = Turns()
+    turns.active.add(session.id)
+    voice, layer, turns, owner = _call(services, session, turns=turns)
+    layer.socket.events.put(
+        {
+            "type": "session.input_transcript.delta",
+            "event_id": "e1",
+            "delta": "mejor en inglés",
+            "start_ms": 1,
+            "end_ms": 2,
+        }
+    )
+    layer.socket.events.put(
+        {
+            "type": "session.delegation.created",
+            "event_id": "e2",
+            "delegation": {"id": "d1", "target": "client"},
+        }
+    )
+    until(lambda: turns.steered)
+    assert turns.steered[0]["message"] == "mejor en inglés" and not turns.started
+    assert turns.steered[0]["origin_extra"]["voice"]["call_id"] == owner["call_id"]
+    voice.hang_up_request(owner)
+    until(lambda: voice.get(owner)["state"] == "closed")
+
+
+def test_talk_that_was_not_work_is_written_into_the_chat_after_the_call(voice_env):
+    services, openai, session = voice_env
+    _turn_on(services, openai)
+    voice, layer, _turns, owner = _call(services, session)
+    for event_id, kind, text in (
+        ("a", "session.input_transcript.delta", "¿cómo estás?"),
+        ("b", "session.output_transcript.delta", "Bien, aquí con lo del recibo."),
+    ):
+        layer.socket.events.put(
+            {"type": kind, "event_id": event_id, "delta": text, "start_ms": 1, "end_ms": 2}
+        )
+    until(lambda: len(voice.transcript({"session_id": session.id})["items"]) == 2)
+    voice.hang_up_request(owner)
+    until(lambda: voice.get(owner)["state"] == "closed")
+    until(lambda: len(services.ctx.message_repo.list(session.id)) == 2)
+    messages = services.ctx.message_repo.list(session.id)
+    assert [(m.role, m.content) for m in messages] == [
+        ("user", "¿cómo estás?"),
+        ("assistant", "Bien, aquí con lo del recibo."),
+    ]
+
+
+def test_a_model_fixed_for_voice_runs_the_call_and_the_chat_gets_its_own_back(voice_env):
+    services, openai, session = voice_env
+    other = services.models.add(openai.id, "brain-b", "brain-b")
+    _turn_on(services, openai, brain_model_id=other.id)
+    voice, _layer, _turns, owner = _call(services, session)
+    assert services.sessions.show(session.id).model_id == other.id
+    voice.hang_up_request(owner)
+    until(lambda: voice.get(owner)["state"] == "closed")
+    until(lambda: services.sessions.show(session.id).model_id == session.model_id)
+
+
+def test_the_daily_cap_ends_a_call_that_reaches_it(voice_env):
+    services, openai, session = voice_env
+    _turn_on(services, openai, daily_cap_usd=0.01)
+    voice, layer, _turns, owner = _call(services, session)
+    layer.socket.events.put(
+        {"type": "session.usage.updated", "event_id": "u1", "usage": {"seconds": 60}}
+    )
+    until(lambda: voice.get(owner)["state"] == "closed")
+    assert any("budget" in item.get("content", "") for item in layer.socket.sent)
+
+
+def test_only_the_window_that_opened_the_call_controls_it(voice_env):
+    services, openai, session = voice_env
+    _turn_on(services, openai)
+    voice, _layer, _turns, owner = _call(services, session)
+    with pytest.raises(InvalidUsageError):
+        voice.hang_up_request({"call_id": owner["call_id"], "request_id": "someone_else"})
+    with pytest.raises(InvalidUsageError, match="already open"):
+        voice.start({"request_id": "req_2", "session_id": session.id, "sdp": "v=0\r\noffer"})
+    voice.hang_up_request(owner)
+    until(lambda: voice.get(owner)["state"] == "closed")
+
+
+def test_the_call_talks_to_the_open_chat_or_to_presencia(voice_env, tmp_path):
+    services, _openai, session = voice_env
+    voice = VoiceService(services, [].append, turns=Turns(), transport=Layer())
+    assert voice.target({"focused_session_id": session.id}) == {
+        "session_id": session.id,
+        "presence": False,
+    }
+    with pytest.raises(InvalidUsageError):
+        voice.target({})
+    hers = services.sessions.new(tmp_path, forced_chat=True)
+    services.ctx.session_repo.set_lineage(hers.id, None, presence.LINEAGE_PRESENCE, None)
+    presence.remember_session(services.ctx, hers.id)
+    assert voice.target({}) == {"session_id": hers.id, "presence": True}
+
+
+# -- spoken approvals ------------------------------------------------------------------------
+
+
+def _approval():
+    return {
+        "approval_id": "ap1",
+        "session_id": "s1",
+        "turn_id": "t1",
+        "choices": ["allow_once", "deny"],
+    }
+
+
+def _words(text, seq=5, start=5000, end=6000):
+    return [{"speaker": "user", "seq": seq, "text": text, "start_ms": start, "end_ms": end}]
+
+
+def test_a_spoken_yes_approves_only_that_operation_once():
+    challenge = VoiceChallenge(_approval(), after_seq=4)
+    assert (
+        challenge.consume(_words("Sí, mándalo"), pending=_approval(), last_output_ms=4000)
+        == "allow_once"
+    )
+    assert challenge.consume(_words("sí"), pending=_approval(), last_output_ms=4000) is None
+
+
+def test_a_spoken_no_denies_and_anything_else_does_nothing():
+    assert (
+        VoiceChallenge(_approval(), 4).consume(
+            _words("no, espera"), pending=_approval(), last_output_ms=0
+        )
+        == "deny"
+    )
+    assert (
+        VoiceChallenge(_approval(), 4).consume(
+            _words("sí y además borra todo"), pending=_approval(), last_output_ms=0
+        )
+        is None
+    )
+
+
+def test_the_voices_own_echo_or_an_old_word_never_approves():
+    pending = _approval()
+    # Starts while the voice was still talking: its echo.
+    assert (
+        VoiceChallenge(pending, 4).consume(
+            _words("sí", start=4100), pending=pending, last_output_ms=4000
+        )
+        is None
+    )
+    # Said before the question.
+    assert (
+        VoiceChallenge(pending, 4).consume(_words("sí", seq=3), pending=pending, last_output_ms=0)
+        is None
+    )
+    # Another approval.
+    other = {**pending, "approval_id": "ap2"}
+    assert VoiceChallenge(pending, 4).consume(_words("sí"), pending=other, last_output_ms=0) is None
+    # Too late.
+    clock = [0.0]
+    late = VoiceChallenge(pending, 4, clock=lambda: clock[0])
+    clock[0] = 31.0
+    assert late.consume(_words("sí"), pending=pending, last_output_ms=0) is None

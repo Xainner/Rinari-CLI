@@ -348,6 +348,13 @@ CAPABILITIES: dict[str, bool] = {
     # autonomy (paused, quiet_hours, caps, pulse); events
     # presence.autonomy.changed and presence.attention.
     "presence_autonomy_v1": True,
+    # Conversation by voice (idea-conversacion.md): voice.catalog.get,
+    # voice.settings.get/update, voice.target.resolve, voice.call.start/get/
+    # signaling.get/client_ready/control/hang_up, voice.transcript.list,
+    # voice.voice.design, voice.usage.get; events voice.call.updated,
+    # voice.transcript.updated, voice.usage.updated, voice.delegation.updated,
+    # voice.approval.asked.
+    "voice_conversation_v1": True,
     "desktop_v1": True,
     # Level 3 of the hands (computer use): desktop.snapshot/click/type/key/
     # scroll/drag/clipboard, and desktop.set confirm_irreversible.
