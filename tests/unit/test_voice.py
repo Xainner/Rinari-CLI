@@ -18,7 +18,7 @@ from rinari.shared.errors import InvalidUsageError
 from rinari.storage.records import SessionMessageRecord
 from rinari.voice import identity
 from rinari.voice.approvals import VoiceChallenge
-from rinari.voice.layers import GPT_LIVE, GptLiveTransport, VoiceTransportError
+from rinari.voice.layers import GPT_LIVE, GptLiveTransport, VoiceTransportError, failure_reason
 from rinari.voice.service import VoiceService
 from rinari.voice.settings import KEY, VoiceSettings
 
@@ -300,6 +300,31 @@ def test_gpt_live_errors_never_carry_the_providers_body():
             "k", model="gpt-live-1.1", sdp="v=0", instructions="x", voice="marin", history=[]
         )
     assert "secret prompt" not in str(caught.value) and "400" in str(caught.value)
+
+
+def test_a_failed_answer_says_what_the_user_can_do_about_it():
+    """Only 401/403 point to the key: a busy or down service says so."""
+    cases = [
+        (httpx.Response(401), "key"),
+        (httpx.Response(403), "key"),
+        (httpx.Response(402), "credits"),
+        (httpx.Response(429, json={"error": {"code": "insufficient_quota"}}), "credits"),
+        (httpx.Response(429, json={"error": {"code": "rate_limit_exceeded"}}), "unavailable"),
+        (httpx.Response(500), "unavailable"),
+        (httpx.Response(503, text="<html>down</html>"), "unavailable"),
+        (httpx.Response(400, json={"error": "secret prompt text"}), "rejected"),
+        (httpx.Response(404), "rejected"),
+    ]
+    for answer, reason in cases:
+        transport = GptLiveTransport(
+            httpx.Client(transport=httpx.MockTransport(lambda _r, a=answer: a))
+        )
+        with pytest.raises(VoiceTransportError) as failed:
+            transport.design_voice("k", "rinari", "a warm voice")
+        assert failed.value.reason == reason, answer.status_code
+        assert failure_reason("error", str(failed.value)) == reason
+        assert f"HTTP {answer.status_code}" in str(failed.value)
+        assert "secret prompt" not in str(failed.value)
 
 
 def test_a_layer_prices_talking_and_standby_apart():

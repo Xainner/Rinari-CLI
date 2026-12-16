@@ -29,6 +29,12 @@ from rinari.shared.errors import InvalidUsageError
 FAILURES = {
     "unreachable": "The voice service could not be reached.",
     "rejected": "The voice service rejected the request",
+    # A layer whose key is a provider connection (GPT-Live): 401 or 403.
+    "key": "The voice service refused the connection's key",
+    # 402, or a quota error: the account has to be topped up.
+    "credits": "The voice service account has no credits left",
+    # 429 or 5xx: busy or down for a moment; trying again later can work.
+    "unavailable": "The voice service is busy or unavailable right now",
     # A layer whose key lives in Settings → Conversation (ElevenLabs).
     "layer_key": "The voice layer refused its key or has no credits",
     "unexpected": "The voice service answered something unexpected.",
@@ -55,6 +61,35 @@ class VoiceTransportError(Exception):
     def __init__(self, reason: str, suffix: str = "") -> None:
         self.reason = reason
         super().__init__(FAILURES[reason] + suffix)
+
+
+def _out_of_credits(response: httpx.Response) -> bool:
+    """A quota error in the body (`insufficient_quota`); the body never leaves."""
+    try:
+        body = response.json()
+    except ValueError:
+        return False
+    error = body.get("error") if isinstance(body, dict) else None
+    return isinstance(error, dict) and "insufficient_quota" in (
+        error.get("code"),
+        error.get("type"),
+    )
+
+
+def http_failure(response: httpx.Response, *, own_key: bool = False) -> VoiceTransportError:
+    """What a failed HTTP answer means for the user. `own_key`: the key lives in
+    Settings → Conversation, not in a provider connection."""
+    status = response.status_code
+    suffix = f" (HTTP {status})."
+    if own_key and status in (401, 402, 403):
+        return VoiceTransportError("layer_key", suffix)
+    if status in (401, 403):
+        return VoiceTransportError("key", suffix)
+    if status == 402 or (status == 429 and _out_of_credits(response)):
+        return VoiceTransportError("credits", suffix)
+    if status == 429 or status >= 500:
+        return VoiceTransportError("unavailable", suffix)
+    return VoiceTransportError("rejected", suffix)
 
 
 _VOICE_NAME = re.compile(r"^[a-z][a-z0-9_-]{1,39}$")
@@ -205,7 +240,7 @@ class GptLiveTransport:
         except httpx.HTTPError:
             raise VoiceTransportError("unreachable") from None
         if not response.is_success:
-            raise VoiceTransportError("rejected", f" (HTTP {response.status_code}).")
+            raise http_failure(response)
         return response
 
     def open(
@@ -351,10 +386,8 @@ class ElevenLabsTransport:
             raise VoiceTransportError("unreachable") from None
         if response.status_code == 404 and "/convai/" in url:
             raise MissingAgent
-        if response.status_code in (401, 402, 403):
-            raise VoiceTransportError("layer_key", f" (HTTP {response.status_code}).")
         if not response.is_success:
-            raise VoiceTransportError("rejected", f" (HTTP {response.status_code}).")
+            raise http_failure(response, own_key=True)
         return response
 
     @staticmethod
