@@ -1710,3 +1710,35 @@ def test_opencode_new_address_404_falls_back_to_the_saved_one_and_remembers(
     finally:
         forget()
         ctx.close()
+
+
+@pytest.mark.parametrize(
+    ("session_id", "endpoint", "marker"),
+    [
+        # A conversation on Anthropic's API keeps its prefix an hour: coming back
+        # after six minutes no longer pays the whole conversation again.
+        ("ses_1", None, {"type": "ephemeral", "ttl": "1h"}),
+        ("ses_1", "https://api.anthropic.com", {"type": "ephemeral", "ttl": "1h"}),
+        # A one-off call is not read back; a gateway may not know `ttl`.
+        (None, None, {"type": "ephemeral"}),
+        ("ses_1", "https://gateway.example/anthropic", {"type": "ephemeral"}),
+    ],
+)
+def test_anthropic_cache_lives_an_hour_for_a_conversation_on_its_own_api(
+    session_id, endpoint, marker
+) -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={"content": [], "stop_reason": "end_turn", "usage": {}})
+
+    request = _request(
+        session_id=session_id,
+        tools=(ToolSchema(name="fs.read", description="lee", parameters={"type": "object"}),),
+    )
+    AnthropicAdapter(client=_client(handler)).invoke(request, "key", endpoint)
+    body = json.loads(seen[0].content)
+    assert body["tools"][-1]["cache_control"] == marker
+    assert body["system"][0]["cache_control"] == marker
+    assert body["messages"][-1]["content"][-1]["cache_control"] == marker
