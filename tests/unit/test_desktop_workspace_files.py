@@ -757,6 +757,60 @@ def test_a_file_the_session_presented_opens_outside_the_workspace(desktop_runtim
     assert foreign["error"]["code"] == "PERMISSION_DENIED"
 
 
+def test_a_presented_file_in_another_chats_folder_opens_but_the_home_stays_closed(
+    desktop_runtime,
+) -> None:
+    # Presencia wrote a receipt to ~/.rinari/workspaces/chat_<another id> and
+    # presented it: the card showed, but opening it said «Engine-private file».
+    from rinari.storage.records import SessionEventRecord
+
+    services, server, primary, other, _workspace, _tmp = desktop_runtime
+    home = services.ctx.layout.root
+    receipt = home / "workspaces" / "chat_other" / "recibo" / "recibo.txt"
+    beside = home / "workspaces" / "chat_other" / "recibo" / "otro.txt"
+    secret = home / "credentials" / "secret.txt"
+    for path, text in ((receipt, "total 5000"), (beside, "nope"), (secret, "secret")):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    presented = [{"path": str(path), "kind": "text"} for path in (receipt, secret)]
+    for seq, (kind, payload) in enumerate(
+        [
+            ("turn.started", {"turn_id": "turn_receipt"}),
+            ("file.presented", {"turn_id": "turn_receipt", "items": presented}),
+        ],
+        start=1,
+    ):
+        services.ctx.event_repo.insert(
+            SessionEventRecord(
+                id=f"evt_receipt_{seq}",
+                session_id=primary.id,
+                seq=seq,
+                type=kind,
+                payload=payload,
+                created_at="2026-01-01T00:00:00Z",
+                turn_id="turn_receipt",
+            )
+        )
+    for turn in ("turn_receipt", None):
+        params = {"session_id": primary.id, "path": str(receipt)}
+        if turn:
+            params["turn_id"] = turn
+        result = _request(server, "workspace.file.read", params)
+        assert result["ok"] is True, result
+        assert result["result"]["content"] == "total 5000"
+
+    def denied(session_id: str, path: Path) -> str:
+        reply = _request(
+            server, "workspace.file.read", {"session_id": session_id, "path": str(path)}
+        )
+        return reply["error"]["code"]
+
+    # Only what this session presented there; the rest of the home never opens.
+    assert denied(primary.id, beside) == "PERMISSION_DENIED"
+    assert denied(other.id, receipt) == "PERMISSION_DENIED"
+    assert denied(primary.id, secret) == "PERMISSION_DENIED"
+
+
 def test_resolve_reports_large_media_without_reading_it(desktop_runtime) -> None:
     """Large media resolve to path, size and kind; `read` still refuses them."""
     _services, server, primary, _other, workspace, _tmp = desktop_runtime

@@ -410,7 +410,12 @@ class DesktopWorkspace:
             )
         else:
             private_root = self.services.ctx.layout.root.resolve()
-            if path.is_relative_to(private_root):
+            # The chats' folders hold the owner's work, not the Engine's: a file
+            # this session made or presented there opens like one anywhere else
+            # (Presencia handing over what a chat she opened made, or a file she
+            # wrote to another chat's folder). The rest of the home stays closed.
+            workspaces = (private_root / "workspaces").resolve()
+            if path.is_relative_to(private_root) and not path.is_relative_to(workspaces):
                 raise EngineProtocolError("PERMISSION_DENIED", "Engine-private file.")
             changed = self._external_change(changeset, path)
             if changed is None and (turn_found or changeset is not None):
