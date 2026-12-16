@@ -172,3 +172,34 @@ def test_send_now_on_a_waiting_message_cuts_a_step_that_writes_no_text(
         {"session_id": session_id, "steer_id": queued["steer_id"]},
     )
     assert not late["ok"] and late["error"]["code"] == "STEER_ALREADY_READ"
+
+
+def test_a_queued_message_starts_its_turn_with_its_files(server, tmp_path, monkeypatch):
+    """Audit 2026-11 D3: the queue used to send only the text."""
+    session_id = _session(server, tmp_path)
+    note = tmp_path / "notas.txt"
+    note.write_text("la clave es azul", encoding="utf-8")
+    model = _Gated([_done("Primera."), _done("Leí tus notas.")])
+    monkeypatch.setattr(agent_runtime, "_caller_for", lambda services, rec: model)
+    assert _call(server, "session.turn.start", {"session_id": session_id, "message": "empieza"})[
+        "ok"
+    ]
+    assert model.waiting.wait(20)
+    queued = _call(
+        server,
+        "session.queue.add",
+        {"session_id": session_id, "message": "lee esto después", "attachments": [str(note)]},
+    )
+    assert queued["ok"], queued
+    listed = _call(server, "session.queue.list", {"session_id": session_id})["result"]
+    assert listed["queue"] == ["lee esto después"]
+
+    model.gate.set()
+    _until_done(server, session_id)  # the first turn
+    _until_done(server, session_id)  # the queued one
+    asked = model.requests[1].messages
+    user = next(m for m in reversed(asked) if m.role == "user" and m.display_content)
+    assert user.display_content == "lee esto después"
+    assert "la clave es azul" in (user.content or "")
+    assert user.content.endswith("User request:\nlee esto después")
+    assert user.attachments and user.attachments[0]["name"] == "notas.txt"

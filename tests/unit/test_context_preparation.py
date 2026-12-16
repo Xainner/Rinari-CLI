@@ -102,6 +102,74 @@ def test_failed_summary_leaves_history_and_state_unchanged(app_ctx):
     assert not app_ctx.session_repo.get(ctx.session_id).compact_state
 
 
+def _fitting(app_ctx, ctx, caller, rebuild) -> int:
+    """Trim the history until the request is past the threshold but fits the window."""
+    from rinari.context.preparation import input_budget, resolve_window
+
+    window = input_budget(app_ctx, caller, rebuild(ctx), resolve_window(app_ctx, caller))
+    while request_size(rebuild(ctx)) >= window * 0.95:
+        ctx.history.pop(0)
+    assert request_size(rebuild(ctx)) > window * 0.85
+    return window
+
+
+def test_a_failed_automatic_compaction_goes_on_while_the_request_fits(app_ctx):
+    """Audit 2026-11 A5: the summary failing used to end the whole turn."""
+    from rinari.context.preparation import MIN_CALLS_BETWEEN_COMPACTIONS
+
+    service, ctx, caller, _calls, rebuild = setup(app_ctx)
+    _fitting(app_ctx, ctx, caller, rebuild)
+    original = list(ctx.history)
+    caller.invoke = lambda request: ModelResponse(content="")
+    events = []
+    request = rebuild(ctx)
+    result = prepare(
+        service, ctx, request, caller, rebuild, lambda _e, p: events.append(p), CancellationToken()
+    )
+    assert result is request
+    assert ctx.history == original
+    assert not app_ctx.session_repo.get(ctx.session_id).compact_state
+    assert [e["status"] for e in events] == ["started", "failed"]
+    assert events[-1]["continued"] is True
+    # Not tried again on the very next call, but a few calls later.
+    events.clear()
+    assert (
+        prepare(
+            service,
+            ctx,
+            rebuild(ctx),
+            caller,
+            rebuild,
+            lambda _e, p: events.append(p),
+            CancellationToken(),
+        )
+        is not None
+    )
+    assert events == []
+    ctx.prepared_calls += MIN_CALLS_BETWEEN_COMPACTIONS
+    prepare(
+        service,
+        ctx,
+        rebuild(ctx),
+        caller,
+        rebuild,
+        lambda _e, p: events.append(p),
+        CancellationToken(),
+    )
+    assert [e["status"] for e in events] == ["started", "failed"]
+
+
+@pytest.mark.parametrize(("reason", "force"), [("automatic", True), ("manual", False)])
+def test_a_forced_or_manual_compaction_that_fails_still_fails(app_ctx, reason, force):
+    service, ctx, caller, _calls, rebuild = setup(app_ctx)
+    _fitting(app_ctx, ctx, caller, rebuild)
+    caller.invoke = lambda request: ModelResponse(content="")
+    ctx.compaction_reason = reason
+    ctx.force_compaction = force
+    with pytest.raises(ContextPreparationError):
+        prepare(service, ctx, rebuild(ctx), caller, rebuild, lambda *_: None, CancellationToken())
+
+
 def test_legacy_summary_does_not_invent_a_cut():
     history = [ChatMessage.user("one"), ChatMessage.assistant("two")]
     assert project(history, {"goal": "old summary"}) == history

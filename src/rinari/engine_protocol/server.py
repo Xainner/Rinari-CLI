@@ -4511,7 +4511,29 @@ class EngineServer:
 
     def _queue_add(self, params: dict[str, Any]) -> dict[str, Any]:
         params = params or {}
-        return self._turns.queue_add(params.get("session_id", ""), params.get("message", ""))
+        session_id = params.get("session_id", "")
+        message = params.get("message", "")
+        attachments = params.get("attachments") or []
+        if not isinstance(attachments, list):
+            raise EngineProtocolError(INVALID_PARAMS, "Param 'attachments' must be a list.")
+        if not attachments:
+            return self._turns.queue_add(session_id, message)
+        # Files queued with the message start its turn with it (audit 2026-11
+        # D3): read and checked now, so a bad file is said when queueing.
+        context, image_refs, metadata = _prepare_turn_attachments(
+            self._services,
+            session_id,
+            attachments,
+            allow_unconfirmed_vision=params.get("allow_unconfirmed_vision") is True,
+        )
+        text = (message or "").strip()
+        return self._turns.queue_add(
+            session_id,
+            f"{context}\n\nUser request:\n{text}" if context else text,
+            display_message=text,
+            attachments=image_refs,
+            attachment_metadata=metadata,
+        )
 
     def _queue_list(self, params: dict[str, Any]) -> dict[str, Any]:
         return self._turns.queue_list((params or {}).get("session_id", ""))

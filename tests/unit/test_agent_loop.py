@@ -648,14 +648,58 @@ def test_invalid_patch_arguments_say_where_they_broke_and_how_to_retry(env) -> N
     assert "split the patch" in observation and "fs.write" in observation
 
 
-def test_max_tokens_truncation(env) -> None:
+def test_an_answer_cut_by_the_output_limit_goes_on_and_is_one_text(env) -> None:
     model = FakeModel(
-        scripted=[ModelResponse(content="partial", stop_reason=StopReason.MAX_TOKENS)]
+        scripted=[
+            ModelResponse(content="The first half of a sen", stop_reason=StopReason.MAX_TOKENS),
+            ModelResponse(content="tence, and its end."),
+        ]
+    )
+    loop, activity = _activity_loop(env, model)
+    result = loop.turn(env["ctx"], "long answer")
+    assert result.kind == "answer"
+    assert result.content == "The first half of a sentence, and its end."
+    assert len(model.requests) == 2
+    # The model saw its own cut text and was told to go on from there.
+    second = model.requests[1].messages
+    assert second[-2].role == "assistant" and second[-2].content == "The first half of a sen"
+    assert "cut off by the output limit" in second[-1].content
+    completed = [p for e, p in activity if e == "model.content.completed"]
+    assert completed[0]["output_kind"] == "progress" and completed[0]["cut"] is True
+    assert completed[-1]["output_kind"] == "final"
+    assert completed[-1]["absorbed"] == [completed[0]["model_call_id"]]
+
+
+def test_an_answer_cut_three_times_ends_truncated_with_all_its_text(env) -> None:
+    model = FakeModel(
+        scripted=[
+            ModelResponse(content="one ", stop_reason=StopReason.MAX_TOKENS),
+            ModelResponse(content="two ", stop_reason=StopReason.MAX_TOKENS),
+            ModelResponse(content="three", stop_reason=StopReason.MAX_TOKENS),
+        ]
     )
     loop = AgentLoop(model, env["runtime"], env["assembler"])
     result = loop.turn(env["ctx"], "long answer")
     assert result.kind == "truncated"
-    assert result.content == "partial"
+    assert result.content == "one two three"
+    assert len(model.requests) == 3
+
+
+def test_a_cut_answer_whose_continuation_runs_tools_stays_a_whole_part(env) -> None:
+    (env["root"] / "a.txt").write_text("hello\n", encoding="utf-8")
+    model = FakeModel(
+        scripted=[
+            ModelResponse(content="Let me check the fi", stop_reason=StopReason.MAX_TOKENS),
+            ModelResponse(
+                content="le.", tool_calls=(ToolCall("r1", "fs.read", {"path": "a.txt"}),)
+            ),
+            ModelResponse(content="It says hello."),
+        ]
+    )
+    loop = AgentLoop(model, env["runtime"], env["assembler"])
+    result = loop.turn(env["ctx"], "read a.txt")
+    assert result.kind == "answer"
+    assert result.content == "Let me check the fi\n\nIt says hello."
 
 
 def test_cancelled_before_model(env) -> None:
@@ -1043,6 +1087,68 @@ def test_a_cut_stream_is_retried_and_the_partial_text_is_dropped(env) -> None:
     assert not any(event == "model.failed" for event, _ in activity)
     # Each retry is a model call for the budget.
     assert budget.own_model_calls == 3
+
+
+def test_a_broken_stream_line_is_retried_like_a_cut_stream(env) -> None:
+    import json
+
+    from rinari.shared.errors import ProviderModelError
+
+    broken = ProviderModelError("Provider returned invalid streaming JSON for http://x")
+    broken.__cause__ = json.JSONDecodeError("Expecting value", "data: {", 6)
+    model = FlakyStreamModel(
+        scripted=[ModelResponse(content="done")], streaming=True, failures=[broken]
+    )
+    loop, activity = _activity_loop(env, model)
+    result = loop.turn(env["ctx"], "hello", on_delta=lambda _t: None)
+    assert result.kind == "answer" and result.content == "done"
+    retries = [payload for event, payload in activity if event == "model.retrying"]
+    assert [r["reason"] for r in retries] == ["STREAM_INTERRUPTED"]
+
+
+def test_other_model_errors_are_not_taken_for_a_broken_stream(env) -> None:
+    from rinari.shared.errors import ProviderModelError
+
+    model = FlakyStreamModel(
+        scripted=[], streaming=True, failures=[ProviderModelError("Unexpected payload")]
+    )
+    loop, activity = _activity_loop(env, model)
+    with pytest.raises(ProviderModelError):
+        loop.turn(env["ctx"], "hello", on_delta=lambda _t: None)
+    assert not any(event == "model.retrying" for event, _ in activity)
+
+
+def test_the_retry_waits_grow_to_a_cap_and_are_spread_a_little(monkeypatch) -> None:
+    from rinari.runtime import agent
+
+    # The real schedule (the suite's fixture makes them instant).
+    delays = (2.0, 4.0, 8.0, 16.0, 30.0, 30.0)
+    assert list(delays) == sorted(delays) and max(delays) == 30.0
+    assert agent._spread(0.0) == 0.0
+    for delay in delays:
+        for _ in range(20):
+            spread = agent._spread(delay)
+            assert delay * (1 - agent.RETRY_JITTER) <= spread <= delay * (1 + agent.RETRY_JITTER)
+
+
+def test_server_errors_get_as_many_retries_as_the_schedule_has(env, monkeypatch) -> None:
+    from rinari.providers.errors import ProviderError, ProviderErrorCode
+
+    monkeypatch.setattr("rinari.runtime.agent.MODEL_RETRY_DELAYS_S", (0.0,) * 6)
+    model = FlakyStreamModel(
+        scripted=[ModelResponse(content="finally")],
+        streaming=True,
+        failures=[
+            ProviderError("busy", code=ProviderErrorCode.SERVER_ERROR, retryable=True)
+            for _ in range(6)
+        ],
+    )
+    loop, activity = _activity_loop(env, model)
+    result = loop.turn(env["ctx"], "hello", on_delta=lambda _t: None)
+    assert result.content == "finally"
+    retries = [payload for event, payload in activity if event == "model.retrying"]
+    assert [r["attempt"] for r in retries] == [2, 3, 4, 5, 6, 7]
+    assert {r["max_attempts"] for r in retries} == {7}
 
 
 def test_a_timeout_gets_a_single_retry(env) -> None:

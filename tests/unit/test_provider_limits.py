@@ -162,3 +162,50 @@ def test_the_router_records_which_provider_failed(monkeypatch) -> None:
     assert err.details["provider_id"] == "prv_1"
     assert err.details["provider_alias"] == "go"
     assert invalidated == ["provider.usage.invalidated.prv_1"]
+
+
+# -- a request too big for the window, from any provider (audit 2026-11 A6) ---
+
+_ANTHROPIC = "prompt is too long: 250123 tokens > 200000 maximum"
+_GOOGLE = "The input token count (1100000) exceeds the maximum number of tokens allowed (1048576)."
+_OPENROUTER = (
+    "This endpoint's maximum context length is 65536 tokens. "
+    "However, you requested about 70000 tokens."
+)
+_LLAMA_CPP = "the request exceeds the available context size, try increasing it"
+_MISTRAL = (
+    "Prompt contains 140000 tokens and 0 draft tokens, "
+    "too large for model with 131072 maximum context length"
+)
+_TPM = (
+    "Request too large: tokens per min (TPM) limit 30000, requested 45000. "
+    "Please reduce the length of the messages."
+)
+
+
+@pytest.mark.parametrize(
+    ("status", "error"),
+    [
+        (400, {"type": "invalid_request_error", "message": _ANTHROPIC}),
+        (400, {"status": "INVALID_ARGUMENT", "message": _GOOGLE}),
+        (400, {"message": _OPENROUTER}),
+        (400, {"code": 400, "type": "exceed_context_size_error", "message": _LLAMA_CPP}),
+        (422, {"message": _MISTRAL}),
+        # A body too big for the server at all
+        (413, None),
+    ],
+)
+def test_a_request_too_big_for_the_window_is_a_context_overflow(status, error) -> None:
+    err = classify_http_error(_resp(status, {"error": error} if error else None), "u")
+    assert err.error_code is ProviderErrorCode.CONTEXT_OVERFLOW
+
+
+def test_tokens_per_minute_is_still_a_rate_limit_not_the_window() -> None:
+    err = classify_http_error(_resp(429, {"error": {"message": _TPM}}), "u")
+    assert err.error_code is ProviderErrorCode.RATE_LIMIT
+
+
+def test_a_stream_error_about_the_window_is_a_context_overflow() -> None:
+    err = classify_stream_error({"message": "prompt is too long: 210000 tokens > 200000 maximum"})
+    assert err.error_code is ProviderErrorCode.CONTEXT_OVERFLOW
+    assert err.retryable is False

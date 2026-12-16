@@ -21,6 +21,7 @@ from __future__ import annotations
 import contextlib
 import json
 import queue
+import random
 import re
 import threading
 import time
@@ -84,6 +85,15 @@ _EMPTY_REMINDER = (
     "where it stands and what is left."
 )
 EMPTY_RESPONSE_STOP = "empty_response"
+# Sent when an answer was cut by the output limit: the model goes on from
+# where it stopped, up to MAX_CUT_CONTINUATIONS times, and the parts are
+# joined into one answer (audit 2026-11 A4).
+_CUT_REMINDER = (
+    "Runtime: your last response was cut off by the output limit. Continue exactly where "
+    "it stopped, mid-sentence if need be, without repeating anything already written and "
+    "without a preamble. If a long file or block is the cause, finish it in smaller parts."
+)
+MAX_CUT_CONTINUATIONS = 2
 # Sent when a task's first response calls tools without a word to the user.
 _OPENING_REMINDER = (
     "Runtime: your tools ran, but the user has seen no text from you yet in this turn. "
@@ -95,11 +105,14 @@ DEFAULT_MAX_MODEL_CALLS = 500
 DEFAULT_MAX_TOOL_CALLS = 5000
 
 # A model call that failed in a known transient way is made again: a 5xx, a
-# rate limit, a cut stream or a lost connection. No tool has run on its
-# answer yet, so the retry repeats only the call itself. One delay per retry;
-# a timeout gets a single retry, since a slow server tends to stay slow.
-MODEL_RETRY_DELAYS_S: tuple[float, ...] = (2.0, 6.0)
+# rate limit, a cut or malformed stream or a lost connection. No tool has run
+# on its answer yet, so the retry repeats only the call itself. One delay per
+# retry, growing up to a cap (about a minute and a half in all) and spread a
+# little so that many clients do not retry in step; a timeout gets a single
+# retry, since a slow server tends to stay slow.
+MODEL_RETRY_DELAYS_S: tuple[float, ...] = (2.0, 4.0, 8.0, 16.0, 30.0, 30.0)
 MAX_RETRY_AFTER_S = 60.0
+RETRY_JITTER = 0.2
 
 
 @dataclass(frozen=True, slots=True)
@@ -522,6 +535,11 @@ class AgentLoop:
         # in between) is added to them, never put in their place.
         # (model_call_id, text) in order.
         standing: list[tuple[str, str]] = []
+        # Answers the output limit cut, (model_call_id, text) in order: the
+        # model continues them, and the answer is their text run together.
+        cut: list[tuple[str, str]] = []
+        # The continuation went on to tools: the cut text is a whole part.
+        cut_done = False
         circuit_breaker = EmergencyCircuitBreaker(budget) if budget is not None else None
 
         # A present meter is authoritative for model-call iterations; the
@@ -924,6 +942,30 @@ class AgentLoop:
                         response.content or "", continuation=response.continuation
                     )
                 )
+                if (
+                    response.stop_reason is StopReason.MAX_TOKENS
+                    and (response.content or "").strip()
+                    and len(cut) < MAX_CUT_CONTINUATIONS
+                    and not cut_done
+                    and not subagent_results
+                    and not steered
+                ):
+                    # Cut by the output limit: this part stands and the model
+                    # goes on from its last word, instead of ending the turn.
+                    cut.append((model_call_id, response.content or ""))
+                    self._emit_activity(
+                        "model.content.completed",
+                        {
+                            "model_call_id": model_call_id,
+                            "content": response.content,
+                            "output_kind": "progress",
+                            "duration_ms": duration_ms,
+                            "standing": True,
+                            "cut": True,
+                        },
+                    )
+                    ctx.history.append(ChatMessage.harness(_CUT_REMINDER, "output-limit"))
+                    continue
                 if subagent_results:
                     ctx.history.append(
                         ChatMessage.harness(
@@ -977,16 +1019,27 @@ class AgentLoop:
                         ctx.history.append(ChatMessage.harness(note, "checklist-final"))
                         continue
                 parts = [text.strip() for _, text in standing]
-                if (response.content or "").strip():
-                    parts.append((response.content or "").strip())
+                # A cut answer and its continuations are one text: run
+                # together as written, never with a paragraph between.
+                cut_text = "".join(text for _, text in cut)
+                if cut_done:
+                    parts.extend(
+                        text
+                        for text in (cut_text.strip(), (response.content or "").strip())
+                        if text
+                    )
+                elif (cut_text + (response.content or "")).strip():
+                    parts.append((cut_text + (response.content or "")).strip())
                 return answer_turn(
                     "\n\n".join(parts),
                     call_id=model_call_id,
                     kind="truncated" if response.stop_reason is StopReason.MAX_TOKENS else "answer",
                     duration_ms=duration_ms,
-                    absorbed=[call_id for call_id, _ in standing],
+                    absorbed=[call_id for call_id, _ in standing] + [call_id for call_id, _ in cut],
                 )
 
+            if cut:
+                cut_done = True
             # EXECUTE: run every requested tool, feed results back as tool msgs.
             ctx.history.append(
                 ChatMessage.assistant(
@@ -1811,7 +1864,7 @@ class AgentLoop:
                 delay = (
                     min(float(retry_after), MAX_RETRY_AFTER_S)
                     if isinstance(retry_after, (int, float)) and retry_after > 0
-                    else delays[retries]
+                    else _spread(delays[retries])
                 )
                 retries += 1
                 restart_output()
@@ -2327,10 +2380,26 @@ def _foreign_script(history: Any, answer: str | None) -> bool:
     return user_letters >= 3 and user_share < 0.1 and answer_letters >= 40 and answer_share > 0.3
 
 
+def _spread(delay: float) -> float:
+    """A retry delay moved up or down a little (RETRY_JITTER), never below zero."""
+    if delay <= 0:
+        return 0.0
+    return round(delay * random.uniform(1 - RETRY_JITTER, 1 + RETRY_JITTER), 2)
+
+
 def _transient_failure(exc: BaseException) -> str | None:
     """The kind of a failure worth one more model call, or None."""
     from rinari.providers.errors import ProviderError, ProviderErrorCode
-    from rinari.shared.errors import NetworkError
+    from rinari.shared.errors import NetworkError, ProviderModelError
+
+    if isinstance(exc, ProviderModelError) and isinstance(exc.__cause__, json.JSONDecodeError):
+        # A stream (or body) that arrived broken: a proxy cut it or the server
+        # sent half a line. Nothing of the answer was used, so it is a cut
+        # stream like any other. A transport that may have spent a generation
+        # says no_retry.
+        if (getattr(exc, "details", None) or {}).get("no_retry"):
+            return None
+        return "STREAM_INTERRUPTED"
 
     if isinstance(exc, ProviderError):
         if (getattr(exc, "details", None) or {}).get("no_retry"):

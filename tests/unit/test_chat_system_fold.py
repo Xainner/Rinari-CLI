@@ -83,12 +83,43 @@ def test_a_refused_system_role_is_folded_once_and_remembered(stream, status) -> 
         return adapter.invoke(_request(), None, ENDPOINT)
 
     assert call().content == "¡Hola!"
-    assert [m["role"] for m in sent[0]] == ["system", "user"]
-    assert [m["role"] for m in sent[1]] == ["user"]
-    assert sent[1][0]["content"].startswith("You are Rinari.\n\nHola\n\nLocal time now:")
+    # A 500 is confirmed with one plain try before folding (a busy server
+    # says 500 too); a 400 folds at once.
+    plain = 2 if status == 500 else 1
+    assert all([m["role"] for m in sent[i]] == ["system", "user"] for i in range(plain))
+    assert [m["role"] for m in sent[plain]] == ["user"]
+    assert sent[plain][0]["content"].startswith("You are Rinari.\n\nHola\n\nLocal time now:")
     # Remembered for this server and model: straight to the folded form.
     assert call().content == "¡Hola!"
-    assert len(sent) == 3 and [m["role"] for m in sent[2]] == ["user"]
+    assert len(sent) == plain + 2 and [m["role"] for m in sent[-1]] == ["user"]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_passing_500_never_leaves_the_system_prompt_folded(stream) -> None:
+    sent: list = []
+    failures = [500]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sent.append(body["messages"])
+        if failures:
+            status = failures.pop()
+            error = {"code": status, "message": "busy for a moment", "type": "server_error"}
+            return httpx.Response(status, json={"error": error})
+        return _answer(body.get("stream", False))
+
+    adapter = OpenAICompatibleAdapter(client=httpx.Client(transport=httpx.MockTransport(handler)))
+
+    def call():
+        if stream:
+            return adapter.invoke_stream(_request(), None, ENDPOINT, lambda text: None)
+        return adapter.invoke(_request(), None, ENDPOINT)
+
+    assert call().content == "¡Hola!"
+    assert call().content == "¡Hola!"
+    assert len(sent) == 3
+    assert all(messages[0]["role"] == "system" for messages in sent)
+    assert openai_compatible._SYSTEM_FOLD == {}
 
 
 def test_a_server_that_accepts_the_system_role_is_untouched() -> None:
@@ -108,10 +139,11 @@ def test_when_folding_does_not_help_the_first_error_stands_and_is_not_retried() 
     adapter = OpenAICompatibleAdapter(client=_server(sent, folding_helps=False))
     with pytest.raises(ProviderModelError) as first:
         adapter.invoke(_request(), None, ENDPOINT)
-    assert len(sent) == 2 and first.value.details["http_status"] == 500
+    # The plain try that confirms the 500, then the folded one.
+    assert len(sent) == 3 and first.value.details["http_status"] == 500
     with pytest.raises(ProviderModelError):
         adapter.invoke(_request(), None, ENDPOINT)
-    assert len(sent) == 3  # tried once, never again for this server and model
+    assert len(sent) == 4  # tried once, never again for this server and model
 
 
 @pytest.mark.parametrize(
