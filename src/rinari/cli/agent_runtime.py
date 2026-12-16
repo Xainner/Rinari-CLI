@@ -1951,6 +1951,10 @@ def _build_tools(
                 from rinari.tools.native.autonomy import autonomy_tools
 
                 registry.register_all(autonomy_tools(presence_host))
+                # The owner's inboxes and her replies (plan 0.4.6 §11.2).
+                from rinari.tools.native.messages import message_tools
+
+                registry.register_all(message_tools(presence_host))
             if getattr(services, "teams", None) is not None:
                 # The owner's Agency: she leaves a team's chief an errand.
                 with registry.loading("agency"):

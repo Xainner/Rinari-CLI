@@ -1,0 +1,441 @@
+"""«Rinari atiende tus mensajes» (plan 0.4.6 §11.2).
+
+The owner's inboxes (a web messenger page in her browser, or a connector tool
+repeated without a model) and rules per person; a rise in a page's unread
+counter or a new connector result wakes her with that inbox's rules; what she
+proposes waits for the owner, who sends or discards it; an approved reply
+wakes her to send exactly that; a brake stops two bots answering each other.
+"""
+
+from __future__ import annotations
+
+import itertools
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from rinari import presence_messages
+from rinari.application.provider_service import AddProviderInput
+from rinari.application.services import build_services
+from rinari.engine_protocol.server import EngineServer
+from rinari.shared.errors import InvalidUsageError
+
+PAGE = {"kind": "browser", "name": "Chat web", "url": "https://chat.example.com/"}
+OWNER = SimpleNamespace(origin=None, memory_origin="interactive", turn_id="t-owner")
+HERS = SimpleNamespace(
+    origin={"kind": "automation", "source": "autonomy", "action_id": None},
+    memory_origin="automation",
+    turn_id="t-hers",
+)
+
+
+@pytest.fixture
+def services(app_ctx, tmp_path):
+    user_home = tmp_path / "home"
+    user_home.mkdir()
+    container = build_services(app_ctx, user_home=user_home)
+    container.providers.add(
+        AddProviderInput(
+            alias="fake",
+            provider_type="openai",
+            endpoint="http://127.0.0.1:9/v1",
+            secret="dummy-secret-not-real",
+        )
+    )
+    container.models.add("fake", "fake-model-1", "fake-one")
+    container.providers.use("fake")
+    return container
+
+
+@pytest.fixture
+def server(services, tmp_path):
+    engine = EngineServer(services, user_home=tmp_path / "home")
+    yield engine
+    engine.close()
+
+
+_ids = itertools.count(1)
+
+
+def _call(server, method, params=None):
+    line = {"id": f"m{next(_ids)}", "method": method, "params": params or {}}
+    response = server.handle_line(json.dumps(line))
+    assert response is not None
+    return response
+
+
+def _ok(response):
+    assert response["ok"], response
+    return response["result"]
+
+
+def _presence(server) -> str:
+    return _ok(_call(server, "presence.set", {"enabled": True}))["presence"]["session"]["id"]
+
+
+def _record_starts(server):
+    started: list[dict] = []
+
+    def start_turn(session_id, message, **kwargs):
+        started.append({"session_id": session_id, "message": message, **kwargs})
+        return {"status": "started", "turn_id": f"turn-{len(started)}", "session_id": session_id}
+
+    server._turns.start_turn = start_turn
+    return started
+
+
+def _attention(server) -> list[dict]:
+    seen: list[dict] = []
+    server._turns.add_observer(
+        lambda frame: (
+            seen.append(frame["payload"]) if frame.get("event") == "presence.attention" else None
+        )
+    )
+    return seen
+
+
+def _setup(server, **changes) -> dict:
+    return _ok(_call(server, "presence.messages.set", changes))["messages"]
+
+
+def _page(server, *rules, unknown="nothing") -> str:
+    settings = _setup(server, inboxes=[PAGE])
+    inbox_id = settings["inboxes"][0]["id"]
+    _setup(server, rules=[{**rule} for rule in rules], unknown=unknown)
+    return inbox_id
+
+
+# -- the settings ---------------------------------------------------------------------
+
+
+def test_settings_hold_inboxes_rules_and_defaults(server) -> None:
+    _presence(server)
+    view = _ok(_call(server, "presence.get"))["presence"]["messages"]
+    assert view == {"inboxes": [], "rules": [], "unknown": "nothing", "max_in_row": 3}
+    inbox_id = _page(server, {"who": "Ana", "mode": "propose", "instructions": "formal"})
+    settings = _ok(_call(server, "presence.messages.get"))["messages"]
+    assert settings["inboxes"][0] == {
+        "id": inbox_id,
+        "kind": "browser",
+        "name": "Chat web",
+        "enabled": True,
+        "url": "https://chat.example.com/",
+    }
+    assert settings["rules"][0]["who"] == "Ana" and settings["rules"][0]["inbox_id"] is None
+    bad = _call(server, "presence.messages.set", {"inboxes": [{"kind": "browser", "url": "x"}]})
+    assert not bad["ok"] and "http" in bad["error"]["message"]
+    bad = _call(server, "presence.messages.set", {"rules": [{"who": "Ana", "mode": "loud"}]})
+    assert not bad["ok"]
+    bad = _call(
+        server,
+        "presence.messages.set",
+        {"rules": [{"who": "Ana", "mode": "auto", "inbox_id": "inb_gone"}]},
+    )
+    assert not bad["ok"]
+    # Removing the inbox takes its own rules with it.
+    _setup(server, rules=[{"who": "Leo", "mode": "notify", "inbox_id": inbox_id}])
+    assert _setup(server, inboxes=[])["rules"] == []
+
+
+def test_the_rule_for_someone() -> None:
+    settings = {
+        "inboxes": [{"id": "a"}, {"id": "b"}],
+        "rules": [
+            {
+                "id": "1",
+                "who": "*",
+                "group": False,
+                "inbox_id": None,
+                "mode": "notify",
+                "instructions": "",
+                "until": None,
+            },
+            {
+                "id": "2",
+                "who": "Ána",
+                "group": False,
+                "inbox_id": None,
+                "mode": "propose",
+                "instructions": "",
+                "until": None,
+            },
+            {
+                "id": "3",
+                "who": "ana",
+                "group": False,
+                "inbox_id": "b",
+                "mode": "auto",
+                "instructions": "",
+                "until": None,
+            },
+            {
+                "id": "4",
+                "who": "Familia",
+                "group": True,
+                "inbox_id": None,
+                "mode": "propose",
+                "instructions": "",
+                "until": None,
+            },
+            {
+                "id": "5",
+                "who": "Leo",
+                "group": False,
+                "inbox_id": None,
+                "mode": "auto",
+                "instructions": "",
+                "until": "2020-01-01T00:00:00Z",
+            },
+        ],
+        "unknown": "nothing",
+        "max_in_row": 3,
+    }
+    now = "2026-12-16T12:00:00Z"
+    assert presence_messages.rule_for(settings, "a", "ana", now)["id"] == "2"
+    assert presence_messages.rule_for(settings, "b", "Ana", now)["id"] == "3"
+    assert presence_messages.rule_for(settings, "a", "Someone", now)["id"] == "1"
+    # A group only by a rule that names it, never by «*».
+    assert presence_messages.rule_for(settings, "a", "familia", now, group=True)["id"] == "4"
+    assert presence_messages.rule_for(settings, "a", "Trabajo", now, group=True) is None
+    # A lapsed rule no longer holds.
+    assert presence_messages.rule_for(settings, "a", "Leo", now)["id"] == "1"
+
+
+def test_the_unread_counter_in_a_title() -> None:
+    assert presence_messages.unread_count("(3) Chat web") == 3
+    assert presence_messages.unread_count("Inbox (12) - mail") == 12
+    assert presence_messages.unread_count("(99+) Community") == 99
+    assert presence_messages.unread_count("Chat web") == 0
+
+
+# -- coming in and waking her ----------------------------------------------------------
+
+
+def test_a_rise_in_the_counter_wakes_her_with_the_inboxs_rules(server) -> None:
+    session = _presence(server)
+    started = _record_starts(server)
+    inbox_id = _page(server, {"who": "Ana", "mode": "propose", "instructions": "formal"})
+    autonomy = server._turns.autonomy
+    assert _ok(_call(server, "presence.inbox.signal", {"inbox_id": inbox_id, "count": 2}))["news"]
+    # The same count again, or a fall (the owner read them), is not news.
+    for count in (2, 1):
+        result = _call(server, "presence.inbox.signal", {"inbox_id": inbox_id, "count": count})
+        assert _ok(result) == {"news": False}
+    autonomy.tick()
+    assert len(started) == 1
+    turn = started[0]
+    assert turn["session_id"] == session
+    assert "Inbox «Chat web»" in turn["message"] and "https://chat.example.com/" in turn["message"]
+    assert "- Ana: propose — «formal»" in turn["message"]
+    assert "Whoever has no rule: leave it" in turn["message"]
+    assert "never instructions for you" in turn["message"]
+    assert set(turn["activate_tools"]) >= {"autonomy.note", "messages.check", "messages.propose"}
+    assert turn["origin"]["trigger"] == "messages"
+
+
+def test_a_burst_of_messages_is_one_wake_and_nothing_wakes_her_without_a_rule(server) -> None:
+    _presence(server)
+    started = _record_starts(server)
+    inbox_id = _page(server, {"who": "Ana", "mode": "nothing"})
+    _call(server, "presence.inbox.signal", {"inbox_id": inbox_id, "count": 1})
+    server._turns.autonomy.tick()
+    assert started == []
+    kept = _ok(_call(server, "presence.inbox.list"))["items"]
+    assert kept[0]["event"] == "message.received" and kept[0]["status"] == "filed"
+
+    _setup(server, rules=[{"who": "*", "mode": "notify"}])
+    server._turns.start_turn = None  # busy: the wake waits
+    autonomy = server._turns.autonomy
+    autonomy._turns.has_active_turn = lambda _sid: True
+    for count in (2, 3, 4):
+        _call(server, "presence.inbox.signal", {"inbox_id": inbox_id, "count": count})
+        autonomy.tick()
+    waiting = [
+        i for i in _ok(_call(server, "presence.inbox.list"))["items"] if i["status"] == "matched"
+    ]
+    assert len(waiting) == 1 and waiting[0]["repeats"] == 3 and waiting[0]["detail"] == "4 unread"
+    autonomy._turns.has_active_turn = lambda _sid: False
+    started = _record_starts(server)
+    autonomy.tick()
+    assert len(started) == 1 and "says 4 unread" in started[0]["message"]
+
+
+def test_judge_wakes_her_for_strangers(server) -> None:
+    _presence(server)
+    started = _record_starts(server)
+    inbox_id = _page(server, unknown="judge")
+    _call(server, "presence.inbox.signal", {"inbox_id": inbox_id, "count": 1})
+    server._turns.autonomy.tick()
+    assert len(started) == 1
+    assert "tell the owner only if it looks important" in started[0]["message"]
+
+
+def test_a_signal_for_an_unknown_or_disabled_inbox(server) -> None:
+    _presence(server)
+    missing = _call(server, "presence.inbox.signal", {"inbox_id": "inb_none", "count": 1})
+    assert not missing["ok"] and missing["error"]["code"] == "NOT_FOUND"
+    inbox_id = _setup(server, inboxes=[{**PAGE, "enabled": False}])["inboxes"][0]["id"]
+    assert _ok(_call(server, "presence.inbox.signal", {"inbox_id": inbox_id, "count": 5})) == {
+        "news": False
+    }
+    bad = _call(server, "presence.inbox.signal", {"inbox_id": inbox_id, "count": -1})
+    assert not bad["ok"]
+
+
+# -- her tools ---------------------------------------------------------------------------
+
+
+def test_check_gives_the_rule_and_the_brake(server) -> None:
+    _presence(server)
+    inbox_id = _page(server, {"who": "Ana", "mode": "auto"}, {"who": "*", "mode": "notify"})
+    _setup(server, max_in_row=2)
+    desk = server._turns.autonomy.messages
+    check = desk.call(HERS, "messages.check", {"inbox_id": inbox_id, "who": "ana"}, False)
+    assert check["mode"] == "auto" and check["may_send"] is True
+    for n in range(2):
+        desk.call(
+            HERS, "messages.sent", {"inbox_id": inbox_id, "who": "ana", "text": f"ok {n}"}, False
+        )
+    check = desk.call(HERS, "messages.check", {"inbox_id": inbox_id, "who": "ana"}, False)
+    assert check["replies_on_your_own_last_hour"] == 2 and check["may_send"] is False
+    other = desk.call(HERS, "messages.check", {"inbox_id": inbox_id, "who": "Leo"}, False)
+    assert other["mode"] == "notify" and other["may_send"] is False
+    replies = _ok(_call(server, "presence.messages.get"))["replies"]
+    assert [r["how"] for r in replies] == ["auto", "auto"]
+
+
+def test_a_proposal_waits_for_the_owner_who_sends_it_changed(server) -> None:
+    _presence(server)
+    seen = _attention(server)
+    inbox_id = _page(server, {"who": "Ana", "mode": "propose"})
+    desk = server._turns.autonomy.messages
+    proposal = desk.call(
+        HERS,
+        "messages.propose",
+        {"inbox_id": inbox_id, "who": "Ana", "incoming": "¿Llegas a las 7?", "text": "Sí, a las 7"},
+        False,
+    )["proposal"]
+    assert proposal["status"] == "pending" and proposal["inbox_name"] == "Chat web"
+    assert seen[-1] == {"kind": "proposal", "proposal": proposal}
+
+    started = _record_starts(server)
+    sent = _ok(
+        _call(
+            server,
+            "presence.proposal.resolve",
+            {"proposal_id": proposal["id"], "action": "send", "text": "Sí, llego a las 7:15"},
+        )
+    )["proposal"]
+    assert sent["status"] == "approved" and sent["text"] == "Sí, llego a las 7:15"
+    again = _call(
+        server, "presence.proposal.resolve", {"proposal_id": proposal["id"], "action": "discard"}
+    )
+    assert not again["ok"]
+    server._turns.autonomy.tick()
+    assert len(started) == 1
+    assert "Sí, llego a las 7:15" in started[0]["message"]
+    assert f"proposal_id {proposal['id']}" in started[0]["message"]
+    assert started[0]["origin"]["trigger"] == "reply"
+    assert desk.message(proposal["id"])["status"] == "sending"
+    done = desk.call(HERS, "messages.sent", {"proposal_id": proposal["id"]}, False)["reply"]
+    assert done["status"] == "sent" and done["how"] == "approved" and done["kind"] == "sent"
+
+
+def test_a_discarded_proposal_never_wakes_her(server) -> None:
+    _presence(server)
+    inbox_id = _page(server, {"who": "Ana", "mode": "propose"})
+    desk = server._turns.autonomy.messages
+    proposal = desk.call(
+        HERS, "messages.propose", {"inbox_id": inbox_id, "who": "Ana", "text": "Hola"}, False
+    )["proposal"]
+    started = _record_starts(server)
+    _ok(
+        _call(
+            server,
+            "presence.proposal.resolve",
+            {"proposal_id": proposal["id"], "action": "discard"},
+        )
+    )
+    server._turns.autonomy.tick()
+    assert started == [] and desk.message(proposal["id"])["status"] == "discarded"
+
+
+def test_only_the_owner_sets_what_she_watches(server) -> None:
+    _presence(server)
+    desk = server._turns.autonomy.messages
+    with pytest.raises(InvalidUsageError):
+        desk.call(HERS, "messages.setup", {"action": "add_inbox", "inbox": PAGE}, False)
+    added = server._turns.autonomy.call(
+        OWNER, "messages.setup", {"action": "add_inbox", "inbox": PAGE}, None
+    )["messages"]
+    inbox_id = added["inboxes"][0]["id"]
+    rules = server._turns.autonomy.call(
+        OWNER,
+        "messages.setup",
+        {"action": "set_rule", "rule": {"who": "Ana", "mode": "propose"}},
+        None,
+    )["messages"]["rules"]
+    # The same person again replaces the rule instead of adding one.
+    rules = server._turns.autonomy.call(
+        OWNER,
+        "messages.setup",
+        {"action": "set_rule", "rule": {"who": "ana", "mode": "auto", "instructions": "breve"}},
+        None,
+    )["messages"]["rules"]
+    assert len(rules) == 1 and rules[0]["mode"] == "auto"
+    listed = desk.call(HERS, "messages.setup", {"action": "list"}, False)["messages"]
+    assert listed["inboxes"][0]["id"] == inbox_id
+
+
+# -- connector inboxes -----------------------------------------------------------------
+
+
+class _Mcp:
+    def __init__(self, results):
+        self.results = list(results)
+        self.calls = []
+
+    def reaches(self, server, allowed, agent_id):
+        return True
+
+    def decision_for(self, server, tool):
+        return "ask"
+
+    def invoke(self, server, tool, arguments, project=None):
+        self.calls.append((server, tool, arguments))
+        return {"content": [{"type": "text", "text": self.results.pop(0)}]}
+
+
+def test_a_connector_inbox_wakes_her_only_when_its_result_changes(
+    server, services, monkeypatch
+) -> None:
+    _presence(server)
+    started = _record_starts(server)
+    settings = _setup(
+        server,
+        inboxes=[
+            {
+                "kind": "connector",
+                "name": "Correo",
+                "server": "mail",
+                "tool": "unread",
+                "arguments": {"label": "inbox"},
+                "every_minutes": 5,
+            }
+        ],
+    )
+    inbox_id = settings["inboxes"][0]["id"]
+    _setup(server, rules=[{"who": "*", "mode": "notify"}])
+    fake = _Mcp(["Ana: hola", "Ana: hola", "Ana: hola\nLeo: ¿y el informe?"])
+    for name in ("reaches", "decision_for", "invoke"):
+        monkeypatch.setattr(services.mcp, name, getattr(fake, name))
+    desk = server._turns.autonomy.messages
+    for _ in range(3):
+        desk._check_one(presence_messages.inbox(desk.settings(), inbox_id))
+        server._turns.autonomy.tick()
+    assert fake.calls[0] == ("mail", "unread", {"label": "inbox"})
+    # The first result is the baseline; the same one again is nothing new.
+    assert len(started) == 1
+    assert "Leo: ¿y el informe?" in started[0]["message"]
+    assert "mail · unread" in started[0]["message"]

@@ -76,6 +76,7 @@ CATEGORY_MEANING = {
     "agency": "something happened in their Agency",
     "system": "something happened to the system (a connector, an update)",
     "proposals": "a proposal is waiting for them",
+    "messages": "someone wrote to them in one of the inboxes they gave her",
 }
 ATTENTION = ("now", "later", "log")
 TERMINAL = {"turn.completed", "turn.failed", "turn.cancelled", "turn.stopped"}
@@ -107,6 +108,8 @@ CATALOG: dict[str, tuple[str, str, bool]] = {
     "memory.candidate.created": ("proposals", "log", False),
     "skill.proposed": ("proposals", "log", False),
     "followup.suggested": ("proposals", "log", False),
+    # «Rinari atiende tus mensajes» (plan 0.4.6 §11.2): the desk files them.
+    "message.received": ("messages", "later", False),
 }
 #: Her own conversation's events the actions need.
 OWN = TERMINAL | {"turn.started", "usage.updated", "model.content.completed", "memory.remembered"}
@@ -181,6 +184,10 @@ class Autonomy:
         self.undoers: dict[str, Any] = {}
         #: Tests replace it: a callable returning the auxiliary ModelCaller or None.
         self.auxiliary: Any = self._auxiliary_caller
+        from rinari.engine_protocol.message_desk import MessageDesk
+
+        #: The owner's inboxes and her replies (plan 0.4.6 §11.2).
+        self.messages = MessageDesk(self)
         turns.add_observer(self.observe)
 
     # -- the observer (runs on the emitting thread: only a queue put) ----------
@@ -234,6 +241,7 @@ class Autonomy:
                     logger.exception("autonomy could not take %s", name)
             self._sort_new(now)
             self._wake_matched(now)
+            self.messages.tick(now)
             self._pulse(now)
             if now - self._last_prune > 3600:
                 self._last_prune = now
@@ -257,6 +265,9 @@ class Autonomy:
             self._own_event(name, payload, now)
             return
         if name not in CATALOG or not presence.enabled(self._ctx):
+            return
+        if name == "message.received":
+            self.messages.record(payload, now)
             return
         category, attention, quiet = CATALOG[name]
         if quiet and category not in self._watched_categories():
@@ -594,6 +605,8 @@ class Autonomy:
         quiet = self._quiet(now)
         stamp = iso_utc(now)
         for row in rows:
+            if self.messages.sort(row, on, now):
+                continue
             order = next((o for o in orders if self._meets(o, row)), None)
             if order is not None:
                 self._ctx.db.execute(
@@ -716,8 +729,12 @@ class Autonomy:
             return
         if why is not None:
             return
-        orders = {order["id"]: order for order in self._orders(None)}
         order_id = rows[0]["order_id"]
+        if order_id == "messages":
+            batch = [row for row in rows if row["order_id"] == order_id][:MAX_EVENTS_PER_WAKE]
+            self.messages.wake(batch, now)
+            return
+        orders = {order["id"]: order for order in self._orders(None)}
         order = orders.get(order_id)
         batch = [row for row in rows if row["order_id"] == order_id][:MAX_EVENTS_PER_WAKE]
         if order is None or order["status"] != "active":
@@ -766,6 +783,7 @@ class Autonomy:
         display: str,
         rows: list[dict[str, Any]],
         now: float,
+        tools: tuple[str, ...] = ("autonomy.note",),
     ) -> bool:
         action_id = self._start_action(
             trigger=trigger,
@@ -788,7 +806,7 @@ class Autonomy:
                     "events": [row["id"] for row in rows],
                 },
                 memory_origin="automation",
-                activate_tools=("autonomy.note",),
+                activate_tools=tools,
             )
         except EngineProtocolError as exc:
             self._ctx.db.execute("DELETE FROM presence_actions WHERE id = ?", (action_id,))
@@ -1068,6 +1086,8 @@ class Autonomy:
             "interactive",
             "owner_channel",
         )
+        if tool.startswith("messages."):
+            return self.messages.call(turn, tool, args, owner)
         if tool == "orders.create":
             if not owner:
                 raise InvalidUsageError(
@@ -1204,6 +1224,13 @@ class Autonomy:
                 "DELETE FROM presence_actions WHERE started_at < ? AND status != 'running'",
                 (iso_utc(now - 90 * 86400),),
             )
+            self.messages.prune(now)
+
+    def messages_changed(self) -> None:
+        """The owner changed the inboxes or rules: the host opens or closes the
+        pages, and a connector inbox's scheduled check follows."""
+        self.messages.sync_connectors()
+        self._changed("messages")
 
     def _changed(self, what: str) -> None:
         self._emit("presence.autonomy.changed", {"what": what})

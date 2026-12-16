@@ -530,7 +530,7 @@ class TurnManager:
 
     def _presence_call(self, turn: Any, tool: str, args: dict[str, Any], ctx: Any) -> Any:
         """Presencia's own tools: her hands on the chats and her autonomy."""
-        if tool.startswith(("orders.", "autonomy.")):
+        if tool.startswith(("orders.", "autonomy.", "messages.")):
             return self.autonomy.call(turn, tool, args, ctx)
         result = self.hands.call(turn, tool, args, ctx)
         if tool == "chat.open":

@@ -5357,9 +5357,60 @@ Orders, inbox and actions belong to the Engine that keeps them: moving
 Presencia to another environment (`presence.adopt` / `presence.release`)
 leaves them here, asleep with the mode off.
 
-Events: `presence.autonomy.changed {what: inbox|orders|actions|settings}`
-(the client reads again) and `presence.attention {kind: event|action, item |
-action}`.
+Events: `presence.autonomy.changed {what: inbox|orders|actions|settings|messages}`
+(the client reads again) and `presence.attention {kind: event|action|proposal,
+item | action | proposal}`.
+
+### «Rinari atiende tus mensajes» (plan 0.4.6 §11.2)
+
+Presencia watches the owner's inboxes and answers by their rules.
+
+**Inboxes:**
+- `browser`: a web messenger's page kept open in her browser. The host reads
+  the unread counter in the page's title («(3) …») and reports it; nothing
+  here is written per site.
+- `connector`: a connector tool repeated every `every_minutes` without a
+  model. Its first result is the baseline, and a later one that differs is
+  news.
+
+**Rules,** per person, group (`group: true`) or `*` (everyone else), in one
+inbox or all of them:
+- `nothing`, `notify`, `propose` (a reply for the owner to approve) or
+  `auto` (she replies on her own);
+- optional instructions;
+- `until`, for a rule that lapses.
+
+Whoever has no rule gets `unknown`: `nothing`, or `judge` (tell the owner only
+when it looks important). A group is answered only by a rule that names it.
+
+**Methods:**
+- `presence.messages.get {limit?=50}` → `{messages: presenceMessages,
+  replies: [presenceReply]}`, newest first.
+- `presence.messages.set {inboxes?, rules?, unknown?, max_in_row?}` →
+  `{messages}`. Lists replace the whole list, and removing an inbox removes
+  its own rules. Anything that does not hold up is refused.
+- `presence.inbox.signal {inbox_id, count, title?}` → `{news}` (the host). Only
+  a rise in a page's unread count is news; a fall only lowers the mark.
+- `presence.proposal.resolve {proposal_id, action: send|discard, text?}` →
+  `{proposal}`. `text` replaces her reply before it goes out.
+
+**How it runs:**
+- **News.** News becomes a `message.received` event, kept as one row per
+  inbox while it waits: a burst is one wake with the latest count. When a
+  rule could act on it, she is woken within the autonomy's limits with that
+  inbox's rules.
+- **Proposing.** A reply she proposes waits as `pending` and emits
+  `presence.attention {kind: proposal}`, except in quiet hours.
+- **Sending.** An approved reply wakes her again to send exactly that text,
+  through the page or the connector's own tools. She records what she sent.
+- **The brake.** Per person, she sends at most `max_in_row` replies of her own
+  in an hour.
+
+**Her tools** (on demand, only in her conversation, loaded in the turns the
+desk starts):
+- `messages.setup` changes what she watches; only from the owner's own
+  message.
+- `messages.check`, `messages.propose` and `messages.sent`.
 
 ## Conversation by voice (`voice_conversation_v1`, idea-conversacion.md)
 
