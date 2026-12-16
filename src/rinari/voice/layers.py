@@ -3,17 +3,19 @@
 A voice layer listens and speaks full duplex and hands every task to the
 chat through delegation (idea-conversacion.md §2). Each provider is one
 adapter here; the rest of the Engine talks to `VoiceLayer` only. GPT-Live is
-the first. No retries that could open a second paid session.
+the first, ElevenLabs Agents the second. No retries that could open a second
+paid session.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import urllib.request
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 import httpx
 
@@ -55,6 +57,8 @@ class VoiceTransportError(Exception):
 
 _VOICE_NAME = re.compile(r"^[a-z][a-z0-9_-]{1,39}$")
 _VOICE_ID = re.compile(r"^voice_[A-Za-z0-9_-]{1,120}$")
+# A voice of the user's own library (ElevenLabs voice ids).
+_ACCOUNT_VOICE = re.compile(r"^[A-Za-z0-9]{10,40}$")
 
 
 @dataclass(frozen=True)
@@ -71,9 +75,32 @@ class LayerSpec:
     price_active: float
     price_standby: float
     designed_voices: bool
+    # How the app carries the media: WebRTC to the layer, or the layer's own
+    # WebSocket whose events the app relays to the Engine.
+    media: str = "webrtc"
+    # The key is kept in Ajustes → Conversación, not as a model provider.
+    own_key: bool = False
+    # The voices are the user's library at the provider, listed live.
+    account_voices: bool = False
 
     def voice(self, value: Any) -> Any:
-        """A built-in voice name or a designed voice `{"id": "voice_…"}`."""
+        """A built-in voice name, a designed voice `{"id": "voice_…"}`, or a voice
+        of the user's library `{"id", "name"}` ("" keeps the layer's default)."""
+        if self.account_voices:
+            if value in ("", None):
+                return ""
+            if (
+                isinstance(value, dict)
+                and set(value) <= {"id", "name"}
+                and isinstance(value.get("id"), str)
+                and _ACCOUNT_VOICE.match(value["id"])
+            ):
+                name = value.get("name")
+                kept = {"id": value["id"]}
+                if isinstance(name, str) and name.strip():
+                    kept["name"] = name.strip()[:80]
+                return kept
+            raise InvalidUsageError(f"Invalid voice for {self.name}.")
         if isinstance(value, str) and _VOICE_NAME.match(value):
             return value
         if (
@@ -102,6 +129,9 @@ class LayerSpec:
             "price_per_minute": {"active": self.price_active, "standby": self.price_standby},
             "designed_voices": self.designed_voices,
             "full_duplex": True,
+            "media": self.media,
+            "own_key": self.own_key,
+            "account_voices": self.account_voices,
         }
 
 
@@ -121,7 +151,26 @@ GPT_LIVE = LayerSpec(
     designed_voices=True,
 )
 
-LAYERS: dict[str, LayerSpec] = {GPT_LIVE.id: GPT_LIVE}
+ELEVENLABS = LayerSpec(
+    id="elevenlabs",
+    name="ElevenLabs",
+    product="elevenlabs",
+    product_name="ElevenLabs",
+    # Text-to-speech models of its agents that speak Spanish and English.
+    models=("eleven_flash_v2_5", "eleven_turbo_v2_5", "eleven_multilingual_v2"),
+    default_voice="",
+    voices={},
+    # US$ per call minute beyond the plan's included minutes (elevenlabs.io/
+    # pricing/agents, read 2026-12-16); its LLM is billed apart, at cost.
+    price_active=0.08,
+    price_standby=0.08,
+    designed_voices=False,
+    media="websocket",
+    own_key=True,
+    account_voices=True,
+)
+
+LAYERS: dict[str, LayerSpec] = {GPT_LIVE.id: GPT_LIVE, ELEVENLABS.id: ELEVENLABS}
 
 
 def layer_for(layer: str) -> LayerSpec:
@@ -237,6 +286,203 @@ class GptLiveTransport:
         if not isinstance(voice_id, str) or not _VOICE_ID.match(voice_id):
             raise VoiceTransportError("unexpected")
         return {"id": voice_id, "name": name[:80]}
+
+
+class MissingAgent(Exception):
+    """The agent the Engine prepared is gone from the user's account."""
+
+
+# The one tool of the ElevenLabs agent: every task goes to the chat.
+DELEGATE_TOOL = "delegate"
+_TOOL_CONFIG = {
+    "type": "client",
+    "name": DELEGATE_TOOL,
+    "description": (
+        "Hand a task to the chat that does the work: anything that needs facts you do not "
+        "have, any action, or the owner's chats, files, PC or schedule. It answers at once "
+        "that the work started; the result comes later in a message that starts with "
+        "[rinari]."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "request": {
+                "type": "string",
+                "description": "What the owner asked, close to their own words.",
+            }
+        },
+        "required": ["request"],
+    },
+    "expects_response": True,
+    "response_timeout_secs": 20,
+}
+_AGENT_PROMPT = (
+    "You are a voice. The instructions for each call arrive when it starts; until then, "
+    "say only that the call is connecting."
+)
+
+
+class ElevenLabsTransport:
+    """ElevenLabs Agents. The Engine prepares one agent in the user's account
+    (with the `delegate` client tool and per-call overrides allowed) and signs
+    each call; the app carries the media over the signed WebSocket and relays
+    its events. The API key never leaves the Engine."""
+
+    API = "https://api.elevenlabs.io"
+    MAX_PREVIEW = 3 * 1024 * 1024
+
+    def __init__(self, client: Any = None, *, home: Any = None) -> None:
+        self.client = client
+        self.home = home
+
+    def _call(self, method: str, url: str, secret: str | None, **kwargs: Any) -> httpx.Response:
+        headers = {**({"xi-api-key": secret} if secret else {}), **kwargs.pop("headers", {})}
+        if not url.startswith("https://"):
+            url = self.API + url
+        try:
+            if self.client is not None:
+                response = self.client.request(method, url, headers=headers, timeout=15, **kwargs)
+            else:
+                with net_client(self.home, timeout=15, follow_redirects=False) as client:
+                    response = client.request(method, url, headers=headers, **kwargs)
+        except httpx.HTTPError:
+            raise VoiceTransportError("unreachable") from None
+        if response.status_code == 404 and "/convai/" in url:
+            raise MissingAgent
+        if not response.is_success:
+            raise VoiceTransportError("rejected", f" (HTTP {response.status_code}).")
+        return response
+
+    @staticmethod
+    def key_mark(secret: str) -> str:
+        """Which key prepared an agent, without keeping the key."""
+        return hashlib.sha256(secret.encode("utf-8")).hexdigest()[:16]
+
+    def ensure_agent(self, secret: str, model: str, state: Any) -> dict[str, Any]:
+        """The agent for this key, created the first time and kept on the chosen
+        text-to-speech model. `state` is what the last call stored."""
+        mark = self.key_mark(secret)
+        if isinstance(state, dict) and state.get("key") == mark and state.get("agent_id"):
+            if state.get("model") != model:
+                self._call(
+                    "PATCH",
+                    f"/v1/convai/agents/{quote(state['agent_id'], safe='')}",
+                    secret,
+                    json={"conversation_config": {"tts": {"model_id": model}}},
+                )
+                state = {**state, "model": model}
+            return state
+        tool = self._call("POST", "/v1/convai/tools", secret, json={"tool_config": _TOOL_CONFIG})
+        tool_id = _field(tool, "id", "tool_id")
+        agent = self._call(
+            "POST",
+            "/v1/convai/agents/create",
+            secret,
+            json={
+                "name": "Rinari",
+                "conversation_config": {
+                    "agent": {
+                        # Silent until the Engine asks for the greeting.
+                        "first_message": "",
+                        "language": "es",
+                        "prompt": {"prompt": _AGENT_PROMPT, "tool_ids": [tool_id]},
+                    },
+                    "tts": {"model_id": model, "agent_output_audio_format": "pcm_16000"},
+                    "asr": {"user_input_audio_format": "pcm_16000"},
+                    "conversation": {"max_duration_seconds": 3600},
+                },
+                "platform_settings": {
+                    # Only a call the Engine signed can start.
+                    "auth": {"enable_auth": True},
+                    "overrides": {
+                        "conversation_config_override": {
+                            "agent": {
+                                "first_message": True,
+                                "language": True,
+                                "prompt": {"prompt": True},
+                            },
+                            "tts": {"voice_id": True},
+                        }
+                    },
+                },
+            },
+        )
+        agent_id = _field(agent, "agent_id")
+        return {"key": mark, "agent_id": agent_id, "tool_id": tool_id, "model": model}
+
+    def signed_url(self, secret: str, agent_id: str) -> str:
+        """A WebSocket URL for one conversation, valid 15 minutes to start."""
+        url = _field(
+            self._call(
+                "GET",
+                "/v1/convai/conversation/get-signed-url",
+                secret,
+                params={"agent_id": agent_id},
+            ),
+            "signed_url",
+        )
+        parsed = urlparse(url)
+        host = parsed.hostname or ""
+        if parsed.scheme != "wss" or not (
+            host == "elevenlabs.io" or host.endswith(".elevenlabs.io")
+        ):
+            raise VoiceTransportError("unexpected")
+        return url
+
+    def voices(self, secret: str) -> list[dict[str, Any]]:
+        """The user's voice library: premade, cloned and designed voices."""
+        try:
+            items = self._call("GET", "/v1/voices", secret).json().get("voices")
+        except (ValueError, AttributeError):
+            raise VoiceTransportError("unexpected") from None
+        found = []
+        for item in items if isinstance(items, list) else []:
+            if not isinstance(item, dict):
+                continue
+            voice_id, name = item.get("voice_id"), item.get("name")
+            if not isinstance(voice_id, str) or not _ACCOUNT_VOICE.match(voice_id):
+                continue
+            labels = item.get("labels") if isinstance(item.get("labels"), dict) else {}
+            preview = item.get("preview_url")
+            found.append(
+                {
+                    "id": voice_id,
+                    "name": str(name or voice_id)[:80],
+                    "category": str(item.get("category") or "")[:40],
+                    "labels": {
+                        str(k)[:40]: str(v)[:60]
+                        for k, v in labels.items()
+                        if isinstance(v, (str, int, float))
+                    },
+                    "preview_url": preview
+                    if isinstance(preview, str) and preview.startswith("https://")
+                    else None,
+                }
+            )
+        return found
+
+    def preview(self, url: str) -> tuple[str, bytes]:
+        """A voice's sample, fetched by the Engine so the app needs no remote media."""
+        response = self._call("GET", url, None)
+        data = response.content
+        if len(data) > self.MAX_PREVIEW:
+            raise VoiceTransportError("unexpected")
+        mime = response.headers.get("content-type", "audio/mpeg").split(";")[0].strip()
+        if not mime.startswith("audio/"):
+            raise VoiceTransportError("unexpected")
+        return mime, data
+
+
+def _field(response: httpx.Response, *names: str) -> str:
+    try:
+        data = response.json()
+    except ValueError:
+        raise VoiceTransportError("unexpected") from None
+    for name in names:
+        value = data.get(name) if isinstance(data, dict) else None
+        if isinstance(value, str) and value and len(value) <= 4096:
+            return value
+    raise VoiceTransportError("unexpected")
 
 
 class LiveSocket:

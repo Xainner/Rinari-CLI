@@ -481,6 +481,12 @@
         "voice.transcript.list",
         "voice.voice.design",
         "voice.usage.get",
+        "voice.voice.suggest",
+        "voice.call.relay",
+        "voice.key.set",
+        "voice.key.clear",
+        "voice.voices.list",
+        "voice.voices.preview",
         "desktop.get",
         "desktop.set",
         "desktop.screen",
@@ -933,6 +939,7 @@
         "presence.attention",
         "voice.call.updated",
         "voice.transcript.updated",
+        "voice.call.relay",
         "voice.usage.updated",
         "voice.delegation.updated",
         "voice.approval.asked"
@@ -8095,6 +8102,9 @@
               "properties": {
                 "id": {
                   "type": "string"
+                },
+                "name": {
+                  "type": "string"
                 }
               }
             }
@@ -8152,7 +8162,10 @@
         "price_per_minute",
         "designed_voices",
         "full_duplex",
-        "connections"
+        "connections",
+        "media",
+        "own_key",
+        "account_voices"
       ],
       "properties": {
         "id": {
@@ -8220,6 +8233,21 @@
               }
             }
           }
+        },
+        "media": {
+          "enum": [
+            "webrtc",
+            "websocket"
+          ],
+          "description": "How the app carries the media: WebRTC to the layer, or the layer's own WebSocket whose events it relays (voice.call.relay)."
+        },
+        "own_key": {
+          "type": "boolean",
+          "description": "The key is kept in Ajustes → Conversación (voice.key.set), not as a model provider."
+        },
+        "account_voices": {
+          "type": "boolean",
+          "description": "The voices are the user's library at the provider (voice.voices.list)."
         }
       }
     },

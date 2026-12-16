@@ -355,6 +355,11 @@ CAPABILITIES: dict[str, bool] = {
     # voice.transcript.updated, voice.usage.updated, voice.delegation.updated,
     # voice.approval.asked.
     "voice_conversation_v1": True,
+    # The second voice layer (V5) and the drafted voice (V4): ElevenLabs keeps
+    # its key in voice.key.set/clear, lists the user's voices (voice.voices.list,
+    # voice.voices.preview) and relays its WebSocket's events (voice.call.relay,
+    # command and event); voice.voice.suggest drafts a voice from the Soul.
+    "voice_layers_v2": True,
     "desktop_v1": True,
     # Level 3 of the hands (computer use): desktop.snapshot/click/type/key/
     # scroll/drag/clipboard, and desktop.set confirm_irreversible.

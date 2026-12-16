@@ -5346,14 +5346,26 @@ action}`.
 
 A voice layer listens and speaks full duplex. Every task it hears goes to the
 chat through delegation, with that chat's model, tools and permissions. The
-first layer is GPT-Live (`gpt-live-1.1`). The renderer carries only the media
-(WebRTC); the Engine holds the key and the control connection.
+first layer is GPT-Live (`gpt-live-1.1`); the second is ElevenLabs Agents
+(`voice_layers_v2`). The renderer carries only the media; the Engine holds the
+key and the control of the call:
+- **GPT-Live:** WebRTC for the media, and the Engine's own control connection.
+- **ElevenLabs:** the layer's WebSocket, opened by the app with a signed URL
+  (one call, 15 minutes to start). The app relays the WebSocket's events
+  except the audio (`voice.call.relay`); the Engine answers through the
+  `voice.call.relay` event. Delegation, approvals, the cap and the transcript
+  work the same.
 
 Settings (Ajustes → Conversación, all the user's choice):
 - `voice.catalog.get` → `{layers: [{id, name, product, models, default_voice,
   voices: {es: [...], en: [...]}, price_per_minute: {active, standby},
-  designed_voices, full_duplex, connections: [{id, name}]}]}`.
-  `connections` lists the user's API-key connections of that layer's product.
+  designed_voices, full_duplex, media, own_key, account_voices,
+  connections: [{id, name}]}]}`.
+  - `connections` lists the user's API-key connections of that layer's product.
+  - `media` is `webrtc` or `websocket`.
+  - `own_key`: the layer's key is kept here, not in Providers. Its one
+    connection is `key:<layer>` once the key is set.
+  - `account_voices`: the voices are the user's library at the provider.
 - `voice.settings.get` / `voice.settings.update {settings}` →
   `{enabled, layer, provider_id, model, voice, brain_model_id, brain_reasoning,
   wake_enabled, wake_threshold, spoken_approvals, idle_hangup_seconds,
@@ -5370,6 +5382,21 @@ Settings (Ajustes → Conversación, all the user's choice):
   - `language: "app"` follows the app's language (`voice.call.start language`).
 - `voice.voice.design {name, description}` → `{id, name}`. GPT-Live designs
   the voice from the description; creating it is free.
+- `voice.voice.suggest {session_id?, language?}` → `{description}`: a voice
+  description drafted from the Soul, for the user to edit before designing.
+  - The Soul is the named chat's; without one, Presencia's, else the active
+    Soul.
+  - It is drafted by the auxiliary model if set, else the chat's or the active
+    model.
+  - Refuses with `voice_no_model` or `voice_suggest_failed`.
+- `voice.key.set {layer, api_key}` / `voice.key.clear {layer}` →
+  `{layer, has_key}`, for an `own_key` layer.
+  - The key goes to the credential store and is never returned.
+  - Setting it picks `key:<layer>` as the connection when none was chosen.
+- `voice.voices.list {layer?}` → `{voices: [{id, name, category, labels,
+  has_preview}]}`: the user's library at an `account_voices` layer.
+- `voice.voices.preview {layer?, voice_id}` → `{mime, data}`: a voice's sample,
+  base64. The Engine fetches it, so the app loads no remote media.
 - `voice.usage.get` → `{spent_today_usd, daily_cap_usd}`. The day is the
   local day.
 
@@ -5378,7 +5405,7 @@ A call:
   - With a chat open, it is that chat.
   - Otherwise it is Presencia: the app shows only the orb, the tray or the
     home.
-- `voice.call.start {request_id, session_id, sdp, language?}` → the call
+- `voice.call.start {request_id, session_id, sdp?, language?}` → the call
   `{id, session_id, state: "connecting", layer, model, voice, provider_id,
   brain_model_id, usage, cost_usd, detail, reason, …}`.
   - One call at a time.
@@ -5390,7 +5417,22 @@ A call:
   - It is refused when voice is off, without a connection, or when today's
     voice cost has reached the cap.
 - `voice.call.signaling.get {call_id, request_id}` → `{call, sdp}`, the SDP
-  answer once the layer has it.
+  answer once the layer has it. On a `websocket` layer: `{call, sdp: null,
+  url, initiation}`. `url` is the signed WebSocket (a credential for that one
+  call), and `initiation` is the first message the app sends on it, with the
+  call's prompt, language and voice.
+- `voice.call.relay {call_id, request_id, events}` → `{taken}`: up to 64 of
+  the WebSocket's events, without the audio:
+  - `conversation_initiation_metadata`, `user_transcript`, `agent_response`
+    and `client_tool_call`, as the layer sent them;
+  - `{type: "session.closed", reason}` when the socket closes;
+  - `{type: "error"}`.
+  The Engine answers with the `voice.call.relay` event, `{call_id, messages}`:
+  - the layer's own messages, sent as they are (`client_tool_result`,
+    `contextual_update`, `user_message`);
+  - `rinari.close`, `rinari.mute` and `rinari.unmute` for the app.
+  What the Engine says inside the conversation starts with `[rinari]`, and the
+  voice's prompt tells it so.
 - `voice.call.client_ready {call_id, request_id}`: the renderer plays audio. The
   voice greets, and the call is `active`.
 - `voice.call.control {call_id, request_id, action}`, where `action` is one of:
@@ -5413,7 +5455,10 @@ language:
 - `voice_busy`;
 - `voice_no_target`;
 - `voice_not_owner`;
-- `voice_ended`.
+- `voice_ended`;
+- `voice_no_preview`, `voice_no_model` and `voice_suggest_failed`;
+- `voice_<failure>` from a request to the layer (`voice_unreachable`,
+  `voice_rejected`, …).
 
 The schema defines `voiceSettings`, `voiceLayer`, `voiceCall` and
 `voiceFragment` for the generated types.
@@ -5438,6 +5483,18 @@ What the Engine does during a call:
   chat, written when no turn holds it.
 - **Cost.** Talking time and standby are priced apart (`voice.usage.updated`).
 - **Data.** Audio is never kept. SDP and keys never reach the store.
+- **ElevenLabs agent.** The first call prepares one agent in the user's
+  account, named «Rinari», with the `delegate` client tool. It accepts only
+  signed calls, and allows the per-call prompt, first message, language and
+  voice. Its ids and a mark of the key are kept in
+  `voice.elevenlabs.agent.v1`, never the key.
+  - Another key prepares another agent.
+  - Another model updates the agent's text-to-speech model.
+  - An agent deleted from the account is prepared again, once.
+  - The LLM is the agent's default; the user can change it in ElevenLabs.
+  - The layer reports no usage, so the call's running time is counted and
+    priced at US$0.08 per minute. Minutes included in the user's plan are not
+    known.
 
 Events: `voice.call.updated` (the call), `voice.transcript.updated` (a piece of
 the owner's or the voice's words), `voice.usage.updated`,

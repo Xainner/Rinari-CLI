@@ -1,12 +1,14 @@
 """Voice calls: opening, keeping and closing a conversation with a chat.
 
-The renderer carries the media (WebRTC) and nothing else; the Engine owns the
-key, the control connection, the transcript, the delegations and the cost.
-One call at a time per app (idea-conversacion.md §4).
+The renderer carries the media (WebRTC, or the layer's own WebSocket whose
+events it relays) and nothing else; the Engine owns the key, the control of
+the call, the transcript, the delegations and the cost. One call at a time
+per app (idea-conversacion.md §4).
 """
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import json
 import math
@@ -23,12 +25,15 @@ from rinari.shared.errors import InvalidUsageError
 from rinari.voice import identity
 from rinari.voice.layers import (
     FAILURES,
+    ElevenLabsTransport,
     GptLiveTransport,
+    MissingAgent,
     VoiceTransportError,
     layer_for,
     sdp_offer,
     send,
 )
+from rinari.voice.relay import RULES, RelaySocket, history_text
 from rinari.voice.runtime import send as enqueue
 from rinari.voice.settings import VoiceSettings
 from rinari.voice.store import VoiceStore
@@ -39,6 +44,8 @@ ESTABLISH_S = 20.0
 HEARTBEAT_S = 15.0
 #: After asking to close, how long to wait for the final usage.
 CLOSING_S = 10.0
+#: The agent an ElevenLabs key prepared (ids and the key's mark, never the key).
+ELEVENLABS_AGENT = "voice.elevenlabs.agent.v1"
 
 
 def refused(message: str, reason: str, **data: Any) -> InvalidUsageError:
@@ -59,6 +66,8 @@ class Connection:
     stop: threading.Event = field(default_factory=threading.Event)
     ready: threading.Event = field(default_factory=threading.Event)
     answer: str | None = field(default=None, repr=False)
+    # For a layer whose media goes over its own WebSocket: what the app sends first.
+    initiation: dict | None = field(default=None, repr=False)
     socket: Any = field(default=None, repr=False)
     thread: threading.Thread | None = field(default=None, repr=False)
     close_at: float | None = None
@@ -75,12 +84,22 @@ class Connection:
 
 class VoiceService:
     def __init__(
-        self, services: Any, emit: Any, *, turns: Any = None, autonomy: Any = None, transport=None
+        self,
+        services: Any,
+        emit: Any,
+        *,
+        turns: Any = None,
+        autonomy: Any = None,
+        transport=None,
+        elevenlabs=None,
     ) -> None:
         self.services, self.emit, self.turns, self.autonomy = services, emit, turns, autonomy
         self.settings = VoiceSettings(services)
         self.store = VoiceStore(services.ctx)
         self.transport = transport or GptLiveTransport(home=services.ctx.home)
+        self.elevenlabs = elevenlabs or ElevenLabsTransport(home=services.ctx.home)
+        # The library the user listed last, for its voices' samples.
+        self._previews: dict[str, str] = {}
         self._lock = threading.RLock()
         self._connections: dict[str, Connection] = {}
         self._unwritten: set[str] = set()
@@ -107,7 +126,15 @@ class VoiceService:
         dispatcher.register("voice.call.hang_up", self.hang_up_request)
         dispatcher.register("voice.transcript.list", self.transcript)
         dispatcher.register("voice.voice.design", self.design_voice)
+        dispatcher.register("voice.voice.suggest", self.suggest_voice)
         dispatcher.register("voice.usage.get", lambda _p: self.usage())
+        dispatcher.register("voice.call.relay", self.relay)
+        dispatcher.register(
+            "voice.key.set", lambda p: self.settings.set_key(p.get("layer"), p.get("api_key"))
+        )
+        dispatcher.register("voice.key.clear", lambda p: self.settings.clear_key(p.get("layer")))
+        dispatcher.register("voice.voices.list", self.voices)
+        dispatcher.register("voice.voices.preview", self.voice_preview)
 
     # -- helpers ----------------------------------------------------------------
 
@@ -147,7 +174,14 @@ class VoiceService:
                 product=spec.product_name,
             )
         provider = self.settings.provider(config["layer"], ref)
-        secret = self.services.providers.resolve_secret(provider)
+        if spec.own_key:
+            key_ref = self.settings.key_ref(spec.id)
+            secret = None
+            if key_ref:
+                with contextlib.suppress(Exception):
+                    secret = self.services.credentials.resolve(key_ref)
+        else:
+            secret = self.services.providers.resolve_secret(provider)
         if not secret:
             raise refused(
                 f"The {spec.product_name} connection has no key.",
@@ -180,7 +214,8 @@ class VoiceService:
     def start(self, params: dict[str, Any]) -> dict[str, Any]:
         owner = self._string(params, "request_id")
         record = self.services.sessions.show(self._string(params, "session_id"))
-        offer = sdp_offer(params.get("sdp"))
+        media = layer_for(self.settings.get()["layer"]).media
+        offer = sdp_offer(params.get("sdp")) if media == "webrtc" else None
         with self._lock:
             old = self.store.by_request(owner)
             if old:
@@ -208,6 +243,8 @@ class VoiceService:
                     params.get("language") if params.get("language") in ("es", "en") else "es"
                 )
             instructions = identity.instructions(self.services, record, language)
+            if media != "webrtc":
+                instructions += "\n\n" + RULES
             brain = self._brain(record, config)
             call = self.store.create(
                 session_id=record.id,
@@ -227,7 +264,7 @@ class VoiceService:
             history = identity.history(self.services, record, notes)
             self._connections[call["id"]] = connection
             connection.thread = threading.Thread(
-                target=self._connect,
+                target=self._connect if media == "webrtc" else self._connect_relay,
                 args=(connection, secret, offer, instructions, history),
                 daemon=True,
                 name="rinari-voice",
@@ -275,52 +312,103 @@ class VoiceService:
             if c.stop.is_set():
                 send(c.socket, {"type": "session.close"})
                 return
-            idle = float(c.settings.get("idle_hangup_seconds") or 120)
-            while not c.stop.is_set():
-                now = time.monotonic()
-                if c.ready.is_set() and not c.close_at:
-                    if now - c.last_seen > HEARTBEAT_S:
-                        self.hang_up(c, reason="app")
-                    elif now - c.last_activity > idle and not self._working(c):
-                        self.hang_up(c, reason="idle")
-                for _ in range(16):
-                    try:
-                        command = c.commands.get_nowait()
-                    except queue.Empty:
-                        break
-                    send(c.socket, command)
-                if self.runtime is not None and c.ready.is_set() and not c.close_at:
-                    with self._lock:
-                        self.runtime.pump(c)
-                if not c.ready.is_set() and now - c.created > ESTABLISH_S:
-                    send(c.socket, {"type": "session.close"})
-                    raise VoiceTransportError("timeout")
-                if c.close_at and now - c.close_at > CLOSING_S:
-                    self._update(c.id, state="interrupted", detail=FAILURES["final_usage"])
-                    break
-                try:
-                    raw = c.socket.recv(timeout=0.2)
-                except TimeoutError:
-                    continue
-                data = json.loads(raw)
-                if isinstance(data, dict):
-                    with self._lock:
-                        self.receive(c, data)
+            self._serve(c)
         except Exception as exc:
-            if not c.stop.is_set():
-                detail = (
-                    str(exc) if isinstance(exc, VoiceTransportError) else FAILURES["interrupted"]
-                )
-                self._update(c.id, state="error", detail=detail)
+            self._failed(c, exc)
         finally:
-            c.stop.set()
-            c.answer = None
-            if c.socket:
-                with contextlib.suppress(Exception):
-                    c.socket.close()
-            if self.store.get(c.id)["state"] in {"connecting", "active", "closing"}:
-                self._update(c.id, state="interrupted", detail=FAILURES["no_usage"])
-            self._finish(c)
+            self._closed(c)
+
+    def _connect_relay(
+        self, c: Connection, secret: str, _offer: Any, instructions: str, history: list
+    ) -> None:
+        """ElevenLabs: the agent ready and signed; the app opens the WebSocket."""
+        try:
+            stored = self.services.ctx.config_repo.get_json(ELEVENLABS_AGENT)
+            agent = self.elevenlabs.ensure_agent(secret, c.settings["model"], stored)
+            try:
+                url = self.elevenlabs.signed_url(secret, agent["agent_id"])
+            except MissingAgent:
+                # Deleted from the user's account: prepare it again, once.
+                agent = self.elevenlabs.ensure_agent(secret, c.settings["model"], None)
+                url = self.elevenlabs.signed_url(secret, agent["agent_id"])
+            if agent != stored:
+                self.services.ctx.config_repo.set_json(
+                    ELEVENLABS_AGENT, agent, iso_utc(self.services.ctx.clock.now())
+                )
+            prompt = "\n\n".join(part for part in (instructions, history_text(history)) if part)
+            override: dict[str, Any] = {
+                "agent": {"prompt": {"prompt": prompt}, "language": c.language}
+            }
+            voice = c.settings.get("voice")
+            if isinstance(voice, dict) and voice.get("id"):
+                override["tts"] = {"voice_id": voice["id"]}
+            with self._lock:
+                c.socket = RelaySocket(self.emit, c.id)
+                c.initiation = {
+                    "type": "conversation_initiation_client_data",
+                    "conversation_config_override": override,
+                }
+                c.answer = url
+                self._publish(self.store.get(c.id))
+            if c.stop.is_set():
+                return
+            self._serve(c)
+        except MissingAgent:
+            self._failed(c, VoiceTransportError("unexpected"))
+        except Exception as exc:
+            self._failed(c, exc)
+        finally:
+            self._closed(c)
+
+    def _serve(self, c: Connection) -> None:
+        """The life of a connected call: commands out, events in, the runtime pumped."""
+        idle = float(c.settings.get("idle_hangup_seconds") or 120)
+        while not c.stop.is_set():
+            now = time.monotonic()
+            if c.ready.is_set() and not c.close_at:
+                if now - c.last_seen > HEARTBEAT_S:
+                    self.hang_up(c, reason="app")
+                elif now - c.last_activity > idle and not self._working(c):
+                    self.hang_up(c, reason="idle")
+            for _ in range(16):
+                try:
+                    command = c.commands.get_nowait()
+                except queue.Empty:
+                    break
+                send(c.socket, command)
+            if self.runtime is not None and c.ready.is_set() and not c.close_at:
+                with self._lock:
+                    self.runtime.pump(c)
+            if not c.ready.is_set() and now - c.created > ESTABLISH_S:
+                send(c.socket, {"type": "session.close"})
+                raise VoiceTransportError("timeout")
+            if c.close_at and now - c.close_at > CLOSING_S:
+                self._update(c.id, state="interrupted", detail=FAILURES["final_usage"])
+                break
+            try:
+                raw = c.socket.recv(timeout=0.2)
+            except TimeoutError:
+                continue
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                with self._lock:
+                    self.receive(c, data)
+
+    def _failed(self, c: Connection, exc: Exception) -> None:
+        if not c.stop.is_set():
+            detail = str(exc) if isinstance(exc, VoiceTransportError) else FAILURES["interrupted"]
+            self._update(c.id, state="error", detail=detail)
+
+    def _closed(self, c: Connection) -> None:
+        c.stop.set()
+        c.answer = None
+        c.initiation = None
+        if c.socket:
+            with contextlib.suppress(Exception):
+                c.socket.close()
+        if self.store.get(c.id)["state"] in {"connecting", "active", "closing"}:
+            self._update(c.id, state="interrupted", detail=FAILURES["no_usage"])
+        self._finish(c)
 
     def _working(self, c: Connection) -> bool:
         """Work running or an approval waiting keeps the call open past the idle time."""
@@ -349,6 +437,10 @@ class VoiceService:
         # The reflected audio is dropped here, before anything is kept or logged.
         elif kind in {"session.input_transcript.delta", "session.output_transcript.delta"}:
             self._fragment(c, data, kind)
+        elif kind == "session.started":
+            remote = data.get("remote_id")
+            if isinstance(remote, str) and remote:
+                self._update(c.id, remote_id=remote)
         elif kind == "session.usage.updated":
             self._usage(c, data.get("usage"), final=False)
         elif kind == "session.closed":
@@ -426,9 +518,33 @@ class VoiceService:
         return c
 
     def signaling(self, params: dict[str, Any]) -> dict[str, Any]:
+        """WebRTC: the SDP answer. The layer's own WebSocket: the signed URL and
+        the first message, once ready (the URL is a credential for one call)."""
         with self._lock:
             c = self._owned(params)
+            if c.initiation is not None:
+                return {
+                    "call": self.store.get(c.id),
+                    "sdp": None,
+                    "url": c.answer,
+                    "initiation": c.initiation,
+                }
             return {"call": self.store.get(c.id), "sdp": c.answer}
+
+    def relay(self, params: dict[str, Any]) -> dict[str, Any]:
+        """What the app's WebSocket heard, besides the audio."""
+        with self._lock:
+            c = self._owned(params)
+            if not isinstance(c.socket, RelaySocket):
+                raise InvalidUsageError("This call has no relayed connection.")
+            if c.stop.is_set():
+                raise refused("The call is no longer open.", "voice_ended")
+            c.last_seen = time.monotonic()
+            try:
+                taken = c.socket.feed(params.get("events"))
+            except ValueError:
+                raise InvalidUsageError("Invalid relayed events.") from None
+            return {"taken": taken}
 
     def client_ready(self, params: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
@@ -537,6 +653,54 @@ class VoiceService:
         if type(cursor) is not int or cursor < 0 or type(limit) is not int or not 1 <= limit <= 500:
             raise InvalidUsageError("Invalid transcript page.")
         return self.store.transcript(record.id, cursor, limit)
+
+    def suggest_voice(self, params: dict[str, Any]) -> dict[str, Any]:
+        """A voice description drafted from the Soul, for the user to edit."""
+        from rinari.voice.suggest import suggest
+
+        return suggest(self.services, params, refused)
+
+    def _account_layer(self, params: dict[str, Any]) -> tuple[Any, str]:
+        layer = params.get("layer") or self.settings.get()["layer"]
+        spec = layer_for(layer if isinstance(layer, str) else "")
+        if not spec.account_voices:
+            raise InvalidUsageError(f"{spec.name} lists its own voices.")
+        config = {**self.settings.get(), "layer": spec.id}
+        found = self.settings.connections(spec.id)
+        config["provider_id"] = found[0]["id"] if found else None
+        _provider, secret = self._secret(config)
+        return spec, secret
+
+    def voices(self, params: dict[str, Any]) -> dict[str, Any]:
+        """The voices of the user's library at the layer, with a sample to hear."""
+        _spec, secret = self._account_layer(params)
+        try:
+            found = self.elevenlabs.voices(secret)
+        except VoiceTransportError as exc:
+            raise refused(str(exc), f"voice_{exc.reason}") from None
+        self._previews = {v["id"]: v["preview_url"] for v in found if v.get("preview_url")}
+        return {
+            "voices": [
+                {
+                    **{k: v for k, v in item.items() if k != "preview_url"},
+                    "has_preview": bool(item.get("preview_url")),
+                }
+                for item in found
+            ]
+        }
+
+    def voice_preview(self, params: dict[str, Any]) -> dict[str, Any]:
+        voice_id = self._string(params, "voice_id", 64)
+        if voice_id not in self._previews:
+            self.voices(params)
+        url = self._previews.get(voice_id)
+        if not url:
+            raise refused("That voice has no sample.", "voice_no_preview")
+        try:
+            mime, data = self.elevenlabs.preview(url)
+        except VoiceTransportError as exc:
+            raise refused(str(exc), f"voice_{exc.reason}") from None
+        return {"mime": mime, "data": base64.b64encode(data).decode("ascii")}
 
     def design_voice(self, params: dict[str, Any]) -> dict[str, Any]:
         """A voice designed from the user's description (GPT-Live prompt-to-voice)."""
