@@ -31,6 +31,7 @@ dependencies = [
     "truststore>=0.10.5,<1",
     # Entornos (plan E1): the environment's X25519 key pair, to receive secrets.
     "cryptography>=43",
+    "comtypes>=1.4.8,<2 ; sys_platform == 'win32'",
 ]
 
 [project.scripts]

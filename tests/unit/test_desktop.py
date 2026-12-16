@@ -483,8 +483,9 @@ def test_read_only_has_no_hands_and_closing_asks_in_proyecto(tmp_path, profile, 
 def test_they_are_on_demand_except_in_presencia():
     chat = _tools(FakeDesktop())
     mine = _tools(FakeDesktop(), loaded=True)
+    level_one = ("desktop.open", "desktop.media", "desktop.windows")
     assert not any(tool.always_loaded for tool in chat.values())
-    assert all(tool.always_loaded for tool in mine.values())
+    assert all(mine[name].always_loaded for name in level_one)
     assert {tool.namespace for tool in chat.values()} == {"desktop"}
 
 
@@ -539,6 +540,19 @@ def test_the_owners_switch_is_on_by_default_and_turns_off(server):
     assert _ok(_call(server, "desktop.get"))["desktop"]["allowed"] is False
     bad = _call(server, "desktop.set", {"allowed": "no"})
     assert not bad["ok"] and bad["error"]["code"] == "INVALID_PARAMS"
+
+
+def test_what_cannot_be_undone_asks_by_default_and_the_owner_can_turn_it_off(server):
+    assert _ok(_call(server, "desktop.get"))["desktop"]["confirm_irreversible"] is True
+    off = _ok(_call(server, "desktop.set", {"confirm_irreversible": False}))["desktop"]
+    assert off["confirm_irreversible"] is False and off["allowed"] is True
+    turns = server._turns
+    turn = SimpleNamespace(remote_target=None, channel=None)
+    record = SimpleNamespace(lineage_kind=None)
+    turns.desktop_backend_now = lambda: FakeDesktop()
+    assert turns._desktop_host(turn, record).confirm is False
+    empty = _call(server, "desktop.set", {})
+    assert not empty["ok"] and empty["error"]["code"] == "INVALID_PARAMS"
 
 
 def test_only_a_local_turn_gets_the_desktop_and_only_with_the_switch_on(server):
@@ -644,8 +658,13 @@ def test_a_chat_finds_them_on_demand(server, services, monkeypatch, tmp_path):
     # The list of tools on demand says when to reach for them: «my Chrome» is the
     # owner's, not Rinari's own browser (the Firestarter chat of 2026-12-14).
     system = str(requests[0].messages[0].content)
-    assert "- desktop: desktop.media, desktop.open, desktop.windows" in system
+    line = next(row for row in system.splitlines() if row.startswith("- desktop: "))
+    assert {"desktop.open", "desktop.media", "desktop.windows", "desktop.snapshot"} <= set(
+        line.removeprefix("- desktop: ").split(", ")
+    )
     assert "«my Chrome»" in system and "not your browser.*" in system
+    # The same line says how to use the owner's apps (level 3), once.
+    assert system.count("The skill computer-use has the method.") == 1
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="the Windows backend")

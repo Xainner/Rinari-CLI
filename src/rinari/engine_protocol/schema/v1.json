@@ -4820,9 +4820,12 @@
     },
     "desktopState": {
       "type": "object",
-      "description": "desktop.get/set: the owner's switch «Permitir que Rinari use esta PC» (plan 0.4.6 §8, on by default) and whether this Engine runs where there is a desktop to use.",
+      "description": "desktop.get/set: the owner's switch «Permitir que Rinari use esta PC» (plan 0.4.6 §8, on by default) and whether this Engine runs where there is a desktop to use; confirm_irreversible: what cannot be undone beyond this PC (send, buy, publish, delete) asks first (RC-2, on by default).",
       "properties": {
         "allowed": {
+          "type": "boolean"
+        },
+        "confirm_irreversible": {
           "type": "boolean"
         },
         "available": {
@@ -4839,6 +4842,7 @@
       },
       "required": [
         "allowed",
+        "confirm_irreversible",
         "available",
         "platform"
       ],

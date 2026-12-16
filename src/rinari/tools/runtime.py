@@ -146,6 +146,9 @@ def _external_source(action, tool, ctx=None) -> tuple[str, str] | None:
         host = normalize_host(action.target)
         if host and not is_local_host(host):
             return host, host
+    if action.capability == "desktop.read" and action.target == "screen":
+        # What apps and pages show (a look at the owner's screen, level 3).
+        return "desktop screen", "desktop:screen"
     return None
 
 

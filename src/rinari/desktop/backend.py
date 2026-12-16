@@ -101,6 +101,12 @@ class ScreenRect:
         return {"x": self.x, "y": self.y, "width": self.width, "height": self.height}
 
 
+_NO_HANDS = (
+    "This system cannot read the screen or use the mouse and keyboard yet: open things "
+    "(desktop.open) or handle windows (desktop.windows) instead."
+)
+
+
 class DesktopBackend(ABC):
     """One platform's desktop. Every method raises DesktopError, never an OS error."""
 
@@ -170,6 +176,87 @@ class DesktopBackend(ABC):
         fills a screen, or where the platform cannot tell.
         """
         return None
+
+    # -- level 3: the screen, the controls and the real mouse and keyboard ----
+    # (idea-orbe.md §4.3). Rectangles and points are the screen's physical
+    # pixels. A platform without them says so (`unsupported`), and the tools
+    # tell the model to open things instead.
+
+    def window_info(self, window_id: int) -> WindowInfo:
+        """Any visible window by its id, also one Alt+Tab leaves out (a tool window)."""
+        for row in self.windows():
+            if row.id == window_id:
+                return row
+        raise DesktopError("not_found", "No open window has that id; list the windows again.")
+
+    def window_rect(self, window_id: int) -> ScreenRect:
+        """What the window shows on screen, without the invisible resize borders."""
+        raise DesktopError("unsupported", _NO_HANDS)
+
+    def screens(self) -> list[ScreenRect]:
+        """Every monitor's area."""
+        raise DesktopError("unsupported", _NO_HANDS)
+
+    def capture(self, area: ScreenRect, window_id: int | None = None) -> bytes:
+        """A PNG of `area`; with `window_id`, of that window alone (even behind others)."""
+        raise DesktopError("unsupported", _NO_HANDS)
+
+    def controls(
+        self, window_id: int, area: ScreenRect, on_screen: bool, limit: int
+    ) -> tuple[list, int]:
+        """The window's controls worth naming (backend rows with `role`, `name`,
+        `rect`, `actions`...) and how many more were left out."""
+        raise DesktopError("unsupported", _NO_HANDS)
+
+    def control_action(
+        self, handle, action: str, value: str = "", direction: str = "", amount: int = 1
+    ) -> dict:
+        """Act through a control's own pattern: invoke, toggle, select, expand,
+        collapse, set_value, focus or scroll. Returns its state right after."""
+        raise DesktopError("unsupported", _NO_HANDS)
+
+    def focused_control(self) -> dict:
+        """The control with the keyboard focus: {role, name, password}; {} when
+        nothing has it; {"unknown": True} when the app would not say."""
+        return {}
+
+    def foreground(self) -> int | None:
+        """The window in front, by id."""
+        return None
+
+    def window_at(self, x: int, y: int) -> int | None:
+        """The top-level window under that point."""
+        return None
+
+    def owner_pid(self, window_id: int) -> int | None:
+        return None
+
+    def click(self, x: int, y: int, button: str = "left", count: int = 1) -> None:
+        raise DesktopError("unsupported", _NO_HANDS)
+
+    def wheel(self, x: int, y: int, direction: str, amount: int) -> None:
+        raise DesktopError("unsupported", _NO_HANDS)
+
+    def drag(self, start: tuple[int, int], end: tuple[int, int]) -> None:
+        raise DesktopError("unsupported", _NO_HANDS)
+
+    def type_text(self, text: str, still_ok=None) -> int:
+        """Type `text` into the window in front; `still_ok()` is asked between
+        characters and stops the typing when it says no. Returns how many went."""
+        raise DesktopError("unsupported", _NO_HANDS)
+
+    def press(self, keys: list[str], times: int = 1) -> None:
+        raise DesktopError("unsupported", _NO_HANDS)
+
+    def last_input(self) -> int | None:
+        """The system's mark of the last mouse or keyboard input, anyone's."""
+        return None
+
+    def clipboard_read(self) -> str:
+        raise DesktopError("unsupported", _NO_HANDS)
+
+    def clipboard_write(self, text: str) -> None:
+        raise DesktopError("unsupported", _NO_HANDS)
 
 
 def normalize(text: str) -> str:
