@@ -8239,6 +8239,7 @@
         "updated_at",
         "ended_at",
         "detail",
+        "reason",
         "usage",
         "cost_usd"
       ],
@@ -8321,6 +8322,13 @@
             "string",
             "null"
           ]
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Why a failed call failed, as a code the app words in the owner's language: unreachable, rejected, unexpected, attach, timeout, service, interrupted, no_usage, final_usage, restarted. Null for a call that ended well."
         },
         "usage": {
           "type": "object",

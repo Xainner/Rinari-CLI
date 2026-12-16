@@ -225,6 +225,36 @@ def test_the_first_wake_default_saved_with_other_settings_follows_the_new_one(vo
     assert settings.get()["wake_threshold"] == 0.98
 
 
+def test_a_failed_call_says_why_as_a_code_the_app_can_word(voice_env):
+    from rinari.voice.layers import FAILURES, VoiceTransportError, failure_reason
+
+    assert failure_reason("error", FAILURES["unreachable"]) == "unreachable"
+    rejected = str(VoiceTransportError("rejected", " (HTTP 401)."))
+    assert failure_reason("error", rejected) == "rejected"
+    assert failure_reason("interrupted", FAILURES["no_usage"]) == "no_usage"
+    assert failure_reason("closed", "owner") is None
+    assert failure_reason("error", "Something new.") is None
+
+    class Offline(Layer):
+        def open(self, secret, **kwargs):
+            raise VoiceTransportError("unreachable")
+
+        def design_voice(self, secret, name, prompt):
+            raise VoiceTransportError("unreachable")
+
+    services, openai, session = voice_env
+    _turn_on(services, openai)
+    voice = VoiceService(services, [].append, turns=Turns(), transport=Offline())
+    call = voice.start({"request_id": "req_1", "session_id": session.id, "sdp": "v=0\r\noffer"})
+    owner = {"call_id": call["id"], "request_id": "req_1"}
+    until(lambda: voice.get(owner)["state"] == "error")
+    failed = voice.get(owner)
+    assert failed["reason"] == "unreachable" and failed["detail"] == FAILURES["unreachable"]
+    with pytest.raises(InvalidUsageError) as refused:
+        voice.design_voice({"name": "nube", "description": "una voz suave"})
+    assert refused.value.details["reason"] == "voice_unreachable"
+
+
 # -- the GPT-Live layer ----------------------------------------------------------------
 
 

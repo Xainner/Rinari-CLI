@@ -22,9 +22,35 @@ from rinari.net.http import client as net_client
 from rinari.net.http import settings_for, ssl_context
 from rinari.shared.errors import InvalidUsageError
 
+# Why a call or a voice request failed. The code reaches the app, which says it
+# in the owner's language; the message stays for the log and the model.
+FAILURES = {
+    "unreachable": "The voice service could not be reached.",
+    "rejected": "The voice service rejected the request",
+    "unexpected": "The voice service answered something unexpected.",
+    "attach": "The voice control connection could not attach.",
+    "timeout": "The call did not connect in time.",
+    "service": "The voice service reported an error.",
+    "interrupted": "The call was interrupted.",
+    "no_usage": "The call ended without its usage.",
+    "final_usage": "The final usage did not arrive.",
+    "restarted": "Engine restarted; reconnect explicitly to resume voice.",
+}
+
+
+def failure_reason(state: str, detail: str | None) -> str | None:
+    """The code of a failed call's detail; None for a call that ended well."""
+    if state not in ("error", "interrupted") or not detail:
+        return None
+    return next((code for code, text in FAILURES.items() if detail.startswith(text)), None)
+
 
 class VoiceTransportError(Exception):
     """Deliberately excludes HTTP bodies, headers, SDP and websocket payloads."""
+
+    def __init__(self, reason: str, suffix: str = "") -> None:
+        self.reason = reason
+        super().__init__(FAILURES[reason] + suffix)
 
 
 _VOICE_NAME = re.compile(r"^[a-z][a-z0-9_-]{1,39}$")
@@ -126,11 +152,9 @@ class GptLiveTransport:
                 with net_client(self.home, timeout=15, follow_redirects=False) as client:
                     response = client.post(self.API + path, headers=headers, **kwargs)
         except httpx.HTTPError:
-            raise VoiceTransportError("The voice service could not be reached.") from None
+            raise VoiceTransportError("unreachable") from None
         if not response.is_success:
-            raise VoiceTransportError(
-                f"The voice service rejected the request (HTTP {response.status_code})."
-            )
+            raise VoiceTransportError("rejected", f" (HTTP {response.status_code}).")
         return response
 
     def open(
@@ -179,7 +203,7 @@ class GptLiveTransport:
             if not isinstance(remote_id, str) or not isinstance(answer, str):
                 raise ValueError
         except (KeyError, TypeError, ValueError):
-            raise VoiceTransportError("The voice service answered something unexpected.") from None
+            raise VoiceTransportError("unexpected") from None
         return remote_id, answer
 
     def attach(self, secret: str, remote_id: str) -> Any:
@@ -199,7 +223,7 @@ class GptLiveTransport:
                 proxy=proxy_for(settings, "api.openai.com"),
             )
         except WsError:
-            raise VoiceTransportError("The voice control connection could not attach.") from None
+            raise VoiceTransportError("attach") from None
         return LiveSocket(client)
 
     def design_voice(self, secret: str, name: str, prompt: str) -> dict[str, Any]:
@@ -211,7 +235,7 @@ class GptLiveTransport:
         ).json()
         voice_id = result.get("id") if isinstance(result, dict) else None
         if not isinstance(voice_id, str) or not _VOICE_ID.match(voice_id):
-            raise VoiceTransportError("The voice service answered something unexpected.")
+            raise VoiceTransportError("unexpected")
         return {"id": voice_id, "name": name[:80]}
 
 

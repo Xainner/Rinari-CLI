@@ -21,7 +21,14 @@ from rinari.engine_protocol.messages import event
 from rinari.shared.clock import iso_utc
 from rinari.shared.errors import InvalidUsageError
 from rinari.voice import identity
-from rinari.voice.layers import GptLiveTransport, VoiceTransportError, layer_for, sdp_offer, send
+from rinari.voice.layers import (
+    FAILURES,
+    GptLiveTransport,
+    VoiceTransportError,
+    layer_for,
+    sdp_offer,
+    send,
+)
 from rinari.voice.runtime import send as enqueue
 from rinari.voice.settings import VoiceSettings
 from rinari.voice.store import VoiceStore
@@ -287,11 +294,9 @@ class VoiceService:
                         self.runtime.pump(c)
                 if not c.ready.is_set() and now - c.created > ESTABLISH_S:
                     send(c.socket, {"type": "session.close"})
-                    raise VoiceTransportError("The call did not connect in time.")
+                    raise VoiceTransportError("timeout")
                 if c.close_at and now - c.close_at > CLOSING_S:
-                    self._update(
-                        c.id, state="interrupted", detail="The final usage did not arrive."
-                    )
+                    self._update(c.id, state="interrupted", detail=FAILURES["final_usage"])
                     break
                 try:
                     raw = c.socket.recv(timeout=0.2)
@@ -304,9 +309,7 @@ class VoiceService:
         except Exception as exc:
             if not c.stop.is_set():
                 detail = (
-                    str(exc)
-                    if isinstance(exc, VoiceTransportError)
-                    else "The call was interrupted."
+                    str(exc) if isinstance(exc, VoiceTransportError) else FAILURES["interrupted"]
                 )
                 self._update(c.id, state="error", detail=detail)
         finally:
@@ -316,7 +319,7 @@ class VoiceService:
                 with contextlib.suppress(Exception):
                     c.socket.close()
             if self.store.get(c.id)["state"] in {"connecting", "active", "closing"}:
-                self._update(c.id, state="interrupted", detail="The call ended without its usage.")
+                self._update(c.id, state="interrupted", detail=FAILURES["no_usage"])
             self._finish(c)
 
     def _working(self, c: Connection) -> bool:
@@ -354,7 +357,7 @@ class VoiceService:
             c.stop.set()
         elif kind == "error":
             # Provider payloads may quote the request: never forward them.
-            self._update(c.id, state="error", detail="The voice service reported an error.")
+            self._update(c.id, state="error", detail=FAILURES["service"])
             c.stop.set()
 
     def _fragment(self, c: Connection, data: dict[str, Any], kind: str) -> None:
@@ -546,7 +549,7 @@ class VoiceService:
         try:
             return self.transport.design_voice(secret, name, prompt)
         except VoiceTransportError as exc:
-            raise InvalidUsageError(str(exc)) from None
+            raise refused(str(exc), f"voice_{exc.reason}") from None
 
     def close(self) -> None:
         for c in list(self._connections.values()):

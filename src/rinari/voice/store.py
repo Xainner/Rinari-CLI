@@ -7,6 +7,7 @@ from typing import Any
 
 from rinari.shared.clock import iso_utc
 from rinari.shared.errors import NotFoundError
+from rinari.voice.layers import FAILURES, failure_reason
 
 ENDED = frozenset({"closed", "error", "interrupted"})
 
@@ -23,7 +24,7 @@ class VoiceStore:
         self.db.execute(
             "UPDATE conversation_calls SET state='interrupted', detail=?, updated_at=? "
             "WHERE state IN ('connecting','active','closing')",
-            ("Engine restarted; reconnect explicitly to resume voice.", self.now()),
+            (FAILURES["restarted"], self.now()),
         )
 
     def create(
@@ -65,6 +66,7 @@ class VoiceStore:
         result = dict(row)
         result["usage"] = json.loads(result.pop("usage_json"))
         result["voice"] = json.loads(result.pop("voice_json"))
+        result["reason"] = failure_reason(result["state"], result["detail"])
         return result
 
     def by_request(self, request_id: str) -> dict[str, Any] | None:
