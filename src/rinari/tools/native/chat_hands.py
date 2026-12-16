@@ -30,9 +30,11 @@ OPEN_DESCRIPTION = (
     "Open a new chat for the owner (a normal chat, not a child) and start it with your "
     "message: a separate piece of work («arregla el login del panel»). project: a project "
     "id, name or folder from chat.projects; without it, a loose chat. message must be "
-    "self-contained: what, where, how to check it is done. It is watched: its report wakes "
-    "you here when its turn ends, so end your turn instead of waiting (watch: false to "
-    "skip that)."
+    "self-contained: what, where, how to check it is done. model: the model it runs on when "
+    "the owner names one (an alias or id from rinari.status with include_models; provider "
+    "too when the alias is on more than one); without it, the owner's default model. It is "
+    "watched: its report wakes you here when its turn ends, so end your turn instead of "
+    "waiting (watch: false to skip that)."
 )
 SEND_DESCRIPTION = (
     "Write to one of the owner's chats (session_id from rinari.sessions): more work, a "
@@ -58,14 +60,20 @@ def _run(host: Any, tool: str, args: dict[str, Any], ctx: Any) -> ToolResult:
     try:
         return ToolResult(ok=True, data=host(tool, args or {}, ctx))
     except NotFoundError as exc:
-        code, message = ToolErrorCode.NOT_FOUND, str(exc)
+        code, message = ToolErrorCode.NOT_FOUND, _with_hint(exc)
     except ConflictError as exc:
-        code, message = ToolErrorCode.RESOURCE_EXHAUSTED, str(exc)
+        code, message = ToolErrorCode.RESOURCE_EXHAUSTED, _with_hint(exc)
     except RinariError as exc:
-        code, message = ToolErrorCode.INVALID_ARGUMENT, str(exc)
+        code, message = ToolErrorCode.INVALID_ARGUMENT, _with_hint(exc)
     except EngineProtocolError as exc:
         code, message = ToolErrorCode.DEPENDENCY_ERROR, exc.message
     return ToolResult(ok=False, error=ToolErrorInfo(code=code, message=message, retryable=False))
+
+
+def _with_hint(exc: Exception) -> str:
+    """The message and its hint: «Known models: …» is what lets her fix the call."""
+    hint = getattr(exc, "hint", None)
+    return f"{exc} ({hint})" if hint else str(exc)
 
 
 def _tool(
@@ -117,6 +125,8 @@ def chat_hand_tools(host: Any) -> list[ToolDefinition]:
                 "title": {"type": "string", "minLength": 3, "maxLength": 80},
                 "message": _MESSAGE,
                 "project": {"type": "string", "maxLength": 1000},
+                "model": {"type": "string", "minLength": 1, "maxLength": 200},
+                "provider": {"type": "string", "minLength": 1, "maxLength": 200},
                 "watch": {"type": "boolean"},
             },
             ["title", "message"],

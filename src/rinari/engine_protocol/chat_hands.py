@@ -126,6 +126,12 @@ class ChatHands:
         message = str(args.get("message") or "").strip()
         if not title or not message:
             raise InvalidUsageError("chat.open needs a title and a message.")
+        # The model first: a wrong name leaves no empty chat behind.
+        model = None
+        if args.get("model"):
+            model = self._services.models.resolve(
+                str(args["model"]).strip(), str(args.get("provider") or "").strip() or None
+            )
         params: dict[str, Any] = {"title": title}
         project = None
         if args.get("project"):
@@ -141,11 +147,13 @@ class ChatHands:
         if self.create_session is None:
             raise InvalidUsageError("Opening chats is not available here.")
         created = self.create_session(params)["session"]
+        if model is not None:
+            self._use_model(created["id"], model)
         delivered = self._deliver(watcher, created["id"], message, when="now")
         watching = args.get("watch", True) is not False
         if watching:
             self._watch(watcher, created["id"], delivered)
-        return {
+        result = {
             "session_id": created["id"],
             "title": created.get("title") or title,
             "project": project.name if project is not None else None,
@@ -156,6 +164,31 @@ class ChatHands:
             if watching
             else "Not watched: read it with rinari.session when you need it.",
         }
+        if model is not None:
+            provider = self._services.providers.get(model.provider_id)
+            result["model"] = f"{provider.alias}/{model.alias}"
+            if model.availability == "unavailable":
+                result["note"] += (
+                    " Its provider did not list this model at the last refresh: if the "
+                    "chat's turn fails, the model is not being served."
+                )
+        return result
+
+    def _use_model(self, session_id: str, model: Any) -> None:
+        """The chat runs on the model she was asked for, and the app's picker shows it."""
+        from rinari.engine_protocol.messages import event
+
+        record = self._services.sessions.set_model(session_id, model.id, model.provider_id)
+        self._turns.emit_external(
+            event(
+                "session.model.changed",
+                {
+                    "session_id": record.id,
+                    "provider_id": record.provider_id,
+                    "model_id": record.model_id,
+                },
+            )
+        )
 
     def _target(self, watcher: str, session_id: str) -> Any:
         if not session_id:
