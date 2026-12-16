@@ -364,15 +364,17 @@ def test_events_that_arrive_together_go_in_one_turn(server) -> None:
 
 
 def test_the_auxiliary_model_confirms_the_order(server) -> None:
-    _presence(server)
+    presence_id = _presence(server)
     started = _record_starts(server)
     _order(server)
     answers = ["NO", "YES"]
+    sessions = []
 
     class _Judge:
         model_id = "aux"
 
         def invoke(self, request):
+            sessions.append(request.session_id)
             return SimpleNamespace(content=answers.pop(0))
 
     server._turns.autonomy.auxiliary = lambda: _Judge()
@@ -382,6 +384,10 @@ def test_the_auxiliary_model_confirms_the_order(server) -> None:
     _emit(server, "turn.failed", {"session_id": _chat(server, "B"), "error": "y"})
     server._turns.autonomy.tick()
     assert len(started) == 1
+    # OpenCode Go routes by session and refuses a call without one.
+    assert sessions == [presence_id, presence_id]
+    # A pause she remembers was lifted: the wake says autonomy is on.
+    assert "Your autonomy is on" in started[0]["message"]
 
 
 # -- who may do what ----------------------------------------------------------------------
@@ -515,6 +521,40 @@ def test_a_scheduled_run_in_her_conversation_is_logged(server) -> None:
         "done",
     )
     assert action["summary"] == "Hoy hay dos PR." and action["attention"] == "later"
+
+
+def test_an_action_counts_the_model_calls_of_her_turn(server, services) -> None:
+    """ModelInvoked carries no turn id: her calls are found by time in her conversation."""
+    presence_id = _presence(server)
+    autonomy = server._turns.autonomy
+    _emit(
+        server,
+        "turn.started",
+        {"session_id": presence_id, "turn_id": "turn-c", "origin": {"kind": "schedule"}},
+    )
+    autonomy.tick()
+    stamp = presence.now_iso(services.ctx.clock)
+    for seq, (inputs, outputs) in enumerate(((1000, 50), (1200, 80)), start=900):
+        services.ctx.db.execute(
+            "INSERT INTO session_events (id, session_id, seq, type, payload_json, created_at, "
+            "turn_id) VALUES (?, ?, ?, 'ModelInvoked', ?, ?, NULL)",
+            (
+                f"ev{seq}",
+                presence_id,
+                seq,
+                json.dumps(
+                    {
+                        "context_anchor": {"model": "unknown-model"},
+                        "usage": {"input_tokens": inputs, "output_tokens": outputs},
+                    }
+                ),
+                stamp,
+            ),
+        )
+    _emit(server, "turn.completed", {"session_id": presence_id, "turn_id": "turn-c"})
+    autonomy.tick()
+    [action] = _actions(server)
+    assert (action["input_tokens"], action["output_tokens"]) == (2200, 130)
 
 
 def test_what_she_did_can_be_undone(server) -> None:

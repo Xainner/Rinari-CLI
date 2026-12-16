@@ -5257,12 +5257,14 @@ standing order of the owner's asks for it. Without an order she never acts.
   An event meets an order when its category is one of the order's and its
   event, title and detail hold all the words (case and accents aside). When
   the owner set an auxiliary model, it confirms with YES/NO that the events
-  meet the order's text. When there is none, or it fails, the categories and
-  words decide.
+  meet the order's text: it reads what each category means and judges only
+  how the order narrows it. When there is none, or it fails, the categories
+  and words decide.
 - **Waking.** Events that meet an active order start a turn in her
   conversation, all at once (up to 20), with `origin {kind: automation,
   source: autonomy, action_id, order_id, trigger: order, events: [inbox
-  ids]}` and `autonomy.note` loaded.
+  ids]}` and `autonomy.note` loaded. The message tells her that her autonomy
+  is on, because a pause she remembers may have been lifted from the app.
   - If she is busy they wait (`matched`): she never cuts into another turn.
   - At most 10 wakes an hour.
   - Paused, with the mode off or with the day's cap reached, they are kept
@@ -5279,8 +5281,10 @@ standing order of the owner's asks for it. Without an order she never acts.
   order, the pulse, or a scheduled task in her conversation (`trigger:
   schedule`, `reason` its name). Each row holds:
   - `summary`: her note, or else her final answer;
-  - `input_tokens`, `output_tokens` and `cost_usd`, from the turn's stored
-    model calls (`null` without a price);
+  - `input_tokens`, `output_tokens` and `cost_usd`, from the model calls
+    stored in her conversation while the turn ran (`ModelInvoked` carries no
+    turn), priced with cache rates when the catalog has them (`null` without
+    a price);
   - `status`: `running`, `done`, `failed`, `cancelled`, `stopped`,
     `over_budget`, or `interrupted` (left running by the last process);
   - `undo`: `archive_chat` for a chat she opened with `chat.open`, and
