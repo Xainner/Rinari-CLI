@@ -5359,6 +5359,8 @@ Settings (Ajustes → Conversación, all the user's choice):
   wake_enabled, wake_threshold, spoken_approvals, idle_hangup_seconds,
   daily_cap_usd, language}`.
   - Starts with `enabled: false` and `wake_enabled: false`.
+  - `wake_threshold` (0.5–1, default 0.9) is how sure «Oye Rinari» must be
+    before it wakes; the app runs the detector on the user's PC.
   - `voice` is a built-in name or `{"id": "voice_…"}`, a voice designed with
     `voice.voice.design`.
   - `brain_model_id: null` means the chat's own model. With a model set, the
@@ -5378,8 +5380,13 @@ A call:
     home.
 - `voice.call.start {request_id, session_id, sdp, language?}` → the call
   `{id, session_id, state: "connecting", layer, model, voice, provider_id,
-  brain_model_id, usage, cost_usd, …}`.
+  brain_model_id, usage, cost_usd, detail, reason, …}`.
   - One call at a time.
+  - A call that ends in `error` or `interrupted` says why in `reason`, a code
+    the app words in the user's language: `unreachable`, `rejected`,
+    `unexpected`, `attach`, `timeout`, `service`, `interrupted`, `no_usage`,
+    `final_usage` or `restarted`. `detail` keeps the English sentence for the
+    log. `voice.voice.design` refuses with `details.reason: "voice_<code>"`.
   - It is refused when voice is off, without a connection, or when today's
     voice cost has reached the cap.
 - `voice.call.signaling.get {call_id, request_id}` → `{call, sdp}`, the SDP
