@@ -11,9 +11,10 @@ No grants per window or per app (the owner's CU-4): the switch «Permitir que
 Rinari use esta PC» is the only gate, and a read-only profile has no hands.
 What cannot be undone beyond this PC (send, buy, publish, delete), as the
 model declares it, is confirmed by default (RC-2); the owner can turn that
-off. The real mouse and keyboard are shared (CU-2): if the owner touches
-them, Rinari's next real move does not start and she asks. Passwords are
-never typed: the owner types them.
+off. The real mouse and keyboard are shared (CU-2): if the owner moves the
+mouse, her next real move waits until they let go and asks her to look again;
+if they type, click in place or keep the mouse, it does not start and she
+asks. Passwords are never typed: the owner types them.
 """
 
 from __future__ import annotations
@@ -139,6 +140,7 @@ def _error(exc: DesktopError) -> ToolResult:
         "ambiguous": ToolErrorCode.INVALID_ARGUMENT,
         "password": ToolErrorCode.PERMISSION_DENIED,
         "paused": ToolErrorCode.CANCELLED,
+        "moved": ToolErrorCode.CONFLICT,
         "busy": ToolErrorCode.CONFLICT,
         "cancelled": ToolErrorCode.CANCELLED,
         "covered": ToolErrorCode.CONFLICT,
@@ -151,8 +153,11 @@ def _error(exc: DesktopError) -> ToolResult:
         details["choices"] = exc.choices
     return ToolResult(
         ok=False,
-        error=ToolErrorInfo(code=code, message=exc.message, retryable=False, details=details),
-        # The app's frame and orb say «she stopped: you touched the mouse» (CU-2).
+        error=ToolErrorInfo(
+            code=code, message=exc.message, retryable=exc.code == "moved", details=details
+        ),
+        # The app's frame and orb say «she stopped: you touched the mouse» or
+        # «she waited for you to let go of the mouse» (CU-2).
         presentation={"kind": "tool", "data": {"reason": exc.code}},
     )
 
@@ -371,10 +376,21 @@ def _cancelled(ctx: Any) -> bool:
 
 
 _PAUSED = (
-    "Paused: the owner touched the mouse or the keyboard while you were using them. Stop and "
-    "ask in one short line whether to go on («¿Sigo?»); continue only after they answer. "
+    "Paused: the owner took the mouse or the keyboard back while you were using them. Stop "
+    "and ask in one short line whether to go on («¿Sigo?»); continue only after they answer. "
     "Acting through controls (by ref, without the mouse) still works."
 )
+_MOVED = (
+    "The owner moved the mouse while you were using it, so this step was not done; you "
+    "waited until they let go. The screen may have changed: look again (desktop.snapshot) "
+    "and redo the step."
+)
+#: The owner moving the mouse is not taking it back: she waits until it has been
+#: still this long, then looks again. Typing or clicking in place, a hand that does
+#: not let go within OWNER_WAIT_S, or a fourth move in one turn stop her (CU-2).
+OWNER_STILL_S = 4.0
+OWNER_WAIT_S = 20.0
+OWNER_WAITS = 3
 
 
 def _settled(backend: Any, limit_s: float = 0.5) -> Any:
@@ -392,6 +408,45 @@ def _settled(backend: Any, limit_s: float = 0.5) -> Any:
     return last
 
 
+def _owner_moved_the_mouse(backend: Any, hands: Hands) -> bool:
+    """The pointer is not where she left it: the owner used the mouse. Input with the
+    pointer in place is the keyboard (or a click where it was): they took it back."""
+    if hands.cursor is None:
+        return False
+    now = backend.cursor()
+    return now is not None and now != hands.cursor
+
+
+def _wait_for_owner(backend: Any, hands: Hands, ctx: Any) -> None:
+    """Wait until the owner has let go of the mouse, then say to look again."""
+    last = backend.last_input()
+    idle = backend.idle_ms()
+    # Already still for a while (they let go before her next step): no wait.
+    still_since = time.monotonic() - (idle / 1000 if idle is not None else 0.0)
+    deadline = time.monotonic() + OWNER_WAIT_S
+    told = False
+    while time.monotonic() < deadline:
+        if _cancelled(ctx):
+            raise DesktopError("cancelled", "Stopped.")
+        now = backend.last_input()
+        if now != last:
+            last, still_since = now, time.monotonic()
+        elif time.monotonic() - still_since >= OWNER_STILL_S:
+            hands.waits += 1
+            hands.mark, hands.cursor = now, backend.cursor()
+            raise DesktopError("moved", _MOVED)
+        if not told:
+            # A live line for the frame and the orb («Esperando a que sueltes el mouse…»).
+            told = True
+            sink = getattr(ctx, "output_sink", None)
+            if sink is not None:
+                with contextlib.suppress(Exception):
+                    sink("status", "Waiting for the owner to let go of the mouse…\n")
+        time.sleep(0.1)
+    hands.paused = True
+    raise DesktopError("paused", _PAUSED)
+
+
 def _real(host: Any, ctx: Any, window_id: int | None, action):
     """Run one move of the real mouse or keyboard, if the owner has not taken them back."""
     backend = host.backend
@@ -404,27 +459,38 @@ def _real(host: Any, ctx: Any, window_id: int | None, action):
         )
     try:
         now = backend.last_input()
-        if hands.mark is not None and now is not None and now != hands.mark:
+        touched = hands.mark is not None and now is not None and now != hands.mark
+        if touched and (hands.waits >= OWNER_WAITS or not _owner_moved_the_mouse(backend, hands)):
             hands.paused = True
             raise DesktopError("paused", _PAUSED)
-        if _cancelled(ctx):
-            raise DesktopError("cancelled", "Stopped.")
-        if (
-            window_id is not None
-            and backend.foreground() != window_id
-            and (not backend.window_action(window_id, "focus") or backend.foreground() != window_id)
-        ):
-            raise DesktopError(
-                "focus",
-                "Windows did not bring that window to the front (it keeps the owner's app "
-                "in front). Act through its controls by ref, or ask the owner to click it.",
-            )
-        try:
-            return action()
-        finally:
-            hands.mark = _settled(backend)
+        if not touched:
+            return _act(backend, hands, ctx, window_id, action)
     finally:
         HANDS_LOCK.release()
+    # The owner is moving the mouse: wait for them outside the lock, so another
+    # chat is not kept waiting behind a hand that is not hers.
+    _wait_for_owner(backend, hands, ctx)
+
+
+def _act(backend: Any, hands: Hands, ctx: Any, window_id: int | None, action):
+    """One real move, with the system's mark and the pointer recorded after it."""
+    if _cancelled(ctx):
+        raise DesktopError("cancelled", "Stopped.")
+    if (
+        window_id is not None
+        and backend.foreground() != window_id
+        and (not backend.window_action(window_id, "focus") or backend.foreground() != window_id)
+    ):
+        raise DesktopError(
+            "focus",
+            "Windows did not bring that window to the front (it keeps the owner's app "
+            "in front). Act through its controls by ref, or ask the owner to click it.",
+        )
+    try:
+        return action()
+    finally:
+        hands.mark = _settled(backend)
+        hands.cursor = backend.cursor()
 
 
 def _point(host: Any, args: dict, prefix: str = "") -> tuple[tuple[int, int], Control | None]:

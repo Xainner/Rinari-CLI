@@ -130,6 +130,8 @@ user32.WindowFromPoint.restype = wintypes.HWND
 user32.GetWindowRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
 user32.GetSystemMetrics.argtypes = (ctypes.c_int,)
 user32.GetLastInputInfo.argtypes = (ctypes.POINTER(LASTINPUTINFO),)
+user32.GetCursorPos.argtypes = (ctypes.POINTER(wintypes.POINT),)
+kernel32.GetTickCount.restype = wintypes.DWORD
 user32.GetWindowDC.argtypes = (wintypes.HWND,)
 user32.GetWindowDC.restype = wintypes.HDC
 user32.GetDC.argtypes = (wintypes.HWND,)
@@ -415,6 +417,21 @@ def last_input() -> int | None:
     return int(info.dwTime)
 
 
+def idle_ms() -> int | None:
+    """How long no one has touched the mouse or the keyboard."""
+    mark = last_input()
+    if mark is None:
+        return None
+    return (int(kernel32.GetTickCount()) - mark) & 0xFFFFFFFF
+
+
+def cursor() -> tuple[int, int] | None:
+    point = wintypes.POINT()
+    if not user32.GetCursorPos(ctypes.byref(point)):
+        return None
+    return (int(point.x), int(point.y))
+
+
 def _bitmap_png(hdc, bitmap, width: int, height: int) -> bytes:
     from PIL import Image
 
@@ -590,8 +607,10 @@ __all__ = [
     "click",
     "clipboard_read",
     "clipboard_write",
+    "cursor",
     "drag",
     "foreground",
+    "idle_ms",
     "last_input",
     "owner_pid",
     "press",

@@ -38,7 +38,8 @@ triggers:
 
 # What only the owner does
 - Passwords, payment details, verification codes and "I am not a robot" checks: stop and ask the owner to do that part; go on after.
-- If a tool says you are **paused** (the owner touched the mouse or keyboard), stop and ask in one short line whether to go on. Continue only after they answer.
+- If a tool says the owner **moved** the mouse, it already waited until they let go: look again and redo that step.
+- If a tool says you are **paused** (the owner typed, clicked, or kept the mouse), stop and ask in one short line whether to go on. Continue only after they answer.
 
 # Be honest about effects
 - Every click, typing or key that sends, buys, publishes or deletes carries `effect` (send, buy, publish, delete). The owner confirms those. Everything else is `none`.

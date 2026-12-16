@@ -5431,11 +5431,21 @@ window (idea-orbe.md §4.3-4.6). The skill `computer-use` has the method.
   is `PERMISSION_DENIED`. Typing without a ref refuses Rinari's own window in
   front and stops if the focus moves.
 - Shared hands (CU-2): one chat at a time uses the real mouse and keyboard
-  (`CONFLICT`, `reason: busy`). If the owner touched the mouse or keyboard
-  since her last real move, the next one does not start: `CANCELLED` with
-  `reason: paused`, and every real move in that turn stays paused; control
-  actions still work. Failures carry `details.reason` and
-  `presentation.data.reason`.
+  (`CONFLICT`, `reason: busy`). If the owner touched them since her last real
+  move, the next one does not start:
+  - The pointer is not where she left it (the owner moved the mouse): it
+    waits, outside the shared lock, until nobody has touched anything for 4 s
+    (no wait if that already happened), then fails with `CONFLICT`,
+    `reason: moved`, `retryable: true`: look again and redo the step. Stopping
+    the turn ends the wait at once. While it waits, the tool sends one
+    `tool.output.delta` with `stream: "status"`, a live line for the app's
+    frame and orb (not output: it is dropped with the other chunks when the
+    tool ends).
+  - Input with the pointer in place (the keyboard, a click where it was), a
+    hand still on the mouse after 20 s, or a fourth move in one turn:
+    `CANCELLED` with `reason: paused`, and every real move in that turn stays
+    paused. Control actions still work.
+  - Failures carry `details.reason` and `presentation.data.reason`.
 - Policy: `desktop.read` (look; the screen is outside content, like a page)
   and `desktop.act` (the rest), with no prompts in Proyecto or Acceso total;
   read-only has no hands. `effect: send|buy|publish|delete` marks an action

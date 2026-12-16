@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import io
 import threading
+import time
 from dataclasses import dataclass
 from types import SimpleNamespace
 
@@ -58,6 +59,8 @@ class FakeHands(DesktopBackend):
     def __init__(self) -> None:
         self.events: list[tuple] = []
         self.tick = 100
+        self.pointer = (0, 0)
+        self.idle: int | None = None
         self.front = 201
         self.focus_ok = True
         self.under: int | None = None
@@ -150,6 +153,7 @@ class FakeHands(DesktopBackend):
         self.tick += 1
 
     def click(self, x, y, button="left", count=1):
+        self.pointer = (x, y)
         self._input("click", x, y, button, count)
 
     def wheel(self, x, y, direction, amount):
@@ -170,6 +174,12 @@ class FakeHands(DesktopBackend):
 
     def last_input(self):
         return self.tick
+
+    def idle_ms(self):
+        return self.idle
+
+    def cursor(self):
+        return self.pointer
 
     def clipboard_read(self):
         return "copiado"
@@ -486,6 +496,113 @@ def test_the_owners_touch_pauses_the_next_real_move_but_not_the_controls(tmp_pat
     # Still paused for the rest of the turn; the controls keep working.
     assert not tools["desktop.key"].handler({"keys": "enter"}, _ctx(tmp_path)).ok
     assert tools["desktop.click"].handler({"ref": _ref(look, "«Enviar»")}, _ctx(tmp_path)).ok
+
+
+@pytest.fixture
+def _quick_wait(monkeypatch):
+    monkeypatch.setattr("rinari.tools.native.desktop_hands.OWNER_STILL_S", 0.2)
+    monkeypatch.setattr("rinari.tools.native.desktop_hands.OWNER_WAIT_S", 1.5)
+
+
+def test_moving_the_mouse_makes_her_wait_and_look_again_not_stop(tmp_path, _quick_wait):
+    backend, host, tools = _setup()
+    look = _look(tools, tmp_path)
+    assert tools["desktop.click"].handler({"x": 5, "y": 5}, _ctx(tmp_path)).ok
+    backend.tick += 3  # the owner nudged the mouse
+    backend.pointer = (backend.pointer[0] + 1, backend.pointer[1])
+    lines = []
+    ctx = _ctx(tmp_path)
+    ctx.output_sink = lambda stream, text: lines.append((stream, text))
+    started = time.monotonic()
+    waited = tools["desktop.click"].handler({"x": 6, "y": 6}, ctx)
+    assert time.monotonic() - started >= 0.2  # she waited until it was still
+    # The frame and the orb are told while she waits, once.
+    assert lines == [("status", "Waiting for the owner to let go of the mouse…\n")]
+    assert not waited.ok and waited.error.retryable
+    assert waited.presentation["data"]["reason"] == "moved"
+    assert "look again" in waited.error.message
+    assert not host.hands.paused and host.hands.waits == 1
+    assert len([event for event in backend.events if event[0] == "click"]) == 1
+    # After a new look she goes on.
+    _look(tools, tmp_path)
+    assert tools["desktop.click"].handler({"x": 6, "y": 6}, _ctx(tmp_path)).ok
+    assert tools["desktop.click"].handler({"ref": _ref(look, "«Enviar»")}, _ctx(tmp_path)).ok
+
+
+def test_a_move_she_finds_already_still_needs_no_wait(tmp_path, _quick_wait, monkeypatch):
+    monkeypatch.setattr("rinari.tools.native.desktop_hands.OWNER_STILL_S", 5.0)
+    backend, host, tools = _setup()
+    _look(tools, tmp_path)
+    assert tools["desktop.click"].handler({"x": 5, "y": 5}, _ctx(tmp_path)).ok
+    backend.tick += 3
+    backend.pointer = (40, 40)
+    backend.idle = 6_000  # they let go six seconds ago
+    lines = []
+    ctx = _ctx(tmp_path)
+    ctx.output_sink = lambda stream, text: lines.append((stream, text))
+    started = time.monotonic()
+    waited = tools["desktop.click"].handler({"x": 6, "y": 6}, ctx)
+    assert time.monotonic() - started < 1.0 and lines == []
+    assert waited.presentation["data"]["reason"] == "moved" and not host.hands.paused
+
+
+def test_typing_or_a_hand_that_stays_on_the_mouse_still_stops_her(tmp_path, _quick_wait):
+    # The keyboard (input with the pointer where she left it): she stops and asks.
+    backend, host, tools = _setup()
+    _look(tools, tmp_path)
+    assert tools["desktop.click"].handler({"x": 5, "y": 5}, _ctx(tmp_path)).ok
+    backend.tick += 1
+    stopped = tools["desktop.click"].handler({"x": 6, "y": 6}, _ctx(tmp_path))
+    assert stopped.presentation["data"]["reason"] == "paused" and host.hands.paused
+
+    # A hand that keeps moving the mouse past the wait: she stops and asks.
+    backend, host, tools = _setup()
+    _look(tools, tmp_path)
+    assert tools["desktop.click"].handler({"x": 5, "y": 5}, _ctx(tmp_path)).ok
+    backend.pointer = (90, 90)
+    moving = threading.Event()
+
+    def keep_moving():
+        while not moving.is_set():
+            backend.tick += 1
+            time.sleep(0.05)
+
+    mover = threading.Thread(target=keep_moving, daemon=True)
+    mover.start()
+    try:
+        stopped = tools["desktop.click"].handler({"x": 6, "y": 6}, _ctx(tmp_path))
+    finally:
+        moving.set()
+        mover.join()
+    assert stopped.presentation["data"]["reason"] == "paused" and host.hands.paused
+    assert len([event for event in backend.events if event[0] == "click"]) == 1
+
+
+def test_after_three_waits_in_a_turn_the_fourth_move_stops_her(tmp_path, _quick_wait):
+    backend, host, tools = _setup()
+    _look(tools, tmp_path)
+    assert tools["desktop.click"].handler({"x": 5, "y": 5}, _ctx(tmp_path)).ok
+    for step in range(3):
+        backend.tick += 1
+        backend.pointer = (300 + step, 300)
+        result = tools["desktop.click"].handler({"x": 6, "y": 6}, _ctx(tmp_path))
+        assert result.presentation["data"]["reason"] == "moved"
+    backend.tick += 1
+    backend.pointer = (400, 400)
+    result = tools["desktop.click"].handler({"x": 6, "y": 6}, _ctx(tmp_path))
+    assert result.presentation["data"]["reason"] == "paused" and host.hands.paused
+
+
+def test_stopping_the_turn_while_she_waits_stops_at_once(tmp_path, _quick_wait):
+    backend, _host, tools = _setup()
+    _look(tools, tmp_path)
+    assert tools["desktop.click"].handler({"x": 5, "y": 5}, _ctx(tmp_path)).ok
+    backend.tick += 1
+    backend.pointer = (70, 70)
+    ctx = _ctx(tmp_path)
+    ctx.cancellation = SimpleNamespace(is_cancelled=lambda: True)
+    result = tools["desktop.click"].handler({"x": 6, "y": 6}, ctx)
+    assert result.presentation["data"]["reason"] == "cancelled"
 
 
 def test_one_chat_at_a_time_on_the_mouse_and_keyboard(tmp_path, monkeypatch):

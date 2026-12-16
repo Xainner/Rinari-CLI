@@ -821,6 +821,16 @@ class WindowsDesktop(DesktopBackend):
 
         return win_input.last_input()
 
+    def idle_ms(self) -> int | None:
+        from rinari.desktop import win_input
+
+        return win_input.idle_ms()
+
+    def cursor(self) -> tuple[int, int] | None:
+        from rinari.desktop import win_input
+
+        return win_input.cursor()
+
     def clipboard_read(self) -> str:
         from rinari.desktop import win_input
 
