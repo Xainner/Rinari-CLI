@@ -121,6 +121,9 @@ class _QueuedPrompt:
     origin: dict[str, Any] | None = None
     display_message: str | None = None
     memory_origin: str = "interactive"
+    # Files queued with the message (audit 2026-11 D3), already prepared.
+    attachments: list | None = None
+    attachment_metadata: list | None = None
 
 
 #: How long a request waits for a turn that sent its end event to let go of
@@ -2172,10 +2175,12 @@ class TurnManager:
         origin: dict[str, Any] | None = None,
         display_message: str | None = None,
         memory_origin: str = "interactive",
+        attachments: list | None = None,
+        attachment_metadata: list | None = None,
     ) -> dict[str, Any]:
         record = self._services.sessions.show(session_id)
         text = (message or "").strip()
-        if not text:
+        if not text and not attachments:
             raise EngineProtocolError(errors.INVALID_PARAMS, "Queued message is empty.")
         if len(text) > MAX_QUEUE_MESSAGE_CHARS:
             raise EngineProtocolError(
@@ -2195,6 +2200,8 @@ class TurnManager:
                     origin=origin or {"kind": "user"},
                     display_message=display_message,
                     memory_origin=memory_origin,
+                    attachments=list(attachments or []) or None,
+                    attachment_metadata=list(attachment_metadata or []) or None,
                 )
             )
             position = len(pending)
@@ -2224,7 +2231,14 @@ class TurnManager:
             }
             for item in manual
         ]
-        queued_texts = [item.message for item in manual]
+        # A message queued with files carries their extracted text for the
+        # model; the list shows what the owner wrote.
+        queued_texts = [
+            (item.display_message or item.message)
+            if item.attachments or item.attachment_metadata
+            else item.message
+            for item in manual
+        ]
         return {
             "session_id": record.id,
             "queue": queued_texts,
@@ -2469,6 +2483,8 @@ class TurnManager:
                     display_message=item.display_message,
                     origin=item.origin,
                     memory_origin=item.memory_origin,
+                    attachments=item.attachments,
+                    attachment_metadata=item.attachment_metadata,
                 )
             except EngineProtocolError:
                 with self._lock:

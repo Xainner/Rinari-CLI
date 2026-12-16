@@ -302,10 +302,15 @@ def test_a_plain_reply_needs_no_tool(env):  # noqa: F811
 
 
 def test_truncated_answers_still_end_as_truncated(env):  # noqa: F811
-    _, loop, _, _ = _loop(
-        env, [ModelResponse(content="Una respuesta cortada", stop_reason=StopReason.MAX_TOKENS)]
-    )
-    assert loop.turn(env["ctx"], "Escribe mucho").kind == "truncated"
+    # The model goes on twice from where the limit cut it; cut a third time,
+    # the turn ends as truncated with all of it.
+    cut = [
+        ModelResponse(content=text, stop_reason=StopReason.MAX_TOKENS)
+        for text in ("Una respuesta ", "muy ", "cortada")
+    ]
+    _, loop, _, _ = _loop(env, cut)
+    result = loop.turn(env["ctx"], "Escribe mucho")
+    assert result.kind == "truncated" and result.content == "Una respuesta muy cortada"
 
 
 def test_the_answer_streams_while_the_model_writes_the_call():

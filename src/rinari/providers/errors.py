@@ -59,8 +59,38 @@ _RATE_CODES = frozenset(
     {"rate_limit_exceeded", "rate_limit_error", "rate_limited", "too_many_requests"}
 )
 _CONTEXT_CODES = frozenset(
-    {"context_length_exceeded", "context_window_exceeded", "max_context_length_exceeded"}
+    {
+        "context_length_exceeded",
+        "context_window_exceeded",
+        "max_context_length_exceeded",
+        # llama.cpp's server
+        "exceed_context_size_error",
+    }
 )
+# What providers without such a code put in the message of a request too big
+# for the model's window (Anthropic, Google, OpenRouter, vLLM, llama.cpp,
+# Mistral...). Read only on a 400/413/422 or a stream error, never on a 429:
+# «tokens per minute» there is a rate limit, not the window.
+_CONTEXT_PHRASES = (
+    "maximum context length",
+    "context length exceeded",
+    "context_length_exceeded",
+    "exceeds the context window",
+    "exceeds the available context size",
+    "exceeds the maximum number of tokens",
+    "input token count",
+    "prompt is too long",
+    "input is too long",
+    "too large for model with",
+    "reduce the length of the messages",
+)
+
+
+def _says_context_overflow(text: str | None) -> bool:
+    lowered = (text or "").lower()
+    return any(phrase in lowered for phrase in _CONTEXT_PHRASES)
+
+
 _OVERLOAD_CODES = frozenset(
     {"server_error", "overloaded_error", "api_error", "service_unavailable", "timeout"}
 )
@@ -290,13 +320,20 @@ def _classify_http_error(
         )
     if status == 404:
         return ProviderError(message, code=ProviderErrorCode.MODEL_NOT_FOUND, **common)
+    if status == 413:
+        # The request body itself is too big: compaction is the way out.
+        return ProviderError(message, code=ProviderErrorCode.CONTEXT_OVERFLOW, **common)
     if status == 408:
         return ProviderError(message, code=ProviderErrorCode.TIMEOUT, retryable=True, **common)
     # Only an explicit modality rejection authorizes visual fallback. A generic
     # 400, bad image encoding, quota or authentication failure does not.
     if status in (400, 422):
         code = (provider_error_code or "").lower()
-        if code in _CONTEXT_CODES:
+        if (
+            code in _CONTEXT_CODES
+            or (provider_error_type or "").lower() in _CONTEXT_CODES
+            or _says_context_overflow(error_message)
+        ):
             return ProviderError(message, code=ProviderErrorCode.CONTEXT_OVERFLOW, **common)
         text = detail.lower()
         explicit = code in {
@@ -368,7 +405,7 @@ def classify_stream_error(raw: Any, *, model: str | None = None) -> ProviderErro
         code, retryable = ProviderErrorCode.QUOTA_EXHAUSTED, False
     elif limit == "rate":
         code, retryable = ProviderErrorCode.RATE_LIMIT, True
-    elif values & _CONTEXT_CODES:
+    elif values & _CONTEXT_CODES or _says_context_overflow(message):
         code, retryable = ProviderErrorCode.CONTEXT_OVERFLOW, False
     elif values & _OVERLOAD_CODES:
         code, retryable = ProviderErrorCode.SERVER_ERROR, True

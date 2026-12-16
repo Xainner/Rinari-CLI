@@ -943,7 +943,9 @@ counts from CompactState, no invented pressure %), `usage.get` (model calls
 pricing unknown). No `pty.*` in v1 (see the post-v1 runtime entry below).
 Slice 11 adds workflow: `session.queue.add/list/clear` (bounded FIFO,
 auto-runs after the live turn with normal turn boundaries + approvals,
-`session.queue.updated` events). Permissions v3 (`permissions_v3`): the
+`session.queue.updated` events). `session.queue.add` takes `attachments` like
+`session.turn.start`: they are read and checked when queued and start the
+queued turn with its message; the list shows the text the owner wrote. Permissions v3 (`permissions_v3`): the
 profiles are cut by what cannot be undone. read-only reads anything (files
 and the internet) and never writes, runs or sends. workspace is free inside
 the project or chat folder, on localhost/LAN and reading the internet; it asks
@@ -2053,9 +2055,12 @@ defaults. Anything configured above still wins.
 First-byte includes waiting for response headers; inactivity measures raw bytes,
 including heartbeat traffic. The total bound also limits streams that send only
 heartbeats. The agent loop makes a failed model call again after a short wait
-when the failure is transient: a 5xx or overload, a rate limit, a cut stream or
-a lost connection (two retries), or a timeout (one retry). Clients get
-`model.retrying` and drop the text the failed attempt streamed. Tools are never
+when the failure is transient: a 5xx or overload, a rate limit, a cut or
+malformed stream or a lost connection (six retries, waiting 2, 4, 8, 16, 30 and
+30 s, each moved up or down 20 %, or the provider's `Retry-After` up to 60 s),
+or a timeout (one retry). Clients get `model.retrying` (`attempt`,
+`max_attempts`, `delay_s`, `reason`) and drop the text the failed attempt
+streamed. Tools are never
 replayed: the call is retried before any tool runs on its answer. Each retry
 counts as a model call. These settings do not change non-streaming call
 deadlines; non-streaming calls keep the router's own retries.
@@ -5139,6 +5144,20 @@ A plain answer that the checklist note makes go on is kept: the next text is
 added under it and the final event names the earlier text in `absorbed`
 (model call ids a client removes from the work list), so a one-line «what is
 left» never replaces the summary. Only one `final` goes out per turn.
+
+An answer cut by the output limit (`stop_reason` max tokens) does not end the
+turn: it goes out as `model.content.completed {output_kind: progress,
+standing: true, cut: true}`, the model is told to go on from its last word, and
+the final answer is the parts run together, naming the cut ones in `absorbed`.
+After two continuations a third cut ends the turn as `truncated` with all of
+the text. If the continuation calls tools instead, the cut text stays a whole
+part of the answer.
+
+An automatic compaction that fails while the request still fits the window
+does not end the turn: `governor.compact {status: failed, continued: true}`
+goes out, the turn goes on with the request as it was, and compaction is tried
+again a few model calls later. A forced compaction (the provider said the
+request is too big) or the owner's `/compact` still fail.
 
 ## Follow-up notes (`followup.suggest`, `followup_suggestions_v1`)
 

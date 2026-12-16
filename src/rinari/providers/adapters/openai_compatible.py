@@ -204,6 +204,15 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         except ProviderModelError as exc:
             if fold or not _may_refuse_system(exc, request, key):
                 raise
+            if _passing_error(exc):
+                # A 500 is also what a busy server says: one plain try first,
+                # and only the same refusal again means the template.
+                try:
+                    return self._chat_once(request, secret, url, tool_aliases, fold_system=False)
+                except ProviderModelError as again:
+                    if not _may_refuse_system(again, request, key):
+                        raise
+                    exc = again
             try:
                 response = self._chat_once(request, secret, url, tool_aliases, fold_system=True)
             except ProviderModelError:
@@ -275,6 +284,17 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         except ProviderModelError as exc:
             if fold or sent or not _may_refuse_system(exc, request, key):
                 raise
+            if _passing_error(exc):
+                # A 500 is also what a busy server says: one plain try first,
+                # and only the same refusal again means the template.
+                try:
+                    return self._chat_stream(
+                        request, secret, url, relay, tool_aliases, fold_system=False
+                    )
+                except ProviderModelError as again:
+                    if sent or not _may_refuse_system(again, request, key):
+                        raise
+                    exc = again
             try:
                 response = self._chat_stream(
                     request, secret, url, on_delta, tool_aliases, fold_system=True
@@ -538,6 +558,16 @@ def _may_refuse_system(error: ProviderModelError, request: ModelRequest, key) ->
     from rinari.models.router import rejects_reasoning_control
 
     return not (request.reasoning_effort and rejects_reasoning_control(error))
+
+
+def _passing_error(error: ProviderModelError) -> bool:
+    """A 500: a template refusal, or a server that was busy for a moment.
+
+    Folding on it and remembering the fold would leave the system prompt as
+    user text for the rest of the process after one passing failure (audit
+    2026-11 C3), so a 500 is confirmed with one plain try first.
+    """
+    return error.details.get("http_status") == 500
 
 
 def _folded_system(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:

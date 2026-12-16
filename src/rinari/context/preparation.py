@@ -416,7 +416,24 @@ def prepare(service, ctx, request, caller, rebuild, emit, cancel):
         extra = {"duration_ms": int((time.monotonic() - started) * 1000)}
         if checks:
             extra["checks"] = checks
+        # An automatic compaction that failed (the summarizer busy, a check
+        # that did not pass) does not end the turn while this request still
+        # fits: the turn goes on with it and compaction is tried again a few
+        # calls later (audit 2026-11 A5). A forced one (the provider already
+        # said the request is too big) or the owner's /compact still fail.
+        goes_on = (
+            not isinstance(exc, CancelledError)
+            and not force
+            and ctx.compaction_reason == "automatic"
+            and used < window
+        )
+        if goes_on:
+            extra["continued"] = True
         status(
             "cancelled" if isinstance(exc, CancelledError) else "failed", error=str(exc), **extra
         )
+        if goes_on:
+            with contextlib.suppress(AttributeError):
+                ctx.compacted_at_call = calls
+            return request
         raise
