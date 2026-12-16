@@ -494,9 +494,10 @@ def test_a_refused_layer_key_points_to_the_key_not_to_providers():
             transport.voices("sk_test")
         assert failed.value.reason == "layer_key"
         assert failure_reason("error", str(failed.value)) == "layer_key"
-    transport = ElevenLabsTransport(
-        httpx.Client(transport=httpx.MockTransport(lambda _r: httpx.Response(500)))
-    )
-    with pytest.raises(VoiceTransportError) as failed:
-        transport.voices("sk_test")
-    assert failed.value.reason == "rejected"
+    for status, reason in ((500, "unavailable"), (429, "unavailable"), (422, "rejected")):
+        transport = ElevenLabsTransport(
+            httpx.Client(transport=httpx.MockTransport(lambda _r, s=status: httpx.Response(s)))
+        )
+        with pytest.raises(VoiceTransportError) as failed:
+            transport.voices("sk_test")
+        assert failed.value.reason == reason

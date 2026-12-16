@@ -5410,9 +5410,12 @@ A call:
   brain_model_id, usage, cost_usd, detail, reason, …}`.
   - One call at a time.
   - A call that ends in `error` or `interrupted` says why in `reason`, a code
-    the app words in the user's language: `unreachable`, `rejected`,
-    `layer_key` (an `own_key` layer answered 401, 402 or 403: its key, kept in
-    Settings → Conversation, or its credits), `unexpected`, `attach`,
+    the app words in the user's language: `unreachable`, `rejected` (any
+    other 4xx), `key` (401 or 403: the provider connection's key), `credits`
+    (402, or 429 with `insufficient_quota`), `unavailable` (429 or 5xx: the
+    service is busy or down; trying later can work), `layer_key` (an `own_key`
+    layer answered 401, 402 or 403: its key, kept in Settings → Conversation,
+    or its credits), `unexpected`, `attach`,
     `timeout`, `service`, `interrupted`, `no_usage`, `final_usage` or
     `restarted`. `detail` keeps the English sentence for the log.
     `voice.voice.design`, `voice.voices.list` and `voice.voices.preview` refuse
