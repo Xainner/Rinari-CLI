@@ -101,6 +101,7 @@ FIELDS = {
         "sessions_total:i note:s"
     ),
     "rinari.sessions": "sessions:a total:i truncated:b note:s",
+    "rinari.diary": "today:s from:s to:s query:s? days:a",
     # Presencia's hands on the owner's chats (plan 0.4.6 §9.2).
     "chat.projects": "projects:a truncated:b note:s",
     "chat.open": (
@@ -158,6 +159,7 @@ FIELDS = {
     ),
     "project.instructions.propose": "proposal_id:s status:s updates:b message:s",
     "audio.transcribe": "file:s text:s segments:a? model:s language:s elapsed_ms:i",
+    "audio.speak": "uri:s name:s bytes:i voice_note:b voice:s note:s?",
     "followup.suggest": "suggestion_id:s status:s",
     "turn.finish": "finished:b left:i checklist_closed:b",
     "image.generate": "operation:s connector:s model:s cost:s images:a note:s",
