@@ -592,3 +592,122 @@ def test_presencia_that_failed_between_adopt_and_release_finishes_on_retry(engin
     assert _arrived_from(ctx, mine) == [arrived["id"]]
     assert _ok(server, "presence.get", {})["presence"]["session"]["id"] == arrived["id"]
     assert _ok(pc, "presence.get", {})["presence"]["enabled"] is False
+
+
+def _her_state(ctx, presence_id: str) -> None:
+    """Orders, kept items, «Hice sola», a reply, a diary day and her settings."""
+    from rinari import presence
+
+    now = "2026-12-17T10:00:00Z"
+    ctx.db.execute(
+        "INSERT INTO presence_orders (id, text, trigger, status, created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        ("ord_1", "Avísame si cae el servidor", "event", "active", now, now),
+    )
+    ctx.db.execute(
+        "INSERT INTO presence_inbox (id, event, category, session_id, title, status, "
+        "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        ("inb_1", "turn.failed", "chats", presence_id, "Falló el respaldo", "new", now, now),
+    )
+    for action_id, status in (("act_done", "done"), ("act_run", "running")):
+        ctx.db.execute(
+            "INSERT INTO presence_actions (id, session_id, trigger, summary, status, undo_json, "
+            "started_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                action_id,
+                presence_id,
+                "order",
+                "Archivé el chat viejo",
+                status,
+                '[{"kind": "archive_chat", "ref": "ses_x"}]',
+                now,
+            ),
+        )
+    ctx.db.execute(
+        "INSERT INTO presence_messages (id, inbox_id, who, text, kind, status, created_at, "
+        "updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        ("pmsg_1", "inbox_wa", "Ana", "Ya voy", "reply", "proposed", now, now),
+    )
+    ctx.db.execute(
+        "INSERT INTO presence_diary (day, entry_json, created_at) VALUES (?, ?, ?)",
+        ("2026-12-16", '{"text": "Día tranquilo"}', now),
+    )
+    presence.set_chat_permissions(ctx, "project")
+
+
+def test_presencia_takes_her_orders_inbox_actions_diary_settings_and_memory(engines):
+    pc, _, pc_ctx = engines("PC de casa")
+    server, _, srv_ctx = engines("Servidor")
+    mine = _ok(pc, "presence.set", {"enabled": True})["presence"]["session"]["id"]
+    _her_state(pc_ctx, mine)
+    _ok(pc, "memory.remember", {"topic": "cafe", "text": "Le gusta el café sin azúcar"})
+    # The server has its own Presencia with an order that is not hers.
+    _ok(server, "presence.set", {"enabled": True})
+    srv_ctx.db.execute(
+        "INSERT INTO presence_orders (id, text, trigger, status, created_at, updated_at) "
+        "VALUES ('ord_srv', 'Otro encargo', 'event', 'active', 'x', 'x')"
+    )
+    _ok(server, "memory.remember", {"topic": "cafe", "text": "Prefiere té"})
+
+    check = _ok(pc, "session.export", {"session_id": mine, "check": True})["check"]
+    assert check["travels"]["presence"] == {
+        "orders": 1,
+        "inbox": 1,
+        "actions": 2,
+        "replies": 1,
+        "diary": 1,
+        "memories": 1,
+    }
+    package = _ok(pc, "session.export", {"session_id": mine})["package"]
+    arrived = _ok(server, "session.import", {"path": package["path"]})["session"]
+    # Imported is not adopted: the server's own state is untouched until then.
+    assert [o["id"] for o in _ok(server, "presence.orders.list", {})["orders"]] == ["ord_srv"]
+
+    _ok(server, "presence.adopt", {"session_id": arrived["id"], "language": "es"})
+    assert [o["id"] for o in _ok(server, "presence.orders.list", {})["orders"]] == ["ord_1"]
+    actions = {
+        row["id"]: dict(row)
+        for row in srv_ctx.db.query(
+            "SELECT id, session_id, status, undo_json FROM presence_actions"
+        )
+    }
+    assert set(actions) == {"act_done", "act_run"}
+    # Her conversation has its new id; undo steps and a running action do not come.
+    assert {a["session_id"] for a in actions.values()} == {arrived["id"]}
+    assert {a["undo_json"] for a in actions.values()} == {"[]"}
+    assert actions["act_run"]["status"] == "interrupted"
+    inbox = srv_ctx.db.query_one("SELECT session_id, title FROM presence_inbox")
+    assert dict(inbox) == {"session_id": arrived["id"], "title": "Falló el respaldo"}
+    assert srv_ctx.db.query_one("SELECT who FROM presence_messages")["who"] == "Ana"
+    assert srv_ctx.db.query_one("SELECT day FROM presence_diary")["day"] == "2026-12-16"
+    got = _ok(server, "presence.get", {})["presence"]
+    assert got["enabled"] is True and got["chat_permissions"] == "project"
+    # The memory is merged: what the server already knew under that topic wins.
+    texts = [r["text"] for r in _ok(server, "memory.list", {})["records"]]
+    assert "Prefiere té" in texts and "Le gusta el café sin azúcar" not in texts
+    # Once taken, adopting again changes nothing.
+    srv_ctx.db.execute("DELETE FROM presence_orders")
+    _ok(server, "presence.adopt", {"session_id": arrived["id"]})
+    assert _ok(server, "presence.orders.list", {})["orders"] == []
+
+
+def test_a_memory_the_server_lacks_arrives_with_her(engines):
+    pc, _, _ = engines("PC de casa")
+    server, _, _ = engines("Servidor")
+    mine = _ok(pc, "presence.set", {"enabled": True})["presence"]["session"]["id"]
+    _ok(pc, "memory.remember", {"topic": "perro", "text": "Su perro se llama Tico"})
+    package = _ok(pc, "session.export", {"session_id": mine})["package"]
+    arrived = _ok(server, "session.import", {"path": package["path"]})["session"]
+    _ok(server, "presence.adopt", {"session_id": arrived["id"]})
+    texts = [r["text"] for r in _ok(server, "memory.list", {})["records"]]
+    assert "Su perro se llama Tico" in texts
+
+
+def test_an_ordinary_chat_carries_no_presence_state(engines):
+    pc, services, ctx = engines("PC de casa")
+    sid, _ = _conversation(pc, services, ctx)
+    check = _ok(pc, "session.export", {"session_id": sid, "check": True})["check"]
+    assert check["travels"]["presence"] is None
+    package = _ok(pc, "session.export", {"session_id": sid})["package"]
+    with zipfile.ZipFile(package["path"]) as package_zip:
+        assert "presence.json" not in package_zip.namelist()

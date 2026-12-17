@@ -246,10 +246,6 @@ def test_an_errand_says_why_it_cannot_go(server, tmp_path):
         turn, {"environment": "Oficina", "instruction": "busca el informe"}, _ctx(sid)
     )
     assert unknown.error.code.value == "NOT_FOUND" and "«PC de casa»" in unknown.error.message
-    offline = server.turns.errands.request(
-        turn, {"environment": "Portátil", "instruction": "busca el informe"}, _ctx(sid)
-    )
-    assert offline.data["reason"] == "offline" and "offline" in offline.error.message
     tired = _live_turn(server, sid, errand_chain=MAX_CHAIN)
     cut = server.turns.errands.request(
         tired, {"environment": "PC de casa", "instruction": "busca el informe"}, _ctx(sid)
@@ -308,6 +304,69 @@ def test_an_errand_the_host_refuses_fails_and_wakes_nothing(server, tmp_path):
     assert outcome["result"].error.message == "PC de casa went offline"
     [errand] = _ok(server, "environment.errand.list", {"open": False})["errands"]
     assert errand["state"] == "failed" and errand["reported"] is True
+
+
+def test_an_errand_to_an_environment_that_is_off_waits_with_the_host(server, tmp_path):
+    _declare(server, PC, OFF)
+    sid = _chat(server, tmp_path)
+    turn = _live_turn(server, sid)
+    worker, outcome = _ask(
+        server, turn, {"environment": "Portátil", "instruction": "busca el informe"}
+    )
+    asked = _requested(server, sid)
+    # The host is asked to keep it until that environment connects.
+    assert asked["arguments"]["queue"] is True
+    assert asked["arguments"]["environment"] == {"id": "env_off", "name": "Portátil"}
+    _resolve(server, asked, {"ok": True, "data": {"queued": True}})
+    worker.join(timeout=5)
+    result = outcome["result"]
+    assert result.ok and result.data["state"] == "queued"
+    assert "«Portátil» is not connected now" in result.data["note"]
+    [listed] = _ok(server, "environment.errand.list", {})["errands"]
+    assert listed["state"] == "requested"
+    # When it ran there, its report wakes the conversation as any other.
+    _ok(
+        server,
+        "environment.errand.report",
+        {"errand_id": listed["errand_id"], "state": "done", "report": {"text": "Listo"}},
+    )
+    [ended] = _ok(server, "environment.errand.list", {"open": False})["errands"]
+    assert ended["state"] == "done"
+
+
+def test_a_host_that_cannot_keep_it_refuses_as_before(server, tmp_path):
+    _declare(server, PC, OFF)
+    sid = _chat(server, tmp_path)
+    turn = _live_turn(server, sid)
+    worker, outcome = _ask(
+        server, turn, {"environment": "Portátil", "instruction": "busca el informe"}
+    )
+    asked = _requested(server, sid)
+    _resolve(
+        server,
+        asked,
+        {
+            "ok": False,
+            "error": {"code": "NETWORK_ERROR", "message": "Portátil is not connected now"},
+        },
+    )
+    worker.join(timeout=5)
+    assert outcome["result"].error.message == "Portátil is not connected now"
+    [errand] = _ok(server, "environment.errand.list", {"open": False})["errands"]
+    assert errand["state"] == "failed"
+
+
+def test_an_online_environment_is_never_asked_to_queue(server, tmp_path):
+    _declare(server, PC)
+    sid = _chat(server, tmp_path)
+    turn = _live_turn(server, sid)
+    worker, outcome = _ask(server, turn, {"environment": "PC de casa", "instruction": "do it"})
+    asked = _requested(server, sid)
+    assert "queue" not in asked["arguments"]
+    # A host that answers «queued» for an online one is not taken for it.
+    _resolve(server, asked, {"ok": True, "data": {"queued": True}})
+    worker.join(timeout=5)
+    assert outcome["result"].data["state"] == "sent"
 
 
 # -- doing ---------------------------------------------------------------------------

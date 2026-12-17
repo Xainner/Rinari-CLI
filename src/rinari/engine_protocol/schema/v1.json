@@ -786,6 +786,8 @@
         "environment.errand.report",
         "environment.errand.list",
         "environment.errand.get",
+        "environment.tool.run",
+        "environment.tool.cancel",
         "session.export",
         "session.import",
         "session.import.check",
@@ -945,6 +947,8 @@
         "session.unread.changed",
         "environment.errand.updated",
         "environment.errand.finished",
+        "environment.tool.finished",
+        "channel.cancelled",
         "presence.autonomy.changed",
         "presence.attention",
         "message.received",
@@ -7356,6 +7360,10 @@
             "string",
             "null"
           ]
+        },
+        "direct": {
+          "type": "boolean",
+          "description": "The owner lets Presencia, living on a server, use this computer directly (environment.use, idea-presencia \u00a77.2). Absent on Engines without environment_direct_v1."
         }
       },
       "additionalProperties": false
@@ -7450,6 +7458,10 @@
               },
               "online": {
                 "type": "boolean"
+              },
+              "direct": {
+                "type": "boolean",
+                "description": "That computer lets Presencia use it directly from here (environment.use)."
               }
             },
             "additionalProperties": false

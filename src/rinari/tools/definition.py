@@ -479,6 +479,10 @@ class ToolContext:
     # `environment.errand`: the turn's way to ask another environment through its
     # host (plan «Entornos», E6a). None when the host declares no other environment.
     errand_host: Any = None
+    # `environment.use`: Presencia's way to run one of her tools on a computer
+    # whose owner lets her use it directly (idea-presencia §7.2, RC-17). None
+    # outside her conversation or when no such computer is declared.
+    direct_host: Any = None
     # The owner's own words behind a turn that was asked from another environment
     # (an errand, D17): what needs the owner's words reads them, never the
     # instruction Rinari wrote. Set by the Engine from the turn's origin.
