@@ -30,6 +30,7 @@ from rinari.application.session_service import (
     SESSION_STATE_CLOSED,
     profile_for_session,
 )
+from rinari.artifacts.voice_notes import has_voice_notes, listen_to_voice_notes
 from rinari.cli.agent_runtime import build_agent_session, run_turn
 from rinari.engine_protocol import errors, reading
 from rinari.engine_protocol.channels import BoundChannel
@@ -1360,6 +1361,14 @@ class TurnManager:
         self._local.turn_id = turn_id
         tracker = None
         changes_finalized = False
+        # A voice note is heard here, in the turn's thread (plan 0.4.6 §11.1).
+        message = self._heard(record.id, message)
+        if getattr(record, "lineage_kind", None) == "presence":
+            # Her first turn of a day keeps yesterday in the diary.
+            from rinari.application.diary import keep_yesterday
+
+            with contextlib.suppress(Exception):
+                keep_yesterday(self._services.ctx)
 
         def finalize_changes() -> None:
             nonlocal changes_finalized
@@ -2083,7 +2092,23 @@ class TurnManager:
     def _drain_steering(self, turn: _ActiveTurn) -> list[ChatMessage]:
         with self._lock:
             taken, turn.steering = turn.steering, []
-        return taken
+        # The turn's own thread drains them: a voice note sent meanwhile is heard here.
+        return [
+            replace(item, content=self._heard(turn.session_id, item.content))
+            if item.content and has_voice_notes(item.content)
+            else item
+            for item in taken
+        ]
+
+    def _heard(self, session_id: str, message: str) -> str:
+        """`message` with each voice note's mark replaced by what it says."""
+        if not has_voice_notes(message):
+            return message
+        from rinari.cli.agent_runtime import _speech_service
+
+        return listen_to_voice_notes(
+            self._services.artifacts, _speech_service(self._services), session_id, message
+        )
 
     def _close_steering(self, turn: _ActiveTurn) -> list[ChatMessage]:
         with self._lock:

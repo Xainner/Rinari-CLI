@@ -568,7 +568,9 @@ def attachment_manifest(prepared: list[PreparedAttachment]) -> str:
         if item.kind in MEDIA_KINDS:
             duration = item.options.get("duration_s")
             sent += (f"; {duration:.1f} s" if isinstance(duration, (int, float)) else "") + (
-                "; kept as a file (not in the context): audio.transcribe listens to it, "
+                "; a voice note: what it says is below"
+                if item.extracted_text
+                else "; kept as a file (not in the context): audio.transcribe listens to it, "
                 "artifact.export copies it for other programs"
             )
         if item.kind == ARCHIVE_KIND:

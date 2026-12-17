@@ -5796,6 +5796,31 @@ another PC. Conversations live in one; devices and chats are only windows.
   - The chat shows only the owner's words. A context naming the conversation
     itself, or a chat that no longer exists, adds nothing. A `context` that is
     not `null` or `{session_id}` is `INVALID_PARAMS` before anything starts.
+- **Voice notes both ways** (plan 0.4.6 §11.1):
+  - An audio attachment with `voice: true` (the Gateway marks a message that is
+    only voice) is heard when it arrives, in `session.turn.start`,
+    `operation.start`, `session.queue.add` and `session.turn.steer`. The turn's
+    own thread runs the dictation engine before the model is called, never the
+    request thread. The model's copy gets what was said under the file; the chat
+    keeps the owner's message. A note longer than 15 minutes, or one that cannot
+    be heard here, goes as before (the model can call `audio.transcribe`).
+  - `audio.speak {text}` (on demand) says a text in the voice chosen in Ajustes →
+    Conversación and keeps it as an artifact of the conversation: ElevenLabs with
+    the voice picked from the user's library, or OpenAI's Realtime API
+    (`gpt-realtime-2.1-mini`) with the same built-in or designed voice (a
+    GPT-Live-only voice, or a designed one the Realtime API refuses, falls back
+    to `marin` and the result says so). With
+    ffmpeg it is OGG/Opus, a voice note (`voice_note: true`); without it, a WAV.
+    The policy treats it like creating an image.
+  - `channel.send_attachment` takes `voice: true` to send an audio as a voice
+    note. Channel turns are told they may answer a voice note with one.
+- **The diary** (plan 0.4.6 §11.1): `rinari.diary {day?, until?, query?}` (on
+  demand) gives what happened on a day, or on a span of up to 31 days: each chat
+  with what was asked, by whom and how it ended, and what Presencia did on her
+  own. `query` finds a word across the last 31 days. It is built from the
+  recorded turns, with no model call. A past day is kept in `presence_diary`
+  once read, and Presencia's first turn of a day keeps yesterday, so the entry
+  outlives the chats it names.
 - **Keeping windows in sync**: stored live events carry their `seq` in the
   session (`live_event_seq_v1`), so a window that missed some asks
   `session.events` from the last one it saw. `session.created {session}`

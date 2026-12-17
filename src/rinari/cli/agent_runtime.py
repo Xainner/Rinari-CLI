@@ -1645,7 +1645,9 @@ def build_agent_session(
             "conversation about it, not unrequested video generation. Original attachment "
             "URIs may be used as references; ask when the intended image is ambiguous. "
             "Narrate meaningful progress naturally. The host delivers the final answer; "
-            "do not duplicate it with channel.reply." + _native_channel_line(channel_host),
+            "do not duplicate it with channel.reply. When the owner sent a voice note, you "
+            "may answer with one: audio.speak, then channel.send_attachment with voice=true; "
+            "keep code, links and lists in text." + _native_channel_line(channel_host),
         )
     services.context.restore_compact_state(context)
     preparing("context")
@@ -1916,6 +1918,11 @@ def _build_tools(
             from rinari.tools.native.rinari_state import RinariStateHost, rinari_state_tools
 
             registry.register_all(rinari_state_tools(RinariStateHost(services, root)))
+        with registry.loading("voice"):
+            # Her voice notes (plan 0.4.6 §11.1), with the voice of Conversación.
+            from rinari.tools.native.audio import SpeakHost, speak_tools
+
+            registry.register_all(speak_tools(SpeakHost(services, record.id)))
         if getattr(services, "job_watches", None) is not None:
             with registry.loading("jobs"):
                 # Watch a connector job and be woken when it is done (Ideas-2).

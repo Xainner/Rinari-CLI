@@ -113,6 +113,19 @@ def rinari_state_tools(host: RinariStateHost) -> list[ToolDefinition]:
             )
         )
 
+    def diary(arguments, ctx):
+        from rinari.application.diary import read
+
+        args = arguments or {}
+        return run(
+            lambda: read(
+                host.services.ctx,
+                day=args.get("day"),
+                until=args.get("until"),
+                query=args.get("query"),
+            )
+        )
+
     def tool(name, description, properties, handler, required=()):
         schema = {"type": "object", "properties": properties, "additionalProperties": False}
         if required:
@@ -189,6 +202,20 @@ def rinari_state_tools(host: RinariStateHost) -> list[ToolDefinition]:
             },
             turn,
             required=("turn_id",),
+        ),
+        tool(
+            "rinari.diary",
+            "Your diary: what happened on a day (or from day to until, at most 31 days) "
+            "across the owner's chats and what you did on your own: each chat with what "
+            "was asked, by whom, and how it ended. query finds a word or a name over the "
+            "last 31 days («when did we deploy 0.4.5?»). Dates are YYYY-MM-DD, today or "
+            "yesterday; work out «el martes» from today's date.",
+            {
+                "day": {"type": "string"},
+                "until": {"type": "string"},
+                "query": {"type": "string", "maxLength": 200},
+            },
+            diary,
         ),
     ]
 

@@ -118,7 +118,12 @@ def _is_supported_text_file(path: Path) -> bool:
 
 
 def _prepare_turn_attachments(
-    services, session_id: str, attachments: list[Any], *, allow_unconfirmed_vision=False
+    services,
+    session_id: str,
+    attachments: list[Any],
+    *,
+    allow_unconfirmed_vision=False,
+    listen: bool = False,
 ):
     """Import path attachments once, then return model text and image refs.
 
@@ -138,6 +143,12 @@ def _prepare_turn_attachments(
         # name, never its content.
         logger.warning("attachment rejected: %s (%d attached)", exc, len(attachments))
         raise EngineProtocolError(INVALID_PARAMS, str(exc)) from exc
+    if listen and any(isinstance(item, dict) and item.get("voice") is True for item in attachments):
+        # A voice note is read when it arrives (plan 0.4.6 §11.1): its turn's
+        # thread listens to it before the model is called.
+        from rinari.artifacts.voice_notes import mark_voice_notes
+
+        prepared = mark_voice_notes(attachments, prepared)
     image_refs = [reference for item in prepared for reference in item.images]
     if image_refs:
         from rinari.cli.agent_runtime import _caller_for
@@ -4596,6 +4607,7 @@ class EngineServer:
             session_id,
             attachments,
             allow_unconfirmed_vision=params.get("allow_unconfirmed_vision") is True,
+            listen=True,
         )
         text = (message or "").strip()
         return self._turns.queue_add(
@@ -4974,6 +4986,7 @@ class EngineServer:
                 session_id,
                 attachments,
                 allow_unconfirmed_vision=params.get("allow_unconfirmed_vision") is True,
+                listen=True,
             )
         except EngineProtocolError:
             raise
@@ -5176,6 +5189,7 @@ class EngineServer:
             session_id,
             params.get("attachments", []),
             allow_unconfirmed_vision=params.get("allow_unconfirmed_vision") is True,
+            listen=True,
         )
         # A chat message can pin a skill or run a command (`/learn`, a skill by
         # name) and keep its durable operation and its channel, as a desktop
@@ -5242,6 +5256,7 @@ class EngineServer:
             session_id,
             attachments,
             allow_unconfirmed_vision=params.get("allow_unconfirmed_vision") is True,
+            listen=True,
         )
         # @Rinari while she works: the chat the owner has open goes with it.
         note = context_note(self._services, self._turns, session_id, owner_context)
