@@ -837,6 +837,7 @@
         "model.failed",
         "model.retrying",
         "model.tool_input",
+        "model.reasoning",
         "model.changed",
         "session.renamed",
         "mcp.status.changed",

@@ -242,6 +242,13 @@ class AnthropicAdapter(ProviderAdapter):
                         if delta.get("type") == "text_delta" and delta.get("text"):
                             content_parts.append(delta["text"])
                             on_delta(delta["text"])
+                        elif (
+                            delta.get("type") == "thinking_delta"
+                            and delta.get("thinking")
+                            and request.reasoning_observer is not None
+                        ):
+                            with contextlib.suppress(Exception):  # signs of life (C4)
+                                request.reasoning_observer(delta["thinking"])
                         elif delta.get("type") == "input_json_delta":
                             calls.append_json(
                                 _optional_int(event.get("index")), delta.get("partial_json")
@@ -252,6 +259,8 @@ class AnthropicAdapter(ProviderAdapter):
                                     request.tool_input_observer(
                                         block.get("name"), delta.get("partial_json")
                                     )
+                    elif event_type == "content_block_stop":
+                        calls.close(_optional_int(event.get("index")), request)
                     elif event_type == "message_delta":
                         stop_reason = _stop_reason_from_anthropic(
                             (event.get("delta") or {}).get("stop_reason")
@@ -650,8 +659,10 @@ def _convert_to_anthropic(
                         }
                     )
                 converted.append({"role": "assistant", "content": blocks})
-            else:
-                converted.append({"role": "assistant", "content": message.content or ""})
+            elif (message.content or "").strip():
+                converted.append({"role": "assistant", "content": message.content})
+            # An empty answer is left out: the API refuses empty content, and
+            # the messages around it merge (audit 2026-11, C5).
             continue
         content = message.content or ""
         if message.images:
@@ -682,7 +693,8 @@ def _merge_adjacent(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def _as_blocks(content: Any) -> list[dict[str, Any]]:
     if isinstance(content, str):
-        return [{"type": "text", "text": content}]
+        # An empty text block is refused by the API (C5).
+        return [{"type": "text", "text": content}] if content.strip() else []
     return list(content)
 
 
@@ -824,6 +836,14 @@ class _ToolCallBlockAccumulator:
             return
         if isinstance(partial, str):
             self._blocks[index]["json"] += partial
+
+    def close(self, index: int | None, request: Any) -> None:
+        """A tool_use block is final once closed: announce it (function 8)."""
+        block = self._blocks.get(index) if isinstance(index, int) else None
+        if block is not None:
+            from rinari.providers.adapters.early_calls import announce
+
+            announce(request, block["id"], block["name"], block["json"])
 
     def finalize(self) -> tuple[ToolCall, ...]:
         result = []

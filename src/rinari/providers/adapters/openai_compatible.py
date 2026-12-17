@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import contextlib
 import json
+import re
 import time
+import uuid
 from collections.abc import Callable
 from typing import Any
 
@@ -142,6 +144,7 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         stream: bool,
         tool_aliases: dict[str, str] | None = None,
         fold_system: bool = False,
+        url: str | None = None,
     ) -> dict[str, Any]:
         messages = _with_reasoning_slots(
             _joined_user_messages(
@@ -180,6 +183,13 @@ class OpenAICompatibleAdapter(ProviderAdapter):
             # Ask for authoritative usage in the terminal chunk (§6.2); when
             # the endpoint stays silent the response is marked unavailable.
             payload["stream_options"] = {"include_usage": True}
+        if url is not None:
+            if url in _LLAMA_CPP:
+                # Keep the prompt's KV cache between turns; older llama.cpp
+                # builds did not by default (audit 2026-11, C5).
+                payload["cache_prompt"] = True
+            for name in _REFUSED_FIELDS.get((url, request.model), ()):
+                payload.pop(name, None)
         return payload
 
     def invoke(
@@ -221,7 +231,27 @@ class OpenAICompatibleAdapter(ProviderAdapter):
             _SYSTEM_FOLD[key] = True
             return response
 
-    def _chat_once(
+    def _chat_once(self, request: ModelRequest, secret, url: str, tool_aliases, *, fold_system):
+        return _dropping_refused(
+            url,
+            request,
+            lambda: self._chat_once_attempt(
+                request, secret, url, tool_aliases, fold_system=fold_system
+            ),
+        )
+
+    def _chat_stream(
+        self, request: ModelRequest, secret, url: str, on_delta, tool_aliases, *, fold_system
+    ):
+        return _dropping_refused(
+            url,
+            request,
+            lambda: self._chat_stream_attempt(
+                request, secret, url, on_delta, tool_aliases, fold_system=fold_system
+            ),
+        )
+
+    def _chat_once_attempt(
         self,
         request: ModelRequest,
         secret: str | None,
@@ -241,7 +271,11 @@ class OpenAICompatibleAdapter(ProviderAdapter):
             headers=headers,
             json_body=openai_cache_key(
                 self._payload(
-                    request, stream=False, tool_aliases=tool_aliases, fold_system=fold_system
+                    request,
+                    stream=False,
+                    tool_aliases=tool_aliases,
+                    fold_system=fold_system,
+                    url=url,
                 ),
                 url,
                 request,
@@ -252,7 +286,10 @@ class OpenAICompatibleAdapter(ProviderAdapter):
             raise auth_failure(response, url, model=request.model)
         if response.status_code >= 400:
             raise provider_error(response, url, model=request.model)
-        return _response_from_openai(decode_json(response, url), url)
+        data = decode_json(response, url)
+        if isinstance(data, dict) and isinstance(data.get("timings"), dict):
+            _LLAMA_CPP.add(url)
+        return _text_calls(_response_from_openai(data, url), request, tool_aliases)
 
     def invoke_stream(
         self,
@@ -305,7 +342,7 @@ class OpenAICompatibleAdapter(ProviderAdapter):
             _SYSTEM_FOLD[key] = True
             return response
 
-    def _chat_stream(
+    def _chat_stream_attempt(
         self,
         request: ModelRequest,
         secret: str | None,
@@ -316,6 +353,9 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         fold_system: bool,
     ) -> ModelResponse:
         content_parts: list[str] = []
+        from rinari.providers.adapters.think import ThinkSplitter, split_final
+
+        thinking = ThinkSplitter(request.reasoning_observer)
         continuation_message: dict[str, Any] = {"role": "assistant"}
         continuation_tools: dict[int, dict[str, Any]] = {}
         calls = _ToolCallAccumulator()
@@ -348,7 +388,11 @@ class OpenAICompatibleAdapter(ProviderAdapter):
                 url,
                 json=openai_cache_key(
                     self._payload(
-                        request, stream=True, tool_aliases=tool_aliases, fold_system=fold_system
+                        request,
+                        stream=True,
+                        tool_aliases=tool_aliases,
+                        fold_system=fold_system,
+                        url=url,
                     ),
                     url,
                     request,
@@ -380,11 +424,23 @@ class OpenAICompatibleAdapter(ProviderAdapter):
                         stream_timings = chunk["timings"]
                     choice = (chunk.get("choices") or [{}])[0]
                     delta = choice.get("delta") or {}
+                    if delta.get("tool_calls"):
+                        delta = {**delta, "tool_calls": calls.with_indexes(delta["tool_calls"])}
                     _continuation_delta(continuation_message, continuation_tools, delta)
+                    for key in ("reasoning_content", "reasoning"):
+                        if isinstance(delta.get(key), str) and delta[key]:
+                            if request.reasoning_observer is not None:
+                                with contextlib.suppress(Exception):  # signs of life (C4)
+                                    request.reasoning_observer(delta[key])
+                            break
                     if delta.get("content"):
-                        content_parts.append(delta["content"])
-                        on_delta(delta["content"])
+                        visible = thinking.feed(delta["content"])
+                        if visible:
+                            content_parts.append(visible)
+                            on_delta(visible)
                     calls.update(delta.get("tool_calls"))
+                    if delta.get("tool_calls"):
+                        calls.announce_closed(request)
                     if request.tool_input_observer is not None:
                         _report_tool_input(
                             request.tool_input_observer, tool_names, delta.get("tool_calls")
@@ -443,6 +499,14 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         tool_calls = () if stop_reason is StopReason.MAX_TOKENS else calls.finalize()
         if tool_calls and stop_reason is not StopReason.MAX_TOKENS:
             stop_reason = StopReason.TOOL_CALLS
+        held = thinking.finish()
+        if held:
+            content_parts.append(held)
+            on_delta(held)
+        content, opened_in_prompt = split_final("".join(content_parts))
+        if thinking.removed or opened_in_prompt:
+            # Replayed without the thinking, as chat templates do (C4).
+            continuation_message["content"] = content
         # §6.2: captured chunk usage is authoritative; silence is marked,
         # never zero-filled.
         usage = (
@@ -450,12 +514,14 @@ class OpenAICompatibleAdapter(ProviderAdapter):
             if stream_usage
             else Usage(source="unavailable")
         )
+        if stream_timings is not None:
+            _LLAMA_CPP.add(url)
         if continuation_tools:
             continuation_message["tool_calls"] = [
                 continuation_tools[k] for k in sorted(continuation_tools)
             ]
-        return ModelResponse(
-            content="".join(content_parts),
+        response = ModelResponse(
+            content=content,
             tool_calls=tool_calls,
             usage=usage,
             stop_reason=stop_reason,
@@ -463,6 +529,7 @@ class OpenAICompatibleAdapter(ProviderAdapter):
             if stop_reason is not StopReason.MAX_TOKENS
             else None,
         )
+        return _text_calls(response, request, tool_aliases)
 
     def _responses_adapter(self):  # OpenAIResponsesAdapter (P0.7 split)
         from rinari.providers.adapters.responses import OpenAIResponsesAdapter
@@ -533,6 +600,66 @@ def _wire_tool_name(name: str, tool_aliases: dict[str, str] | None) -> str:
 # True once the same request went through with the system folded into the
 # first user message, False when folding did not help either.
 _SYSTEM_FOLD: dict[tuple[str, str], bool] = {}
+# Optional fields a server named as what it refused (audit 2026-11, C5): left
+# out for that server and model from then on, for the life of the Engine.
+_OPTIONAL_FIELDS = (
+    "temperature",
+    "max_tokens",
+    "response_format",
+    "stream_options",
+    "cache_prompt",
+)
+_FIELD_REFUSALS = (
+    "not support",
+    "unsupported",
+    "unknown",
+    "unrecognized",
+    "unrecognised",
+    "not allowed",
+    "not permitted",
+    "extra inputs",
+    "extra_forbidden",
+)
+_REFUSED_FIELDS: dict[tuple[str, str], set[str]] = {}
+# Servers that answered with llama.cpp's `timings`.
+_LLAMA_CPP: set[str] = set()
+
+
+def _refused_field(error: ProviderModelError, request: ModelRequest, url: str) -> str | None:
+    """The one optional field a 400/422 names as refused, or None."""
+    if error.details.get("partial") or error.details.get("http_status") not in (400, 422):
+        return None
+    text = str(error).lower()
+    if not any(marker in text for marker in _FIELD_REFUSALS):
+        return None
+    left_out = _REFUSED_FIELDS.get((url, request.model), set())
+    named = [
+        name
+        for name in _OPTIONAL_FIELDS
+        if name not in left_out and re.search(rf"\b{name}\b", text)
+    ]
+    return named[0] if len(named) == 1 else None
+
+
+def _dropping_refused(url: str, request: ModelRequest, attempt):
+    """`attempt()`, again without each optional field the server refuses."""
+    for _ in range(len(_OPTIONAL_FIELDS)):
+        try:
+            return attempt()
+        except ProviderModelError as exc:
+            name = _refused_field(exc, request, url)
+            if name is None:
+                raise
+            _REFUSED_FIELDS.setdefault((url, request.model), set()).add(name)
+            if request.usage_observer is not None:
+                with contextlib.suppress(Exception):
+                    request.usage_observer(
+                        "provider.field.dropped",
+                        {"model": request.model, "field": name, "reason": str(exc)[:300]},
+                    )
+    return attempt()
+
+
 # A plain refusal of the request: no provider code that says something more
 # specific (a limit, the context, a tool schema), and not an overload.
 _REFUSAL_STATUSES = frozenset({400, 422, 500})
@@ -637,6 +764,45 @@ def _joined_content(first: Any, second: Any) -> Any:
     return "\n\n".join(str(text) for text in texts)
 
 
+def _text_calls(
+    response: ModelResponse, request: ModelRequest, tool_aliases: dict[str, str] | None
+) -> ModelResponse:
+    """Calls a local model wrote as text become calls (audit 2026-11, C1)."""
+    from rinari.providers.adapters.text_calls import recover
+
+    return recover(response, request, lambda name: _wire_tool_name(name, tool_aliases))
+
+
+def _with_valid_arguments(replay: dict[str, Any]) -> dict[str, Any]:
+    """The replayed message with each call's arguments a JSON object (C5).
+
+    A call whose arguments did not parse was answered with an error and never
+    ran; replayed as it came, a server that renders the history through a
+    chat template (llama.cpp) fails on it and on every later request.
+    """
+    calls = replay.get("tool_calls")
+    if not isinstance(calls, list):
+        return replay
+
+    def valid(raw: Any) -> bool:
+        try:
+            return isinstance(json.loads(raw), dict)
+        except (TypeError, ValueError):
+            return False
+
+    if all(valid(((c or {}).get("function") or {}).get("arguments") or "{}") for c in calls):
+        return replay
+    return {
+        **replay,
+        "tool_calls": [
+            c
+            if valid(((c or {}).get("function") or {}).get("arguments") or "{}")
+            else {**c, "function": {**(c.get("function") or {}), "arguments": "{}"}}
+            for c in calls
+        ],
+    }
+
+
 def _content_parts(content: Any) -> list[dict[str, Any]]:
     if isinstance(content, list):
         return list(content)
@@ -651,7 +817,7 @@ def _message_to_openai(
         and message.continuation
         and message.continuation.get("protocol") == "chat"
     ):
-        return message.continuation["message"]
+        return _with_valid_arguments(message.continuation["message"])
     msg: dict[str, Any] = {"role": message.role}
     if message.content is not None:
         msg["content"] = message.content
@@ -696,12 +862,25 @@ def _response_from_openai(data: Any, url: str) -> ModelResponse:
         message = choice["message"]
     except (KeyError, IndexError, TypeError) as exc:
         raise ProviderModelError(f"Unexpected chat completion payload from {url}") from exc
+    if any(isinstance(tc, dict) and not tc.get("id") for tc in message.get("tool_calls") or []):
+        message = {
+            **message,
+            "tool_calls": [
+                {**tc, "id": f"call_{index}_{uuid.uuid4().hex[:8]}"}
+                if isinstance(tc, dict) and not tc.get("id")
+                else tc
+                for index, tc in enumerate(message.get("tool_calls") or [])
+            ],
+        }
     tool_calls = tuple(_tool_call_from_openai(tc) for tc in message.get("tool_calls") or [])
     content = message.get("content")
     if content is None:
         content = ""
     elif not isinstance(content, str):
         content = str(content)
+    from rinari.providers.adapters.think import split_final
+
+    content, thought_removed = split_final(content)  # a local model's <think> (C4)
     items: list[ModelItem] = []
     if content:
         items.append(ModelItem(type="text", data={"text": content}))
@@ -742,7 +921,8 @@ def _response_from_openai(data: Any, url: str) -> ModelResponse:
                     "reasoning",
                     "extra_content",
                 )
-            },
+            }
+            | ({"content": content} if thought_removed else {}),
         }
         if choice.get("finish_reason") != "length"
         else None,
@@ -811,6 +991,55 @@ class _ToolCallAccumulator:
 
     def __init__(self) -> None:
         self._by_index: dict[int, dict[str, Any]] = {}
+        self._announced: set[int] = set()
+
+    def with_indexes(self, fragments: Any) -> list[dict[str, Any]]:
+        """Each fragment with the index of its call (audit 2026-11, C5).
+
+        Some servers omit `index`, or the id after the first piece: those
+        pieces were each taken as a new call (here) or as call 0 (the
+        replayed message). A known id finds its call, a new id starts one,
+        and a piece with neither continues the call being written. A call
+        that never gets an id gets one here, the same in both places.
+        """
+        known = {slot["id"]: key for key, slot in self._by_index.items() if slot["id"]}
+        newest = max(self._by_index, default=-1)
+        out: list[dict[str, Any]] = []
+        for fragment in fragments or []:
+            if not isinstance(fragment, dict):
+                continue
+            call_id = fragment.get("id")
+            if isinstance(fragment.get("index"), int):
+                index = fragment["index"]
+            elif call_id and call_id in known:
+                index = known[call_id]
+            elif call_id:
+                index = newest + 1
+            else:
+                index = max(newest, 0)
+            fragment = {**fragment, "index": index}
+            if index > newest and index not in self._by_index and not call_id:
+                fragment["id"] = call_id = f"call_{index}_{uuid.uuid4().hex[:8]}"
+            if call_id:
+                known[call_id] = index
+            newest = max(newest, index)
+            out.append(fragment)
+        return out
+
+    def announce_closed(self, request: Any) -> None:
+        """Calls are streamed in order: one is final when a later one has
+        started (function 8). The last waits for the finished response."""
+        if getattr(request, "tool_call_ready", None) is None or len(self._by_index) < 2:
+            return
+        from rinari.providers.adapters.early_calls import announce
+
+        newest = max(self._by_index)
+        for index in sorted(self._by_index):
+            if index >= newest or index in self._announced:
+                continue
+            self._announced.add(index)
+            slot = self._by_index[index]
+            announce(request, slot["id"], slot["name"], slot["arguments"])
 
     def update(self, fragments: Any) -> None:
         for fragment in fragments or []:

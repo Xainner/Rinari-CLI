@@ -42,7 +42,7 @@ def test_the_exact_call_fills_the_required_arguments_in_order() -> None:
     tool = _registry().get("documents.create")
     assert exact_call(tool) == {
         "name": "documents.create",
-        "arguments": '{"kind": "docx", "title": ""}',
+        "arguments": {"kind": "docx", "title": ""},
     }
     assert door_text([tool]) == door_text([tool])
 
@@ -87,3 +87,24 @@ def test_arguments_that_are_not_an_object_show_the_schema() -> None:
 def test_the_door_itself_refuses_to_run_outside_the_loop() -> None:
     result = door_tool().handler({"name": "fs.read", "arguments": "{}"}, None)
     assert not result.ok
+
+
+def test_the_door_takes_an_object_and_its_note_is_not_call_syntax() -> None:
+    """Audit 2026-11, C2: JSON inside a string doubled every escape and local
+    models copied `tool.call {...}` into their text instead of calling."""
+    door = door_tool()
+    assert door.input_schema["properties"]["arguments"]["type"] == ["object", "string"]
+    assert "as text" not in door.description
+    note = door_text([_registry().get("documents.create")])
+    assert "tool.call {" not in note
+    assert 'run it with tool.call: name documents.create, arguments such as {"kind": "docx"' in note
+    long_text = 'a "quoted"\nline ' * 200
+    real, error = unwrap(
+        ToolCall(
+            "1",
+            "tool.call",
+            {"name": "documents.create", "arguments": {"kind": "docx", "title": long_text}},
+        ),
+        _registry(),
+    )
+    assert error is None and real.arguments["title"] == long_text

@@ -755,6 +755,40 @@ def test_router_stream_unaliases_tool_names(monkeypatch, tmp_path) -> None:
         ctx.close()
 
 
+def test_a_call_closed_mid_stream_reaches_the_runtime_with_its_real_name(
+    monkeypatch, tmp_path
+) -> None:
+    """Function 8 (audit 2026-11): the first call is final once the second
+    starts, and the runtime hears it by its registry name, not the alias."""
+    body = (
+        'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1",'
+        '"function":{"name":"fs_read","arguments":"{\\"path\\": \\"a\\"}"}}]}}]}\n'
+        'data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"c2",'
+        '"function":{"name":"fs_read","arguments":"{}"}}]}}]}\n'
+        'data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}\n'
+        "data: [DONE]\n"
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=body.encode())
+
+    ctx, services = _app_and_services(handler, monkeypatch, tmp_path)
+    try:
+        provider = services.providers.add(_add_custom_input("go", OPENCODE_GO_URL))
+        model = services.models.add(provider.alias, "m-x", "mx")
+        router = ModelRouter(services.providers, services.models, http_client=_client(handler))
+        heard = []
+        req = replace(
+            _request(tools=(ToolSchema(name="fs.read", description="read", parameters={}),)),
+            tool_call_ready=heard.append,
+        )
+        response = router.invoke_stream(provider, model.id, req, lambda d: None)
+        assert [(c.id, c.name, c.arguments) for c in heard] == [("c1", "fs.read", {"path": "a"})]
+        assert [c.id for c in response.tool_calls] == ["c1", "c2"]
+    finally:
+        ctx.close()
+
+
 # -- Responses transport (OpenAI Responses API) ----------------------------------
 
 RESPONSES_GO = "https://opencode.ai/zen/go/v1"

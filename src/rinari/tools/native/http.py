@@ -318,6 +318,9 @@ def http_tools() -> list[ToolDefinition]:
     return [
         ToolDefinition(
             name="http.request",
+            # A GET without a body runs with other reads (its response may be
+            # saved as an artifact); a send stays alone (audit 2026-11 B3).
+            concurrency="read",
             description=(
                 "Generic HTTP request (GET/POST/PUT/PATCH/DELETE/HEAD/OPTIONS) with "
                 "headers, query, body, secret-ref auth, bounded retries and response artifact. "

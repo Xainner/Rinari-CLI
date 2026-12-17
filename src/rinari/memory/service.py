@@ -2382,7 +2382,7 @@ class MemoryService:
             ]
         tokens = self._prompt_tokens(query)
         rows.sort(key=lambda item: self._prompt_rank(item[0], tokens), reverse=True)
-        lines: list[str] = []
+        picked: list[tuple[str, str]] = []
         used: set[str] = set()
         size = 0
         for row, is_project in rows[:MEM_CONTEXT_MAX_ITEMS]:
@@ -2393,10 +2393,13 @@ class MemoryService:
             line = f"- {tag}{row['topic']}: {text}"
             if size + len(line) + 1 > MEM_CONTEXT_MAX_CHARS:
                 break
-            lines.append(line)
+            picked.append((str(row["id"]), line))
             used.add(str(row["id"]))
             size += len(line) + 1
-        return lines, used
+        # The ranking only picks; what was picked keeps one order (audit
+        # 2026-11 B6): the same records in a new order were a new block in the
+        # conversation after every message.
+        return [line for _, line in sorted(picked)], used
 
     def prompt_segment(
         self,
@@ -2466,21 +2469,23 @@ class MemoryService:
             rendered += "\nKnown environment and workflows:\n" + "\n".join(context_lines)
             if lines:
                 rendered += "\nOther records:"
-        selected: list[str] = []
+        selected: list[tuple[str, str]] = []
         used = [str(row["id"]) for row in about] + [str(item) for item in listed]
+        size = len(rendered)
         for index, line in enumerate(lines):
             addition = f"\n{line}"
-            if len(rendered) + len(addition) <= MEM_PROMPT_MAX_CHARS:
-                selected.append(line)
+            if size + len(addition) <= MEM_PROMPT_MAX_CHARS:
+                selected.append((line_ids[index], line))
                 used.append(line_ids[index])
-                rendered += addition
+                size += len(addition)
                 continue
-            remaining = MEM_PROMPT_MAX_CHARS - len(rendered) - 1
+            remaining = MEM_PROMPT_MAX_CHARS - size - 1
             if remaining > 3 and not selected:
-                selected.append(f"{line[: remaining - 1]}…")
+                selected.append((line_ids[index], f"{line[: remaining - 1]}…"))
                 used.append(line_ids[index])
-                rendered += f"\n{selected[-1]}"
             break
+        # Ranked to choose, rendered in one order (B6), like the list above.
+        rendered += "".join(f"\n{line}" for _, line in sorted(selected))
         # What went in counts as used (#75: «sin usar hace tiempo»).
         with contextlib.suppress(Exception):
             self.repo.mark_used(used, self._now())

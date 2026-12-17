@@ -197,3 +197,20 @@ def test_an_unknown_model_refreshes_the_public_catalog_at_most_hourly(
     services.models._catalog_for_unknown(provider, {"gemini-9-brand-new": {}})
     services.models._catalog_for_unknown(provider, {"gemini-9-brand-new": {}})
     assert calls == [1]
+
+
+def test_the_door_reaches_gemini_with_arguments_it_accepts() -> None:
+    """Audit 2026-11, C2: tool.call takes an object or text; Gemini refuses an
+    object without properties, so its copy keeps the text form."""
+    from rinari.providers.adapters.google_native import _clean_schema
+    from rinari.tools.door import door_tool
+    from rinari.tools.schema import wire_input_schema
+
+    schema = _clean_schema(wire_input_schema(door_tool().input_schema))
+    assert schema["properties"]["arguments"]["type"] == "string"
+    assert (
+        _clean_schema({"type": ["object", "string"], "properties": {"a": {"type": "string"}}})[
+            "type"
+        ]
+        == "object"
+    )

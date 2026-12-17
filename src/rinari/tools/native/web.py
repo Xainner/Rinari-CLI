@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -663,7 +664,7 @@ def web_tools() -> list[ToolDefinition]:
         },
         "anyOf": [{"required": ["url"]}, {"required": ["source_id"]}],
     }
-    return [
+    tools = [
         ToolDefinition(
             name="web.search",
             description=(
@@ -826,6 +827,12 @@ def web_tools() -> list[ToolDefinition]:
             handler=web_sources,
             **common,
         ),
+    ]
+    # Pages and searches that change nothing may run together (audit
+    # 2026-11 B3); a download, which writes the file, stays alone.
+    return [
+        replace(tool, concurrency="read") if tool.side_effects == SIDE_EFFECT_NONE else tool
+        for tool in tools
     ]
 
 

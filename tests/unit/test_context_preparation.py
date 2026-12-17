@@ -644,3 +644,70 @@ def test_off_clears_and_a_tiny_or_unreadable_amount_is_refused():
     for bad in ("2k", "mucho"):
         with pytest.raises(ConfigurationError):
             parse_token_amount(bad)
+
+
+def test_the_summarizer_reads_what_the_model_saw_not_the_raw_results(app_ctx):
+    """Audit 2026-11 B7: a compaction sent every old tool result in full, so it
+    took one or several full-window calls for reads the model had acted on."""
+    from rinari.context.settle import SettleState
+    from rinari.models.types import ToolCall
+
+    service, ctx, caller, calls, rebuild = setup(app_ctx)
+    caller.capabilities = lambda: ProviderCapabilities(max_context_tokens=1_000_000)
+    _manual(ctx)
+    rounds = []
+    for i in range(3):
+        call = ToolCall(id=f"r{i}", name="fs.read", arguments={"path": f"big{i}.py"})
+        rounds += [
+            ChatMessage.assistant("", (call,)),
+            ChatMessage.tool_result(f"r{i}", "fs.read", f"FILE{i} " + "y" * 30_000),
+        ]
+    latest = ctx.history.pop()
+    ctx.history.extend([*rounds, ChatMessage.assistant("read them"), latest])
+    # The requests had already settled the first round's result.
+    ctx.settle_state = SettleState()
+    settled_to = ctx.history.index(rounds[2])
+    ctx.settle_state.move_to(settled_to, ctx.history)
+    before = ctx.settle_state.to_json()
+
+    _run(service, ctx, caller, rebuild)
+    sent = "".join(m.content or "" for request in calls for m in request.messages)
+    assert "y" * 30_000 not in sent
+    # Settled: the same note the model saw. Not settled: its beginning, marked.
+    assert "Earlier result of fs.read (30006 characters) left out" in sent
+    assert "FILE2 " + "y" * 100 in sent
+    assert "more characters of this result left out of the summary input" in sent
+    assert len(sent) < 40_000  # raw, it was over 100 000
+    # Reading the boundary did not move it.
+    assert ctx.settle_state.to_json() == before
+
+
+def test_a_subagent_compacts_without_a_session_record(app_ctx):
+    """Audit 2026-11, D2: a child has no record; it failed when its context
+    filled up. Its state now stays with its context, and a second compaction
+    builds on the first."""
+    service, ctx, caller, calls, rebuild = setup(app_ctx)
+    ctx.session_id = "compact-agent_1"  # the id a child runs under, never stored
+    originals = list(ctx.history)
+    events = []
+    result = prepare(
+        service,
+        ctx,
+        rebuild(ctx),
+        caller,
+        rebuild,
+        lambda _, payload: events.append(payload),
+        CancellationToken(),
+    )
+    assert [e["status"] for e in events] == ["started", "completed"]
+    assert request_size(result) <= 1800
+    state = ctx.detached_compact_state
+    assert state and render(state) == ctx.compact_state_text
+    assert project(originals, state) == ctx.history
+    assert app_ctx.session_repo.get("compact-agent_1") is None
+    ctx.history.extend(ChatMessage.user("new evidence " + "z" * 500) for _ in range(40))
+    ctx.history.append(ChatMessage.user("continue"))
+    before = len(calls)
+    prepare(service, ctx, rebuild(ctx), caller, rebuild, lambda *_: None, CancellationToken())
+    assert state["summary"] in calls[before].messages[-1].content
+    assert ctx.detached_compact_state["revision"] == 2

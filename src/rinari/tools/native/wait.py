@@ -391,9 +391,8 @@ def wait_tools() -> list[ToolDefinition]:
                 "handle also stops the wait if that process exits. Returns state "
                 "ready/timed_out/exited, elapsed_s and the last observation. It ends early "
                 "(owner_wrote) when the user writes: their message comes next. It waits for "
-                "a condition, never for time: what the user wants done later or repeatedly "
-                "is scheduled with schedule.propose (in_this_conversation), and the turn "
-                "ends so the conversation stays free meanwhile."
+                "a condition, never for time: later or repeated work is scheduled with "
+                "schedule.propose."
             ),
             input_schema={
                 "type": "object",

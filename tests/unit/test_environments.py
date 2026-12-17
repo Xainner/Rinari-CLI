@@ -706,4 +706,4 @@ def test_a_turn_announces_owner_deliver_with_its_exact_call(server, tmp_path, mo
     request = fake.requests[0]
     assert "owner.deliver" not in {tool.name for tool in request.tools}
     said = "\n".join(str(m.content or "") for m in request.messages)
-    assert '"name": "owner.deliver"' in said and "tool.call" in said
+    assert "run it with tool.call: name owner.deliver," in said

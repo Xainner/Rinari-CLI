@@ -656,13 +656,12 @@ def memory_tools() -> list[ToolDefinition]:
                 "owner started. Sensitive personal data (health, money, identity) is "
                 "saved as a proposal for the owner to approve. "
                 "scope=project: a stable fact/rule/convention of this project "
-                "(only in a session with a project; a chat without one refuses it). "
+                "(only in a session with a project). "
                 "scope=pattern: a reusable procedure. "
                 "A re-statement with the same kind+topic refreshes the record; "
                 "a conflicting statement supersedes the old one. Secrets are rejected. "
                 "A refusal that says 'Do not retry' will fail again: tell the owner. "
-                "What is about yourself (the app, the Engine, the CLI) is written in "
-                "first person ('my built-in browser'), never as a third party."
+                "About yourself, first person ('my built-in browser')."
             ),
             input_schema={
                 "type": "object",
@@ -701,7 +700,7 @@ def memory_tools() -> list[ToolDefinition]:
                 "secrets (name where a secret lives, never its value). Depending on the "
                 "owner's setting it is saved at once or proposed for approval; the result "
                 "says which. scope=project only in a session with a project. About "
-                "yourself, first person: 'my environment (Windows)'."
+                "yourself, first person."
             ),
             input_schema={
                 "type": "object",

@@ -85,6 +85,31 @@ def summary_problem(response) -> str | None:
 # itself to fill instead of the threshold.
 MIN_CALLS_BETWEEN_COMPACTIONS = 6
 
+# A tool result the summarizer reads past this many characters goes as its
+# beginning and a note (audit 2026-11 B7): the raw history made a compaction
+# one or several full-window calls and tens of seconds, for file reads and
+# listings the model had already acted on.
+SUMMARY_RESULT_CHARS = 4000
+
+
+def summary_text(message, settled: bool) -> str:
+    """What the summarizer reads of one message: what the model last saw of
+    it (B7). A result already settled in the requests goes as that note."""
+    text = message.content or ""
+    if message.role != "tool":
+        return text
+    if settled:
+        from rinari.context.settle import _note
+
+        return _note(message)
+    if len(text) <= SUMMARY_RESULT_CHARS:
+        return text
+    return (
+        text[:SUMMARY_RESULT_CHARS]
+        + f"\n[… {len(text) - SUMMARY_RESULT_CHARS} more characters of this result left out "
+        "of the summary input]"
+    )
+
 
 def prepare(service, ctx, request, caller, rebuild, emit, cancel):
     """Persist a verified replacement before changing the running projection."""
@@ -146,7 +171,12 @@ def prepare(service, ctx, request, caller, rebuild, emit, cancel):
     try:
         cancel.throw_if_cancelled()
         record = service._ctx.session_repo.get(ctx.session_id)
-        previous = record.compact_state or {}
+        # A subagent has no record of its own: its state stays with its
+        # context, and it compacts like any conversation (audit 2026-11, D2).
+        detached = record is None
+        previous = (
+            getattr(ctx, "detached_compact_state", None) if detached else record.compact_state
+        ) or {}
         source_revision = history_revision(service, ctx)
         history = list(ctx.history)
         target = points["target_tokens"]
@@ -205,16 +235,26 @@ def prepare(service, ctx, request, caller, rebuild, emit, cancel):
             f" Aim to stay within approximately {max(1, target // 4)} text tokens."
         )
         chunks = []
+        from rinari.context.settle import kept_intact
+        from rinari.runtime.agent import _without_handed_answers
+
+        # What the requests showed: the settle boundary indexes the history
+        # the model is shown, and is only read here (B7).
+        state = getattr(ctx, "settle_state", None)
+        shown = _without_handed_answers(history)
+        boundary = state.peek(shown) if state is not None else 0
+        position = {m.message_id: index for index, m in enumerate(shown)}
         for message in removed:
             if (message.origin or {}).get("source") == "turn-state":
                 # The state the harness kept is redone after compaction; old
                 # copies would come back as facts (mode, folder, servers).
                 continue
+            index = position.get(message.message_id, len(shown))
             chunks.append(
                 json.dumps(
                     {
                         "role": message.role,
-                        "text": message.content,
+                        "text": summary_text(message, not kept_intact(message, index, boundary)),
                         "calls": [dataclasses.asdict(call) for call in message.tool_calls],
                         "tool_call_id": message.tool_call_id,
                         "images": [str(getattr(image, "uri", "")) for image in message.images],
@@ -327,7 +367,11 @@ def prepare(service, ctx, request, caller, rebuild, emit, cancel):
             CompactState.from_dict(previous), extract_from_history(tuple(history)), history
         )
         state = merge_evidence(
-            carried, service.build_evidence(ctx.session_id, record.project_root_snapshot)
+            carried,
+            service.build_evidence(
+                ctx.session_id,
+                None if detached else record.project_root_snapshot,
+            ),
         ).to_dict()
         reasons = contradictions(summary, CompactState.from_dict(state))
         if reasons:
@@ -385,16 +429,19 @@ def prepare(service, ctx, request, caller, rebuild, emit, cancel):
             )
         checks["reduction"] = "passed"
         cancel.throw_if_cancelled()
-        with service._ctx.db.transaction():
-            fresh = service._ctx.session_repo.get(ctx.session_id)
-            if (
-                fresh.compact_state != record.compact_state
-                or history_revision(service, ctx) != source_revision
-            ):
-                raise ContextPreparationError(
-                    "Context changed while compacting. Retry with the current session state."
-                )
-            service._ctx.session_repo.update(dataclasses.replace(fresh, compact_state=state))
+        if detached:
+            ctx.detached_compact_state = state
+        else:
+            with service._ctx.db.transaction():
+                fresh = service._ctx.session_repo.get(ctx.session_id)
+                if (
+                    fresh.compact_state != record.compact_state
+                    or history_revision(service, ctx) != source_revision
+                ):
+                    raise ContextPreparationError(
+                        "Context changed while compacting. Retry with the current session state."
+                    )
+                service._ctx.session_repo.update(dataclasses.replace(fresh, compact_state=state))
         ctx.history.clear()
         ctx.history.extend(tail)
         ctx.compact_state_text = render(state)

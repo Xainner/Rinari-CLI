@@ -181,6 +181,8 @@ class AgentContext:
     # automatic compaction is not repeated every few calls.
     prepared_calls: int = 0
     compacted_at_call: int | None = None
+    # A subagent has no session record: its compaction state lives here (D2).
+    detached_compact_state: dict | None = None
     # Revision of the persisted projection this context runs on. A usage
     # anchor measured against another projection no longer calibrates it.
     compact_revision: int = 0
@@ -252,15 +254,6 @@ def _turn_state_in_history() -> bool:
     import os
 
     return os.environ.get("RINARI_TURN_STATE") != "trailing"
-
-
-def _last_turn_state(history) -> str | None:
-    from rinari.prompts.assembler import TURN_STATE_SOURCE
-
-    for message in reversed(history):
-        if (message.origin or {}).get("source") == TURN_STATE_SOURCE:
-            return message.content
-    return None
 
 
 def _message_digests(request: ModelRequest) -> list[str]:
@@ -678,7 +671,20 @@ class AgentLoop:
                     ToolInputProgress(self._emit_activity, model_call_id),
                     FinishStream(self._emit_activity, model_call_id),
                 ),
+                reasoning_observer=ReasoningProgress(self._emit_activity, model_call_id),
             )
+
+            def early_allowed(name: str, network: bool) -> bool:
+                # Asked, never charged: the loop charges the call when it runs it.
+                if budget is not None:
+                    return circuit_breaker is not None and circuit_breaker.allows_tool(
+                        name, is_network=network
+                    )
+                return tool_calls_executed < self._max_tool_calls
+
+            early = self._early_reads(ctx, early_allowed)
+            if early is not None:
+                request = replace(request, tool_call_ready=early.offer)
 
             accepted_output = False
 
@@ -1082,6 +1088,7 @@ class AgentLoop:
                 door_errors=door_errors,
                 via_door=via_door,
                 round_results=round_results,
+                early=early,
             ):
                 nonlocal tool_calls_requested, tool_calls_executed, tool_calls_rejected
                 nonlocal language_asked
@@ -1220,6 +1227,15 @@ class AgentLoop:
                         if is_parallelizable(self._tools.registry.get(call.name), call.arguments)
                         else None
                     )
+                    started_early = early.take(call) if early is not None else None
+                    if (
+                        started_early is not None
+                        and callable(prepared)
+                        and not getattr(prepared, "approved", False)
+                    ):
+                        # Already running since the model closed the call
+                        # (function 8): the same decision, its result reused.
+                        prepared = started_early.result
 
                     def run(
                         call=call,
@@ -1629,8 +1645,9 @@ class AgentLoop:
             # note sent last and dropped by the next request cut the cache at
             # the first assistant turn on luna and on a local model with
             # recurrent layers, which cannot trim the end of its cache.
-            kept = bundle.turn_state_message
-            if kept is not None and kept.content != _last_turn_state(ctx.history):
+            # Only what changed since the notes it already has (B6).
+            kept = bundle.turn_state_update(ctx.history)
+            if kept is not None:
                 ctx.history.append(kept)
                 messages.append(kept)
         else:
@@ -1994,6 +2011,36 @@ class AgentLoop:
             # Observability must never take the conversation down.
             self._event_sink(session_id, event_type, payload)
 
+    def _early_reads(self, ctx: AgentContext, allowed):
+        """Readers started while the model still writes (audit 2026-11, function 8)."""
+        from rinari.runtime import early_tools
+
+        if not early_tools.enabled() or ctx.tool_ctx is None:
+            return None
+
+        def start(call):
+            from rinari.tools.read_cache import for_agent
+            from rinari.tools.scheduler import is_parallelizable
+
+            tool = self._tools.registry.get(call.name)
+            if tool is None or not is_parallelizable(tool, call.arguments):
+                return None
+            if not allowed(call.name, self._call_is_network(call.name, call.arguments)):
+                return None
+            # One call's share is not known yet: the round's projection fits
+            # every result to the round once the response ends.
+            call_context = replace(
+                ctx.tool_ctx,
+                observation_budget_bytes=min(
+                    ctx.tool_ctx.observation_budget_bytes,
+                    ctx.tool_ctx.round_observation_bytes,
+                ),
+                reads=for_agent(ctx),
+            )
+            return self._tools.speculate(call.name, call.arguments, call_context, call.id)
+
+        return early_tools.EarlyReads(start, getattr(ctx.tool_ctx, "max_concurrency", 1))
+
     def _emit_hook(self, event: str, payload: dict) -> None:
         if self._hook_sink is None:
             return
@@ -2045,6 +2092,43 @@ class ToolInputProgress:
         if match:
             payload["path"] = match.group(1).replace("\\\\", "\\")
         self._emit("model.tool_input", payload)
+
+
+class ReasoningProgress:
+    """`model.reasoning`: a model thinking, while it thinks (audit 2026-11, C4).
+
+    Reasoning streamed for minutes with no event, so the turn looked stuck.
+    One event a second at most: how much it has thought and the last line of
+    it, never the whole text (the record keeps no reasoning either)."""
+
+    EVERY_S = 1.0
+    TAIL = 160
+
+    def __init__(self, emit, model_call_id: str) -> None:
+        self._emit = emit
+        self._call = model_call_id
+        self._lock = threading.Lock()
+        self._chars = 0
+        self._tail = ""
+        self._last = 0.0
+
+    def __call__(self, piece: str | None) -> None:
+        if not piece:
+            return
+        with self._lock:
+            self._chars += len(piece)
+            self._tail = (self._tail + piece)[-4 * self.TAIL :]
+            now = time.monotonic()
+            if now - self._last < self.EVERY_S:
+                return
+            self._last = now
+            lines = [line.strip() for line in self._tail.splitlines() if line.strip()]
+            tail = lines[-1][-self.TAIL :] if lines else ""
+            chars = self._chars
+        payload = {"model_call_id": self._call, "chars": chars}
+        if tail:
+            payload["tail"] = tail
+        self._emit("model.reasoning", payload)
 
 
 class FinishStream:

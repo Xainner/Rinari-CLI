@@ -57,6 +57,7 @@ from rinari.policy.mcp_tools import (
     RULE_TOOL_ASK,
     McpToolFacts,
 )
+from rinari.policy.read_only_commands import reads_only
 
 if TYPE_CHECKING:
     from rinari.policy.network import NetworkPolicy
@@ -693,6 +694,20 @@ def remote_actions(command: str) -> list[RemoteAction]:
     return found
 
 
+_HOME_PREFIX = re.compile(
+    r"^(?:~|\$HOME|\$\{HOME\}|\$env:USERPROFILE|%USERPROFILE%)(?=[\\/]|$)", re.I
+)
+
+
+def _home_expanded(value: str, scope: SessionScope) -> str:
+    """`~`, `$HOME`, `$env:USERPROFILE` and `%USERPROFILE%` as the owner's home."""
+    match = _HOME_PREFIX.match(value)
+    if match is None:
+        return value
+    home = scope.user_home if scope.user_home is not None else Path.home()
+    return str(home) + value[match.end() :]
+
+
 def classify_shell_risk(command: str, scope: SessionScope) -> ShellRisk:
     """Recognise obvious filesystem mutation targets across common shells."""
 
@@ -728,11 +743,25 @@ def classify_shell_risk(command: str, scope: SessionScope) -> ShellRisk:
                 reads.extend(token for token in arguments if token not in written)
                 arguments = written
             candidates.extend(arguments)
+    # What every command reads is checked for secrets too: `cat ~/.ssh/id_rsa`
+    # or `type %USERPROFILE%\.ssh\id_rsa` read a key without writing anything,
+    # and only the paths of writing commands were looked at (found with the
+    # read-only classifier, audit 2026-11 D1).
+    for segment in re.split(r"[;&|]+", command):
+        tokens = [
+            next(value for value in match.groups() if value is not None)
+            for match in _PATH_TOKEN.finditer(segment)
+        ]
+        reads.extend(
+            token
+            for token in tokens[1:]
+            if not token.startswith("-") and token not in candidates and token not in reads
+        )
     external: list[str] = []
     sensitive = False
     private = False
     for raw, writes in [(item, True) for item in candidates] + [(item, False) for item in reads]:
-        value = raw.strip().rstrip(",)")
+        value = _home_expanded(raw.strip().rstrip(",)"), scope)
         if not value or value in {"-", "/dev/null"} or value.upper() in {"NUL", "NUL:"}:
             continue
         if value.startswith("~"):
@@ -851,6 +880,26 @@ class PolicyEngine:
                 return self._allow(
                     capability, "read-only: git only reads", risk, risk_class, command
                 )
+            # Listing, reading, searching and counting, chained or piped, in
+            # any shell (audit 2026-11 D1: 12 of 16 approvals of a review were
+            # `dir`, `type`, `rg`...). It fails toward asking, and a secret,
+            # the Engine's own files or another folder are still asked.
+            if reads_only(command or "") and self._command_cwd_outside(scope) is None:
+                shell_risk = classify_shell_risk(command or "", scope)
+                if not (
+                    shell_risk.sensitive_target
+                    or shell_risk.private_target
+                    or shell_risk.local_mutation
+                    or shell_risk.destructive
+                    or remote_actions(command or "")
+                ):
+                    return self._allow(
+                        capability,
+                        "read-only: the command only reads",
+                        risk,
+                        risk_class,
+                        command,
+                    )
             # Anything else could change files, so it is asked. The answer can
             # hold for this exact command in this session, unless the command
             # is one that is asked every time anyway (hard list, deletes).

@@ -12,6 +12,7 @@ installation (2026-10-15) and is ported here as it was proven there.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import time
 from collections.abc import Callable
@@ -175,6 +176,10 @@ class GoogleNativeAdapter(ProviderAdapter):
                             continue
                         model_parts.append(part)
                         if part.get("thought"):
+                            text = part.get("text")
+                            if isinstance(text, str) and text and request.reasoning_observer:
+                                with contextlib.suppress(Exception):  # signs of life (C4)
+                                    request.reasoning_observer(text)
                             continue
                         if isinstance(part.get("text"), str) and part["text"]:
                             text_parts.append(part["text"])
@@ -317,6 +322,10 @@ def _clean_schema(schema):
         kinds = [t for t in kind if t != "null"]
         if len(kinds) < len(kind):
             out["nullable"] = True
+        if len(kinds) > 1 and kinds[0] == "object" and not schema.get("properties"):
+            # Gemini refuses an object without properties; the other type
+            # carries it (tool.call takes an object or its JSON text, C2).
+            kinds = kinds[1:]
         kind = kinds[0] if kinds else "string"
     if isinstance(kind, str) and kind in _TYPES:
         out["type"] = kind

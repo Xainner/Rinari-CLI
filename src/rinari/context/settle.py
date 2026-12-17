@@ -17,6 +17,14 @@ settles while the request fits comfortably; once it passes SETTLE_AT of the
 window, the old rounds settle in one jump down to SETTLE_TO, and the boundary
 stays there until the next crossing. Without a known window the old fixed
 blocks of rounds remain, as a fallback.
+
+A jump that cannot reach SETTLE_TO (the newest rounds alone weigh more) left
+the request above SETTLE_AT, so the next call moved the boundary one more
+round, and the next: a cache break on every call of a long session (audit
+2026-11 B1, seen in the Engine log as dozens of «resent differently» in a
+row). After a jump the boundary now waits until the request grows REARM of
+the window past where the jump left it; compaction takes over before that
+matters.
 """
 
 from __future__ import annotations
@@ -37,8 +45,18 @@ MIN_CHARS = 1200
 # in one jump (F45): one cache break every long while, not one per block.
 SETTLE_AT = 0.60
 SETTLE_TO = 0.35
+# After a jump, how much more of the window the request must grow before the
+# boundary moves again (B1): one cache break per this much work, not per call.
+REARM = 0.10
 
 _REFERENCE = re.compile(r"artifact://[^\s\"'`)\]}]+")
+
+#: Source of the harness state notes kept in the conversation (F42).
+_TURN_STATE = "turn-state"
+_SUPERSEDED_STATE = (
+    "<turn-context>[An earlier state from the Rinari harness, replaced by the newer "
+    "notes after it.]</turn-context>"
+)
 
 
 class SettleState:
@@ -54,22 +72,37 @@ class SettleState:
     def __init__(self) -> None:
         self.boundary = 0
         self._anchor: str | None = None
+        #: Estimated request size right after the last jump (B1).
+        self.settled_used: int | None = None
         #: Whether the boundary follows context pressure (the window is known).
         self.by_pressure = False
 
     def current(self, history: Sequence[ChatMessage]) -> int:
+        if self.boundary and not self.peek(history):
+            self.boundary, self._anchor, self.settled_used = 0, None, None
+        return self.boundary
+
+    def peek(self, history: Sequence[ChatMessage]) -> int:
+        """The boundary for this history, without forgetting it when it does
+        not match (a reader, like the summarizer, must not move it)."""
         if not self.boundary:
             return 0
         if self.boundary > len(history) or history[self.boundary - 1].message_id != self._anchor:
-            self.boundary, self._anchor = 0, None
+            return 0
         return self.boundary
 
-    def move_to(self, boundary: int, history: Sequence[ChatMessage]) -> None:
+    def move_to(
+        self, boundary: int, history: Sequence[ChatMessage], *, used: int | None = None
+    ) -> None:
         self.boundary = boundary
         self._anchor = history[boundary - 1].message_id if boundary else None
+        self.settled_used = used if boundary else None
 
     def to_json(self) -> dict:
-        return {"boundary": self.boundary, "anchor": self._anchor}
+        data: dict = {"boundary": self.boundary, "anchor": self._anchor}
+        if self.settled_used is not None:
+            data["used"] = self.settled_used
+        return data
 
     @classmethod
     def from_json(cls, data) -> SettleState:
@@ -78,6 +111,9 @@ class SettleState:
             anchor = data.get("anchor")
             if data["boundary"] > 0 and isinstance(anchor, str):
                 state.boundary, state._anchor = data["boundary"], anchor
+                used = data.get("used")
+                if isinstance(used, int) and not isinstance(used, bool) and used >= 0:
+                    state.settled_used = used
         return state
 
 
@@ -91,9 +127,12 @@ def plan_boundary(
     min_chars: int = MIN_CHARS,
     settle_at: float = SETTLE_AT,
     settle_to: float = SETTLE_TO,
+    rearm: float = REARM,
 ) -> int:
     """The boundary for the next request: unchanged until the request passes
     `settle_at` of the window, then moved once so it drops to `settle_to`.
+    After a jump it moves again only once the request grew `rearm` of the
+    window past where the jump left it (B1).
 
     `fixed_tokens` is what the request carries besides the history (system
     prompt, tools). Without a known window the fixed blocks of rounds apply.
@@ -106,14 +145,20 @@ def plan_boundary(
 
     boundary = state.current(history)
     sizes = [estimate_message_tokens(message) for message in history]
+    superseded = superseded_states(history)
     settled = [
         estimate_message_tokens(replace(message, content=_note(message)))
         if message.role == "tool" and len(message.content or "") >= min_chars
+        else estimate_message_tokens(replace(message, content=_SUPERSEDED_STATE))
+        if index in superseded
         else size
-        for message, size in zip(history, sizes, strict=True)
+        for index, (message, size) in enumerate(zip(history, sizes, strict=True))
     ]
     used = fixed_tokens + sum(settled[:boundary]) + sum(sizes[boundary:])
-    if used < settle_at * window_tokens:
+    trigger = settle_at * window_tokens
+    if boundary and state.settled_used is not None:
+        trigger = max(trigger, state.settled_used + rearm * window_tokens)
+    if used < trigger:
         return boundary
     rounds = [i for i, m in enumerate(history) if m.role == "assistant" and m.tool_calls]
     movable = rounds[: max(0, len(rounds) - keep_rounds)]
@@ -127,7 +172,7 @@ def plan_boundary(
         if used <= target:
             break
     if moved != boundary:
-        state.move_to(moved, history)
+        state.move_to(moved, history, used=used)
     return moved
 
 
@@ -147,12 +192,41 @@ def settle_old_observations(
         boundary = settled_boundary(history, keep_rounds=keep_rounds, block_rounds=block_rounds)
     if not boundary:
         return list(history)
+    superseded = {index for index in superseded_states(history) if index < boundary}
     result: list[ChatMessage] = []
     for index, message in enumerate(history):
         if index < boundary and message.role == "tool" and len(message.content or "") >= min_chars:
             message = replace(message, content=_note(message))
+        elif index in superseded:
+            # A state note whose every part a newer note carries (B6).
+            message = replace(message, content=_SUPERSEDED_STATE)
         result.append(message)
     return result
+
+
+def superseded_states(history: Sequence[ChatMessage]) -> set[int]:
+    """Indexes of harness state notes that newer ones fully replace (B6).
+
+    A full note (or one from before notes said their parts) replaces all the
+    ones before it; an update replaces the parts it carries. Settled with the
+    old rounds, so moving the boundary is also when old copies shrink.
+    """
+    later: set[str] = set()
+    replaced_all = False
+    found: set[int] = set()
+    for index in range(len(history) - 1, -1, -1):
+        origin = history[index].origin or {}
+        if origin.get("source") != _TURN_STATE:
+            continue
+        segments = origin.get("segments")
+        keys = {str(key) for key in segments} if isinstance(segments, dict) else None
+        if replaced_all or (keys is not None and keys <= later):
+            found.add(index)
+        if keys is None or origin.get("full"):
+            replaced_all = True
+        else:
+            later |= keys
+    return found
 
 
 def settled_boundary(

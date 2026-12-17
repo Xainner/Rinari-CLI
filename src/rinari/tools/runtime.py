@@ -327,8 +327,34 @@ class ToolRuntime:
         prepared = self.prepare(tool_name, arguments, ctx, tool_call_id)
         return prepared() if callable(prepared) else prepared
 
-    def prepare(self, tool_name: str, arguments: dict, ctx: ToolContext, tool_call_id: str):
-        """Validate and authorize on the coordinator; return a bounded execution closure."""
+    def speculate(self, tool_name: str, arguments: dict, ctx: ToolContext, tool_call_id: str):
+        """A closure that runs this call now, or None (audit 2026-11, function 8).
+
+        For a reader the model finished writing while its response still
+        streams: authorized without a word in the record and without asking.
+        Anything that would ask, fail or be denied returns None, and the call
+        waits for the finished response like any other. The loop prepares it
+        again then, which records the decision as usual.
+        """
+        try:
+            prepared = self.prepare(tool_name, arguments, ctx, tool_call_id, quiet=True)
+        except Exception:
+            return None
+        return prepared if callable(prepared) else None
+
+    def prepare(
+        self,
+        tool_name: str,
+        arguments: dict,
+        ctx: ToolContext,
+        tool_call_id: str,
+        *,
+        quiet: bool = False,
+    ):
+        """Validate and authorize on the coordinator; return a bounded execution closure.
+
+        `quiet` (speculation): no events, and None instead of asking.
+        """
         tool = self.registry.get(tool_name)
         resolved_from: str | None = None
         if tool is None:
@@ -378,17 +404,23 @@ class ToolRuntime:
         # policy below judges the typed call.
         arguments, coerced = coerce_types(tool.input_schema, arguments)
         notes = (*notes, *coerced)
-        if notes:
+        if notes and not quiet:
             # Persisted so the variants models send can be measured.
             normalized = {"tool": tool_name, "notes": list(notes)}
             if tool_call_id:
                 normalized["tool_call_id"] = tool_call_id
             self._event("ToolArgumentsNormalized", normalized)
-        prepared = self._authorize(tool, arguments, ctx, tool_call_id)
-        if not notes:
+        prepared = self._authorize(tool, arguments, ctx, tool_call_id, quiet=quiet)
+        if prepared is None or not notes:
             return prepared
         if callable(prepared):
-            return lambda: self._with_notes(prepared(), notes)
+            inner = prepared
+
+            def noted():
+                return self._with_notes(inner(), notes)
+
+            noted.approved = getattr(inner, "approved", False)
+            return noted
         return self._with_notes(prepared, notes)
 
     def _with_notes(self, result: ToolResult, notes: tuple[str, ...]) -> ToolResult:
@@ -399,8 +431,19 @@ class ToolRuntime:
             full = dataclasses.replace(full, notes=(*notes, *full.notes))
         return dataclasses.replace(result, notes=(*notes, *result.notes), full_observation=full)
 
-    def _authorize(self, tool: ToolDefinition, arguments: dict, ctx: ToolContext, tool_call_id):
-        """Validate, classify and gate already-normalized arguments."""
+    def _authorize(
+        self,
+        tool: ToolDefinition,
+        arguments: dict,
+        ctx: ToolContext,
+        tool_call_id,
+        *,
+        quiet: bool = False,
+    ):
+        """Validate, classify and gate already-normalized arguments.
+
+        `quiet`: nothing is recorded and a call that would ask returns None.
+        """
         tool_name = tool.name
         if tool.manifest.get("source") not in _DYNAMIC_SOURCES:
             # A native tool ignores keys it does not declare. Running anyway
@@ -475,7 +518,8 @@ class ToolRuntime:
                     )
             if tool_name.startswith("channel.") and ctx.channel_host is None:
                 return self._error(ctx, ToolErrorCode.PERMISSION_DENIED, "No channel binding")
-            self._event("PolicyChecked", {"tool": tool_name, "capability": action.capability})
+            if not quiet:
+                self._event("PolicyChecked", {"tool": tool_name, "capability": action.capability})
             decision = self.policy.decide(
                 action.capability,
                 scope,
@@ -496,6 +540,10 @@ class ToolRuntime:
                 cost_basis=getattr(action, "cost_basis", None),
                 mcp=getattr(action, "mcp", None),
             )
+            if quiet:
+                if decision.action is not PolicyAction.ALLOW:
+                    return None
+                continue
             self._event(
                 "PolicyDecision",
                 {
@@ -534,6 +582,8 @@ class ToolRuntime:
             result = self._execute_authorized(tool, arguments, ctx, tool_call_id)
             return self._with_notes(result, approval_notes) if approval_notes else result
 
+        # A call the owner approved does not reuse a run started before (function 8).
+        run.approved = bool(approved)
         sources = [s for s in (_external_source(a, tool, ctx) for a in actions) if s]
         if not sources or ctx.turn_state is None:
             return run
@@ -546,6 +596,7 @@ class ToolRuntime:
                 for source, origin in sources:
                     ctx.turn_state.mark_external(source, origin)
 
+        run_and_mark.approved = bool(approved)
         return run_and_mark
 
     def _execute_authorized(self, tool, arguments, ctx, tool_call_id):
