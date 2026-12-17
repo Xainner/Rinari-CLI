@@ -5522,7 +5522,9 @@ A call:
   What the Engine says inside the conversation starts with `[rinari]`, and the
   voice's prompt tells it so.
 - `voice.call.client_ready {call_id, request_id}`: the renderer plays audio. The
-  voice greets, and the call is `active`.
+  voice greets by the owner's local time of day, and the call is `active`. A
+  call opened less than 10 minutes after the conversation's last one ended
+  picks it up without a greeting.
 - `voice.call.control {call_id, request_id, action}`, where `action` is one of:
   - `heartbeat`: every few seconds. Without one for 15 s, the call ends.
   - `mute` / `unmute`.
@@ -5556,7 +5558,15 @@ What the Engine does during a call:
 - **Speaking as the chat.** The voice's instructions are the chat's Soul plus
   the rules of talking aloud. In Presencia they also carry her own register,
   and the call opens knowing what happened while the owner was away. The
-  opening history is the chat's visible dialogue.
+  opening history is the chat's visible dialogue, then a note with the local
+  time, whether the chat works now and, from the calls of the last 30
+  minutes, what the owner said after each call's last delegation: words no
+  work was started for, said as not done.
+- **She cannot act herself.** The rules tell the voice that nothing happens
+  unless it delegates: no promise without a delegation in the same reply, a
+  request for later is delegated now with its timing, and «you didn't do it»
+  means delegate it now. The work's request asks for one answer for the
+  screen, never a spoken copy inside it.
 - **Delegation.** A delegation of the layer becomes a turn of the chat, or a
   steer of its running turn. The message is the owner's words, with
   `origin.voice.call_id`. When that work ends, its result goes back to the

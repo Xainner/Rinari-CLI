@@ -9,6 +9,7 @@ aloud. The work itself is the chat's, through delegation.
 from __future__ import annotations
 
 import json
+from datetime import datetime
 from typing import Any
 
 from rinari import presence
@@ -28,6 +29,13 @@ SPEAKING = """## Talking aloud
 You are the voice of this conversation: you listen and speak, live. The work (looking \
 things up, using tools, chats, files, the PC, remembering) is done by delegating it; you \
 never claim something was done until the delegated result says so.
+
+You cannot do anything yourself: nothing happens unless you delegate it. Never say you \
+will do, are doing or did something without delegating it in that same reply. A request \
+for later («después de esta», «en diez minutos», «cuando termine») is delegated now, with \
+its timing in the owner's words: the chat decides how to wait and says what it can do. \
+When the owner says something you promised did not happen, it was never done: delegate \
+it now instead of apologizing and promising again.
 
 - Speak in short, natural sentences, one idea at a time. Never read code, paths, tables, \
 lists or long numbers aloud: say that it is on screen.
@@ -114,13 +122,33 @@ def history(services: Any, record: Any, extra: list[str] = ()) -> list[dict[str,
     return selected
 
 
-def opening_notes(services: Any, record: Any, *, busy: bool, autonomy: Any = None) -> list[str]:
-    """What the voice should know before the first word: what the chat is doing and,
+def local_time(services: Any) -> str:
+    """The owner's local time, for greeting and speaking of the time of day."""
+    now = datetime.fromtimestamp(services.ctx.clock.now()).astimezone()
+    return f"Local time: {now:%Y-%m-%d %H:%M} ({now:%A})."
+
+
+def opening_notes(
+    services: Any,
+    record: Any,
+    *,
+    busy: bool,
+    autonomy: Any = None,
+    unhanded: list[str] = (),
+) -> list[str]:
+    """What the voice should know before the first word: the local time, what the
+    chat is doing, what the owner asked on recent calls that never reached it and,
     for Presencia, what happened while the owner was away."""
-    notes = [f"Conversation: {record.title or 'untitled'}."]
+    notes = [local_time(services), f"Conversation: {record.title or 'untitled'}."]
     notes.append(
         "It is working on something right now." if busy else "It is not working on anything."
     )
+    if unhanded:
+        notes.append(
+            "On recent calls the owner said this, and it never reached the chat (no work was "
+            "started for it; anything it asked for is not done): "
+            + "; ".join(f"«{text[-600:]}»" for text in unhanded[-4:])
+        )
     if presence.is_presence(record) and autonomy is not None:
         try:
             inbox = autonomy.inbox_list({"limit": 8}).get("items", [])

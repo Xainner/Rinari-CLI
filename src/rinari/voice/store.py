@@ -193,6 +193,35 @@ class VoiceStore:
                         (identity, fragment["id"]),
                     )
 
+    def last_ended(self, session_id: str) -> dict[str, Any] | None:
+        """The conversation's latest call that ended."""
+        row = self.db.query_one(
+            "SELECT * FROM conversation_calls WHERE session_id=? AND ended_at IS NOT NULL "
+            "ORDER BY ended_at DESC LIMIT 1",
+            (session_id,),
+        )
+        return dict(row) if row else None
+
+    def unhanded(self, session_id: str, since: str) -> list[str]:
+        """What the owner said on this conversation's calls since `since` after each
+        call's last delegation: words no work was started for, oldest call first."""
+        said: list[str] = []
+        for call in self.db.query(
+            "SELECT id FROM conversation_calls WHERE session_id=? AND created_at>=? "
+            "ORDER BY created_at",
+            (session_id, since),
+        ):
+            rows = self.db.query(
+                "SELECT text FROM conversation_fragments WHERE call_id=? AND speaker='user' "
+                "AND operation_id IS NULL AND seq>COALESCE((SELECT MAX(through_seq) FROM "
+                "conversation_delegations WHERE call_id=?),0) ORDER BY seq",
+                (call["id"], call["id"]),
+            )
+            text = "".join(row["text"] for row in rows).strip()
+            if text:
+                said.append(text)
+        return said
+
     def suppressed_calls(self, session_id):
         """A forgotten source must not return through its parallel audio transcript."""
         return {

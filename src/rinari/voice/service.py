@@ -46,6 +46,10 @@ HEARTBEAT_S = 15.0
 CLOSING_S = 10.0
 #: The agent an ElevenLabs key prepared (ids and the key's mark, never the key).
 ELEVENLABS_AGENT = "voice.elevenlabs.agent.v1"
+#: A call opened this soon after the last one ended picks it up, without a greeting.
+RECALL_S = 600.0
+#: How far back a call opening looks for what the owner asked and nobody started.
+UNHANDED_S = 1800.0
 
 
 #: What «Escuchar una prueba» says, in the app's language.
@@ -85,6 +89,8 @@ class Connection:
     last_output_ms: float = -1000
     boundary_seq: int = 0
     previous_model: tuple[str, str] | None = None
+    # Seconds since the conversation's last call ended, when it was moments ago.
+    recalled_s: float | None = None
     seen_events: set = field(default_factory=set, repr=False)
     commands: queue.Queue = field(default_factory=lambda: queue.Queue(maxsize=128), repr=False)
 
@@ -274,7 +280,12 @@ class VoiceService:
                 connection.previous_model = (record.provider_id, record.model_id)
                 self._use_model(record.id, brain.provider_id, brain.id)
             busy = bool(self.turns and self.turns.has_active_turn(record.id))
-            notes = identity.opening_notes(self.services, record, busy=busy, autonomy=self.autonomy)
+            now = self.services.ctx.clock.now()
+            connection.recalled_s = self._recalled(record.id, now)
+            unhanded = self.store.unhanded(record.id, iso_utc(now - UNHANDED_S))
+            notes = identity.opening_notes(
+                self.services, record, busy=busy, autonomy=self.autonomy, unhanded=unhanded
+            )
             history = identity.history(self.services, record, notes)
             self._connections[call["id"]] = connection
             connection.thread = threading.Thread(
@@ -286,6 +297,18 @@ class VoiceService:
             self._publish(call)
             connection.thread.start()
             return call
+
+    def _recalled(self, session_id: str, now: float) -> float | None:
+        """Seconds since this conversation's last call ended, if under RECALL_S."""
+        last = self.store.last_ended(session_id)
+        if not last or not last.get("ended_at"):
+            return None
+        try:
+            ended = datetime.fromisoformat(str(last["ended_at"]).replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        since = now - ended.timestamp()
+        return since if 0 <= since < RECALL_S else None
 
     def _brain(self, record: Any, config: dict[str, Any]) -> Any:
         """The model for the work of this call: the chat's, unless the user fixed one
@@ -568,13 +591,24 @@ class VoiceService:
             if not c.ready.is_set():
                 c.last_seen = c.last_activity = time.monotonic()
                 c.ready.set()
+                if c.recalled_s is not None:
+                    # They hung up moments ago: the same talk goes on, no new hello.
+                    greeting = (
+                        f"The audio is ready. The owner called back {round(c.recalled_s)} "
+                        "seconds after the last call ended: no greeting; pick up where you "
+                        "left off in one short sentence."
+                    )
+                else:
+                    greeting = (
+                        "The audio is ready: greet the owner in one short sentence, in your "
+                        "own way, fitting the local time of day."
+                    )
                 enqueue(
                     c,
                     {
                         "type": "session.instructions.append",
                         "delegation_id": None,
-                        "content": "The audio is ready: greet the owner in one short sentence, "
-                        "in your own way.",
+                        "content": greeting,
                     },
                 )
             return self._update(c.id, state="active")
