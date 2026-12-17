@@ -12,6 +12,7 @@ from rinari.schedule.tools import ScheduleToolHost, schedule_tools
 from rinari.skills.tools import SkillToolHost, skill_tools
 from rinari.tools.definition import ToolErrorCode, ToolErrorInfo, ToolResult
 from rinari.tools.native import all_native_tools
+from rinari.tools.native.audio import SpeakHost, speak_tools
 from rinari.tools.native.rinari_state import RinariStateHost, rinari_state_tools
 from rinari.tools.native.ssh import ssh_tools
 from rinari.tools.registry import ToolRegistry
@@ -35,6 +36,7 @@ def builtin_catalog() -> ToolRegistry:
     registry.register_all(skill_tools(SkillToolHost(service=None, project=None)))
     registry.register_all(schedule_tools(ScheduleToolHost(service=None)))
     registry.register_all(rinari_state_tools(RinariStateHost(services=None)))
+    registry.register_all(speak_tools(SpeakHost()))
     registry.register_all(agent_tools(AgentToolHost(orchestrator=None)))
     registry.register(capability_search_tool(registry))
     registry.register_all(capability_activation_tools(registry))

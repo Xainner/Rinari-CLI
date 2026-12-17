@@ -27,8 +27,13 @@ _BUTTONS = {
 BASE = {
     "channel.send_attachment": (
         "Send a current-session artifact to the originating conversation. Import an existing "
-        "file first with artifact.import. Never regenerate a file to retry delivery.",
-        {"uri": {"type": "string"}, "caption": {"type": "string", "maxLength": 2000}},
+        "file first with artifact.import. Never regenerate a file to retry delivery. "
+        "voice=true sends an audio (audio.speak makes one) as a voice note.",
+        {
+            "uri": {"type": "string"},
+            "caption": {"type": "string", "maxLength": 2000},
+            "voice": {"type": "boolean"},
+        },
         ["uri"],
         "communication",
     ),

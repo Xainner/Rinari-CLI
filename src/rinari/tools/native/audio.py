@@ -8,6 +8,7 @@ made, or what a voice recording says. Loud music lowers the accuracy.
 from __future__ import annotations
 
 import contextlib
+import time
 from typing import Any
 
 from rinari.tools.definition import (
@@ -103,5 +104,84 @@ def audio_tools() -> list[ToolDefinition]:
                 "fs.read", str((arguments or {}).get("path") or "")
             ),
             namespace="audio",
+        )
+    ]
+
+
+SPEAK_DESCRIPTION = (
+    "Say a text aloud in your voice (the one chosen in Settings → Conversation) and keep it "
+    "as an audio file of this conversation, a voice note when possible. To answer a voice "
+    "note in a channel, send it with channel.send_attachment and voice=true. Write it as "
+    "it should be spoken: short, no code, links, lists or emoji."
+)
+
+
+class SpeakHost:
+    """Binds audio.speak to one engine's services and conversation (None in the catalog)."""
+
+    def __init__(self, services: Any = None, session_id: str = "") -> None:
+        self.services = services
+        self.session_id = session_id
+
+
+def speak_tools(host: SpeakHost) -> list[ToolDefinition]:
+    def handler(arguments: dict, ctx: ToolContext) -> ToolResult:
+        from rinari.voice.speak import SpeakError, speak
+
+        if host.services is None:
+            return _fail(ToolErrorCode.DEPENDENCY_ERROR, "speaking is not available here")
+        try:
+            said = speak(host.services, str((arguments or {}).get("text") or ""))
+        except SpeakError as exc:
+            code = {
+                "INVALID": ToolErrorCode.INVALID_ARGUMENT,
+                "TOO_LONG": ToolErrorCode.INVALID_ARGUMENT,
+                "TIMEOUT": ToolErrorCode.TIMEOUT,
+            }.get(exc.code, ToolErrorCode.DEPENDENCY_ERROR)
+            return _fail(code, exc.message, {"speak_error": exc.code})
+        session_id = host.session_id or getattr(ctx, "session_id", "")
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(ctx.clock.now()))
+        record = host.services.artifacts.create(
+            session_id,
+            "voice",
+            f"rinari-{stamp}{said['suffix']}",
+            said["data"],
+            content_type=said["content_type"],
+            summary="Rinari's voice note",
+            provenance="audio.speak",
+        )
+        return ToolResult(
+            ok=True,
+            data={
+                "uri": record.uri(),
+                "name": record.name,
+                "bytes": record.byte_count,
+                "voice_note": said["voice_note"],
+                "voice": said["voice"],
+                **({"note": said["note"]} if said.get("note") else {}),
+            },
+        )
+
+    return [
+        ToolDefinition(
+            name="audio.speak",
+            description=SPEAK_DESCRIPTION,
+            input_schema={
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["text"],
+                "properties": {"text": {"type": "string", "minLength": 1, "maxLength": 4000}},
+            },
+            risk=RISK_LOW,
+            side_effects=SIDE_EFFECT_NONE,
+            idempotent=False,
+            handler=handler,
+            # A paid request to the voice provider the owner chose: the policy
+            # treats it like creating an image (full access does not ask).
+            classify=lambda arguments: ClassifiedAction(
+                "media.generate", target="a voice note in your voice"
+            ),
+            namespace="audio",
+            always_loaded=False,
         )
     ]

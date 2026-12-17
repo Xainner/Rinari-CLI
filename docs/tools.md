@@ -1319,6 +1319,7 @@ un claim de "fixed" sin evidencia pasada queda como `IMPLEMENTED_UNVERIFIED`/
 
 - `audio.inspect`
 - `audio.transcribe`
+- `audio.speak`: says a text in the voice of Settings → Conversation and keeps it as a voice note (on demand)
 - `audio.translate`
 - `audio.generate`
 - `audio.synthesize`
@@ -1563,6 +1564,7 @@ registrado, no una instrucción.
 | `rinari.sessions` | buscar sesiones por título o texto de mensajes (`query`), `kind`, `since`, `model`; turnos y estado del último |
 | `rinari.session` | ficha y turnos de una sesión (`current` = la de este turno): resultado, tokens, herramientas, respuesta y anomalías |
 | `rinari.turn` | un turno por su id, sin conocer la sesión; `detail: "events"` añade los eventos crudos, paginados |
+| `rinari.diary` | qué pasó un día o un tramo de hasta 31 (`day`, `until`): cada chat con lo pedido y cómo terminó, y lo que Presencia hizo sola; `query` busca en los últimos 31 días |
 
 La skill empaquetada `rinari-handbook` las expone al activarse y documenta
 las recetas de diagnóstico.

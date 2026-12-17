@@ -156,6 +156,7 @@ Todos los productores nativos pasan por el contrato común. Elegibilidad explíc
 | `pty.start` | `serial` | `local-reversible` |
 | `pty.terminate` | `serial` | `local-destructive` |
 | `pty.write` | `serial` | `local-reversible` |
+| `rinari.diary` | `serial` | `none` |
 | `rinari.session` | `serial` | `none` |
 | `rinari.sessions` | `serial` | `none` |
 | `rinari.status` | `serial` | `none` |
