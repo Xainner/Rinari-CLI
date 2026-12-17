@@ -267,7 +267,10 @@ def test_consecutive_project_turns_share_the_prefix_up_to_the_history(project, m
 
     note = states(current)[-1]
     assert "Ship the web module" in note and "typescript" in note
-    assert "Tests use pytest" in note
+    # Only what changed (audit 2026-11 B6): the memory, the same as in the
+    # first note, is not sent again.
+    assert "Tests use pytest" not in note
+    assert any("Tests use pytest" in text for text in states(previous))
     assert not any("Ship the web module" in text for text in states(previous))
     # It is history now, one note per change, never rewritten.
     stored = services.ctx.message_repo.list(record.id)

@@ -245,12 +245,15 @@ def _runtime_facts(services: ServiceContainer, record: SessionRecord) -> dict[st
     delivery = _owner_delivery_fact(services)
     if delivery:
         facts["owner_chat"] = delivery
-    # Long work: launch it, end the turn, be woken (Ideas-2, 23-oct).
+    # Long work: launch it, end the turn, be woken (Ideas-2, 23-oct). The one
+    # place that says it (audit 2026-11 D6: it was also a runtime-policy line).
     facts["long_work"] = (
-        "work that takes minutes need not hold your turn: process.start (or a background "
-        "shell.exec) with notify=wake, or job.watch on a connector job's read-only status "
-        "tool (load it with capability.search), then end your turn; a new turn starts "
-        "here when it ends"
+        "servers, watchers and work that takes minutes run as managed handles the user "
+        "can see and stop (process.start, or shell.exec with background=true; read them "
+        "with process.output), never as detached shell commands. Such work need not hold "
+        "your turn: with notify=wake, or job.watch on a connector job's read-only status "
+        "tool (load it with capability.search), end your turn; a new turn starts here "
+        "when it ends"
     )
     try:
         provider = services.providers.get(record.provider_id)
@@ -745,11 +748,7 @@ def build_assembler_context(
             "\nA separate conversation for a separate piece of work (a child session) opens "
             "with session.start ONLY when the "
             "user asked for it; when the user's request would fit better apart, ask with "
-            "session.offer; for your own ideas leave followup.suggest. "
-            "\nFor long-running servers and watchers, use shell.exec with background=true "
-            "or process.start, then inspect the returned handle with process.output. "
-            "Use managed handles rather than detached shell commands so the user can "
-            "inspect and stop those processes from the desktop Processes panel."
+            "session.offer; for your own ideas leave followup.suggest."
         ),
         soul=canonical,
         voice=_voice_for(services, record),

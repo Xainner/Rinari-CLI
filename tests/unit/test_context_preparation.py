@@ -644,3 +644,39 @@ def test_off_clears_and_a_tiny_or_unreadable_amount_is_refused():
     for bad in ("2k", "mucho"):
         with pytest.raises(ConfigurationError):
             parse_token_amount(bad)
+
+
+def test_the_summarizer_reads_what_the_model_saw_not_the_raw_results(app_ctx):
+    """Audit 2026-11 B7: a compaction sent every old tool result in full, so it
+    took one or several full-window calls for reads the model had acted on."""
+    from rinari.context.settle import SettleState
+    from rinari.models.types import ToolCall
+
+    service, ctx, caller, calls, rebuild = setup(app_ctx)
+    caller.capabilities = lambda: ProviderCapabilities(max_context_tokens=1_000_000)
+    _manual(ctx)
+    rounds = []
+    for i in range(3):
+        call = ToolCall(id=f"r{i}", name="fs.read", arguments={"path": f"big{i}.py"})
+        rounds += [
+            ChatMessage.assistant("", (call,)),
+            ChatMessage.tool_result(f"r{i}", "fs.read", f"FILE{i} " + "y" * 30_000),
+        ]
+    latest = ctx.history.pop()
+    ctx.history.extend([*rounds, ChatMessage.assistant("read them"), latest])
+    # The requests had already settled the first round's result.
+    ctx.settle_state = SettleState()
+    settled_to = ctx.history.index(rounds[2])
+    ctx.settle_state.move_to(settled_to, ctx.history)
+    before = ctx.settle_state.to_json()
+
+    _run(service, ctx, caller, rebuild)
+    sent = "".join(m.content or "" for request in calls for m in request.messages)
+    assert "y" * 30_000 not in sent
+    # Settled: the same note the model saw. Not settled: its beginning, marked.
+    assert "Earlier result of fs.read (30006 characters) left out" in sent
+    assert "FILE2 " + "y" * 100 in sent
+    assert "more characters of this result left out of the summary input" in sent
+    assert len(sent) < 40_000  # raw, it was over 100 000
+    # Reading the boundary did not move it.
+    assert ctx.settle_state.to_json() == before

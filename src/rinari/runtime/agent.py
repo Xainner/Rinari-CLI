@@ -254,15 +254,6 @@ def _turn_state_in_history() -> bool:
     return os.environ.get("RINARI_TURN_STATE") != "trailing"
 
 
-def _last_turn_state(history) -> str | None:
-    from rinari.prompts.assembler import TURN_STATE_SOURCE
-
-    for message in reversed(history):
-        if (message.origin or {}).get("source") == TURN_STATE_SOURCE:
-            return message.content
-    return None
-
-
 def _message_digests(request: ModelRequest) -> list[str]:
     """One short hash per conversation message, the volatile turn note left out.
 
@@ -1629,8 +1620,9 @@ class AgentLoop:
             # note sent last and dropped by the next request cut the cache at
             # the first assistant turn on luna and on a local model with
             # recurrent layers, which cannot trim the end of its cache.
-            kept = bundle.turn_state_message
-            if kept is not None and kept.content != _last_turn_state(ctx.history):
+            # Only what changed since the notes it already has (B6).
+            kept = bundle.turn_state_update(ctx.history)
+            if kept is not None:
                 ctx.history.append(kept)
                 messages.append(kept)
         else:

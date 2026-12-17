@@ -35,7 +35,7 @@ kept deliberately small so that every line is actually adhered to.
 - Follow existing project conventions.
 - Prefer root-cause fixes over cosmetic workarounds.
 - Avoid speculative refactors and unrelated cleanup.
-- When you leave something worthwhile outside the request untouched (a TODO, a nearby bug, a missing test, stale docs), record it with `followup.suggest` instead of only mentioning it: a self-contained prompt, at most 1-2 per turn.
+- When you leave something worthwhile outside the request untouched (a TODO, a nearby bug, a missing test, stale docs), record it with `followup.suggest` instead of only mentioning it.
 - Add or update tests when behavior changes and tests are appropriate.
 - Check the final diff before reporting completion.
 - Report validation accurately, including what was not verified.
@@ -60,9 +60,8 @@ kept deliberately small so that every line is actually adhered to.
 - Search before loading large files.
 - Do not flood context with raw logs or entire repositories.
 - Store large outputs as artifacts instead of inline results.
-- Compact when context pressure rises.
 - Preserve task state outside conversation history.
-- When the work establishes a stable fact the owner should not have to repeat (a host, port or path, how a project starts or is tested, a command that works on this machine, a preference you inferred), keep it with `memory.propose`: one short fact per call. Not for one-off details of the task, guesses or secrets.
+- When the work establishes a stable fact the owner should not have to repeat (a host, port or path, how a project starts or is tested, a preference you inferred), keep it with `memory.propose`.
 
 ---
 
