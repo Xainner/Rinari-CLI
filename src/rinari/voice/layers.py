@@ -96,6 +96,7 @@ _VOICE_NAME = re.compile(r"^[a-z][a-z0-9_-]{1,39}$")
 _VOICE_ID = re.compile(r"^voice_[A-Za-z0-9_-]{1,120}$")
 # A voice of the user's own library (ElevenLabs voice ids).
 _ACCOUNT_VOICE = re.compile(r"^[A-Za-z0-9]{10,40}$")
+_MODEL_ID = re.compile(r"^[a-z0-9_]{1,64}$")
 
 
 @dataclass(frozen=True)
@@ -496,6 +497,22 @@ class ElevenLabsTransport:
                     else None,
                 }
             )
+        return found
+
+    def models(self, secret: str) -> list[dict[str, str]]:
+        """The text-to-speech models the user's account offers, as ElevenLabs lists
+        them: new ones appear without a release."""
+        try:
+            items = self._call("GET", "/v1/models", secret).json()
+        except (ValueError, AttributeError):
+            raise VoiceTransportError("unexpected") from None
+        found = []
+        for item in items if isinstance(items, list) else []:
+            if not isinstance(item, dict) or item.get("can_do_text_to_speech") is not True:
+                continue
+            model_id = item.get("model_id")
+            if isinstance(model_id, str) and _MODEL_ID.match(model_id):
+                found.append({"id": model_id, "name": str(item.get("name") or model_id)[:80]})
         return found
 
     def preview(self, url: str) -> tuple[str, bytes]:

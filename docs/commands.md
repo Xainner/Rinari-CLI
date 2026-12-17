@@ -5812,6 +5812,15 @@ another PC. Conversations live in one; devices and chats are only windows.
     to `marin` and the result says so). With
     ffmpeg it is OGG/Opus, a voice note (`voice_note: true`); without it, a WAV.
     The policy treats it like creating an image.
+  - Their voice can be their own (`voice_notes_v1`): the voice settings carry
+    `notes {source, provider_id, voice, model}`. `source` is `conversation` (the
+    default: the voice above), `openai` (an OpenAI connection of Providers and one
+    of the Realtime voices, or a designed one) or `elevenlabs` (the ElevenLabs key
+    saved in Conversación, a voice of the library and a model of the account;
+    `voice.voices.list` also gives `models`, the account's text-to-speech models).
+    `voice.notes.test {language?}` says a short sample with the settings as they
+    are and returns `{mime, data, voice, note?}`; a setup it cannot use is refused
+    with `details.reason` `voice_note_setup`, `voice_note_provider`, and so on.
   - `channel.send_attachment` takes `voice: true` to send an audio as a voice
     note. Channel turns are told they may answer a voice note with one.
 - **The diary** (plan 0.4.6 §11.1): `rinari.diary {day?, until?, query?}` (on

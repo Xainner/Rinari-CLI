@@ -265,22 +265,33 @@ def speak(services: Any, text: str, *, transports: dict[str, Any] | None = None)
         raise SpeakError("INVALID", f"at most {MAX_TEXT} characters per voice note")
     settings = VoiceSettings(services)
     config = settings.get()
-    layer = config["layer"]
+    notes = config.get("notes") or {}
+    source = notes.get("source") or "conversation"
+    if source == "conversation":
+        # The voice she talks with on calls.
+        eleven = config["layer"] == ELEVENLABS.id
+        chosen, ref = config["voice"], (None if eleven else config["provider_id"])
+        model = config["model"] if eleven and config["model"] in ELEVENLABS.models else None
+        where = "Settings → Conversation"
+    else:
+        eleven = source == "elevenlabs"
+        chosen, ref, model = notes.get("voice"), notes.get("provider_id"), notes.get("model")
+        where = "Settings → Conversation → Voice notes"
+    layer = ELEVENLABS.id if eleven else "openai"
     transports = transports or {}
     home = services.ctx.home
     note = None
-    if layer == ELEVENLABS.id:
-        ref = settings.key_ref(layer)
+    if eleven:
+        key = settings.key_ref(ELEVENLABS.id)
         secret = None
-        if ref:
+        if key:
             with contextlib.suppress(Exception):
-                secret = services.credentials.resolve(ref)
-        voice = config["voice"] if isinstance(config["voice"], dict) else {}
+                secret = services.credentials.resolve(key)
+        voice = chosen if isinstance(chosen, dict) else {}
         if not secret:
             raise SpeakError("SETUP", "Save your ElevenLabs key in Settings → Conversation.")
         if not voice.get("id"):
-            raise SpeakError("SETUP", "Choose her ElevenLabs voice in Settings → Conversation.")
-        model = config["model"] if config["model"] in ELEVENLABS.models else None
+            raise SpeakError("SETUP", f"Choose her ElevenLabs voice in {where}.")
         audio = eleven_speak(
             secret, voice["id"], text, model=model, client=transports.get("http"), home=home
         )
@@ -292,19 +303,16 @@ def speak(services: Any, text: str, *, transports: dict[str, Any] | None = None)
             suffix, content_type = (".ogg", "audio/ogg") if data else (".opus", "audio/opus")
             data = data or audio
     else:
-        ref = config["provider_id"]
         if not ref:
-            raise SpeakError("SETUP", "Choose an OpenAI connection in Settings → Conversation.")
+            raise SpeakError("SETUP", f"Choose an OpenAI connection in {where}.")
         try:
-            provider = settings.provider(layer, ref)
+            provider = settings.provider("gpt-live", ref)
             secret = services.providers.resolve_secret(provider)
         except Exception:
             secret = None
         if not secret:
-            raise SpeakError(
-                "SETUP", "The OpenAI connection in Settings → Conversation has no key."
-            )
-        voice, note = realtime_voice(config["voice"])
+            raise SpeakError("SETUP", f"The OpenAI connection in {where} has no key.")
+        voice, note = realtime_voice(chosen)
         try:
             pcm = realtime_speak(secret, voice, text, connect=transports.get("connect"), home=home)
         except SpeakError as exc:

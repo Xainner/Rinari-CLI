@@ -8,18 +8,32 @@ when to hang up and the daily spending cap. Nothing is fixed to one owner.
 from __future__ import annotations
 
 import contextlib
+import re
 from types import SimpleNamespace
 from typing import Any
 
 from rinari.providers.catalog import product_for
 from rinari.shared.clock import iso_utc
 from rinari.shared.errors import InvalidUsageError
-from rinari.voice.layers import LAYERS, layer_for
+from rinari.voice.layers import ELEVENLABS, GPT_LIVE, LAYERS, layer_for
+from rinari.voice.speak import ELEVEN_DEFAULT_MODEL, FALLBACK_VOICE, REALTIME_VOICES
 
 KEY = "voice.settings.v2"
 #: Where a layer that keeps its own key (ElevenLabs) finds it: a reference to
 #: the credential store, never the key.
 KEYS = "voice.keys.v1"
+
+#: Where her voice notes come from (audio.speak): the conversation's voice, or one of
+#: their own. "openai" speaks through the Realtime API with an OpenAI connection of
+#: Providers; "elevenlabs" with the ElevenLabs key saved in this section.
+NOTE_SOURCES = ("conversation", "openai", "elevenlabs")
+NOTES_DEFAULT: dict[str, Any] = {
+    "source": "conversation",
+    "provider_id": None,
+    "voice": None,
+    "model": None,
+}
+_MODEL_ID = re.compile(r"^[a-z0-9_]{1,64}$")
 
 DEFAULTS: dict[str, Any] = {
     # Voice conversation is off until the user turns it on.
@@ -46,6 +60,8 @@ DEFAULTS: dict[str, Any] = {
     "daily_cap_usd": None,
     # "app" follows the app's language; the user can switch while talking.
     "language": "app",
+    # Her voice notes: the conversation's voice unless the user picks another.
+    "notes": NOTES_DEFAULT,
 }
 
 
@@ -65,6 +81,8 @@ class VoiceSettings:
         value = {**DEFAULTS, **{k: v for k, v in stored.items() if k in DEFAULTS}}
         if value["voice"] is None:
             value["voice"] = layer_for(value["layer"]).default_voice
+        notes = value["notes"] if isinstance(value["notes"], dict) else {}
+        value["notes"] = {**NOTES_DEFAULT, **{k: v for k, v in notes.items() if k in NOTES_DEFAULT}}
         return value
 
     # -- a layer's own key (Ajustes → Conversación) ---------------------------
@@ -186,6 +204,8 @@ class VoiceSettings:
             value["provider_id"] = self.provider(value["layer"], value["provider_id"]).id
         if value["brain_model_id"] is not None:
             value["brain_model_id"] = self.services.models.resolve(value["brain_model_id"]).id
+        if "notes" in patch:
+            value["notes"] = self._notes(patch["notes"])
         reasoning = value["brain_reasoning"]
         if reasoning is not None and (
             not isinstance(reasoning, str) or not reasoning or len(reasoning) > 40
@@ -194,12 +214,51 @@ class VoiceSettings:
         self.services.ctx.config_repo.set_json(KEY, value, iso_utc(self.services.ctx.clock.now()))
         return value
 
+    def _notes(self, notes: Any) -> dict[str, Any]:
+        """Where her voice notes come from, checked: a voice of their own needs its
+        connection (OpenAI) or the key saved here (ElevenLabs)."""
+        if not isinstance(notes, dict) or set(notes) - NOTES_DEFAULT.keys():
+            raise InvalidUsageError("Unknown voice note setting.")
+        value = {**NOTES_DEFAULT, **notes}
+        source = value["source"]
+        if source not in NOTE_SOURCES:
+            raise InvalidUsageError("Voice notes come from conversation, openai or elevenlabs.")
+        if source == "conversation":
+            return dict(NOTES_DEFAULT)
+        if source == "elevenlabs":
+            model = value["model"]
+            if model is not None and (not isinstance(model, str) or not _MODEL_ID.match(model)):
+                raise InvalidUsageError("Invalid ElevenLabs model.")
+            voice = ELEVENLABS.voice(value["voice"])
+            return {"source": source, "provider_id": None, "voice": voice, "model": model}
+        ref = value["provider_id"]
+        if ref is None:
+            found = self.connections(GPT_LIVE.id)
+            ref = found[0]["id"] if found else None
+        elif not isinstance(ref, str) or not ref:
+            raise InvalidUsageError("Invalid provider_id.")
+        if ref is not None:
+            ref = self.provider(GPT_LIVE.id, ref).id
+        voice = value["voice"] if value["voice"] not in (None, "") else FALLBACK_VOICE
+        if isinstance(voice, dict):
+            voice = GPT_LIVE.voice(voice)  # a voice designed for GPT-Live
+        elif voice not in REALTIME_VOICES:
+            raise InvalidUsageError(f"OpenAI has no voice {voice!r} for voice notes.")
+        return {"source": source, "provider_id": ref, "voice": voice, "model": None}
+
     def catalog(self) -> dict[str, Any]:
         """What Ajustes → Conversación offers: layers, their models and voices,
-        prices, and the user's connections for each."""
+        prices, and the user's connections for each; and what her voice notes
+        can use."""
         return {
             "layers": [
                 {**spec.describe(), "connections": self.connections(spec.id)}
                 for spec in LAYERS.values()
-            ]
+            ],
+            "notes": {
+                "sources": list(NOTE_SOURCES),
+                "openai_voices": sorted(REALTIME_VOICES),
+                "openai_default_voice": FALLBACK_VOICE,
+                "elevenlabs_default_model": ELEVEN_DEFAULT_MODEL,
+            },
         }
