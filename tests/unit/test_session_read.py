@@ -267,6 +267,14 @@ def test_a_turn_that_only_compacts_leaves_nothing_to_read(server, tmp_path, monk
     events = Events(server)
     _ok(server, "session.turn.start", {"session_id": sid, "message": "hola"})
     seq = events.done(sid)["payload"]["seq"]
+    # The turn's own result notice comes after turn.completed: wait for it, or it
+    # can land after the clear below.
+    events.until(
+        lambda e: (
+            e.get("event") == "session.unread.changed"
+            and any(item["result_seq"] >= seq for item in e["payload"]["items"])
+        )
+    )
     _ok(server, "session.read", {"items": [{"session_id": sid, "seq": seq}]})
     events.clear()
     _ok(server, "context.compact", {"session_id": sid})
