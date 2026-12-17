@@ -252,6 +252,8 @@ class AnthropicAdapter(ProviderAdapter):
                                     request.tool_input_observer(
                                         block.get("name"), delta.get("partial_json")
                                     )
+                    elif event_type == "content_block_stop":
+                        calls.close(_optional_int(event.get("index")), request)
                     elif event_type == "message_delta":
                         stop_reason = _stop_reason_from_anthropic(
                             (event.get("delta") or {}).get("stop_reason")
@@ -824,6 +826,14 @@ class _ToolCallBlockAccumulator:
             return
         if isinstance(partial, str):
             self._blocks[index]["json"] += partial
+
+    def close(self, index: int | None, request: Any) -> None:
+        """A tool_use block is final once closed: announce it (function 8)."""
+        block = self._blocks.get(index) if isinstance(index, int) else None
+        if block is not None:
+            from rinari.providers.adapters.early_calls import announce
+
+            announce(request, block["id"], block["name"], block["json"])
 
     def finalize(self) -> tuple[ToolCall, ...]:
         result = []

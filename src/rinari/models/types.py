@@ -203,3 +203,6 @@ class ModelRequest:
     # Runtime-only: told `(tool name or None, piece of its arguments)` while a
     # streamed tool call is being written (plan 0.4.0 v2, V2-15, F26).
     tool_input_observer: Any = field(default=None, compare=False, repr=False)
+    # Runtime-only: told each streamed tool call (a ToolCall) once the model
+    # closed it, before the response ends (audit 2026-11, new function 8).
+    tool_call_ready: Any = field(default=None, compare=False, repr=False)

@@ -183,7 +183,7 @@ class OpenAIResponsesAdapter(ProviderAdapter):
             **self.request_headers(secret, request),
             **session_affinity_headers(url, request.session_id),
         }
-        acc = _ResponsesStreamAccumulator(request.tool_input_observer)
+        acc = _ResponsesStreamAccumulator(request.tool_input_observer, request)
         stream_stats: dict[str, Any] = {}
         done_seen = False
         headers_received = False
@@ -528,8 +528,9 @@ class _ResponsesStreamAccumulator:
     for a terminal event that carries none.
     """
 
-    def __init__(self, tool_input_observer: Callable | None = None) -> None:
+    def __init__(self, tool_input_observer: Callable | None = None, request: Any = None) -> None:
         self._tool_input = tool_input_observer
+        self._request = request
         self._tool_names: dict[str, str] = {}
         self._text_parts: list[str] = []
         self._completed: dict[str, Any] | None = None
@@ -587,6 +588,16 @@ class _ResponsesStreamAccumulator:
                 index = event.get("output_index")
                 position = index if isinstance(index, int) else len(self._items)
                 self._items[position] = item
+                if item.get("type") == "function_call" and self._request is not None:
+                    # Final once done: announced before the response ends (function 8).
+                    from rinari.providers.adapters.early_calls import announce
+
+                    announce(
+                        self._request,
+                        item.get("call_id") or item.get("id"),
+                        item.get("name"),
+                        item.get("arguments"),
+                    )
         elif event_type in {
             "response.completed",
             "response.incomplete",

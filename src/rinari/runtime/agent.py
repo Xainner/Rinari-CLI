@@ -671,6 +671,18 @@ class AgentLoop:
                 ),
             )
 
+            def early_allowed(name: str, network: bool) -> bool:
+                # Asked, never charged: the loop charges the call when it runs it.
+                if budget is not None:
+                    return circuit_breaker is not None and circuit_breaker.allows_tool(
+                        name, is_network=network
+                    )
+                return tool_calls_executed < self._max_tool_calls
+
+            early = self._early_reads(ctx, early_allowed)
+            if early is not None:
+                request = replace(request, tool_call_ready=early.offer)
+
             accepted_output = False
 
             def restart_output() -> None:
@@ -1073,6 +1085,7 @@ class AgentLoop:
                 door_errors=door_errors,
                 via_door=via_door,
                 round_results=round_results,
+                early=early,
             ):
                 nonlocal tool_calls_requested, tool_calls_executed, tool_calls_rejected
                 nonlocal language_asked
@@ -1211,6 +1224,15 @@ class AgentLoop:
                         if is_parallelizable(self._tools.registry.get(call.name), call.arguments)
                         else None
                     )
+                    started_early = early.take(call) if early is not None else None
+                    if (
+                        started_early is not None
+                        and callable(prepared)
+                        and not getattr(prepared, "approved", False)
+                    ):
+                        # Already running since the model closed the call
+                        # (function 8): the same decision, its result reused.
+                        prepared = started_early.result
 
                     def run(
                         call=call,
@@ -1985,6 +2007,36 @@ class AgentLoop:
         with contextlib.suppress(Exception):
             # Observability must never take the conversation down.
             self._event_sink(session_id, event_type, payload)
+
+    def _early_reads(self, ctx: AgentContext, allowed):
+        """Readers started while the model still writes (audit 2026-11, function 8)."""
+        from rinari.runtime import early_tools
+
+        if not early_tools.enabled():
+            return None
+
+        def start(call):
+            from rinari.tools.read_cache import for_agent
+            from rinari.tools.scheduler import is_parallelizable
+
+            tool = self._tools.registry.get(call.name)
+            if tool is None or not is_parallelizable(tool, call.arguments):
+                return None
+            if not allowed(call.name, self._call_is_network(call.name, call.arguments)):
+                return None
+            # One call's share is not known yet: the round's projection fits
+            # every result to the round once the response ends.
+            call_context = replace(
+                ctx.tool_ctx,
+                observation_budget_bytes=min(
+                    ctx.tool_ctx.observation_budget_bytes,
+                    ctx.tool_ctx.round_observation_bytes,
+                ),
+                reads=for_agent(ctx),
+            )
+            return self._tools.speculate(call.name, call.arguments, call_context, call.id)
+
+        return early_tools.EarlyReads(start, ctx.tool_ctx.max_concurrency)
 
     def _emit_hook(self, event: str, payload: dict) -> None:
         if self._hook_sink is None:

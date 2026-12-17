@@ -134,3 +134,60 @@ def test_cancellation_during_authorization_dispatches_nothing():
     assert not ran
     assert len(rows) == 3
     assert all(row[2].error.code.value == "CANCELLED" for row in rows)
+
+
+def test_network_git_and_read_only_mcp_reads_share_a_group_and_sends_stay_alone():
+    """Audit 2026-11 B3: six http.request of one response ran one after another,
+    and so did git.status, git.diff, web.fetch, web.search and MCP reads."""
+    from rinari.mcp.adapter import _classified
+    from rinari.tools.native import all_native_tools
+    from rinari.tools.scheduler import schedule
+
+    reg = ToolRegistry()
+    reg.register_all(all_native_tools())
+    for name, hint in (("lookup", True), ("post", False)):
+        reg.register(
+            _classified(
+                ToolDefinition(
+                    name=f"mcp__srv__{name}",
+                    description="",
+                    input_schema={},
+                    manifest={
+                        "server": "srv",
+                        "raw_name": name,
+                        "annotations": {"readOnlyHint": hint},
+                    },
+                ),
+                {},
+            )
+        )
+    url = {"url": "https://example.com"}
+    names = [
+        "web.fetch",
+        "web.search",
+        "http.request",
+        "git.status",
+        "git.diff",
+        "mcp__srv__lookup",
+        "fs.read",
+        "http.request",
+        "web.download",
+        "mcp__srv__post",
+    ]
+    arguments = [
+        url,
+        {"query": "x"},
+        url,
+        {},
+        {},
+        {},
+        {"path": "a.txt"},
+        {"url": "https://example.com", "method": "POST", "body": "secret"},
+        url,
+        {},
+    ]
+    groups = schedule(names, reg, arguments)
+    assert groups[0] == names[:7]
+    # A send, a download (it writes the file) and an MCP call that may act
+    # each run alone, in order.
+    assert groups[1:] == [["http.request"], ["web.download"], ["mcp__srv__post"]]

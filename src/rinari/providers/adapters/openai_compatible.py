@@ -385,6 +385,8 @@ class OpenAICompatibleAdapter(ProviderAdapter):
                         content_parts.append(delta["content"])
                         on_delta(delta["content"])
                     calls.update(delta.get("tool_calls"))
+                    if delta.get("tool_calls"):
+                        calls.announce_closed(request)
                     if request.tool_input_observer is not None:
                         _report_tool_input(
                             request.tool_input_observer, tool_names, delta.get("tool_calls")
@@ -811,6 +813,22 @@ class _ToolCallAccumulator:
 
     def __init__(self) -> None:
         self._by_index: dict[int, dict[str, Any]] = {}
+        self._announced: set[int] = set()
+
+    def announce_closed(self, request: Any) -> None:
+        """Calls are streamed in order: one is final when a later one has
+        started (function 8). The last waits for the finished response."""
+        if getattr(request, "tool_call_ready", None) is None or len(self._by_index) < 2:
+            return
+        from rinari.providers.adapters.early_calls import announce
+
+        newest = max(self._by_index)
+        for index in sorted(self._by_index):
+            if index >= newest or index in self._announced:
+                continue
+            self._announced.add(index)
+            slot = self._by_index[index]
+            announce(request, slot["id"], slot["name"], slot["arguments"])
 
     def update(self, fragments: Any) -> None:
         for fragment in fragments or []:
