@@ -5303,6 +5303,15 @@ standing order of the owner's asks for it. Without an order she never acts.
   summary}` closes a turn an order, the pulse or a scheduled task of hers
   started. Without a note the action is `later`. A `now` goes out as
   `presence.attention {kind: "action", action}`.
+- **A notice from any turn of hers** (plan 0.4.6 §11.1). In any other turn of
+  hers (the owner's message, a watched chat's report), `autonomy.note` tells
+  the owner when they asked («avísame cuando acabe»):
+  - `now` keeps an inbox item `presence.note` (category `system`, `filed`,
+    `title` her summary, `session_id` her conversation) and sends
+    `presence.attention {kind: "event", item}`, the system notice in her
+    words. In quiet hours it is kept as `later`.
+  - `later` only keeps the item; `log` keeps nothing (`noted: false`).
+  - Her own notes are for the owner: the pulse never wakes her for them.
 - **«Hice sola»** (`presence_actions`). One row per autonomous turn: an
   order, the pulse, or a scheduled task in her conversation (`trigger:
   schedule`, `reason` its name). Each row holds:
@@ -5774,6 +5783,19 @@ another PC. Conversations live in one; devices and chats are only windows.
   mobile | web | telegram | whatsapp | discord, device?, label?}`, set by the
   host. It is kept in the message's `origin.via`, in `turn.started.via` and in
   `steer.applied.via`.
+- **What the owner has in front of them** (plan 0.4.6 §11.1):
+  `session.turn.start` and `session.turn.steer` take `context {session_id}`,
+  the chat the owner has open when they write from its side panel or with
+  `@Rinari`. A steer queued because the turn just ended keeps it too.
+  - The model's copy of the message starts with one bracketed line, «[What
+    the owner has in front of them, not their words: …]». It names that chat
+    (title, id, project, whether it is working) and says «esto» means it.
+  - In Presencia's conversation, with «Permitir que Rinari use esta PC» on,
+    the same line names the window in front of the owner, or the last one
+    they used besides Rinari's own: title and app, minimized windows skipped.
+  - The chat shows only the owner's words. A context naming the conversation
+    itself, or a chat that no longer exists, adds nothing. A `context` that is
+    not `null` or `{session_id}` is `INVALID_PARAMS` before anything starts.
 - **Keeping windows in sync**: stored live events carry their `seq` in the
   session (`live_event_seq_v1`), so a window that missed some asks
   `session.events` from the last one it saw. `session.created {session}`
