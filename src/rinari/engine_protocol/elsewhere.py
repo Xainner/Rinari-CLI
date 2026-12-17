@@ -55,6 +55,7 @@ from typing import Any
 
 from rinari import presence
 from rinari.context.compact_state import remap_compact_state
+from rinari.engine_protocol import presence_travel
 from rinari.engine_protocol.errors import INVALID_PARAMS, TURN_RUNNING, EngineProtocolError
 from rinari.engine_protocol.snapshots import session_to_dict
 from rinari.shared.clock import iso_utc, now_iso
@@ -127,6 +128,9 @@ class Elsewhere:
         from rinari.artifacts.store import ArtifactStore
 
         return ArtifactStore(self._ctx)
+
+    def _memory(self) -> Any:
+        return getattr(self._services, "memory", None)
 
     def _here(self) -> dict[str, str]:
         described = self._environment() or {}
@@ -260,6 +264,13 @@ class Elsewhere:
                 "checklist": checklist is not None and checklist.state != "cleared",
                 "mode": record.mode,
                 "permission_profile": record.permission_profile,
+                # Her orders, inbox, «Hice sola», replies, diary and the memory
+                # (living on the server, piece 5).
+                "presence": (
+                    presence_travel.counts(presence_travel.collect(ctx, self._memory()))
+                    if presence.is_presence(record)
+                    else None
+                ),
             },
             "stays": stays,
             "goal": (
@@ -397,6 +408,11 @@ class Elsewhere:
                 source = store._storage_path(artifact.storage_path)
                 if source.is_file():
                     package_zip.write(source, f"files/{artifact.namespace}/{artifact.name}")
+            if presence.is_presence(record):
+                package_zip.writestr(
+                    presence_travel.STATE_FILE,
+                    json.dumps(presence_travel.collect(ctx, self._memory()), ensure_ascii=False),
+                )
 
     # -- import ------------------------------------------------------------
 
@@ -525,6 +541,10 @@ class Elsewhere:
             key = _package_key(package)
             already = self._imported(key)
             if already is not None:
+                # Brought again to be her here (a recovery from the same copy):
+                # what arrived with her is kept aside again until she is adopted.
+                if already.id != presence.session_id(self._ctx):
+                    self._keep_presence_state(package_zip, package, already.id)
                 result = {
                     "session": session_to_dict(already),
                     "created": False,
@@ -579,6 +599,7 @@ class Elsewhere:
                     self._store().remove(artifact.uri())
                 self._services.sessions.delete(created)
             raise
+        self._keep_presence_state(package_zip, package, created)
         record = self._services.sessions.show(created)
         return {
             "session": session_to_dict(record),
@@ -586,6 +607,20 @@ class Elsewhere:
             "model": model,
             "project": project,
         }
+
+    def _keep_presence_state(
+        self, package_zip: zipfile.ZipFile, package: dict[str, Any], session_id: str
+    ) -> None:
+        """Her state, when the package is Presencia's: it waits for ``presence.adopt``."""
+        if not (package.get("session") or {}).get("presence"):
+            return
+        if presence_travel.STATE_FILE not in package_zip.namelist():
+            return
+        state = presence_travel.read_state(package_zip.read(presence_travel.STATE_FILE))
+        if state is None:
+            return
+        old_id = str((package.get("from") or {}).get("session_id") or "")
+        presence_travel.keep_arriving(self._ctx, session_id, {**state, "from_session_id": old_id})
 
     def _fill(
         self,
@@ -792,6 +827,9 @@ class Elsewhere:
             self._services.sessions.rename(record.id, presence.TITLE)
         presence.remember_session(ctx, record.id)
         presence.set_enabled(ctx, True)
+        # What arrived with her (orders, inbox, «Hice sola», replies, diary,
+        # settings, memory) takes effect now that she is the one here.
+        presence_travel.apply_arriving(ctx, self._memory(), record.id)
         return {
             "presence": self._presence_view(),
             "previous": session_to_dict(previous) if previous is not None else None,
