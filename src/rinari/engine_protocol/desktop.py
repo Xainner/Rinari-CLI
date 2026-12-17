@@ -413,9 +413,18 @@ class DesktopWorkspace:
             # The chats' folders hold the owner's work, not the Engine's: a file
             # this session made or presented there opens like one anywhere else
             # (Presencia handing over what a chat she opened made, or a file she
-            # wrote to another chat's folder). The rest of the home stays closed.
+            # wrote to another chat's folder). So does a chat's artifact (what it
+            # downloaded or generated) once this session presented that very
+            # file: the picture a chat made, shown by Presencia, showed its card
+            # but would not open. The rest of the home stays closed.
             workspaces = (private_root / "workspaces").resolve()
-            if path.is_relative_to(private_root) and not path.is_relative_to(workspaces):
+            artifacts = self.services.ctx.layout.artifacts_dir.resolve()
+            handed_over = path.is_relative_to(artifacts) and self._presented(record.id, path)
+            if (
+                path.is_relative_to(private_root)
+                and not path.is_relative_to(workspaces)
+                and not handed_over
+            ):
                 raise EngineProtocolError("PERMISSION_DENIED", "Engine-private file.")
             changed = self._external_change(changeset, path)
             if changed is None and (turn_found or changeset is not None):
