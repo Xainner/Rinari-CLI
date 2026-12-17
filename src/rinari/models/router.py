@@ -781,6 +781,15 @@ class ModelRouter:
 
         request = prepare_visual_payload(request, _vision_constraints(provider, model))
         real_by_alias = _alias_map_for_request(provider.endpoint, request)
+        if real_by_alias and request.tool_call_ready is not None:
+            # The wire may carry aliases; the runtime hears registry names.
+            heard = request.tool_call_ready
+            request = replace(
+                request,
+                tool_call_ready=lambda call: heard(
+                    replace(call, name=real_by_alias.get(call.name, call.name))
+                ),
+            )
         transport = _resolve_transport(provider, model)
         original_transport = transport
         adapter, transport = self._transport_adapter(provider, transport)

@@ -282,6 +282,7 @@ def git_tools() -> list[ToolDefinition]:
     return [
         ToolDefinition(
             name="git.status",
+            concurrency="read",
             description="Working tree status: branch, dirty flag, and changed files.",
             input_schema=dict(base_schema),
             risk=RISK_LOW,
@@ -291,6 +292,7 @@ def git_tools() -> list[ToolDefinition]:
         ),
         ToolDefinition(
             name="git.diff",
+            concurrency="read",
             description="Unstaged diff (pass cached=true for the index).",
             input_schema={
                 "type": "object",
@@ -311,6 +313,7 @@ def git_tools() -> list[ToolDefinition]:
         ),
         ToolDefinition(
             name="git.log",
+            concurrency="read",
             always_loaded=False,
             description="Recent commit history (oneline).",
             input_schema={
@@ -328,6 +331,7 @@ def git_tools() -> list[ToolDefinition]:
         ),
         ToolDefinition(
             name="git.show",
+            concurrency="read",
             always_loaded=False,
             description="Show a commit's metadata and file stats.",
             input_schema={

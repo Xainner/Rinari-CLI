@@ -47,20 +47,21 @@ def door_tool() -> ToolDefinition:
 
     return ToolDefinition(
         name=DOOR_TOOL,
+        # Arguments as an object (audit 2026-11, C2): asking for JSON written
+        # inside a string doubled every escape, broke long texts and taught
+        # local models to write the call as text. Text is still accepted.
         description=(
             "Run a tool that is not in your tool list, by its exact name. Find it with "
-            "capability.search: its result gives the tool's schema and the exact call to "
-            "copy. `arguments` is the tool's arguments as one JSON object written as text, "
-            'for example "{\\"path\\": \\"notes.md\\"}". A tool that is in your list is '
-            "called directly."
+            "capability.search, which gives its parameters, and put the tool's own "
+            "arguments in `arguments`. A tool that is in your list is called directly."
         ),
         input_schema={
             "type": "object",
             "properties": {
                 "name": {"type": "string", "description": "Exact tool name, e.g. browser.open."},
                 "arguments": {
-                    "type": "string",
-                    "description": "The tool's arguments: a JSON object as text ('{}' for none).",
+                    "type": ["object", "string"],
+                    "description": "The tool's arguments as an object ({} for none).",
                 },
             },
             "required": ["name", "arguments"],
@@ -93,11 +94,8 @@ def _example(schema: dict[str, Any]) -> dict[str, Any]:
 
 
 def exact_call(tool: ToolDefinition) -> dict[str, Any]:
-    """The `tool.call` arguments that run `tool`, ready to fill and copy."""
-    return {
-        "name": tool.name,
-        "arguments": json.dumps(_example(tool.input_schema or {}), ensure_ascii=False),
-    }
+    """The `tool.call` arguments that run `tool`, ready to fill."""
+    return {"name": tool.name, "arguments": _example(tool.input_schema or {})}
 
 
 def how_to_call(tool: ToolDefinition) -> dict[str, Any]:
@@ -114,10 +112,12 @@ def door_text(tools: list[ToolDefinition]) -> str:
     """The same block for the same tools, every time: it lives in the history."""
     blocks = []
     for tool in tools:
-        call = json.dumps(exact_call(tool), ensure_ascii=False, sort_keys=True)
+        example = json.dumps(_example(tool.input_schema or {}), ensure_ascii=False)
         schema = json.dumps(tool.input_schema or {}, ensure_ascii=False, sort_keys=True)
+        # In words, not as call syntax a model could copy into its text (C1, C2).
         blocks.append(
-            f"- {tool.name}: {tool.description}\n  parameters: {schema}\n  call: {DOOR_TOOL} {call}"
+            f"- {tool.name}: {tool.description}\n  parameters: {schema}\n"
+            f"  run it with {DOOR_TOOL}: name {tool.name}, arguments such as {example}"
         )
     return "\n".join(blocks)
 
@@ -217,7 +217,7 @@ def unwrap(call: ToolCall, registry) -> tuple[ToolCall, ToolResult | None]:
         except ValueError as exc:
             return replace_name(failed, tool.name), _error(
                 f"arguments for {tool.name} is not valid JSON ({exc.msg} at position {exc.pos}); "
-                "send one JSON object as text.",
+                "send the arguments as an object.",
                 how_to_call(tool),
             )
     if not isinstance(parsed, dict):

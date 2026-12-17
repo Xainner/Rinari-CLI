@@ -12,6 +12,21 @@ _active = 0
 _limits = {}
 
 
+def submit_read(function):
+    """Start one reader now, outside any group (audit 2026-11, function 8):
+    a call the model closed while it still writes. Marked as a worker, so a
+    read it nests runs inline instead of waiting for the pool."""
+
+    def run():
+        _local.worker = True
+        try:
+            return function()
+        finally:
+            _local.worker = False
+
+    return _pool.submit(copy_context().run, run)
+
+
 def map_reads(function, items, *, limit=4, on_completed=None):
     if getattr(_local, "worker", False):
         return [function(item) for item in items]

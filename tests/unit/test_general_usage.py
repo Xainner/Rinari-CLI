@@ -296,6 +296,43 @@ def test_nothing_settles_while_the_request_fits_then_one_jump_and_it_stays() -> 
     assert settle_old_observations(history, boundary=boundary)[: len(shaped)] == shaped
 
 
+def test_a_jump_that_cannot_reach_the_target_does_not_move_the_boundary_every_call() -> None:
+    # Audit 2026-11 B1: the newest rounds alone weighed more than SETTLE_AT,
+    # so after the jump every call moved the boundary one more round (the
+    # Engine log showed «resent differently» on every call of a long session).
+    from rinari.context.settle import REARM, SettleState, plan_boundary
+
+    window = 100_000
+    history = [ChatMessage.user("fix it")]
+    for i in range(20):
+        history += _round(i, 32_000)
+    state = SettleState()
+    first = plan_boundary(history, state, window_tokens=window)
+    assert first > 0
+
+    moves = 0
+    boundary = first
+    for i in range(20, 30):
+        history += _round(i, 2000)
+        now = plan_boundary(history, state, window_tokens=window)
+        moves += now != boundary
+        boundary = now
+    assert moves == 0
+
+    # It is not stuck: once the request grew REARM of the window, it moves.
+    grown = 0
+    while plan_boundary(history, state, window_tokens=window) == first:
+        history += _round(100 + grown, 32_000)
+        grown += 1
+        assert grown < 10
+    assert grown * 8_000 >= REARM * window - 8_000
+
+    # The state survives the turn (the desktop builds a runtime per turn).
+    again = SettleState.from_json(state.to_json())
+    assert again.settled_used == state.settled_used
+    assert again.current(history) == state.boundary
+
+
 def test_a_rewritten_history_starts_the_boundary_over_and_no_window_keeps_blocks() -> None:
     from rinari.context.settle import SettleState, plan_boundary, settled_boundary
 

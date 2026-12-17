@@ -99,6 +99,25 @@ def classify_source(tool: ToolDefinition) -> str:
     return SOURCE_NATIVE
 
 
+# One line per match (audit 2026-11 B8): six searches added up to 118 000
+# characters, one alone 37 886, from long MCP descriptions repeated in full.
+# The full description and schema come with how_to_call (the best matches
+# outside the list) or capability.activate; tools in the list already carry
+# theirs.
+BRIEF_CHARS = 160
+# Registry warnings shown with a search, at most.
+_DIAGNOSTICS_IN_SEARCH = 5
+
+
+def brief(text: str, limit: int = BRIEF_CHARS) -> str:
+    """The first sentence (or line) of a description, within `limit`."""
+    line = " ".join(str(text or "").split("\n", 1)[0].split())
+    end = line.find(". ")
+    if 0 < end < limit:
+        return line[: end + 1]
+    return line if len(line) <= limit else line[: limit - 1].rstrip() + "…"
+
+
 def search_capabilities(
     registry: ToolRegistry,
     query: str,
@@ -266,6 +285,8 @@ def capability_search_tool(registry: ToolRegistry, skills=None) -> ToolDefinitio
         else:
             limit = 10
         results = search_capabilities(registry, query, limit=limit)
+        for item in results:
+            item["description"] = brief(item["description"])
         from rinari.tools.availability import availability
 
         for item in results:
@@ -327,7 +348,11 @@ def capability_search_tool(registry: ToolRegistry, skills=None) -> ToolDefinitio
                 "skills": skill_matches,
                 "results": results,
                 "matched": bool(results or skill_matches),
-                "diagnostics": list(registry.diagnostics),
+                **(
+                    {"diagnostics": list(registry.diagnostics)[:_DIAGNOSTICS_IN_SEARCH]}
+                    if registry.diagnostics
+                    else {}
+                ),
                 "guidance": guidance,
             },
             origin="capability",

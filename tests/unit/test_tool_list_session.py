@@ -69,7 +69,7 @@ def test_a_turn_tool_outside_the_list_is_announced_once(app_ctx, tmp_path):
     note = _tools_note(session, ("project.instructions.propose", "fs.read"))
     assert note is not None and note.origin == {"kind": "harness", "source": "tools"}
     assert "- project.instructions.propose:" in note.content
-    assert "call: tool.call {" in note.content
+    assert "run it with tool.call: name " in note.content
     assert "- fs.read:" not in note.content  # already in the list
     # Same text every time, and said once per conversation.
     assert _tools_note(session, ("project.instructions.propose",)).content == note.content

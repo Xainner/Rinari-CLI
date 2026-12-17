@@ -165,7 +165,7 @@ def test_search_gives_the_call_of_what_is_outside_the_list(tmp_path):
     assert rows["mcp.git.get_diff"]["in_list"] is False
     assert rows["mcp.git.get_diff"]["how_to_call"]["call"] == {
         "tool": "tool.call",
-        "arguments": {"name": "mcp.git.get_diff", "arguments": "{}"},
+        "arguments": {"name": "mcp.git.get_diff", "arguments": {}},
     }
     assert "loaded" not in result.data
     assert ctx.exposure.for_model(registry) == listed
@@ -187,3 +187,35 @@ def test_activation_never_changes_the_list(tmp_path):
     assert result.ok and result.data["in_list"] == ["fs.read"]
     assert [row["name"] for row in result.data["outside_list"]] == ["browser.open"]
     assert ctx.exposure.for_model(registry) == listed
+
+
+def test_a_search_answers_one_line_per_match_and_the_schema_only_for_the_best() -> None:
+    """Audit 2026-11 B8: six searches added up to 118 000 characters, from long
+    MCP descriptions repeated in full on every match."""
+    import json
+    from types import SimpleNamespace
+
+    from rinari.capability_search import BRIEF_CHARS, capability_search_tool
+    from rinari.tools.definition import ToolDefinition
+    from rinari.tools.registry import ToolRegistry
+
+    registry = ToolRegistry()
+    long_text = "Send a message to a channel. " + "It supports many options. " * 300
+    for i in range(12):
+        registry.register(
+            ToolDefinition(
+                name=f"mcp__chat__send_{i:02d}",
+                description=long_text,
+                input_schema={"type": "object", "properties": {"text": {"type": "string"}}},
+                handler=lambda arguments, ctx: None,
+                manifest={"server": "chat"},
+            )
+        )
+    tool = capability_search_tool(registry)
+    result = tool.handler({"query": "send message"}, SimpleNamespace(exposure=None))
+    rows = result.data["results"]
+    assert len(rows) == 10
+    assert all(len(row["description"]) <= BRIEF_CHARS for row in rows)
+    assert rows[0]["description"] == "Send a message to a channel."
+    assert "diagnostics" not in result.data
+    assert len(json.dumps(result.data)) < 5_000

@@ -551,7 +551,7 @@ def shell_tools() -> list[ToolDefinition]:
                 "with &&, there is no grep/head/tail; set shell=powershell or shell=bash to "
                 "write in those syntaxes. Set a short explicit timeout for SSH and network "
                 "probes, and an explicit longer timeout for builds/tests. To wait for a server, "
-                "port, file or log line use wait.for, never sleep, ping, timeout or Start-Sleep."
+                "port, file or log line use wait.for, never sleep."
             ),
             input_schema={
                 "type": "object",

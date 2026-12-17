@@ -192,7 +192,7 @@ def test_activation_tools_give_the_call_and_leave_the_list(registry: ToolRegistr
     assert outside["name"] == "browser.open"
     assert outside["call"] == {
         "tool": "tool.call",
-        "arguments": {"name": "browser.open", "arguments": "{}"},
+        "arguments": {"name": "browser.open", "arguments": {}},
     }
     assert Ctx.exposure.for_model(registry) == listed
 

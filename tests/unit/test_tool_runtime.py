@@ -168,9 +168,13 @@ def test_shell_in_read_only_needs_an_approval(project) -> None:
     tmp_path, root, _ = project
     ctx = _ctx(tmp_path, root, profile="read-only")
     runtime, _ = _runtime(ctx, tmp_path)
-    result = runtime.execute("shell.exec", {"command": "echo hi"}, ctx)
+    result = runtime.execute("shell.exec", {"command": "mkdir made"}, ctx)
     assert result.ok is False  # the test prompt denies: nothing ran unasked
     assert result.error.code is ToolErrorCode.APPROVAL_DENIED
+    assert not (root / "made").exists()
+    # A command made only of readers runs without asking (audit 2026-11 D1).
+    reader = runtime.execute("shell.exec", {"command": "echo hi"}, ctx)
+    assert reader.ok is True
 
 
 # -- pipeline: approvals ----------------------------------------------------------

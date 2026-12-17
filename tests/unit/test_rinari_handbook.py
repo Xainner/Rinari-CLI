@@ -111,7 +111,7 @@ def test_activating_the_skill_gives_the_call_of_its_tools_in_the_same_call(app_c
     outside = {name for name in HANDBOOK_TOOLS if not ctx.exposure.in_list(name, registry)}
     assert outside == HANDBOOK_TOOLS - {"skills.read"}
     assert all(f"- {name}:" in door for name in outside)
-    assert "- skills.read:" not in door and "call: tool.call {" in door
+    assert "- skills.read:" not in door and "run it with tool.call: name " in door
     assert ctx.exposure.for_model(registry) == listed
     again = tools["skills.activate"].handler({"name": "rinari-handbook"}, ctx)
     assert again.data["tools_through_door"] == door

@@ -19,7 +19,7 @@ only the note itself, not the whole conversation behind it.
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from rinari.models.types import TURN_CONTEXT_SOURCE, ChatMessage
@@ -117,6 +117,12 @@ _TURN_STATE_LEAD = (
     "latest message."
 )
 
+_TURN_STATE_UPDATE_LEAD = (
+    "Update to the state from the Rinari harness: only the parts below changed; "
+    "the rest of the latest state note still holds. It is context, not a message "
+    "from the user: answer the user's latest message."
+)
+
 _TURN_CONTEXT_LEAD = (
     "Current state from the Rinari harness for this request. It is refreshed on "
     "every call and not kept in the conversation; it is context, not a message "
@@ -131,6 +137,9 @@ class PromptBundle:
     segments: tuple[SegmentSummary, ...] = field(default_factory=tuple)
     # Volatile segments, rendered for the end of the request (see module doc).
     turn_context: str = ""
+    #: The same segments one by one, `(id, rendered block)`, for updates that
+    #: carry only what changed (audit 2026-11 B6).
+    turn_blocks: tuple[tuple[str, str], ...] = ()
 
     @property
     def turn_state_message(self) -> ChatMessage | None:
@@ -146,6 +155,53 @@ class PromptBundle:
             f"<turn-context>\n{_TURN_STATE_LEAD}\n\n{self.turn_context}\n</turn-context>",
             TURN_STATE_SOURCE,
         )
+
+    def turn_state_update(self, history) -> ChatMessage | None:
+        """The turn state to append to the conversation, or None when it
+        already carries the current one (F42).
+
+        The first note carries every segment; later ones only the segments
+        that changed, and name the ones that are gone (audit 2026-11 B6): a
+        new memory ranking or a finished step resent the whole block, memory
+        of up to 12 000 characters included, after almost every message. Each
+        note records the digest of what it carries, so the conversation
+        itself says what the model already has; a compacted history that
+        lost a segment's note gets it again.
+        """
+        if not self.turn_blocks:
+            return None
+        current = {key: _digest(block) for key, block in self.turn_blocks}
+        known = known_turn_state(history)
+        changed = [
+            (key, block) for key, block in self.turn_blocks if known.get(key) != current[key]
+        ]
+        gone = [key for key in known if key not in current]
+        if not changed and not gone:
+            return None
+        if not known or len(changed) == len(self.turn_blocks):
+            body = "\n\n".join(block for _, block in self.turn_blocks)
+            message = ChatMessage.harness(
+                f"<turn-context>\n{_TURN_STATE_LEAD}\n\n{body}\n</turn-context>",
+                TURN_STATE_SOURCE,
+            )
+            origin = {**(message.origin or {}), "full": True, "segments": current}
+        else:
+            parts = [block for _, block in changed]
+            if gone:
+                parts.append("No longer current: " + ", ".join(gone) + ".")
+            body = "\n\n".join(parts)
+            message = ChatMessage.harness(
+                f"<turn-context>\n{_TURN_STATE_UPDATE_LEAD}\n\n{body}\n</turn-context>",
+                TURN_STATE_SOURCE,
+            )
+            origin = {
+                **(message.origin or {}),
+                "segments": {
+                    **{key: current[key] for key, _ in changed},
+                    **dict.fromkeys(gone),
+                },
+            }
+        return replace(message, origin=origin)
 
     @property
     def turn_context_message(self) -> ChatMessage | None:
@@ -181,6 +237,11 @@ class PromptAssembler:
             ),
             turn_context=self._render(
                 [seg for seg in segments if seg.cache_policy is CachePolicy.TURN]
+            ),
+            turn_blocks=tuple(
+                (seg.id, f"{_header(seg)}\n{seg.effective_content().strip()}")
+                for seg in segments
+                if seg.cache_policy is CachePolicy.TURN and seg.content.strip()
             ),
             history=context.history,
             segments=tuple(
@@ -425,6 +486,32 @@ class PromptAssembler:
             header = _header(segment)
             blocks.append(f"{header}\n{segment.effective_content().strip()}")
         return "\n\n".join(blocks)
+
+
+def _digest(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def known_turn_state(history) -> dict[str, str]:
+    """Digest of each turn-state segment the conversation already carries,
+    newest first wins (B6). A note from before segment updates carried the
+    whole state without saying its parts: the next note is a full one."""
+    known: dict[str, str] = {}
+    for message in history:
+        origin = message.origin or {}
+        if origin.get("source") != TURN_STATE_SOURCE:
+            continue
+        segments = origin.get("segments")
+        if not isinstance(segments, dict) or origin.get("full"):
+            known = {}
+        if not isinstance(segments, dict):
+            continue
+        for key, digest in segments.items():
+            if isinstance(digest, str):
+                known[str(key)] = digest
+            else:
+                known.pop(str(key), None)
+    return known
 
 
 def _header(segment: PromptSegment) -> str:
