@@ -1926,6 +1926,15 @@ class TurnManager:
                 origin=with_via(queued_origin, via),
                 display_message=text if prefix else None,
             )
+        elif attachment_context:
+            # What went with it (the chat the owner has open, a document's
+            # text) still reaches the model; the chat shows only their words.
+            queued = self.queue_add(
+                record.id,
+                f"{attachment_context}\n\nUser request:\n{text}",
+                origin=with_via(None, via),
+                display_message=text,
+            )
         else:
             queued = self.queue_add(record.id, text, origin=with_via(None, via))
         self._start_next_queued(record.id)

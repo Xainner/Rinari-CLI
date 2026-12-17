@@ -4939,6 +4939,9 @@ class EngineServer:
         from rinari.engine_protocol import plan_turns
 
         parse_via(params.get("via"))  # refused before anything starts
+        from rinari.engine_protocol.owner_context import context_note, parse_context
+
+        context = parse_context(params.get("context"))  # refused before anything starts
         plan_origin = plan_turns.parse_origin(params.get("origin"))
         message = params.get("message")
         if plan_origin is not None and (message is None or message == ""):
@@ -4992,6 +4995,10 @@ class EngineServer:
         enriched = (
             f"{attachment_context}\n\nUser request:\n{request}" if attachment_context else request
         )
+        # The chat the owner has open and, in Presencia's, their window (plan 0.4.6 §11.1).
+        note = context_note(self._services, self._turns, session_id, context)
+        if note:
+            enriched = f"{note}\n\n{enriched}"
         return self._turns.start_turn(
             session_id,
             enriched,
@@ -5226,6 +5233,9 @@ class EngineServer:
         attachments = params.get("attachments") or []
         if not isinstance(attachments, list):
             raise EngineProtocolError(INVALID_PARAMS, "Param 'attachments' must be a list.")
+        from rinari.engine_protocol.owner_context import context_note, parse_context
+
+        owner_context = parse_context(params.get("context"))
         # Files in a message sent during the turn travel with it (#54).
         context, image_refs, metadata = _prepare_turn_attachments(
             self._services,
@@ -5233,6 +5243,10 @@ class EngineServer:
             attachments,
             allow_unconfirmed_vision=params.get("allow_unconfirmed_vision") is True,
         )
+        # @Rinari while she works: the chat the owner has open goes with it.
+        note = context_note(self._services, self._turns, session_id, owner_context)
+        if note:
+            context = f"{note}\n\n{context}" if context else note
         return self._turns.steer(
             session_id,
             message,

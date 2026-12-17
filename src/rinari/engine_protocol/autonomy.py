@@ -124,6 +124,8 @@ COALESCE_S = 60
 MAX_WAKES_PER_HOUR = 10
 MAX_EVENTS_PER_WAKE = 20
 TICK_S = 2.0
+#: A note she leaves from a turn she did not start on her own (plan 0.4.6 §11.1).
+NOTE_EVENT = "presence.note"
 KEEP_DAYS = 30
 TITLE_CHARS = 160
 DETAIL_CHARS = 400
@@ -851,9 +853,10 @@ class Autonomy:
         rows = [
             dict(row)
             for row in self._ctx.db.query(
+                # Her own notes are for the owner: they never wake her.
                 "SELECT * FROM presence_inbox WHERE status = 'filed' AND attention IN "
-                "('now', 'later') AND created_at >= ? ORDER BY created_at LIMIT ?",
-                (iso_utc(self._last_pulse), MAX_EVENTS_PER_WAKE),
+                "('now', 'later') AND event != ? AND created_at >= ? ORDER BY created_at LIMIT ?",
+                (NOTE_EVENT, iso_utc(self._last_pulse), MAX_EVENTS_PER_WAKE),
             )
         ]
         self._last_pulse = now
@@ -1110,15 +1113,15 @@ class Autonomy:
                 raise InvalidUsageError("Only the owner removes a standing order; pause it.")
             return self.order_delete({"id": args.get("id")})
         if tool == "autonomy.note":
-            # A turn an order, the pulse or a scheduled task of hers started.
-            if origin.get("source") != SOURCE and origin.get("kind") != "schedule":
-                raise InvalidUsageError(
-                    "autonomy.note closes a turn you started on your own; here just answer."
-                )
-            running = self._running.setdefault(getattr(turn, "turn_id", ""), {})
             attention = args.get("attention")
             if attention not in ATTENTION:
                 raise InvalidUsageError(f"attention must be one of {', '.join(ATTENTION)}.")
+            if origin.get("source") != SOURCE and origin.get("kind") != "schedule":
+                # Any other turn of hers (plan 0.4.6 §11.1): a watched chat's
+                # report, the owner's own message.
+                return self._loose_note(turn, attention, args.get("summary"))
+            # A turn an order, the pulse or a scheduled task of hers started.
+            running = self._running.setdefault(getattr(turn, "turn_id", ""), {})
             running["note"] = {
                 "attention": attention,
                 "summary": _clip(args.get("summary") or "", SUMMARY_CHARS),
@@ -1137,6 +1140,43 @@ class Autonomy:
             self._changed("settings")
             return {"paused": paused}
         raise InvalidUsageError(f"Unknown tool {tool}.")
+
+    def _loose_note(self, turn: Any, attention: str, summary: Any) -> dict[str, Any]:
+        """A note from a turn she did not start on her own: `now` is a notice
+        written by her right away (kept for later in quiet hours), `later` waits
+        in what she kept for the owner, `log` is nothing."""
+        text = _clip(summary or "", SUMMARY_CHARS)
+        if attention == "log" or not text:
+            return {"noted": False, "attention": attention}
+        now = self._ctx.clock.now()
+        if attention == "now" and self._quiet(now):
+            attention = "later"
+        stamp = iso_utc(now)
+        row = {
+            "id": _new_id("inb"),
+            "event": NOTE_EVENT,
+            "category": "system",
+            "session_id": getattr(turn, "session_id", None) or None,
+            "title": text,
+            "detail": "",
+            "attention": attention,
+            "status": "filed",
+            "order_id": None,
+            "action_id": None,
+            "repeats": 1,
+            "created_at": stamp,
+            "updated_at": stamp,
+        }
+        self._ctx.db.execute(
+            "INSERT INTO presence_inbox (id, event, category, session_id, title, detail, "
+            "attention, status, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, '', ?, 'filed', ?, ?)",
+            (row["id"], NOTE_EVENT, "system", row["session_id"], text, attention, stamp, stamp),
+        )
+        if attention == "now":
+            self._emit("presence.attention", {"kind": "event", "item": self._inbox_view(row)})
+        self._changed("inbox")
+        return {"noted": True, "attention": attention}
 
     def _clean_order(self, args: dict[str, Any], *, partial: bool) -> dict[str, Any]:
         clean: dict[str, Any] = {}

@@ -416,8 +416,59 @@ def test_only_the_owner_makes_orders_or_turns_her_back_on(server) -> None:
     with pytest.raises(InvalidUsageError):
         autonomy.call(autonomous, "autonomy.pause", {"paused": False}, None)
     assert autonomy.call(owner, "autonomy.pause", {"paused": False}, None) == {"paused": False}
+
+
+def test_a_note_from_any_turn_of_hers_tells_the_owner(server) -> None:
+    """«Avísame cuando acabe» from the owner's message or a watched chat's report."""
+    session_id = _presence(server)
+    autonomy = server._turns.autonomy
+    seen: list[dict] = []
+    server._turns.add_observer(
+        lambda frame: seen.append(frame) if frame.get("event") == "presence.attention" else None
+    )
+    report = SimpleNamespace(
+        origin={"kind": "automation", "source": "chat_report"},
+        memory_origin="automation",
+        turn_id="t-report",
+        session_id=session_id,
+    )
+    told = autonomy.call(
+        report, "autonomy.note", {"attention": "now", "summary": "El panel ya terminó."}, None
+    )
+    assert told == {"noted": True, "attention": "now"}
+    item = next(i for i in _inbox(server) if i["event"] == "presence.note")
+    assert item["title"] == "El panel ya terminó."
+    assert item["attention"] == "now"
+    assert item["status"] == "filed"
+    assert item["session_id"] == session_id
+    assert [f["payload"]["item"]["title"] for f in seen] == ["El panel ya terminó."]
+
+    owner = SimpleNamespace(origin=None, memory_origin="interactive", turn_id="t-owner")
+    assert autonomy.call(owner, "autonomy.note", {"attention": "log", "summary": "nada"}, None) == {
+        "noted": False,
+        "attention": "log",
+    }
+    kept = autonomy.call(owner, "autonomy.note", {"attention": "later", "summary": "Mañana"}, None)
+    assert kept == {"noted": True, "attention": "later"}
+    assert len(seen) == 1
     with pytest.raises(InvalidUsageError):
-        autonomy.call(owner, "autonomy.note", {"attention": "now", "summary": "x"}, None)
+        autonomy.call(owner, "autonomy.note", {"attention": "soon", "summary": "x"}, None)
+
+    hour = _local_hour(autonomy._ctx.clock.now())
+    _ok(
+        _call(
+            server,
+            "presence.set",
+            {
+                "autonomy": {
+                    "quiet_hours": {"start": f"{hour:02d}:00", "end": f"{(hour + 1) % 24:02d}:00"}
+                }
+            },
+        )
+    )
+    quiet = autonomy.call(owner, "autonomy.note", {"attention": "now", "summary": "Tarde"}, None)
+    assert quiet == {"noted": True, "attention": "later"}
+    assert len(seen) == 1
 
 
 def test_paused_nothing_wakes_her_and_the_events_wait_for_the_owner(server) -> None:
@@ -618,6 +669,19 @@ def test_the_pulse_wakes_her_only_with_something_kept(server) -> None:
     autonomy.tick(now + 17 * 60)
     autonomy.tick(now + 33 * 60)
     assert len(started) == 1 and started[0]["origin"]["trigger"] == "pulse"
+
+
+def test_her_own_notes_never_wake_her_pulse(server) -> None:
+    _presence(server)
+    started = _record_starts(server)
+    autonomy = server._turns.autonomy
+    now = autonomy._ctx.clock.now()
+    _ok(_call(server, "presence.set", {"autonomy": {"pulse_minutes": 15}}))
+    autonomy.tick(now - 60)
+    owner = SimpleNamespace(origin=None, memory_origin="interactive", turn_id="t-owner")
+    autonomy.call(owner, "autonomy.note", {"attention": "later", "summary": "Para después"}, None)
+    autonomy.tick(now + 16 * 60)
+    assert started == []
 
 
 # -- the protocol -----------------------------------------------------------------------------

@@ -39,9 +39,10 @@ UPDATE_DESCRIPTION = (
 )
 CANCEL_DESCRIPTION = "Remove a standing order the owner no longer wants."
 NOTE_DESCRIPTION = (
-    "Close a turn you started on your own: attention now (the owner should know right "
-    "away), later (when they are back) or log (nothing worth telling), and summary, one line "
-    "in the owner's language saying what you did or found."
+    "Tell the owner, in one line in their language (summary): attention now (a system notice "
+    "right away), later (kept for when they are back) or log (nothing worth telling). Close "
+    "every turn you started on your own with it. From any other turn, use it when the owner "
+    "asked to be told («avísame cuando…») or something cannot wait."
 )
 PAUSE_DESCRIPTION = (
     "Stop acting on your own when the owner tells you to («para», «no hagas nada solo»): "

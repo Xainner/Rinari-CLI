@@ -348,6 +348,14 @@ CAPABILITIES: dict[str, bool] = {
     # autonomy (paused, quiet_hours, caps, pulse); events
     # presence.autonomy.changed and presence.attention.
     "presence_autonomy_v1": True,
+    # «Rinari atiende tus mensajes» (plan 0.4.6 §11.2): presence.messages.get/set,
+    # presence.inbox.signal (the host's page inboxes), presence.proposal.resolve,
+    # the message.received event and presence.get's `messages`.
+    "presence_messages_v1": True,
+    # session.turn.start / steer `context {session_id}`: the chat the owner has open
+    # (side panel, @Rinari); Presencia's turns also name the owner's window.
+    # autonomy.note tells the owner from any turn of hers (presence.note).
+    "turn_context_v1": True,
     # Conversation by voice (idea-conversacion.md): voice.catalog.get,
     # voice.settings.get/update, voice.target.resolve, voice.call.start/get/
     # signaling.get/client_ready/control/hang_up, voice.transcript.list,
