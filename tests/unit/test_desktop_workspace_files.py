@@ -811,6 +811,58 @@ def test_a_presented_file_in_another_chats_folder_opens_but_the_home_stays_close
     assert denied(primary.id, secret) == "PERMISSION_DENIED"
 
 
+def test_a_presented_artifact_of_another_chat_opens_but_its_siblings_do_not(
+    desktop_runtime,
+) -> None:
+    # Presencia presented the picture a chat she asked made, from that chat's
+    # artifacts (~/.rinari/artifacts/<session>/downloads): the card showed, but
+    # opening it in Files said «Engine-private file».
+    from rinari.storage.records import SessionEventRecord
+
+    services, server, primary, other, _workspace, _tmp = desktop_runtime
+    store = services.ctx.layout.artifacts_dir / "ses_supra" / "downloads"
+    final = store / "supra-final.txt"
+    sibling = store / "supra-other.txt"
+    for path, text in ((final, "rojo con kit"), (sibling, "otra")):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    for seq, (kind, payload) in enumerate(
+        [
+            ("turn.started", {"turn_id": "turn_supra"}),
+            ("file.presented", {"turn_id": "turn_supra", "items": [{"path": str(final)}]}),
+        ],
+        start=1,
+    ):
+        services.ctx.event_repo.insert(
+            SessionEventRecord(
+                id=f"evt_supra_{seq}",
+                session_id=primary.id,
+                seq=seq,
+                type=kind,
+                payload=payload,
+                created_at="2026-01-01T00:00:00Z",
+                turn_id="turn_supra",
+            )
+        )
+    for turn in ("turn_supra", None):
+        params = {"session_id": primary.id, "path": str(final)}
+        if turn:
+            params["turn_id"] = turn
+        result = _request(server, "workspace.file.read", params)
+        assert result["ok"] is True, result
+        assert result["result"]["content"] == "rojo con kit"
+
+    def denied(session_id: str, path: Path) -> str:
+        reply = _request(
+            server, "workspace.file.read", {"session_id": session_id, "path": str(path)}
+        )
+        return reply["error"]["code"]
+
+    # Only the presented file, and only for the session that presented it.
+    assert denied(primary.id, sibling) == "PERMISSION_DENIED"
+    assert denied(other.id, final) == "PERMISSION_DENIED"
+
+
 def test_resolve_reports_large_media_without_reading_it(desktop_runtime) -> None:
     """Large media resolve to path, size and kind; `read` still refuses them."""
     _services, server, primary, _other, workspace, _tmp = desktop_runtime
