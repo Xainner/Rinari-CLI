@@ -842,6 +842,53 @@ def _clock_note(services: ServiceContainer) -> ChatMessage:
     )
 
 
+#: The owner's chats, by the name the model reads.
+_CHAT_WINDOWS = {"telegram": "Telegram", "whatsapp": "WhatsApp", "discord": "Discord"}
+
+
+def _window_note(session: AgentSession, memory_origin: str) -> ChatMessage | None:
+    """Where the owner writes from, said when it changes.
+
+    A message from a chat, a phone or another computer carries `via`; one typed
+    in the app on this computer carries none. Nothing else tells the model, so
+    without this line it guesses where the owner is. It travels after the
+    turn's message like the clock, and only when the place differs from the
+    owner's previous message in this conversation: kept in the session state,
+    so a compaction or a scheduled turn in between neither repeats it nor
+    loses it.
+    """
+    if memory_origin not in ("interactive", "owner_channel"):
+        return None
+    origin = session.context.pending_origin or {}
+    if origin and (origin.get("kind") != "user" or origin.get("source")):
+        return None  # a parent conversation's message, not the owner's
+    via = origin.get("via") if isinstance(origin.get("via"), dict) else None
+    window = str(via.get("window") or "") if via else ""
+    device = str(via.get("device") or "") if via else ""
+    key = f"{window}:{device}" if window else "here"
+    state = session.context.session_state
+    before = state.get("window") if state is not None else None
+    if state is not None:
+        state.put("window", key)
+    if key == before or (key == "here" and before is None):
+        return None
+    on = f" on «{device}»" if device else ""
+    if window in _CHAT_WINDOWS:
+        text = (
+            f"The owner is writing from {_CHAT_WINDOWS[window]}{on} now and may be away "
+            "from this computer; your reply goes back to that chat."
+        )
+    elif window == "mobile":
+        text = f"The owner is writing from the Rinari app on a phone{on} now."
+    elif window == "web":
+        text = f"The owner is writing from the web panel{on} now."
+    elif window:
+        text = f"The owner is writing from the Rinari app{on or ' on another computer'} now."
+    else:
+        text = "The owner is writing from the Rinari app on this computer again."
+    return ChatMessage.harness(text, "window")
+
+
 def _tools_note(session: AgentSession, wanted: tuple[str, ...] = ()) -> ChatMessage | None:
     """Tools this turn needs that are not in the fixed list, with their exact call.
 
@@ -3123,6 +3170,10 @@ def _run_turn_unlocked(
     )
     session.next_turn_tools = ()
     notes = [_clock_note(services)]
+    with contextlib.suppress(Exception):
+        where = _window_note(session, memory_origin)
+        if where is not None:
+            notes.append(where)
     with contextlib.suppress(Exception):
         note = _tools_note(session, wanted_tools)
         if note is not None:

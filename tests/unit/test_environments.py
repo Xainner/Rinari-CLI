@@ -362,6 +362,40 @@ def test_a_message_says_which_window_it_came_from(server, tmp_path, monkeypatch)
     assert refused["ok"] is False
 
 
+def test_the_model_hears_where_the_owner_writes_from_when_it_changes(server, tmp_path, monkeypatch):
+    fake = FakeModel(
+        [ModelResponse(content="ok", stop_reason=StopReason.END_TURN) for _ in range(5)]
+    )
+    monkeypatch.setattr(agent_runtime, "_caller_for", lambda services, rec: fake)
+    sid = _chat(server, tmp_path)
+
+    def turn(**via) -> list[str]:
+        params = {"session_id": sid, "message": "hola", **({"via": via} if via else {})}
+        _ok(server, "session.turn.start", params)
+        _until_done(server, sid)
+        seen = fake.requests[-1].messages
+        last_owner = max(i for i, m in enumerate(seen) if m.role == "user" and m.content == "hola")
+        return [
+            m.content or ""
+            for m in seen[last_owner + 1 :]
+            if (m.origin or {}).get("source") == "window"
+        ]
+
+    # Typed in the app here, as always: nothing to say.
+    assert turn() == []
+    # From bed, in Telegram: said once, then not again while it stays there.
+    (said,) = turn(window="telegram")
+    assert "Telegram" in said and "away from this computer" in said
+    assert turn(window="telegram") == []
+    # Back at the desk, and then from the phone app.
+    assert turn() == ["The owner is writing from the Rinari app on this computer again."]
+    (phone,) = turn(window="mobile", device="Pixel")
+    assert "phone" in phone and "«Pixel»" in phone
+    history = _ok(server, "session.history", {"ref": sid})["messages"]
+    notes = [m for m in history if (m.get("origin") or {}).get("source") == "window"]
+    assert len(notes) == 3  # saved with their turns, so the next request still has them
+
+
 # -- what windows need to stay in sync -------------------------------------------------------
 
 
