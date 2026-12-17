@@ -340,6 +340,9 @@ def test_the_voice_speaks_as_the_chat_and_as_presencia_in_hers(voice_env, tmp_pa
     plain = identity.instructions(services, session, "es")
     assert "Talking aloud" in plain and "Speak Spanish" in plain
     assert "Presencia" not in plain
+    # She cannot act herself: a promise is a delegation, a request for later too.
+    assert "nothing happens unless you delegate it" in plain
+    assert "«después de esta»" in plain and "delegated now" in plain
     services.ctx.session_repo.set_lineage(session.id, None, presence.LINEAGE_PRESENCE, None)
     hers = services.sessions.show(session.id)
     spoken = identity.instructions(services, hers, "en")
@@ -357,6 +360,8 @@ def test_the_call_opens_knowing_the_chat(voice_env):
     assert roles == ["user", "assistant", "developer"]
     assert items[1]["content"][0] == {"type": "output_text", "text": "Listo, pasó."}
     assert "working on something right now" in items[2]["content"][0]["text"]
+    # The time of day comes from the owner's clock, not a guess.
+    assert items[2]["content"][0]["text"].split("\n")[1].startswith("Local time: ")
 
 
 # -- a call --------------------------------------------------------------------------------
@@ -415,6 +420,8 @@ def test_what_the_owner_asks_by_voice_becomes_the_chats_work_and_comes_back(voic
         started["message"].startswith("revisa si pasó la CI")
         and "Said by voice" in started["message"]
     )
+    # One answer for the screen: the voice says its gist, no spoken copy inside it.
+    assert "Write your answer once" in started["message"]
     assert started["origin"]["voice"]["call_id"] == owner["call_id"]
 
     turns.emit(
@@ -474,6 +481,53 @@ def test_speech_while_the_chat_works_steers_it(voice_env):
     assert turns.steered[0]["origin_extra"]["voice"]["call_id"] == owner["call_id"]
     voice.hang_up_request(owner)
     until(lambda: voice.get(owner)["state"] == "closed")
+
+
+def test_a_call_right_after_another_picks_it_up_and_knows_what_never_started(voice_env):
+    """Real use (2026-12-16): «después de esta, ponme…» was promised and never
+    delegated; the next call greeted again and promised again."""
+    services, openai, session = voice_env
+    _turn_on(services, openai)
+    voice, layer, turns, owner = _call(services, session)
+    layer.socket.events.put(
+        {
+            "type": "session.input_transcript.delta",
+            "event_id": "u1",
+            "delta": "Después de esta, ponme el opening 1 de Sword Art Online",
+            "start_ms": 1,
+            "end_ms": 2,
+        }
+    )
+    until(lambda: voice.transcript({"session_id": session.id})["items"])
+    voice.hang_up_request(owner)
+    until(lambda: voice.get(owner)["state"] == "closed")
+    assert turns.started == []  # nothing was delegated
+
+    second = voice.start(
+        {"request_id": "req_2", "session_id": session.id, "sdp": "v=0\r\noffer", "language": "es"}
+    )
+    again = {"call_id": second["id"], "request_id": "req_2"}
+    until(lambda: len(layer.opened) == 2 and voice.signaling(again)["sdp"] == "v=0\r\nanswer")
+    notes = layer.opened[1]["history"][-1]["content"][0]["text"]
+    assert "never reached the chat" in notes
+    assert "Después de esta, ponme el opening 1 de Sword Art Online" in notes
+    sent = len(layer.socket.sent)
+    voice.client_ready(again)
+    until(lambda: len(layer.socket.sent) > sent)
+    greeting = layer.socket.sent[-1]
+    assert greeting["type"] == "session.instructions.append"
+    assert "called back" in greeting["content"] and "no greeting" in greeting["content"]
+
+
+def test_the_first_call_greets_by_the_local_time_of_day(voice_env):
+    services, openai, session = voice_env
+    _turn_on(services, openai)
+    _voice, layer, _turns, _owner = _call(services, session)
+    until(lambda: "session.instructions.append" in layer.socket.types())
+    greeting = next(i for i in layer.socket.sent if i["type"] == "session.instructions.append")
+    assert "fitting the local time of day" in greeting["content"]
+    notes = layer.opened[0]["history"][-1]["content"][0]["text"]
+    assert "Local time: " in notes and "never reached the chat" not in notes
 
 
 def test_talk_that_was_not_work_is_written_into_the_chat_after_the_call(voice_env):

@@ -393,7 +393,7 @@ def test_a_call_over_elevenlabs_delegates_and_speaks_through_the_relay(voice_env
             {
                 "type": "user_message",
                 "text": f"{MARK} The audio is ready: greet the owner in one short sentence, "
-                "in your own way.",
+                "in your own way, fitting the local time of day.",
             }
             in _relayed(emitted)
         )
