@@ -82,6 +82,10 @@
     "presenceInboxItem",
     "presenceAction",
     "presenceUndoStep",
+    "presenceMessages",
+    "presenceMessageInbox",
+    "presenceMessageRule",
+    "presenceReply",
     "desktopState",
     "desktopScreen",
     "networkSettings",
@@ -468,6 +472,10 @@
         "presence.inbox.seen",
         "presence.actions.list",
         "presence.action.undo",
+        "presence.messages.get",
+        "presence.messages.set",
+        "presence.inbox.signal",
+        "presence.proposal.resolve",
         "voice.catalog.get",
         "voice.settings.get",
         "voice.settings.update",
@@ -937,6 +945,7 @@
         "environment.errand.finished",
         "presence.autonomy.changed",
         "presence.attention",
+        "message.received",
         "voice.call.updated",
         "voice.transcript.updated",
         "voice.call.relay",
@@ -4988,6 +4997,9 @@
         },
         "autonomy": {
           "$ref": "#/$defs/presenceAutonomy"
+        },
+        "messages": {
+          "$ref": "#/$defs/presenceMessages"
         }
       },
       "required": [
@@ -7808,7 +7820,8 @@
             "repo",
             "agency",
             "system",
-            "proposals"
+            "proposals",
+            "messages"
           ]
         },
         "session_id": {
@@ -7945,7 +7958,9 @@
           "enum": [
             "order",
             "schedule",
-            "pulse"
+            "pulse",
+            "messages",
+            "reply"
           ]
         },
         "order_id": {
@@ -8443,6 +8458,264 @@
           "type": "string"
         }
       }
+    },
+    "presenceMessages": {
+      "type": "object",
+      "description": "«Rinari atiende tus mensajes» (plan 0.4.6 §11.2): the inboxes she watches, the owner's rules per person, group or inbox, what she does with whoever has no rule (nothing, or judge: tell the owner only when it looks important) and how many replies of hers on her own one person gets per hour. presence.messages.set replaces inboxes and rules as whole lists.",
+      "properties": {
+        "inboxes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/presenceMessageInbox"
+          }
+        },
+        "rules": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/presenceMessageRule"
+          }
+        },
+        "unknown": {
+          "type": "string",
+          "enum": [
+            "nothing",
+            "judge"
+          ]
+        },
+        "max_in_row": {
+          "type": "integer",
+          "enum": [
+            1,
+            2,
+            3,
+            5,
+            10
+          ]
+        }
+      },
+      "required": [
+        "inboxes",
+        "rules",
+        "unknown",
+        "max_in_row"
+      ],
+      "additionalProperties": false
+    },
+    "presenceMessageInbox": {
+      "type": "object",
+      "description": "Where messages come in: a web messenger page kept open in her browser (kind browser, its url; the title counter says something came in) or a connector tool repeated without a model (kind connector).",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "browser",
+            "connector"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "url": {
+          "type": "string"
+        },
+        "server": {
+          "type": "string"
+        },
+        "tool": {
+          "type": "string"
+        },
+        "arguments": {
+          "type": "object"
+        },
+        "every_minutes": {
+          "type": "integer",
+          "enum": [
+            5,
+            10,
+            15,
+            30,
+            60
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "name",
+        "enabled"
+      ],
+      "additionalProperties": false
+    },
+    "presenceMessageRule": {
+      "type": "object",
+      "description": "What she does with someone: who is a person, a group (group true) or * for everyone else, in one inbox or every one (inbox_id null). mode nothing, notify, propose (a reply for the owner to approve) or auto (she replies on her own). until: the rule lapses then.",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "who": {
+          "type": "string"
+        },
+        "group": {
+          "type": "boolean"
+        },
+        "inbox_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "nothing",
+            "notify",
+            "propose",
+            "auto"
+          ]
+        },
+        "instructions": {
+          "type": "string"
+        },
+        "until": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "who",
+        "group",
+        "inbox_id",
+        "mode",
+        "instructions",
+        "until"
+      ],
+      "additionalProperties": false
+    },
+    "presenceReply": {
+      "type": "object",
+      "description": "A reply she proposed or sent. kind proposal (status pending, then approved, sending, sent, discarded or failed) or sent (how auto by a rule, approved by the owner, asked in a chat).",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "inbox_id": {
+          "type": "string"
+        },
+        "inbox_name": {
+          "type": "string"
+        },
+        "who": {
+          "type": "string"
+        },
+        "thread": {
+          "type": "string"
+        },
+        "incoming": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "proposal",
+            "sent"
+          ]
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "pending",
+            "approved",
+            "sending",
+            "sent",
+            "discarded",
+            "failed"
+          ]
+        },
+        "how": {
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "auto",
+                "approved",
+                "asked"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "rule_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "action_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "error": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "created_at": {
+          "type": "string"
+        },
+        "updated_at": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "inbox_id",
+        "inbox_name",
+        "who",
+        "text",
+        "kind",
+        "status",
+        "created_at",
+        "updated_at"
+      ],
+      "additionalProperties": false
     }
   }
 }

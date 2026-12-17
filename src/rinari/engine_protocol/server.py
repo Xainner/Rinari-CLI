@@ -17,7 +17,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from rinari import presence
+from rinari import presence, presence_messages
 from rinari.application.project_service import default_permission
 from rinari.application.provider_service import AddProviderInput
 from rinari.application.services import ServiceContainer
@@ -546,8 +546,12 @@ class EngineServer:
         self._dispatcher.register("session.import", self._elsewhere.import_)
         self._dispatcher.register("session.import.check", self._elsewhere.import_check)
         self._dispatcher.register("session.continued", self._elsewhere.continued)
-        self._dispatcher.register("presence.adopt", self._elsewhere.presence_adopt)
-        self._dispatcher.register("presence.release", self._elsewhere.presence_release)
+        self._dispatcher.register(
+            "presence.adopt", self._presence_moved(self._elsewhere.presence_adopt)
+        )
+        self._dispatcher.register(
+            "presence.release", self._presence_moved(self._elsewhere.presence_release)
+        )
         self._dispatcher.register("command.list", self._command_list)
         self._dispatcher.register(
             "operation.start",
@@ -648,6 +652,11 @@ class EngineServer:
         self._dispatcher.register("presence.inbox.seen", autonomy.inbox_seen)
         self._dispatcher.register("presence.actions.list", autonomy.actions_list)
         self._dispatcher.register("presence.action.undo", autonomy.action_undo)
+        # «Rinari atiende tus mensajes» (plan 0.4.6 §11.2).
+        self._dispatcher.register("presence.messages.get", self._presence_messages_get)
+        self._dispatcher.register("presence.messages.set", self._presence_messages_set)
+        self._dispatcher.register("presence.inbox.signal", self._presence_inbox_signal)
+        self._dispatcher.register("presence.proposal.resolve", self._presence_proposal_resolve)
         # Conversation by voice (idea-conversacion.md): the voice layer listens and
         # speaks; the chat does the work through delegation.
         from rinari.voice.service import VoiceService
@@ -3763,7 +3772,56 @@ class EngineServer:
             "session": session_to_dict(self._presence_session()) if on else None,
             "chat_permissions": presence.chat_permissions(self._services.ctx),
             "autonomy": self._turns.autonomy.view(),
+            "messages": presence_messages.messages(self._services.ctx),
         }
+
+    # -- «Rinari atiende tus mensajes» (plan 0.4.6 §11.2) ---------------------
+
+    def _presence_messages_get(self, params: dict[str, Any]) -> dict[str, Any]:
+        """The inboxes and rules, and her latest replies (proposed and sent)."""
+        limit = (params or {}).get("limit", 50)
+        if isinstance(limit, bool) or not isinstance(limit, int):
+            raise EngineProtocolError(INVALID_PARAMS, "Param 'limit' must be a number.")
+        desk = self._turns.autonomy.messages
+        return {"messages": desk.settings(), "replies": desk.list(limit)}
+
+    def _presence_messages_set(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Change the inboxes, rules, what happens with strangers or the brake.
+        `inboxes` and `rules` replace the whole list."""
+        changes = {
+            key: value
+            for key, value in (params or {}).items()
+            if key in ("inboxes", "rules", "unknown", "max_in_row")
+        }
+        if not changes:
+            raise EngineProtocolError(
+                INVALID_PARAMS, "Give 'inboxes', 'rules', 'unknown' or 'max_in_row'."
+            )
+        try:
+            settings = presence_messages.set_messages(self._services.ctx, changes)
+        except ValueError as exc:
+            raise EngineProtocolError(INVALID_PARAMS, str(exc)) from None
+        self._turns.autonomy.messages_changed()
+        return {"messages": settings}
+
+    def _presence_inbox_signal(self, params: dict[str, Any]) -> dict[str, Any]:
+        """The host: a page inbox's unread counter changed."""
+        try:
+            return self._turns.autonomy.messages.signal(params or {})
+        except InvalidUsageError as exc:
+            raise EngineProtocolError(INVALID_PARAMS, str(exc)) from None
+        except NotFoundError as exc:
+            raise EngineProtocolError("NOT_FOUND", str(exc)) from None
+
+    def _presence_proposal_resolve(self, params: dict[str, Any]) -> dict[str, Any]:
+        """The owner sends (as is, or with `text` changed) or discards a reply
+        she proposed."""
+        try:
+            return self._turns.autonomy.messages.resolve(params or {})
+        except InvalidUsageError as exc:
+            raise EngineProtocolError(INVALID_PARAMS, str(exc)) from None
+        except NotFoundError as exc:
+            raise EngineProtocolError("NOT_FOUND", str(exc)) from None
 
     def _presence_get(self, params: dict[str, Any]) -> dict[str, Any]:
         _ = params
@@ -3803,7 +3861,20 @@ class EngineServer:
             self._turns.emit_external(event("presence.autonomy.changed", {"what": "settings"}))
         if value is not None:
             presence.set_enabled(self._services.ctx, value)
+            # The host watches her inboxes only while she is on (plan 0.4.6 §11.2).
+            self._turns.emit_external(event("presence.autonomy.changed", {"what": "settings"}))
         return {"presence": self._presence_view()}
+
+    def _presence_moved(self, handler: Any) -> Any:
+        """Adopting or releasing Presencia turns her on or off here: the host
+        reads again (her inboxes open or close)."""
+
+        def run(params: dict[str, Any]) -> dict[str, Any]:
+            result = handler(params)
+            self._turns.emit_external(event("presence.autonomy.changed", {"what": "settings"}))
+            return result
+
+        return run
 
     # -- the owner's desktop (plan 0.4.6 §8) -----------------------------------
 

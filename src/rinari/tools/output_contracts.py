@@ -116,6 +116,13 @@ FIELDS = {
     "orders.cancel": "deleted:s",
     "autonomy.note": "noted:b attention:s",
     "autonomy.pause": "paused:b",
+    # «Rinari atiende tus mensajes» (plan 0.4.6 §11.2).
+    "messages.setup": "messages:o",
+    "messages.check": (
+        "who:s mode:s rule:o? replies_on_your_own_last_hour:i max_in_row:i may_send:b"
+    ),
+    "messages.propose": "proposal:o status:s",
+    "messages.sent": "reply:o",
     "desktop.open": "opened:s kind:s app:s? window:o? note:s?",
     "desktop.media": "action:s steps:i? sessions:a? playing:o? session:o? already:b? note:s?",
     "desktop.windows": "windows:a? count:i? window:o? action:s? done:b? note:s?",

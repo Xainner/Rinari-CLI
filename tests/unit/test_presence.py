@@ -59,6 +59,7 @@ def _on(server) -> dict:
 
 
 #: A fresh install: no brake, no quiet hours, no caps, no pulse (RC-5, RC-6).
+MESSAGES_DEFAULT = {"inboxes": [], "rules": [], "unknown": "nothing", "max_in_row": 3}
 AUTONOMY_DEFAULT = {
     "paused": False,
     "quiet_hours": None,
@@ -78,6 +79,7 @@ def test_it_is_off_until_the_owner_turns_it_on(server) -> None:
         "session": None,
         "chat_permissions": "full-access",
         "autonomy": AUTONOMY_DEFAULT,
+        "messages": MESSAGES_DEFAULT,
     }
     for bad in ({}, {"enabled": "yes"}, {"enabled": 1}):
         error = _call(server, "presence.set", bad)
@@ -100,6 +102,7 @@ def test_turning_it_on_opens_one_conversation_and_keeps_it(server) -> None:
         "session": None,
         "chat_permissions": "full-access",
         "autonomy": AUTONOMY_DEFAULT,
+        "messages": MESSAGES_DEFAULT,
     }
     assert _on(server)["session"]["id"] == session["id"]
 
