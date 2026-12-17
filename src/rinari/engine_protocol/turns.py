@@ -1153,7 +1153,8 @@ class TurnManager:
                 return self._queue_operation(
                     _QueuedPrompt(
                         message=message,
-                        origin=origin or {"kind": "user"},
+                        # The queue shows where it came from (the chat's window).
+                        origin=with_via(origin, via) or {"kind": "user"},
                         display_message=display_message,
                         memory_origin=memory_origin,
                         attachments=list(attachments or []) or None,

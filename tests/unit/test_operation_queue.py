@@ -44,6 +44,7 @@ def _start(server, session_id, operation_id="op-telegram", **extra) -> dict:
             "message": "¿qué te había pedido?",
             "memory_origin": "owner_channel",
             "channel": CHANNEL,
+            "via": {"window": "telegram", "label": "Telegram"},
             **extra,
         },
     )
@@ -64,6 +65,7 @@ def test_a_chat_message_waits_for_the_running_turn_and_keeps_its_own(server, tmp
     assert server._turns.operations.get("op-telegram")["state"] == "queued"
     listed = _call(server, "session.queue.list", {"session_id": session_id})["result"]
     assert listed["queue"] == ["¿qué te había pedido?"]
+    assert listed["entries"][0]["origin"]["via"]["label"] == "Telegram"
     # The same message again (a redelivered update) is the same operation.
     again = _start(server, session_id, when_busy="queue")["result"]
     assert again["turn_id"] == result["turn_id"]
