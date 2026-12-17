@@ -131,6 +131,21 @@ class _LinkedToken(CancellationToken):
         super().throw_if_cancelled(message)
 
 
+# The parent's runtime facts a child also gets (D2).
+_CHILD_FACTS = (
+    "today",
+    "timezone",
+    "os",
+    "shell",
+    "tool_names",
+    "version",
+    "project_root",
+    "project_folders",
+    "project_trust",
+    "project_trust_note",
+)
+
+
 @dataclass
 class SubagentRuntimeConfig:
     """Everything the runner needs from the parent session."""
@@ -153,6 +168,11 @@ class SubagentRuntimeConfig:
     parent_profile: str = "workspace"
     caller_for: Any = None  # (agent_name) -> ModelCaller | None; None = inherit
     effort_for: Any = None  # (agent_name) -> effort str | None; None = inherit
+    # Audit 2026-11, D2: children got no environment, no project instructions
+    # and no compaction, so they used the wrong shell, ignored RINARI.md and
+    # died when their context filled up.
+    prepare_context: Any = None  # the session's context preparation (compaction)
+    parent_base: Any = None  # () -> the parent's current AssemblerContext
 
 
 class _SubagentRunner:
@@ -229,8 +249,9 @@ class _SubagentRunner:
             hook_sink=cfg.hook_sink,
             activity_sink=activity,
             reasoning_effort=effort,
+            prepare_context=cfg.prepare_context,
         )
-        base = self._assembler_base(spec, definition)
+        base = self._assembler_base(spec, definition, tool_ctx.cwd)
         context = AgentContext(
             session_id=f"{spec.session_id}-{spec.agent_id}",
             # The model this agent really calls: its measurements carry it, and
@@ -526,21 +547,41 @@ class _SubagentRunner:
                 },
             )
 
-    def _assembler_base(self, spec: SubagentRunSpec, definition) -> Any:
+    def _assembler_base(self, spec: SubagentRunSpec, definition, cwd=None) -> Any:
         cfg = self._config
         from rinari.prompts.assembler import AssemblerContext
 
+        parent = None
+        if callable(cfg.parent_base):
+            try:
+                parent = cfg.parent_base()
+            except Exception:
+                parent = None
+        environment = None
+        instructions = cfg.project_instructions
+        if parent is not None:
+            facts = parent.environment or {}
+            # What the child needs to work in the same place as its parent
+            # (D2); nothing about the owner's chats, schedules or presence.
+            environment = {key: facts[key] for key in _CHILD_FACTS if key in facts}
+            instructions = parent.project_instructions or instructions
+        if cwd is not None:
+            environment = {**(environment or {}), "cwd": str(cwd)}
         return AssemblerContext(
             session_kind="PROJECT" if spec.project_root else "CHAT",
             constitution=cfg.constitution,
             runtime_policy=(
                 f"You are the {definition.name} subagent (scoped, bounded). "
                 f"{definition.objective}\n"
+                "Your report goes to the agent that delegated this task, not to the user. "
+                "What you write for people (files, documents, messages) follows the "
+                "project's instructions and language.\n"
                 f"Finish with a ```json validation block "
                 f'({{ "tests": "passed|failed|skipped" , "lint": ... }}) when you verified.'
             ),
             soul=cfg.soul,
-            project_instructions=cfg.project_instructions,
+            project_instructions=instructions,
+            environment=environment,
         )
 
     @staticmethod

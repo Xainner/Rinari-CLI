@@ -165,7 +165,7 @@ def test_search_gives_the_call_of_what_is_outside_the_list(tmp_path):
     assert rows["mcp.git.get_diff"]["in_list"] is False
     assert rows["mcp.git.get_diff"]["how_to_call"]["call"] == {
         "tool": "tool.call",
-        "arguments": {"name": "mcp.git.get_diff", "arguments": "{}"},
+        "arguments": {"name": "mcp.git.get_diff", "arguments": {}},
     }
     assert "loaded" not in result.data
     assert ctx.exposure.for_model(registry) == listed

@@ -1518,3 +1518,85 @@ def test_nicknames_of_earlier_turns_stay_taken():
     orch.seed_nicknames([taken, None, ""])
     agent_id = orch.spawn("explore", "a")
     assert {item["id"]: item["nickname"] for item in orch.list()}[agent_id] != taken
+
+
+def test_a_subagent_works_with_the_parents_environment_instructions_and_compaction(
+    git_repo,
+):
+    """Audit 2026-11, D2: a child had no shell, date, cwd or RINARI.md, and no
+    compaction, so it used the wrong syntax on Windows, ignored the project's
+    conventions and died when its context filled up."""
+    from pathlib import Path as _Path
+
+    from rinari.agents.runtime import SubagentRuntimeConfig, make_subagent_runner
+    from rinari.cli.agent_runtime import subagent_constitution
+    from rinari.policy.engine import PolicyEngine
+    from rinari.policy.sandbox import FilesystemSandbox
+    from rinari.prompts.assembler import AssemblerContext, ProjectInstruction
+
+    seen = []
+
+    class Recording(_AnswerModel):
+        def invoke(self, request):
+            seen.append(request.messages[0].content)
+            return super().invoke(request)
+
+    prepared = []
+
+    def prepare_context(ctx, request, *_rest):
+        prepared.append(ctx.session_id)
+        return request
+
+    parent = AssemblerContext(
+        environment={
+            "cwd": "/somewhere/else",
+            "today": "2026-12-17 (Thursday)",
+            "shell": "shell.exec `command` runs in cmd.exe",
+            "os": "Windows 11",
+            "owner_chat": "deliver to the owner's chat",
+            "scheduling": "schedule.propose",
+        },
+        project_instructions=(ProjectInstruction("RINARI.md", "Commit messages in English."),),
+    )
+    clock = FakeClock(start=1_700_000_000.0, step=0.05)
+    constitution = subagent_constitution(
+        _Path(__file__)
+        .resolve()
+        .parents[2]
+        .joinpath("src/rinari/assets/constitution.md")
+        .read_text(encoding="utf-8")
+    )
+    config = SubagentRuntimeConfig(
+        caller=Recording(None, {}, "Found it."),
+        base_registry=None,
+        parent_token=CancellationToken(),
+        policy=PolicyEngine(),
+        sandbox_factory=lambda profile, cwd, roots: FilesystemSandbox(
+            read_root=git_repo, write_roots=tuple(roots)
+        ),
+        parent_session_ctx=_ParentCtx(git_repo, clock),
+        worktrees=None,
+        constitution=constitution,
+        prepare_context=prepare_context,
+        parent_base=lambda: parent,
+    )
+    definition = AgentDefinition("explore", "", "Map the repository")
+    result = make_subagent_runner(config).run(
+        SubagentRunSpec(
+            agent_id="agt_env",
+            definition=definition,
+            objective=definition.objective,
+            project_root=git_repo,
+            session_id="parent",
+        )
+    )
+    assert result.summary == "Found it."
+    system = seen[0]
+    assert "cmd.exe" in system and "2026-12-17" in system and "Windows 11" in system
+    assert str(git_repo) in system and "/somewhere/else" not in system
+    assert "Commit messages in English." in system
+    assert "owner's chat" not in system and "schedule.propose" not in system
+    assert "## Tool Discipline" in system and "## Yourself" not in system
+    assert "User-visible progress" not in system
+    assert "Your report goes to the agent that delegated this task" in system
+    assert prepared == ["parent-agt_env"]

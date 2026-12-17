@@ -206,3 +206,6 @@ class ModelRequest:
     # Runtime-only: told each streamed tool call (a ToolCall) once the model
     # closed it, before the response ends (audit 2026-11, new function 8).
     tool_call_ready: Any = field(default=None, compare=False, repr=False)
+    # Runtime-only: told each piece of the model's reasoning text while it
+    # streams, so a long silent think shows signs of life (audit 2026-11, C4).
+    reasoning_observer: Any = field(default=None, compare=False, repr=False)

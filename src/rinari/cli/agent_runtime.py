@@ -255,6 +255,12 @@ def _runtime_facts(services: ServiceContainer, record: SessionRecord) -> dict[st
         "tool (load it with capability.search), end your turn; a new turn starts here "
         "when it ends"
     )
+    # The tool list reaches providers with `_` for `.` (fs_read), the prompt says
+    # fs.read; a strict local server leaves any other name as text (audit C1).
+    facts["tool_names"] = (
+        "your tool list may write a tool's dots as underscores (fs_read is fs.read): "
+        "call each tool by the name in your list"
+    )
     try:
         provider = services.providers.get(record.provider_id)
         model = services.models.resolve(record.model_id, record.provider_id)
@@ -380,6 +386,33 @@ def _agent_soul(services: ServiceContainer, agent: dict, record: SessionRecord) 
         return load_named_soul(services.ctx.home, soul_id).text
     except Exception:
         return ""  # a Soul that was removed: the card alone, never Rinari's
+
+
+# Constitution sections a subagent works by (D2): the rest is identity or how
+# to talk to the user, and a child reports to the agent that delegated to it.
+_SUBAGENT_SECTIONS = (
+    "Execution",
+    "Engineering",
+    "Tool Discipline",
+    "Context",
+    "Untrusted Content",
+    "Completion",
+)
+
+
+def subagent_constitution(constitution: str) -> str:
+    """The working sections of the constitution, for a subagent."""
+    import re
+
+    parts = re.split(r"\n(?=## )", constitution)
+    kept = [
+        part.split("\n---")[0].rstrip()
+        for part in parts
+        if part.startswith("## ") and part[3:].split("\n", 1)[0].strip() in _SUBAGENT_SECTIONS
+    ]
+    # A constitution of the owner's own, without these sections: all of it but
+    # the part where Rinari speaks as herself.
+    return "\n\n".join(kept) if kept else _without_self_section(constitution)
 
 
 def _without_self_section(constitution: str) -> str:
@@ -916,8 +949,8 @@ def _tools_note(session: AgentSession, wanted: tuple[str, ...] = ()) -> ChatMess
     if not tools:
         return None
     return ChatMessage.harness(
-        "Tools for this conversation that are not in your tool list; run them through "
-        "tool.call exactly as shown:\n" + door_text(tools),
+        "Tools for this conversation that are not in your tool list, run through "
+        "tool.call:\n" + door_text(tools),
         "tools",
     )
 
@@ -1546,6 +1579,9 @@ def build_agent_session(
         origin_kind=origin_kind,
     )
     parent_runtime = []
+    # The session's prompt base, read when a child starts (late-bound: the
+    # context is built below and its base is refreshed every turn).
+    parent_base: list = []
     orchestrator = _build_orchestrator(
         services,
         record,
@@ -1557,6 +1593,7 @@ def build_agent_session(
         gateway,
         activity_sink,
         parent_runtime=lambda: parent_runtime[0],
+        parent_base=lambda: parent_base[0]() if parent_base else None,
     )
     preparing("agents")
     tools = _build_tools(
@@ -1647,6 +1684,7 @@ def build_agent_session(
     context.checklist_reminder = _checklist_reminder(
         services, record.id, request=lambda: _last_request(context.history)
     )
+    parent_base.append(lambda: context.assembler_base)
     if hasattr(gateway.current, "budget_getter"):
 
         def visual_activity(event, payload):
@@ -1750,6 +1788,7 @@ def _build_orchestrator(
     caller: ModelCaller,
     activity_sink=None,
     parent_runtime=None,
+    parent_base=None,
 ):
     """Per-session orchestrator with the production scoped-loop runner."""
     from rinari.agents.orchestrator import AgentOrchestrator
@@ -1784,9 +1823,13 @@ def _build_orchestrator(
         sandbox_factory=sandbox_factory,
         parent_session_ctx=tool_ctx,
         worktrees=worktrees,
-        constitution="",  # subagents carry a scoped policy, not full identity
+        # The working rules, without identity or the parts about talking to
+        # the user: a child reports to its parent (audit 2026-11, D2).
+        constitution=subagent_constitution(load_constitution(services.ctx.home).text),
         soul="",
         runtime_policy="",
+        prepare_context=lambda *args: services.context.prepare(*args),
+        parent_base=parent_base,
         # A subagent's events land in the parent session, marked with the
         # agent's own session so they are not read as the parent's.
         event_sink=lambda sid, event, payload: _persist_event(

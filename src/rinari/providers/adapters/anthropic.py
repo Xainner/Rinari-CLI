@@ -242,6 +242,13 @@ class AnthropicAdapter(ProviderAdapter):
                         if delta.get("type") == "text_delta" and delta.get("text"):
                             content_parts.append(delta["text"])
                             on_delta(delta["text"])
+                        elif (
+                            delta.get("type") == "thinking_delta"
+                            and delta.get("thinking")
+                            and request.reasoning_observer is not None
+                        ):
+                            with contextlib.suppress(Exception):  # signs of life (C4)
+                                request.reasoning_observer(delta["thinking"])
                         elif delta.get("type") == "input_json_delta":
                             calls.append_json(
                                 _optional_int(event.get("index")), delta.get("partial_json")
@@ -652,8 +659,10 @@ def _convert_to_anthropic(
                         }
                     )
                 converted.append({"role": "assistant", "content": blocks})
-            else:
-                converted.append({"role": "assistant", "content": message.content or ""})
+            elif (message.content or "").strip():
+                converted.append({"role": "assistant", "content": message.content})
+            # An empty answer is left out: the API refuses empty content, and
+            # the messages around it merge (audit 2026-11, C5).
             continue
         content = message.content or ""
         if message.images:
@@ -684,7 +693,8 @@ def _merge_adjacent(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def _as_blocks(content: Any) -> list[dict[str, Any]]:
     if isinstance(content, str):
-        return [{"type": "text", "text": content}]
+        # An empty text block is refused by the API (C5).
+        return [{"type": "text", "text": content}] if content.strip() else []
     return list(content)
 
 

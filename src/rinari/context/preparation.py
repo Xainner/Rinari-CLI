@@ -171,7 +171,12 @@ def prepare(service, ctx, request, caller, rebuild, emit, cancel):
     try:
         cancel.throw_if_cancelled()
         record = service._ctx.session_repo.get(ctx.session_id)
-        previous = record.compact_state or {}
+        # A subagent has no record of its own: its state stays with its
+        # context, and it compacts like any conversation (audit 2026-11, D2).
+        detached = record is None
+        previous = (
+            getattr(ctx, "detached_compact_state", None) if detached else record.compact_state
+        ) or {}
         source_revision = history_revision(service, ctx)
         history = list(ctx.history)
         target = points["target_tokens"]
@@ -362,7 +367,11 @@ def prepare(service, ctx, request, caller, rebuild, emit, cancel):
             CompactState.from_dict(previous), extract_from_history(tuple(history)), history
         )
         state = merge_evidence(
-            carried, service.build_evidence(ctx.session_id, record.project_root_snapshot)
+            carried,
+            service.build_evidence(
+                ctx.session_id,
+                None if detached else record.project_root_snapshot,
+            ),
         ).to_dict()
         reasons = contradictions(summary, CompactState.from_dict(state))
         if reasons:
@@ -420,16 +429,19 @@ def prepare(service, ctx, request, caller, rebuild, emit, cancel):
             )
         checks["reduction"] = "passed"
         cancel.throw_if_cancelled()
-        with service._ctx.db.transaction():
-            fresh = service._ctx.session_repo.get(ctx.session_id)
-            if (
-                fresh.compact_state != record.compact_state
-                or history_revision(service, ctx) != source_revision
-            ):
-                raise ContextPreparationError(
-                    "Context changed while compacting. Retry with the current session state."
-                )
-            service._ctx.session_repo.update(dataclasses.replace(fresh, compact_state=state))
+        if detached:
+            ctx.detached_compact_state = state
+        else:
+            with service._ctx.db.transaction():
+                fresh = service._ctx.session_repo.get(ctx.session_id)
+                if (
+                    fresh.compact_state != record.compact_state
+                    or history_revision(service, ctx) != source_revision
+                ):
+                    raise ContextPreparationError(
+                        "Context changed while compacting. Retry with the current session state."
+                    )
+                service._ctx.session_repo.update(dataclasses.replace(fresh, compact_state=state))
         ctx.history.clear()
         ctx.history.extend(tail)
         ctx.compact_state_text = render(state)

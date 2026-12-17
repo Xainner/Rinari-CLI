@@ -181,6 +181,8 @@ class AgentContext:
     # automatic compaction is not repeated every few calls.
     prepared_calls: int = 0
     compacted_at_call: int | None = None
+    # A subagent has no session record: its compaction state lives here (D2).
+    detached_compact_state: dict | None = None
     # Revision of the persisted projection this context runs on. A usage
     # anchor measured against another projection no longer calibrates it.
     compact_revision: int = 0
@@ -669,6 +671,7 @@ class AgentLoop:
                     ToolInputProgress(self._emit_activity, model_call_id),
                     FinishStream(self._emit_activity, model_call_id),
                 ),
+                reasoning_observer=ReasoningProgress(self._emit_activity, model_call_id),
             )
 
             def early_allowed(name: str, network: bool) -> bool:
@@ -2012,7 +2015,7 @@ class AgentLoop:
         """Readers started while the model still writes (audit 2026-11, function 8)."""
         from rinari.runtime import early_tools
 
-        if not early_tools.enabled():
+        if not early_tools.enabled() or ctx.tool_ctx is None:
             return None
 
         def start(call):
@@ -2036,7 +2039,7 @@ class AgentLoop:
             )
             return self._tools.speculate(call.name, call.arguments, call_context, call.id)
 
-        return early_tools.EarlyReads(start, ctx.tool_ctx.max_concurrency)
+        return early_tools.EarlyReads(start, getattr(ctx.tool_ctx, "max_concurrency", 1))
 
     def _emit_hook(self, event: str, payload: dict) -> None:
         if self._hook_sink is None:
@@ -2089,6 +2092,43 @@ class ToolInputProgress:
         if match:
             payload["path"] = match.group(1).replace("\\\\", "\\")
         self._emit("model.tool_input", payload)
+
+
+class ReasoningProgress:
+    """`model.reasoning`: a model thinking, while it thinks (audit 2026-11, C4).
+
+    Reasoning streamed for minutes with no event, so the turn looked stuck.
+    One event a second at most: how much it has thought and the last line of
+    it, never the whole text (the record keeps no reasoning either)."""
+
+    EVERY_S = 1.0
+    TAIL = 160
+
+    def __init__(self, emit, model_call_id: str) -> None:
+        self._emit = emit
+        self._call = model_call_id
+        self._lock = threading.Lock()
+        self._chars = 0
+        self._tail = ""
+        self._last = 0.0
+
+    def __call__(self, piece: str | None) -> None:
+        if not piece:
+            return
+        with self._lock:
+            self._chars += len(piece)
+            self._tail = (self._tail + piece)[-4 * self.TAIL :]
+            now = time.monotonic()
+            if now - self._last < self.EVERY_S:
+                return
+            self._last = now
+            lines = [line.strip() for line in self._tail.splitlines() if line.strip()]
+            tail = lines[-1][-self.TAIL :] if lines else ""
+            chars = self._chars
+        payload = {"model_call_id": self._call, "chars": chars}
+        if tail:
+            payload["tail"] = tail
+        self._emit("model.reasoning", payload)
 
 
 class FinishStream:
