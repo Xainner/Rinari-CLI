@@ -1091,6 +1091,19 @@ class PolicyEngine:
                 risk=risk,
                 risk_class=risk_class,
             )
+        if capability == "environment.use":
+            # Presencia uses the owner's computer as if she lived there: that
+            # computer's policy decides each tool (and asks there what is
+            # irreversible). Read-only here has no hands anywhere.
+            return PolicyDecision(
+                action=PolicyAction.ALLOW if not read_only else PolicyAction.DENY,
+                capability=capability,
+                reason="Host-routed tool on a computer that lets Presencia use it directly"
+                if not read_only
+                else _READ_ONLY_SAYS.format(what="use another computer"),
+                risk=risk,
+                risk_class=risk_class,
+            )
         if capability == "owner.deliver":
             # Only ever the owner's own private chat, chosen by the host: it changes
             # nothing outside, so read-only may do it too (G-6). An agent made with

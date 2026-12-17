@@ -387,6 +387,10 @@ class TurnManager:
 
         # Errands between environments (plan «Entornos», E6a).
         self.errands = Errands(self)
+        from rinari.engine_protocol.direct_use import DirectUse
+
+        # Presencia on a server uses a computer directly (idea-presencia §7.2).
+        self.direct = DirectUse(self)
         # Nor leaves its turns open: one that died mid-turn is closed now.
         self.reconcile_orphan_turns()
         try:
@@ -1503,6 +1507,7 @@ class TurnManager:
                         message,
                         turn_id=turn_id,
                         memory_origin=turn.memory_origin,
+                        on_tool=self.direct.hook(turn),
                     )
                 else:
                     result = TurnResult(kind="compaction", content="", tool_calls=0, usage=None)
@@ -1512,6 +1517,7 @@ class TurnManager:
                     message,
                     turn_id=turn_id,
                     memory_origin=turn.memory_origin,
+                    on_tool=self.direct.hook(turn),
                 )
             turn.goal_result = result
             self._note_external(turn)
@@ -1641,6 +1647,19 @@ class TurnManager:
             self.children.after_turn(turn)
             self.hands.after_turn(turn)
             self.errands.after_turn(turn)
+            self.direct.after_turn(turn)
+
+    def _direct_model(self, turn: _ActiveTurn, record: Any) -> dict[str, Any]:
+        """A direct use's turn runs its one call with no model of its own
+        (`DirectCaller`); the conversation's real model answers the rest."""
+        if self.direct.spec(turn) is None:
+            return {}
+        from rinari.cli.agent_runtime import _caller_for
+
+        main = None
+        with contextlib.suppress(Exception):
+            main = _caller_for(self._services, record)
+        return {"model_caller": self.direct.caller(turn, main)}
 
     def _watch_processes(self, turn: _ActiveTurn, context: Any, processes: Any) -> None:
         """Tell the model what it has running, and what ends during the turn (#90)."""
@@ -1793,6 +1812,12 @@ class TurnManager:
                         else {}
                     ),
                     owner_text=_errand_owner_text(turn.origin),
+                    **(
+                        {"direct_host": lambda args, ctx: self.direct.request(turn, args, ctx)}
+                        if self.direct.offered(turn, record)
+                        else {}
+                    ),
+                    **self._direct_model(turn, record),
                 )
                 session.next_turn_command = turn.command
                 # A child born after its mother read external content keeps the
@@ -2503,8 +2528,9 @@ class TurnManager:
     def _desktop_host(self, turn: Any, record: Any) -> Any:
         """The owner's PC for a local turn, when the owner's switch allows it.
 
-        Not for a turn that runs elsewhere or came from a channel: using the
-        PC from outside is for later (idea-orbe.md CU-7).
+        Not for a turn that runs elsewhere or came from a channel. Presencia on
+        a server uses it through a direct use's turn here (idea-presencia §7.2),
+        which is a local turn.
         """
         if turn.remote_target or turn.channel:
             return None

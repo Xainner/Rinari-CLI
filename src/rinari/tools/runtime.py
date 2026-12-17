@@ -80,7 +80,14 @@ PEER_ORIGIN_DENIED_CAPABILITIES = frozenset(
 # A message from another agent session cannot plant a note that the owner
 # would later start with one click.
 PEER_ORIGIN_DENIED_TOOLS = frozenset(
-    {"agent.spawn", "agent.message", "agent.synthesize", "followup.suggest", "environment.errand"}
+    {
+        "agent.spawn",
+        "agent.message",
+        "agent.synthesize",
+        "followup.suggest",
+        "environment.errand",
+        "environment.use",
+    }
 )
 
 

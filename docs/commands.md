@@ -5762,10 +5762,13 @@ An environment is an Engine with its data folder: this computer, a server,
 another PC. Conversations live in one; devices and chats are only windows.
 
 - **Identity** (`environment_identity_v1`): the hello carries `environment`
-  `{id, name, name_set, public_key}`. `id` is the random identifier of
+  `{id, name, name_set, public_key, direct}`. `id` is the random identifier of
   `<home>/home-id` (`home_id` stays the digest of the folder's path, which two
   servers with the same path share). `name` is the machine's name until
   `environment.update {name}` sets one (`null` goes back; emits
+  `environment.changed`). `direct` (`environment_direct_v1`) says whether the
+  owner lets Presencia, living on a server, use this computer directly;
+  `environment.update {direct}` turns it on or off (also emits
   `environment.changed`). `public_key` is `x25519:<base64url>`: the pair is
   created with the environment, the private half is a secret in the
   credential store (`environment/private-key`) and never leaves the Engine.
@@ -5958,6 +5961,44 @@ another PC. Conversations live in one; devices and chats are only windows.
     an Engine stopped are interrupted when it starts again.
   - Every change of an errand emits `environment.errand.updated {errand}` for
     every window. Errand views never show `owner_message` nor `via`.
+- **Presencia uses a computer directly** (`environment_direct_v1`,
+  idea-presencia §7.2, RC-17). With `direct` on in a computer, Presencia
+  living on a server runs her own tools there as if she lived there.
+  - `host.declare`'s `environments` take `direct: true` for the computers
+    that allow it. Then Presencia's own conversation (never an errand's) may
+    call `environment.use {environment, tool, arguments}` (on demand): a tool
+    of the families fs, search, shell, process, git, documents, spreadsheets,
+    pdf, image, browser and desktop. The runtime facts mark those computers
+    `direct` and say how.
+  - The host gets `channel.requested` (binding `environment`, tool
+    `environment.use`) with `{run_id, environment {id, name}, tool,
+    arguments, from {session_id, title?, environment?}, owner_message?,
+    via?}`. The call waits for `channel.resolve` (10 minutes at most) with
+    `{ok: true, data: {ok, observation, images?: [{mime, data}], external?,
+    truncated?, error?: {code, message}}}`, or `{ok: false, error}` when it
+    could not reach the computer. The result says where it ran; its images
+    are kept in the conversation, and `external` marks the turn's guard for
+    outside content as if the tool had run here.
+  - In the computer, the host calls `environment.tool.run` with those fields
+    (refused while `direct` is off there). It returns `{run {run_id,
+    session_id}}` at once and runs the tool as a turn in that computer's
+    conversation of the asking one (`lineage_kind` `errand`, `brief.direct`
+    true), with that computer's permissions: approvals are asked there like
+    any other. The turn's origin is `{kind: environment, direct {run_id,
+    tool, arguments}, environment, session_id, request, owner_message?,
+    via?}`; it has no model of its own (a summary or a title uses the
+    conversation's model). A use that arrives while another runs waits for it.
+  - When it ends the Engine emits `environment.tool.finished {run {run_id,
+    session_id, turn_id, tool, ok, observation, images, truncated?, external,
+    error?}}`: `observation` is what the model reads of that tool, and the
+    images go as JPEG in base64 (4 at most).
+  - When the asking turn stops waiting (it was stopped, or 10 minutes
+    passed) the Engine emits `channel.cancelled {request_id, binding_id,
+    session_id, turn_id, reason: cancelled | timeout}`; this holds for any
+    channel call. The host then calls `environment.tool.cancel {run_id}` in
+    the computer: a running use is stopped, one waiting behind another never
+    starts (and its `environment.tool.finished` says so); `{cancelled:
+    running | queued | null}`.
 - **Continue a conversation in another environment** (`session_continue_v1`,
   plan «Entornos» E6b, D21, D22, R24, R29, R31). The Engines never talk to
   each other: the desktop app moves the package.

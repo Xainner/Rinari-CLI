@@ -19,6 +19,12 @@ HOSTS = {
     # goal.update exists only in a conversation whose goal is pursued.
     "goal": "goals",
 }
+# A tool whose host is not its family's.
+TOOL_HOSTS = {
+    # environment.use exists only in Presencia's conversation, with a computer
+    # that lets her use it directly.
+    "environment.use": "direct_host",
+}
 
 
 def availability(name: str, ctx=None) -> dict:
@@ -36,7 +42,7 @@ def availability(name: str, ctx=None) -> dict:
             "reason": f"Install {binary} and add it to PATH.",
             "requires": [binary],
         }
-    host = HOSTS.get(family)
+    host = TOOL_HOSTS.get(name) or HOSTS.get(family)
     if ctx is not None and host and getattr(ctx, host, None) is None:
         return {
             "available": False,

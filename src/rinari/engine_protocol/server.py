@@ -322,6 +322,9 @@ class EngineServer:
         # is interrupted, and the host learns it with environment.errand.get.
         self._turns.errands.here = self._errand_here
         self._turns.errands.recover()
+        # Presencia on a server uses this computer only when the owner allows it here.
+        self._turns.direct.here = self._errand_here
+        self._turns.direct.allowed = lambda: bool((self._environment_info() or {}).get("direct"))
         # Presencia opens chats the way session.create does (plan 0.4.6 §9.2).
         self._turns.hands.create_session = self._session_create
         # Every window lists a conversation as soon as it exists, whoever made it.
@@ -545,6 +548,8 @@ class EngineServer:
         self._dispatcher.register("environment.errand.report", self._turns.errands.report)
         self._dispatcher.register("environment.errand.list", self._turns.errands.list)
         self._dispatcher.register("environment.errand.get", self._turns.errands.get)
+        self._dispatcher.register("environment.tool.run", self._turns.direct.run)
+        self._dispatcher.register("environment.tool.cancel", self._turns.direct.cancel)
         # Continue a conversation in another environment (E6b).
         self._elsewhere = Elsewhere(
             self._services,
@@ -905,9 +910,19 @@ class EngineServer:
         return {"environment": self._environment_info(), "host": self._host.get()}
 
     def _environment_update(self, params: dict[str, Any]) -> dict[str, Any]:
-        if "name" not in params:
-            raise EngineProtocolError(INVALID_PARAMS, "Param 'name' is required (null resets it).")
-        environment = self._environment.rename(params.get("name"))
+        """`name` (null resets it) and/or `direct` (Presencia may use this computer
+        from a server, idea-presencia §7.2)."""
+        if "name" not in params and "direct" not in params:
+            raise EngineProtocolError(
+                INVALID_PARAMS, "Param 'name' (null resets it) or 'direct' is required."
+            )
+        if "direct" in params and not isinstance(params.get("direct"), bool):
+            raise EngineProtocolError(INVALID_PARAMS, "Param 'direct' must be a boolean.")
+        environment = self._environment.describe()
+        if "name" in params:
+            environment = self._environment.rename(params.get("name"))
+        if "direct" in params:
+            environment = self._environment.set_direct(params["direct"])
         self._turns.emit_external(event("environment.changed", {"environment": environment}))
         return {"environment": environment}
 

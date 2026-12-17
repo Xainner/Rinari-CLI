@@ -129,7 +129,11 @@ class EnvironmentIdentity:
             return False
 
     def describe(self) -> dict[str, Any]:
-        """``{id, name, public_key}``; the pair is created the first time."""
+        """``{id, name, name_set, public_key, direct}``; the pair is created the first time.
+
+        ``direct``: the owner lets Presencia, living on a server, use this
+        computer directly (idea-presencia §7.2, RC-17). Off until turned on.
+        """
         with self._lock:
             data = self._read()
             public_key = data.get("public_key")
@@ -149,6 +153,7 @@ class EnvironmentIdentity:
                 "name": _clean_name(data.get("name")) or _machine_name(),
                 "name_set": _clean_name(data.get("name")) is not None,
                 "public_key": public_key,
+                "direct": data.get("direct") is True,
             }
 
     def private_key(self) -> bytes | None:
@@ -201,6 +206,24 @@ class EnvironmentIdentity:
             except OSError as exc:
                 raise EngineProtocolError(
                     INVALID_PARAMS, f"Could not save the environment's name: {exc}"
+                ) from exc
+        return self.describe()
+
+    def set_direct(self, value: Any) -> dict[str, Any]:
+        """Whether Presencia, living on a server, may use this computer directly."""
+        if not isinstance(value, bool):
+            raise EngineProtocolError(INVALID_PARAMS, "Param 'direct' must be a boolean.")
+        with self._lock:
+            data = self._read()
+            if value:
+                data["direct"] = True
+            else:
+                data.pop("direct", None)
+            try:
+                self._write(data)
+            except OSError as exc:
+                raise EngineProtocolError(
+                    INVALID_PARAMS, f"Could not save the environment's settings: {exc}"
                 ) from exc
         return self.describe()
 
@@ -260,28 +283,34 @@ def parse_host(params: dict[str, Any]) -> dict[str, Any]:
 
 
 def _environment_list(value: Any) -> list[dict[str, Any]]:
-    """The other environments the host reaches: ``[{id, name, online}]``.
+    """The other environments the host reaches: ``[{id, name, online, direct?}]``.
 
     ``id`` is the environment's own id (its ``environment.id``); the host
-    routes an errand by it. This Engine is never in the list.
+    routes an errand by it. ``direct``: that environment lets Presencia use
+    it directly from here (environment.use). This Engine is never in the list.
     """
     if value is None:
         return []
-    shape = "Param 'environments' must be a list of {id, name, online}."
+    shape = "Param 'environments' must be a list of {id, name, online, direct?}."
     if not isinstance(value, list) or len(value) > MAX_ENVIRONMENTS:
         raise EngineProtocolError(INVALID_PARAMS, shape)
     seen: set[str] = set()
     environments: list[dict[str, Any]] = []
     for item in value:
-        if not isinstance(item, dict) or set(item) - {"id", "name", "online"}:
+        if not isinstance(item, dict) or set(item) - {"id", "name", "online", "direct"}:
             raise EngineProtocolError(INVALID_PARAMS, shape)
         env_id, name = item.get("id"), _clean_name(item.get("name"))
         if not isinstance(env_id, str) or not 1 <= len(env_id) <= MAX_LABEL or name is None:
             raise EngineProtocolError(INVALID_PARAMS, shape)
         if not isinstance(item.get("online"), bool) or env_id in seen:
             raise EngineProtocolError(INVALID_PARAMS, shape)
+        if not isinstance(item.get("direct", False), bool):
+            raise EngineProtocolError(INVALID_PARAMS, shape)
         seen.add(env_id)
-        environments.append({"id": env_id, "name": name, "online": item["online"]})
+        entry = {"id": env_id, "name": name, "online": item["online"]}
+        if item.get("direct") is True:
+            entry["direct"] = True
+        environments.append(entry)
     return environments
 
 

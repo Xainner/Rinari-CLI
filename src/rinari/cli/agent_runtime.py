@@ -293,22 +293,38 @@ def _owner_delivery_fact(services: ServiceContainer) -> str | None:
     )
 
 
-def _environments_fact(services: ServiceContainer) -> str | None:
-    """The owner's other environments this one reaches, in one line (plan «Entornos», E6a)."""
+def _environments_fact(services: ServiceContainer, *, direct: bool = False) -> str | None:
+    """The owner's other environments this one reaches, in one line (plan «Entornos», E6a).
+
+    With `direct` (Presencia, idea-presencia §7.2), the ones that let her use
+    them directly are marked, and the line says how.
+    """
     host = getattr(services, "host", None)
     if host is None or host.get() is None:
         return None
     environments = host.environments()
     if not environments:
         return None
-    listed = ", ".join(
-        f"{item['name']} ({'online' if item['online'] else 'offline'})" for item in environments
-    )
-    return (
+
+    def state(item: dict) -> str:
+        marks = ["online" if item["online"] else "offline"]
+        if direct and item.get("direct"):
+            marks.append("direct")
+        return ", ".join(marks)
+
+    listed = ", ".join(f"{item['name']} ({state(item)})" for item in environments)
+    line = (
         f"the owner's other environments reachable from here: {listed}. What needs one of "
         "them (files or programs on that computer) goes as an errand with environment.errand "
         "(run it through tool.call as announced in the conversation); its report wakes you here"
     )
+    if direct and any(item.get("direct") for item in environments):
+        line += (
+            ". On one marked direct you can also run your own tools yourself with "
+            "environment.use (files, terminal, git, documents, browser, desktop of that "
+            "computer), as if you lived there; the result comes back in the same call"
+        )
+    return line
 
 
 def _host_tools(services: ServiceContainer, tool_ctx: object) -> tuple[str, ...]:
@@ -331,6 +347,8 @@ def _host_tools(services: ServiceContainer, tool_ctx: object) -> tuple[str, ...]
         names.append("owner.deliver")
     if getattr(tool_ctx, "errand_host", None) is not None:
         names.append("environment.errand")
+    if getattr(tool_ctx, "direct_host", None) is not None:
+        names.append("environment.use")
     return tuple(names)
 
 
@@ -1453,6 +1471,7 @@ def build_agent_session(
     owner_host=None,
     errand_host=None,
     owner_text: str = "",
+    direct_host=None,
 ) -> AgentSession:
     def preparing(stage: str) -> None:
         if activity_sink is not None:
@@ -1542,6 +1561,7 @@ def build_agent_session(
         channel_host=channel_host,
         owner_host=owner_host,
         errand_host=errand_host,
+        direct_host=direct_host,
         owner_text=owner_text,
         host=getattr(services, "host", None),
         origin_kind=origin_kind,
@@ -1553,7 +1573,7 @@ def build_agent_session(
         root,
         token,
         # Subagents never inherit the owner's channel binding nor their chats.
-        replace(tool_ctx, channel_host=None, owner_host=None, errand_host=None),
+        replace(tool_ctx, channel_host=None, owner_host=None, errand_host=None, direct_host=None),
         policy,
         gateway,
         activity_sink,
@@ -3222,7 +3242,9 @@ def _run_turn_unlocked(
     # The owner's other environments, when this turn may send them an errand.
     environment.pop("environments", None)
     if getattr(session.context.tool_ctx, "errand_host", None) is not None:
-        errands = _environments_fact(services)
+        errands = _environments_fact(
+            services, direct=getattr(session.context.tool_ctx, "direct_host", None) is not None
+        )
         if errands:
             environment["environments"] = errands
     if environment != base.environment:

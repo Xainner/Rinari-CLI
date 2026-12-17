@@ -452,6 +452,17 @@ CAPABILITIES: dict[str, bool] = {
     # back with environment.errand.report, which wakes the conversation.
     # environment.errand.list / .get let a host that restarts catch up.
     "environment_errand_v1": True,
+    # idea-presencia §7.2, RC-17: Presencia on a server uses a computer directly.
+    # The computer's owner turns it on there (environment.update `direct`; the
+    # identity says `direct`). host.declare's environments take `direct`, and
+    # then Presencia's conversation may call environment.use (on demand): the
+    # host gets channel.requested (binding `environment`, tool environment.use)
+    # and answers with the result. On the computer the host calls
+    # environment.tool.run, which runs the tool in a conversation of its own
+    # with that computer's permissions; its end is environment.tool.finished.
+    # A call nobody waits for any more emits channel.cancelled here, and the
+    # host stops that use there with environment.tool.cancel.
+    "environment_direct_v1": True,
     # Plan «Entornos» E6b (D21, D22, R24, R29, R31): continue a conversation in
     # another environment. session.export writes a package (artifact
     # `exports/<export_id>.zip`) after its check, session.import makes the

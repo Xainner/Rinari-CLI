@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import threading
@@ -49,7 +50,8 @@ class ChannelBroker:
         # host reports how it ended (channel.delivery.report).
         self.accepted = {}
 
-    def call(self, turn, emit, tool, arguments, ctx):
+    def call(self, turn, emit, tool, arguments, ctx, *, wait_s: float = 120):
+        """Ask the host and wait for its answer: `wait_s` at most (and the turn's deadline)."""
         binding = turn.channel
         if not binding or tool not in binding["capabilities"] or not ctx.tool_call_id:
             return ToolResult(
@@ -75,18 +77,40 @@ class ChannelBroker:
             if identity in self.pending:
                 raise EngineProtocolError(INVALID_PARAMS, "Channel call already pending")
             self.pending[identity] = entry
+
+        def abandoned(reason: str) -> None:
+            # The host may still be working on it (a tool on another computer):
+            # it hears that nobody waits for it any more.
+            with contextlib.suppress(Exception):
+                emit(
+                    "channel.cancelled",
+                    {
+                        "request_id": identity,
+                        "binding_id": binding["binding_id"],
+                        "session_id": turn.session_id,
+                        "turn_id": turn.turn_id,
+                        "reason": reason,
+                    },
+                )
+
         try:
             emit("channel.requested", payload)
-            deadline = min(ctx.deadline_at or float("inf"), time.time() + 120)
+            deadline = min(ctx.deadline_at or float("inf"), time.time() + wait_s)
             while not wait.wait(0.05):
                 if ctx.cancellation:
-                    ctx.cancellation.throw_if_cancelled()
+                    try:
+                        ctx.cancellation.throw_if_cancelled()
+                    except BaseException:
+                        abandoned("cancelled")
+                        raise
                 if turn.cancel_requested.is_set() or turn.done.is_set():
+                    abandoned("cancelled")
                     return ToolResult(
                         ok=False,
                         error=ToolErrorInfo(ToolErrorCode.CANCELLED, "Channel call cancelled"),
                     )
                 if time.time() >= deadline:
+                    abandoned("timeout")
                     return ToolResult(
                         ok=False,
                         data={"delivery_id": identity, "state": "uncertain"},
