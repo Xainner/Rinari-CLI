@@ -125,6 +125,16 @@ class _QueuedPrompt:
     # Files queued with the message (audit 2026-11 D3), already prepared.
     attachments: list | None = None
     attachment_metadata: list | None = None
+    # A durable operation that came while another turn ran (`operation.start`
+    # with `when_busy: "queue"`): it starts with its own turn id and channel.
+    operation_id: str = ""
+    turn_id: str = ""
+    channel: dict | None = None
+    reasoning_effort: str | None = None
+    remote_target: dict | None = None
+    via: dict | None = None
+    command: str = ""
+    allow_unconfirmed_vision: bool = False
 
 
 #: How long a request waits for a turn that sent its end event to let go of
@@ -1126,7 +1136,12 @@ class TurnManager:
         command: str = "",
         origin: dict[str, Any] | None = None,
         via: dict | None = None,
+        when_busy: str = "refuse",
     ) -> dict[str, Any]:
+        """`when_busy` "queue": when another turn runs in the conversation (a
+        conversation several chats share, such as Presencia's), the operation
+        waits for it instead of failing with TURN_RUNNING; it starts next, with
+        its own turn id and channel."""
         if memory_origin not in {"interactive", "owner_channel", "automation"}:
             raise EngineProtocolError(
                 errors.INVALID_PARAMS,
@@ -1134,6 +1149,27 @@ class TurnManager:
             )
         with self._lock:
             turn_id = self._services.ctx.ids.new("turn")
+            if when_busy == "queue" and self._busy(session_id):
+                return self._queue_operation(
+                    _QueuedPrompt(
+                        message=message,
+                        origin=origin or {"kind": "user"},
+                        display_message=display_message,
+                        memory_origin=memory_origin,
+                        attachments=list(attachments or []) or None,
+                        attachment_metadata=list(attachment_metadata or []) or None,
+                        operation_id=operation_id,
+                        turn_id=turn_id,
+                        channel=channel,
+                        reasoning_effort=reasoning_effort,
+                        remote_target=remote_target,
+                        via=via,
+                        command=command,
+                        allow_unconfirmed_vision=allow_unconfirmed_vision,
+                    ),
+                    session_id,
+                    attachment_metadata or attachments,
+                )
             operation, claimed = self.operations.claim(
                 operation_id,
                 session_id,
@@ -1175,6 +1211,17 @@ class TurnManager:
             operation = self.operations.get(operation_id)
             if operation is None:
                 raise EngineProtocolError(errors.INVALID_PARAMS, "Unknown operation")
+            if operation["state"] == "queued":
+                pending = self._queue.get(operation["session_id"]) or collections.deque()
+                dropped = [item for item in pending if item.operation_id == operation_id]
+                for item in dropped:
+                    pending.remove(item)
+                if not pending:
+                    self._queue.pop(operation["session_id"], None)
+        if operation["state"] == "queued":
+            self._drop_queued(operation["session_id"], dropped)
+            return self.operations.get(operation_id) or operation
+        with self._lock:
             turn = self._turns.get(operation["turn_id"])
             if turn is not None and not turn.done.is_set():
                 turn.cancel_requested.set()
@@ -2269,7 +2316,7 @@ class TurnManager:
         # model; the list shows what the owner wrote.
         queued_texts = [
             (item.display_message or item.message)
-            if item.attachments or item.attachment_metadata
+            if item.attachments or item.attachment_metadata or item.operation_id
             else item.message
             for item in manual
         ]
@@ -2285,6 +2332,7 @@ class TurnManager:
         with self._lock:
             dropped = list(self._queue.pop(record.id, ()))
         self._emit(event("session.queue.updated", {"session_id": record.id, "pending": 0}))
+        self._drop_queued(record.id, [item for item in dropped if item.operation_id], emit=False)
         listener = self.queue_cleared
         if listener is not None and dropped:
             try:
@@ -2510,6 +2558,9 @@ class TurnManager:
                     {"session_id": session_id, "pending": self._pending_count(session_id)},
                 )
             )
+            if item.operation_id:
+                self._start_queued_operation(session_id, item)
+                return
             try:
                 self.start_turn(
                     session_id,
@@ -2524,6 +2575,121 @@ class TurnManager:
                 with self._lock:
                     self._queue.setdefault(session_id, collections.deque()).appendleft(item)
             return
+
+    # -- operations that wait for the conversation's turn --------------------
+
+    def _busy(self, session_id: str) -> bool:
+        """Whether a turn runs in the conversation, or messages wait for one."""
+        record = self._services.sessions.show(session_id)
+        return bool(self._queue.get(record.id)) or any(
+            not turn.done.is_set() and turn.session_id == record.id for turn in self._turns.values()
+        )
+
+    def _queue_operation(
+        self, item: _QueuedPrompt, session_id: str, attachments: list | None
+    ) -> dict[str, Any]:
+        """Called with the lock held."""
+        record = self._services.sessions.show(session_id)
+        operation, claimed = self.operations.claim(
+            item.operation_id,
+            record.id,
+            item.message,
+            item.reasoning_effort,
+            item.turn_id,
+            item.remote_target,
+            item.channel,
+            attachments,
+            memory_origin=item.memory_origin,
+            state="queued",
+        )
+        if not claimed:
+            return operation  # the same message again: what it became already
+        pending = self._queue.setdefault(record.id, collections.deque())
+        if len(pending) >= MAX_QUEUE_DEPTH:
+            self.operations.finish(item.turn_id, "failed")
+            raise EngineProtocolError(
+                errors.INVALID_PARAMS, f"Queue full ({MAX_QUEUE_DEPTH} pending)."
+            )
+        pending.append(item)
+        position = len(pending)
+        self._emit(event("session.queue.updated", {"session_id": record.id, "pending": position}))
+        return {**(self.operations.get(item.operation_id) or operation), "position": position}
+
+    def _start_queued_operation(self, session_id: str, item: _QueuedPrompt) -> None:
+        try:
+            self.start_turn(
+                session_id,
+                item.message,
+                item.reasoning_effort,
+                turn_id=item.turn_id,
+                remote_target=item.remote_target,
+                channel=item.channel,
+                operation_id=item.operation_id,
+                attachments=item.attachments,
+                attachment_metadata=item.attachment_metadata,
+                display_message=item.display_message,
+                allow_unconfirmed_vision=item.allow_unconfirmed_vision,
+                memory_origin=item.memory_origin,
+                command=item.command,
+                origin=item.origin,
+                via=item.via,
+            )
+        except EngineProtocolError as exc:
+            if exc.code == errors.TURN_RUNNING:
+                with self._lock:
+                    self._queue.setdefault(session_id, collections.deque()).appendleft(item)
+                return
+            # It can never start (the conversation was closed meanwhile): the
+            # client that queued it hears it ended.
+            self.operations.finish(item.turn_id, "failed")
+            self._emit(
+                event(
+                    "turn.failed",
+                    {
+                        "session_id": session_id,
+                        "turn_id": item.turn_id,
+                        "operation_id": item.operation_id,
+                        "error": {
+                            "code": exc.code,
+                            "message": exc.message,
+                            "retryable": False,
+                            "details": exc.details or {},
+                        },
+                    },
+                )
+            )
+            self._start_next_queued(session_id)
+            return
+        except Exception:
+            self.operations.finish(item.turn_id, "uncertain")
+            raise
+        self.operations.begin(item.turn_id)
+
+    def _drop_queued(
+        self, session_id: str, dropped: list[_QueuedPrompt], *, emit: bool = True
+    ) -> None:
+        """Queued operations that will not run: each ends as cancelled, and the
+        client that queued it hears so with its turn id."""
+        if emit and dropped:
+            self._emit(
+                event(
+                    "session.queue.updated",
+                    {"session_id": session_id, "pending": self._pending_count(session_id)},
+                )
+            )
+        for item in dropped:
+            self.operations.finish(item.turn_id, "cancelled")
+            self._emit(
+                event(
+                    "turn.cancelled",
+                    {
+                        "session_id": session_id,
+                        "turn_id": item.turn_id,
+                        "operation_id": item.operation_id,
+                        "queued": True,
+                    },
+                )
+            )
 
     # -- streaming callbacks (worker thread) --------------------------------
 

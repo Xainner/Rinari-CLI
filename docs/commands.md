@@ -5864,7 +5864,13 @@ another PC. Conversations live in one; devices and chats are only windows.
   fixed tool list, announced once in the conversation with their exact
   `tool.call`; read-only keeps only `channel.info` and
   `channel.delivery_get`. `operation.start` takes `command` like
-  `session.turn.start` (`operation_command_v1`). `channel.resolve` may answer
+  `session.turn.start` (`operation_command_v1`). With `when_busy: "queue"`
+  (`operation_queue_v1`) an operation that comes while another turn runs in the
+  conversation waits instead of failing with `TURN_RUNNING`: it answers
+  `{state: "queued", turn_id, position}`, starts next with that turn id and its
+  channel, and `operation.cancel` or `session.queue.clear` drop it with
+  `turn.cancelled {turn_id, operation_id, queued: true}`. It is for a
+  conversation several chats share, such as Presencia's. `channel.resolve` may answer
   `{accepted: true, delivery_id}` for a long send; the host then calls
   `channel.delivery.report {delivery_id, status: delivered | failed, reason?}`,
   and a failure leaves `channel.delivery.failed` in the conversation
