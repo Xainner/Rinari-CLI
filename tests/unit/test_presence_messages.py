@@ -434,6 +434,8 @@ def test_a_connector_inbox_wakes_her_only_when_its_result_changes(
     for name in ("reaches", "decision_for", "invoke"):
         monkeypatch.setattr(services.mcp, name, getattr(fake, name))
     desk = server._turns.autonomy.messages
+    # Only the calls below: the loop's own schedule is tested apart.
+    monkeypatch.setattr(desk, "_check_connectors", lambda now: None)
     for _ in range(3):
         desk._check_one(presence_messages.inbox(desk.settings(), inbox_id))
         server._turns.autonomy.tick()
@@ -456,3 +458,69 @@ def test_turning_her_on_or_off_tells_the_host(server) -> None:
     _presence(server)
     _ok(_call(server, "presence.set", {"enabled": False}))
     assert seen == [{"what": "settings"}, {"what": "settings"}]
+
+
+def test_the_owner_in_a_chat_sends_her_proposal_and_asks_for_replies(server) -> None:
+    _presence(server)
+    inbox_id = _page(server, {"who": "Ana", "mode": "propose"})
+    desk = server._turns.autonomy.messages
+    proposal = desk.call(
+        HERS, "messages.propose", {"inbox_id": inbox_id, "who": "Ana", "text": "Hola"}, False
+    )["proposal"]
+    # Her own turn cannot send what the owner has not approved.
+    with pytest.raises(InvalidUsageError):
+        desk.call(HERS, "messages.sent", {"proposal_id": proposal["id"]}, False)
+    # «Envíasela»: the owner's own message approves it.
+    sent = desk.call(OWNER, "messages.sent", {"proposal_id": proposal["id"]}, True)["reply"]
+    assert sent["status"] == "sent" and sent["how"] == "approved"
+    asked = desk.call(
+        OWNER, "messages.sent", {"inbox_id": inbox_id, "who": "Leo", "text": "Ya voy"}, True
+    )["reply"]
+    assert asked["how"] == "asked"
+
+
+def test_a_connector_inbox_is_checked_every_so_many_minutes(server, monkeypatch) -> None:
+    _presence(server)
+    # Its loop would check on the real clock meanwhile: the test drives it.
+    server._turns.autonomy.close()
+    settings = _setup(
+        server,
+        inboxes=[
+            {
+                "kind": "connector",
+                "name": "Correo",
+                "server": "mail",
+                "tool": "unread",
+                "every_minutes": 10,
+            },
+            {
+                "kind": "connector",
+                "name": "Off",
+                "server": "mail",
+                "tool": "unread",
+                "enabled": False,
+            },
+        ],
+    )
+    desk = server._turns.autonomy.messages
+    checked: list[str] = []
+    monkeypatch.setattr(desk, "_call_tool", lambda inbox: checked.append(inbox["id"]) or "same")
+
+    class _Now:
+        def __init__(self, target, args, name, daemon):
+            self.run = lambda: target(*args)
+
+        def start(self):
+            self.run()
+
+    monkeypatch.setattr("rinari.engine_protocol.message_desk.threading.Thread", _Now)
+    first = settings["inboxes"][0]["id"]
+    desk._check_connectors(1000.0)
+    desk._check_connectors(1000.0 + 9 * 60)
+    assert checked == [first]
+    desk._check_connectors(1000.0 + 10 * 60)
+    assert checked == [first, first]
+    # Off, nothing is checked.
+    _ok(_call(server, "presence.set", {"enabled": False}))
+    desk._check_connectors(1000.0 + 30 * 60)
+    assert checked == [first, first]

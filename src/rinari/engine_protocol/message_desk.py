@@ -411,7 +411,7 @@ class MessageDesk:
         if tool == "messages.propose":
             return self._propose(turn, args, now)
         if tool == "messages.sent":
-            return self._sent(args, now)
+            return self._sent(args, now, owner)
         raise InvalidUsageError(f"Unknown messages tool {tool!r}.")
 
     def _setup(self, args: dict[str, Any], owner: bool) -> dict[str, Any]:
@@ -539,12 +539,14 @@ class MessageDesk:
             self._autonomy._emit("presence.attention", {"kind": "proposal", "proposal": view})
         return {"proposal": view, "status": "waiting for the owner"}
 
-    def _sent(self, args: dict[str, Any], now: float) -> dict[str, Any]:
+    def _sent(self, args: dict[str, Any], now: float, owner: bool) -> dict[str, Any]:
         failed = args.get("failed") is True
         proposal_id = str(args.get("proposal_id") or "")
         if proposal_id:
             row = self._row(proposal_id)
-            if row["status"] not in ("sending", "approved"):
+            # The owner's own message («send it») approves a pending one too.
+            allowed = ("sending", "approved", "pending") if owner else ("sending", "approved")
+            if row["status"] not in allowed:
                 raise InvalidUsageError(
                     f"That reply is {row['status']}: only an approved one is sent."
                 )
@@ -571,7 +573,8 @@ class MessageDesk:
         rule = presence_messages.rule_for(
             settings, inbox_id, who, iso_utc(now), group=args.get("group") is True
         )
-        how = "auto" if rule and rule["mode"] == "auto" else "asked"
+        # In the owner's own turn they asked; otherwise she answered by a rule.
+        how = "asked" if owner else "auto"
         from rinari.engine_protocol.autonomy import _new_id
 
         reply_id = _new_id("rep")

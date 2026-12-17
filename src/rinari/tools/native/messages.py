@@ -38,7 +38,8 @@ PROPOSE_DESCRIPTION = (
     "send a proposed reply yourself before that."
 )
 SENT_DESCRIPTION = (
-    "Record a reply you sent: who, text, inbox_id (or proposal_id for one the owner approved). "
+    "Record a reply you sent: who, text, inbox_id, or proposal_id for one you proposed that the "
+    "owner approved (in the panel, or in their own message to you). "
     "failed: true with error when it could not be sent."
 )
 
