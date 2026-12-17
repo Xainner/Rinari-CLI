@@ -7820,7 +7820,8 @@
             "repo",
             "agency",
             "system",
-            "proposals"
+            "proposals",
+            "messages"
           ]
         },
         "session_id": {
@@ -7957,7 +7958,9 @@
           "enum": [
             "order",
             "schedule",
-            "pulse"
+            "pulse",
+            "messages",
+            "reply"
           ]
         },
         "order_id": {
