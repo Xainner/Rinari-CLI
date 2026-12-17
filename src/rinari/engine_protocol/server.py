@@ -5184,6 +5184,9 @@ class EngineServer:
         session_id = self._need_str(params, "session_id")
         channel = validate_channel(params.get("channel"))
         via = parse_via(params.get("via"))
+        when_busy = params.get("when_busy", "refuse")
+        if when_busy not in ("refuse", "queue"):
+            raise EngineProtocolError(INVALID_PARAMS, "Param 'when_busy' must be refuse or queue.")
         attachment_context, image_refs, metadata = _prepare_turn_attachments(
             self._services,
             session_id,
@@ -5222,6 +5225,7 @@ class EngineServer:
             command=command_name,
             origin=origin,
             via=via,
+            when_busy=when_busy,
         )
 
     def _operation_get(self, params: dict[str, Any]) -> dict[str, Any]:

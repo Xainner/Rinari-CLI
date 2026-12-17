@@ -63,7 +63,8 @@ class OperationStore:
 
     def project(self, row: sqlite3.Row) -> dict[str, Any]:
         state = row["state"]
-        if state in {"running", "cancelling"} and row["instance"] != self.instance:
+        # A queued operation waited in memory: another Engine never started it.
+        if state in {"running", "cancelling", "queued"} and row["instance"] != self.instance:
             state = "uncertain"
         return {key: row[key] for key in ("operation_id", "session_id", "turn_id", "updated")} | {
             "state": state,
@@ -82,7 +83,9 @@ class OperationStore:
         attachments: list | None = None,
         *,
         memory_origin: str = "automation",
+        state: str = "running",
     ) -> tuple[dict[str, Any], bool]:
+        """`state` "queued": it waits for the conversation's turn to end."""
         if memory_origin not in MEMORY_ORIGINS:
             raise EngineProtocolError(INVALID_PARAMS, "Invalid memory origin")
 
@@ -132,7 +135,7 @@ class OperationStore:
                     session_id,
                     turn_id,
                     self.instance,
-                    "running",
+                    state,
                     time.time(),
                     memory_origin,
                 ),
@@ -143,6 +146,15 @@ class OperationStore:
         with self.connect() as db:
             db.execute(
                 "UPDATE operations SET state=?, updated=? WHERE turn_id=? "
-                "AND instance=? AND state IN ('running', 'cancelling')",
+                "AND instance=? AND state IN ('running', 'cancelling', 'queued')",
                 (state, time.time(), turn_id, self.instance),
+            )
+
+    def begin(self, turn_id: str) -> None:
+        """A queued operation's turn started."""
+        with self.connect() as db:
+            db.execute(
+                "UPDATE operations SET state='running', updated=? WHERE turn_id=? "
+                "AND instance=? AND state='queued'",
+                (time.time(), turn_id, self.instance),
             )

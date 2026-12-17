@@ -420,6 +420,11 @@ CAPABILITIES: dict[str, bool] = {
     "channel_native_tools_v1": True,
     # operation.start takes `command` like session.turn.start (`/learn`, a skill).
     "operation_command_v1": True,
+    # operation.start {when_busy: "queue"}: while another turn runs in the
+    # conversation the operation waits (state "queued") and starts next with its
+    # own turn id and channel; operation.cancel or session.queue.clear drop it
+    # with turn.cancelled {queued: true}. For a conversation several chats share.
+    "operation_queue_v1": True,
     # mcp.content_trust.set {name, own_content}: a server whose results are the
     # owner's own content does not raise the guard of external content.
     "mcp_content_trust_v1": True,
