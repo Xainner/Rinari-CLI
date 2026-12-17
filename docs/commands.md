@@ -5792,7 +5792,12 @@ another PC. Conversations live in one; devices and chats are only windows.
   `operation.start` and `session.turn.steer` take `via {window: desktop |
   mobile | web | telegram | whatsapp | discord, device?, label?}`, set by the
   host. It is kept in the message's `origin.via`, in `turn.started.via` and in
-  `steer.applied.via`.
+  `steer.applied.via`. The model hears it as a harness note right after the
+  owner's message (`origin.source = "window"`, like the clock), only when the
+  place differs from the owner's previous message in that conversation (a chat,
+  the phone app, the web panel, another computer, or back to the app on this
+  computer, which sends no `via`). The last place is kept in the session state,
+  so compaction and turns that are not the owner's neither repeat nor reset it.
 - **What the owner has in front of them** (plan 0.4.6 §11.1):
   `session.turn.start` and `session.turn.steer` take `context {session_id}`,
   the chat the owner has open when they write from its side panel or with
