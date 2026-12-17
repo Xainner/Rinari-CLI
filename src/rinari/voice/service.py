@@ -48,6 +48,13 @@ CLOSING_S = 10.0
 ELEVENLABS_AGENT = "voice.elevenlabs.agent.v1"
 
 
+#: What «Escuchar una prueba» says, in the app's language.
+NOTE_SAMPLES = {
+    "es": "Hola, así suenan mis notas de voz.",
+    "en": "Hi, this is how my voice notes sound.",
+}
+
+
 def refused(message: str, reason: str, **data: Any) -> InvalidUsageError:
     """A call that cannot start or go on, with why as data: the app says it in
     the owner's language (`details.reason`), the model reads the message."""
@@ -135,6 +142,7 @@ class VoiceService:
         dispatcher.register("voice.key.clear", lambda p: self.settings.clear_key(p.get("layer")))
         dispatcher.register("voice.voices.list", self.voices)
         dispatcher.register("voice.voices.preview", self.voice_preview)
+        dispatcher.register("voice.notes.test", self.notes_test)
 
     # -- helpers ----------------------------------------------------------------
 
@@ -685,6 +693,11 @@ class VoiceService:
         except VoiceTransportError as exc:
             raise refused(str(exc), f"voice_{exc.reason}") from None
         self._previews = {v["id"]: v["preview_url"] for v in found if v.get("preview_url")}
+        # The models it can speak with (for voice notes); a listing that fails leaves
+        # the default.
+        models: list[dict[str, str]] = []
+        with contextlib.suppress(VoiceTransportError):
+            models = self.elevenlabs.models(secret)
         return {
             "voices": [
                 {
@@ -692,7 +705,25 @@ class VoiceService:
                     "has_preview": bool(item.get("preview_url")),
                 }
                 for item in found
-            ]
+            ],
+            "models": models,
+        }
+
+    def notes_test(self, params: dict[str, Any]) -> dict[str, Any]:
+        """A short voice note with the settings as they are, to hear them before use."""
+        from rinari.voice.speak import SpeakError, speak
+
+        language = params.get("language")
+        text = NOTE_SAMPLES.get(language if isinstance(language, str) else "", NOTE_SAMPLES["es"])
+        try:
+            said = speak(self.services, text)
+        except SpeakError as exc:
+            raise refused(exc.message, f"voice_note_{exc.code.lower()}") from None
+        return {
+            "mime": said["content_type"],
+            "data": base64.b64encode(said["data"]).decode("ascii"),
+            "voice": said["voice"],
+            **({"note": said["note"]} if said.get("note") else {}),
         }
 
     def voice_preview(self, params: dict[str, Any]) -> dict[str, Any]:

@@ -368,6 +368,10 @@ CAPABILITIES: dict[str, bool] = {
     # voice.voices.preview) and relays its WebSocket's events (voice.call.relay,
     # command and event); voice.voice.suggest drafts a voice from the Soul.
     "voice_layers_v2": True,
+    # Her voice notes with a voice of their own (voice settings `notes`):
+    # voice.notes.test says a short sample; voice.voices.list also gives the
+    # ElevenLabs models of the user's account.
+    "voice_notes_v1": True,
     "desktop_v1": True,
     # Level 3 of the hands (computer use): desktop.snapshot/click/type/key/
     # scroll/drag/clipboard, and desktop.set confirm_irreversible.
