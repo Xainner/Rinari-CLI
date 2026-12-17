@@ -19,7 +19,8 @@ DESCRIPTION = (
     "returns at once, and when the errand ends its report wakes this conversation, so end "
     "your turn instead of waiting. `environment` is its name as listed; `instruction` is "
     "self-contained: what to do, where, and what to report back (the owner's own message "
-    "travels with it on its own). Returns why it cannot go when that environment is offline."
+    "travels with it on its own). To an environment that is offline it waits and starts "
+    "when that one connects, where the host can keep it; otherwise it says why it cannot go."
 )
 SCHEMA = {
     "type": "object",

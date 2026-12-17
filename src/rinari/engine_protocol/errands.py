@@ -464,13 +464,10 @@ class Errands:
                 + ".",
                 {"environments": names},
             )
-        if not target["online"]:
-            return refuse(
-                ToolErrorCode.DEPENDENCY_ERROR,
-                f"«{target['name']}» is offline now, so the errand cannot go. Tell the owner; "
-                "it can go once that environment is back.",
-                {"environment": target["name"], "reason": "offline"},
-            )
+        # Offline (a PC turned off, its app closed): the host keeps the errand
+        # and starts it when that environment connects (living on the server,
+        # piece 6). A host that cannot keep it refuses, as before.
+        offline = not target["online"]
         instruction = str(args.get("instruction") or "").strip()
         if not instruction:
             return refuse(ToolErrorCode.INVALID_ARGUMENT, "Write the instruction.")
@@ -508,6 +505,8 @@ class Errands:
         }
         if turn.via:
             arguments["via"] = dict(turn.via)
+        if offline:
+            arguments["queue"] = True
         bound = SimpleNamespace(
             channel={"binding_id": ENVIRONMENT_BINDING, "capabilities": [ERRAND_TOOL]},
             operation_id=turn.operation_id or turn.turn_id,
@@ -520,6 +519,22 @@ class Errands:
         result = self._turns.channels.call(
             bound, self._turns._activity_cb(turn), ERRAND_TOOL, arguments, ctx
         )
+        if result.ok and offline and (result.data or {}).get("queued") is True:
+            self._emit(self.store.out_get(errand_id) or errand)
+            return ToolResult(
+                ok=True,
+                data={
+                    "errand_id": errand_id,
+                    "environment": target["name"],
+                    "state": "queued",
+                    "note": (
+                        f"«{target['name']}» is not connected now. The errand waits and starts "
+                        "when it connects; its report wakes this conversation then. Tell the "
+                        "owner it will run once that environment is back, and end your turn "
+                        "unless you have other work here. Do not poll it."
+                    ),
+                },
+            )
         if result.ok:
             data = result.data if isinstance(result.data, dict) else {}
             target_session = data.get("session_id")
