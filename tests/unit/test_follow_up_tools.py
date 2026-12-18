@@ -24,6 +24,8 @@ from rinari.tools.follow_ups import (
     AFTER_SKILLS_ACTIVATE,
     follow_ups,
 )
+from rinari.tools.output_contracts import output_schema
+from rinari.tools.schema import validate_against
 
 
 def _registry():
@@ -79,6 +81,8 @@ def test_a_spawned_agent_names_its_follow_ups_with_the_call_capability_search_gi
     block = result.data["follow_up_tools"]
     assert [row["name"] for row in block["tools"]] == list(AFTER_AGENT_SPAWN)
     assert "tool.call" in block["note"]
+    # The call is already here: no activation round trip first.
+    assert "capability.activate is not needed" in block["note"]
     # The very text a search gives for the same tool, so the model can run it as is.
     search = registry.get("capability.search").handler({"query": "agent.message"}, ctx)
     given = next(row for row in search.data["results"] if row["name"] == "agent.message")
@@ -160,6 +164,10 @@ def test_a_started_process_names_logs_wait_and_signal(tmp_path):
         background = shell_exec({"argv": [*argv, "x"], "background": True}, ctx)
         assert background.ok and "tools" not in background.data["follow_up_tools"]
         assert "process.logs" in background.data["follow_up_tools"]["note"]
+        # It must also pass shell.exec's output contract, or the runtime turns
+        # the start into a failure and the follow-ups never reach the model
+        # (seen in the two-model battery: exit_code is null while it runs).
+        assert validate_against(output_schema("shell.exec"), background.data) == []
     finally:
         ctx.processes.stop_all(include_persistent=True)
 

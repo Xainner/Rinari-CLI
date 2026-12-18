@@ -58,7 +58,12 @@ def follow_ups(ctx: Any, names: tuple[str, ...]) -> dict[str, Any] | None:
         block["tools"] = [how_to_call(registry.get(name)) for name in fresh]
     notes = []
     if fresh:
-        notes.append(f"Not in your tool list: run them through {DOOR_TOOL} exactly as each shows.")
+        # Two-model battery: "not in your list" alone sent models to
+        # capability.activate first, a round trip that returns this same call.
+        notes.append(
+            f"Each comes with its schema and exact {DOOR_TOOL}, so capability.activate is "
+            f"not needed: run them through {DOOR_TOOL} as each shows."
+        )
     if given:
         notes.append(
             f"{', '.join(given)}: through {DOOR_TOOL}, as an earlier result in this "
