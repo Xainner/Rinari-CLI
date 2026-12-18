@@ -679,3 +679,36 @@ def test_a_connector_inbox_is_checked_every_so_many_minutes(server, monkeypatch)
     _ok(_call(server, "presence.set", {"enabled": False}))
     desk._check_connectors(1000.0 + 30 * 60)
     assert checked == [first, first]
+
+
+# -- what she knows of her inboxes without asking -------------------------------------
+
+
+def test_her_context_names_the_inboxes_the_owner_set_up(server, services) -> None:
+    from rinari.cli import agent_runtime
+
+    sid = _presence(server)
+    record = services.sessions.show(sid)
+    assert "inboxes" not in agent_runtime._runtime_facts(services, record)
+    _setup(
+        server,
+        inboxes=[
+            PAGE,
+            {
+                "kind": "browser",
+                "name": "Otro",
+                "url": "https://otro.example.com/",
+                "enabled": False,
+            },
+            {"kind": "connector", "name": "Correo", "server": "correo", "tool": "list_unread"},
+        ],
+    )
+    fact = agent_runtime._runtime_facts(services, record)["inboxes"]
+    # Whatever the owner set up, by its own name; a disabled one is not listed.
+    assert "Chat web (a web page), Correo (a connector tool)" in fact
+    assert "Otro" not in fact and "«check my Chat web»" in fact
+    assert "not through an app of the same name on the owner's desktop" in fact
+    # Only in her conversation.
+    other = _ok(_call(server, "session.create", {"cwd": str(services.ctx.home), "chat": True}))
+    plain = services.sessions.show(other["session"]["id"])
+    assert "inboxes" not in agent_runtime._runtime_facts(services, plain)

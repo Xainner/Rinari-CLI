@@ -246,6 +246,10 @@ def _runtime_facts(services: ServiceContainer, record: SessionRecord) -> dict[st
     delivery = _owner_delivery_fact(services)
     if delivery:
         facts["owner_chat"] = delivery
+    if getattr(record, "lineage_kind", None) == "presence":
+        inboxes = _inboxes_fact(services)
+        if inboxes:
+            facts["inboxes"] = inboxes
     # Long work: launch it, end the turn, be woken (Ideas-2, 23-oct). The one
     # place that says it (audit 2026-11 D6: it was also a runtime-policy line).
     facts["long_work"] = (
@@ -300,6 +304,35 @@ def _owner_delivery_fact(services: ServiceContainer) -> str | None:
         "owner.deliver sends text and files to the owner's own chat on "
         f"{', '.join(delivery['channels'])} when they ask to leave something there "
         "(run it through tool.call as announced in the conversation)"
+    )
+
+
+def _inboxes_fact(services: ServiceContainer) -> str | None:
+    """Presencia's inboxes, whatever the owner set up, in one line. Asked to check
+    a messenger the owner keeps as a page inbox, she opened the app of the same
+    name on the owner's desktop: nothing in her context said the inbox was
+    there (2026-12-18)."""
+    try:
+        from rinari import presence_messages
+
+        inboxes = [
+            item
+            for item in presence_messages.messages(services.ctx).get("inboxes") or []
+            if item.get("enabled")
+        ]
+    except Exception:
+        return None
+    if not inboxes:
+        return None
+    listed = ", ".join(
+        f"{item['name']} ({'a web page' if item['kind'] == 'browser' else 'a connector tool'})"
+        for item in inboxes
+    )
+    return (
+        f"the owner's inboxes you watch: {listed}. Asked about one of them by its name "
+        f"(«check my {inboxes[0]['name']}»), read and answer it through that inbox "
+        "(messages.setup list says where a page is open), not through an app of the same "
+        "name on the owner's desktop"
     )
 
 
