@@ -332,7 +332,9 @@ def _environments_fact(services: ServiceContainer, *, direct: bool = False) -> s
         line += (
             ". On one marked direct you can also run your own tools yourself with "
             "environment.use (files, terminal, git, documents, browser, desktop of that "
-            "computer), as if you lived there; the result comes back in the same call"
+            "computer), as if you lived there; the result comes back in the same call. "
+            "What you open there (a browser tab, a window) stays there: keep using or close "
+            "it through environment.use too, since your own browser and desktop tools act here"
         )
     return line
 
