@@ -219,3 +219,161 @@ def test_a_search_answers_one_line_per_match_and_the_schema_only_for_the_best() 
     assert rows[0]["description"] == "Send a message to a channel."
     assert "diagnostics" not in result.data
     assert len(json.dumps(result.data)) < 5_000
+
+
+# ---------------------------------------------------------------------------
+# Review 2026-12, A5: whole words, no words under three letters, and the +5 of
+# a chosen service only when it fits. In 4 of 31 real searches the first
+# result had nothing to do with the query; those four run below against a
+# neutral catalog shaped like the one they ran on.
+# ---------------------------------------------------------------------------
+
+
+def _chosen_image_service() -> list[ToolDefinition]:
+    from types import SimpleNamespace
+
+    from rinari.tools.native.image_create import image_create_tools
+
+    service = SimpleNamespace(default_label=lambda: "Pixel Service")
+    host = SimpleNamespace(service=service, run=None, classify=None, precheck=None)
+    return image_create_tools(host)
+
+
+def _mcp(server: str, name: str, description: str) -> ToolDefinition:
+    return _tool(
+        f"mcp.{server.replace(' ', '_')}.{name}",
+        description,
+        manifest={"source": "mcp", "server": server},
+    )
+
+
+def _neutral_catalog(*extra: ToolDefinition) -> ToolRegistry:
+    registry = ToolRegistry()
+    registry.register_all(_chosen_image_service())
+    registry.register_all(
+        [
+            _tool(
+                "schedule.propose",
+                "Schedule a task when the owner asks for something to happen later or "
+                "repeatedly: a reminder, a prompt that runs at that time, or a shell command "
+                "that runs without the model (kind command). Once, at an interval, daily, "
+                "weekly or by cron.",
+            ),
+            _tool("schedule.list", "List the scheduled tasks of this conversation."),
+            _tool("schedule.cancel", "Cancel a scheduled task."),
+            _tool(
+                "shell.exec",
+                "Run a shell command in the project folder and return its output.",
+                risk="high",
+            ),
+            _tool(
+                "process.start",
+                "Start a long-running command in the background (a dev server or a "
+                "watcher) and return a handle to follow it.",
+                risk="high",
+            ),
+            _tool("agent.message", "Send a message to a subagent that is still running."),
+            _tool("fs.read", "Read a text file of the project."),
+            _tool("web.fetch", "Fetch a web page and return its text.", source="web"),
+            _tool("memory.remember", "Remember a fact about the owner for later conversations."),
+            _tool("lsp.references", "Find the references to a symbol in the code."),
+            _mcp("Media Studio", "account_preferences", "Show the account preferences."),
+            _mcp(
+                "Media Studio",
+                "generate_video",
+                "Generate a video from a prompt, optionally starting from a reference image.",
+            ),
+            _mcp("Media Studio", "generate_image", "Generate an image from a prompt."),
+            _mcp("Media Studio", "edit_image", "Edit an image with a text instruction."),
+            _mcp("Media Studio", "upscale_image", "Make an image larger."),
+            _mcp("Media Studio", "list_jobs", "List the jobs of the studio."),
+            _mcp("Media Studio", "get_job", "Get one job with its result."),
+            _mcp("Media Studio", "delete_media", "Delete a media item."),
+            _mcp("Media Studio", "studio_status", "Status of the studio and its providers."),
+            _mcp(
+                "Desktop",
+                "run_shell_command",
+                "Run a shell command on this computer and return its output.",
+            ),
+            _mcp("Desktop", "run_task", "Run a saved task now."),
+            _mcp("Desktop", "list_windows", "List the open windows."),
+            *extra,
+        ]
+    )
+    return registry
+
+
+def _names(registry: ToolRegistry, query: str, limit: int = 10) -> list[str]:
+    return [row["name"] for row in search_capabilities(registry, query, limit=limit)]
+
+
+def test_a_chat_query_finds_no_image_tool_from_a_stray_word():
+    """«to» matched inside nearly every description and gave the chosen image
+    service its +5: the first four answers were image.*."""
+    query = "whatsapp bot send message to group"
+    names = _names(_neutral_catalog(), query)
+    assert names and not [name for name in names if name.startswith("image.")], names
+    chat = _mcp("Chat Bridge", "send_message", "Send a text message to a chat or a group.")
+    assert _names(_neutral_catalog(chat), query)[0] == "mcp.Chat_Bridge.send_message"
+
+
+def test_a_video_query_is_not_taken_by_the_chosen_image_service():
+    """The image tools match «generate» and «image» too, but a video tool names
+    «video» and they do not: their +5 no longer outranks it."""
+    query = "NovaClip H3 generate video with reference image"
+    assert _names(_neutral_catalog(), query)[0] == "mcp.Media_Studio.generate_video"
+
+
+def test_a_query_that_names_a_server_and_writes_in_spanish_finds_its_tool():
+    """«editar imagen … Media Studio»: every tool of the server tied on the
+    server's name, so the alphabet chose (account_preferences)."""
+    query = "editar imagen existente img2img inpaint Media Studio"
+    assert _names(_neutral_catalog(), query)[0] == "mcp.Media_Studio.edit_image"
+
+
+def test_a_scheduled_command_query_finds_the_scheduler():
+    """«run shell command» in a name answered half of the query; the scheduler,
+    which runs commands on a schedule, was outside the top four."""
+    query = "scheduled task run shell command periodically"
+    assert _names(_neutral_catalog(), query)[0] == "schedule.propose"
+
+
+def test_words_match_whole_never_inside_another_word():
+    registry = ToolRegistry()
+    registry.register_all(
+        [
+            _tool("demo.tool", "A tool that does both things for a robot."),
+            _tool("demo.scheduler", "Shows the images that were scheduled."),
+        ]
+    )
+    assert _names(registry, "to") == []
+    assert _names(registry, "bot") == []
+    assert _names(registry, "schedule image") == ["demo.scheduler"]
+
+
+def test_words_under_three_letters_are_ignored_unless_they_are_all_there_is():
+    registry = ToolRegistry()
+    registry.register_all(
+        [
+            _tool("demo.send", "Send a note to a contact."),
+            _tool("demo.ui", "Open the ui."),
+        ]
+    )
+    # «to» and «a» would match the first tool; only «open» counts.
+    assert _names(registry, "open to a") == ["demo.ui"]
+    assert _names(registry, "ui") == ["demo.ui"]
+
+
+def test_a_chosen_service_needs_two_words_of_the_query_for_its_boost(tmp_path):
+    registry = _neutral_catalog()
+    # «the» is filler: «background» alone is one word of the query.
+    one = search_capabilities(registry, "describe the background music")
+    assert one[0]["name"] == "image.remove_background"
+    assert not [row["name"] for row in one if row.get("_owner_choice")]
+    tool = capability_search_tool(registry)
+    stray = tool.handler({"query": "describe the background music"}, _ctx(tmp_path))
+    assert "The owner chose a service" not in stray.data["guidance"]
+    fits = tool.handler({"query": "remove the background of this image"}, _ctx(tmp_path))
+    assert fits.data["results"][0]["name"] == "image.remove_background"
+    assert fits.data["guidance"].startswith("The owner chose a service for this: use ")
+    assert all("_owner_choice" not in row for row in fits.data["results"])

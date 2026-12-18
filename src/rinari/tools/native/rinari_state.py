@@ -160,7 +160,7 @@ def rinari_state_tools(host: RinariStateHost) -> list[ToolDefinition]:
         ),
         tool(
             "rinari.sessions",
-            "Find your conversations (sessions): newest first, filtered by text in the title "
+            "Search your conversations (sessions): newest first, filtered by text in the title "
             "or messages, kind, model alias or date. Returns ids, titles, model, turn count "
             "and how the last turn ended.",
             {
