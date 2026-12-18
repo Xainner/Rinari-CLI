@@ -29,6 +29,7 @@ from rinari.tools.definition import (
 
 MAX_ITEMS = 20
 MAX_ENTRIES = 8
+MAX_CAPTION_CHARS = 200
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "[::1]", "::1", "0.0.0.0"}
 _OFFICE = {".docx", ".doc", ".pptx", ".ppt", ".xlsx", ".xls", ".odt", ".ods", ".odp"}
 _SHEET = {".csv", ".tsv"}
@@ -60,7 +61,10 @@ INPUT_SCHEMA: dict[str, Any] = {
                 "properties": {
                     "path": {"type": "string"},
                     "url": {"type": "string"},
-                    "caption": {"type": "string", "maxLength": 200},
+                    # No maxLength: the handler trims a long caption to
+                    # MAX_CAPTION_CHARS instead of failing the call (review
+                    # 2026-12, A8).
+                    "caption": {"type": "string"},
                 },
             },
         },
@@ -260,7 +264,7 @@ def _present(arguments: dict, ctx: ToolContext) -> ToolResult:
         if not isinstance(entry, dict):
             return _fail(ToolErrorCode.INVALID_ARGUMENT, f"item {index} must be an object")
         caption = entry.get("caption") if isinstance(entry.get("caption"), str) else ""
-        caption = " ".join(caption.split())[:200]
+        caption = " ".join(caption.split())[:MAX_CAPTION_CHARS]
         path, url = entry.get("path"), entry.get("url")
         if bool(path) == bool(url):
             return _fail(ToolErrorCode.INVALID_ARGUMENT, f"item {index}: give a path or a url")

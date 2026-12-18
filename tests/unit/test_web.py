@@ -739,3 +739,38 @@ def test_web_download_keeps_the_servers_or_the_asked_name(tmp_path, app_ctx) -> 
     assert asked.ok and asked.data["uri"].endswith("/downloads/Pico-ficha.png")
     plain = _tool("web.download").handler({"url": bare}, ctx)
     assert plain.ok and plain.data["uri"].endswith("/downloads/rvl_dl_bare.png")
+
+
+def test_a_403_says_the_site_will_refuse_again_and_where_else_to_look(tmp_path) -> None:
+    """Review 2026-12, A3: «HTTP 403 (authentication/forbidden)» sent a model back
+    to the same site three times. The client stays as it is; the answer says the
+    refusal will repeat and names the other routes."""
+
+    def refuse(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(403, text="Forbidden")
+
+    ctx = _ctx(tmp_path, web=_factory(refuse))
+    for name in ("web.fetch", "web.open", "web.download"):
+        result = _tool(name).handler({"url": "https://blocked.example/report"}, ctx)
+        assert not result.ok, name
+        error = result.error
+        assert error.code.value == "PERMISSION_DENIED" and error.retryable is False, name
+        assert "blocked.example" in error.message, name
+        assert "rejected this client and will reject it again" in error.message, name
+        assert "http.request" in error.message and "browser" in error.message, name
+        assert error.details == {"status": 403, "url": "https://blocked.example/report"}
+
+    search = _tool("web.search").handler({"query": "anything"}, ctx)
+    assert not search.ok and search.error.code.value == "PERMISSION_DENIED"
+    assert "do not retry web.search" in search.error.message
+    assert search.error.details == {"status": 403, "query": "anything"}
+
+
+def test_other_http_errors_keep_their_message(tmp_path) -> None:
+    ctx = _ctx(
+        tmp_path,
+        web=_factory(_handler({"https://ex.com/x": httpx.Response(401, text="who are you")})),
+    )
+    result = _tool("web.fetch").handler({"url": "https://ex.com/x"}, ctx)
+    assert not result.ok
+    assert result.error.message == "HTTP 401 (authentication/forbidden)"

@@ -168,3 +168,35 @@ def test_search_tools_run_through_policy_as_read(proj) -> None:
     result = runtime.execute("search.regex", {"pattern": "handle"}, _ctx(proj))
     assert result.ok, result.error
     assert "src/app.py" in {m["file"] for m in result.data["matches"]}
+
+
+def test_a_search_with_no_text_file_to_read_says_so(tmp_path) -> None:
+    """Review 2026-12, A11: an empty search over a PDF, or over nothing at all, came
+    back as a plain «no matches»; models changed the pattern three times."""
+    from rinari.tools.native.fs import fs_search_text
+
+    root = tmp_path / "docs"
+    (root / "empty").mkdir(parents=True)
+    (root / "report.pdf").write_bytes(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n1 0 obj\n<<>>\nstream\x00\x01")
+    ctx = _ctx(root)
+
+    for result in (
+        fs_search_text({"path": "report.pdf", "pattern": "revenue"}, ctx),
+        search_regex({"pattern": "revenue"}, ctx),
+        # A regex-looking pattern does not hide it behind the regex hint.
+        fs_search_text({"pattern": "revenue|income"}, ctx),
+    ):
+        assert result.ok and result.data["matches"] == []
+        note = result.data["note"]
+        assert note.startswith("No text file was searched"), note
+        assert "report.pdf" in note and "documents.read" in note
+
+    nothing = search_regex({"path": "empty", "pattern": "revenue"}, ctx)
+    assert nothing.ok and nothing.data["files_searched"] == 0
+    assert nothing.data["note"].startswith("No file was searched")
+    filtered = fs_search_text({"pattern": "revenue", "include": "*.txt"}, ctx)
+    assert "include='*.txt'" in filtered.data["note"]
+
+    (root / "notes.txt").write_text("nothing about money", encoding="utf-8")
+    searched = fs_search_text({"pattern": "revenue"}, ctx)
+    assert searched.ok and searched.data["matches"] == [] and "note" not in searched.data

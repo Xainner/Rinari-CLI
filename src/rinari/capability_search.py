@@ -16,6 +16,8 @@ ships in v1.
 
 from __future__ import annotations
 
+import functools
+import math
 import re
 import unicodedata
 from collections.abc import Callable
@@ -72,12 +74,106 @@ _INTENT_TERMS = {
 }
 
 
+# Review 2026-12, A5: the search matched pieces of words («to» in «tool»,
+# «bot» in «both») and gave the +5 of a chosen service for one such piece; in
+# 4 of 31 real searches the first result had nothing to do with the query.
+#
+# Words shorter than this say nothing on their own («to», «de», «a»). A query
+# made only of them still searches with them, as whole words.
+MIN_TERM_CHARS = 3
+# Filler words still rank (wait.for carries one in its name), but they do not
+# count toward the two words a chosen service needs: «the background» is one.
+_FILLER = frozenset(
+    {
+        "the", "and", "for", "with", "from", "into", "onto", "this", "that", "these",
+        "those", "you", "your", "our", "are", "was", "has", "have", "can", "its", "but",
+        "not", "any", "all", "some", "then", "than", "via",
+        "los", "las", "del", "una", "uno", "unos", "unas", "con", "para", "por", "que",
+        "como", "pero", "sin", "sus", "mis", "tus", "este", "esta", "esto", "estos",
+        "estas", "ese", "esa", "eso", "hay", "mas",
+    }
+)  # fmt: skip
+# A query word and a word of a tool are the same word when one is the other
+# plus a short ending: schedule/scheduled, image/images/imagen, edit/editar,
+# periodic/periodically. Never a piece inside another word.
+_ENDING_CHARS = 4
+_LETTER = r"[^\W_]"
+_CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+# Words of the query a chosen service must match to get its +5.
+_CONFIGURED_MIN_TERMS = 2
+_IN_NAME = 3
+_IN_DESCRIPTION = 1
+
+
+def _fold(text: str) -> str:
+    """Lowercase without accents: «configuración» is «configuracion»."""
+    text = str(text or "").lower()
+    if text.isascii():
+        return text
+    return "".join(c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c))
+
+
 def _terms(text: str) -> list[str]:
-    normalized = "".join(
-        c for c in unicodedata.normalize("NFKD", text.lower()) if not unicodedata.combining(c)
+    folded = _fold(text)
+    words = re.findall(r"[^\W_]+", folded)
+    words = [w for w in words if len(w) >= MIN_TERM_CHARS] or words
+    # A name or a piece of one («tool_7», «fs.read», «get_job») also counts
+    # whole: split, «tool_7» would only say «tool».
+    names = [
+        token
+        for token in (raw.strip("._-") for raw in re.findall(r"[\w.-]+", folded))
+        if _is_name(token)
+    ]
+    return list(
+        dict.fromkeys([*names, *words, *(_INTENT_TERMS[w] for w in words if w in _INTENT_TERMS)])
     )
-    words = re.findall(r"[\w.-]+", normalized)
-    return list(dict.fromkeys([*words, *(_INTENT_TERMS[w] for w in words if w in _INTENT_TERMS)]))
+
+
+def _is_name(term: str) -> bool:
+    return bool(re.search(r"[._-]", term)) and bool(re.search(r"[^\W_]", term))
+
+
+@functools.lru_cache(maxsize=512)
+def _word(term: str) -> re.Pattern[str]:
+    """`term` as a whole word, give or take a short ending on either side.
+
+    A name («tool_7») matches only whole: not inside «tool_70» or
+    «fs.read_lines».
+    """
+    escaped = re.escape(term)
+    if _is_name(term):
+        return re.compile(rf"(?<![\w-]){escaped}(?![\w-])")
+    if len(term) < MIN_TERM_CHARS:
+        forms = [escaped]
+    elif len(term) == MIN_TERM_CHARS:
+        forms = [escaped + "s?"]
+    else:
+        forms = [escaped + f"{_LETTER}{{0,{_ENDING_CHARS}}}"]
+        if len(term) > 4 and term.endswith("e"):  # schedule → scheduling
+            forms.append(re.escape(term[:-1]) + f"{_LETTER}{{1,{_ENDING_CHARS}}}")
+        forms += [re.escape(term[:k]) for k in range(max(4, len(term) - _ENDING_CHARS), len(term))]
+    return re.compile(rf"(?<!{_LETTER})(?:{'|'.join(forms)})(?!{_LETTER})")
+
+
+def _hits(name: str, description: str, terms: list[str]) -> dict[str, int]:
+    """Each query word found, weighted by where: in the name or the description.
+
+    A word counts once: a verbose description must not win merely by
+    repeating keywords. Names are also read split at camelCase (listPets).
+    """
+    in_name = _fold(f"{name} {_CAMEL.sub(' ', name)}")
+    in_description = _fold(description)
+    found: dict[str, int] = {}
+    for term in terms:
+        # Every form of a word starts with its first four letters: a plain
+        # substring test skips the regex for most tools.
+        head = term[:4]
+        pattern = _word(term)
+        if head in in_name and pattern.search(in_name):
+            found[term] = _IN_NAME
+        elif head in in_description and pattern.search(in_description):
+            found[term] = _IN_DESCRIPTION
+    return found
 
 
 def classify_source(tool: ToolDefinition) -> str:
@@ -118,6 +214,10 @@ def brief(text: str, limit: int = BRIEF_CHARS) -> str:
     return line if len(line) <= limit else line[: limit - 1].rstrip() + "…"
 
 
+# Marks, inside search_capabilities' rows, the chosen service that got its +5.
+_PREFERRED = "_owner_choice"
+
+
 def search_capabilities(
     registry: ToolRegistry,
     query: str,
@@ -131,35 +231,40 @@ def search_capabilities(
     ]
     if extra_sources is not None:
         candidates.extend(extra_sources())
-    scored: list[tuple[float, str, ToolDefinition]] = []
+    tools: list[ToolDefinition] = []
     seen: set[str] = set()
     for tool in candidates:
-        if tool.name in seen:
+        if tool.name not in seen:
+            seen.add(tool.name)
+            tools.append(tool)
+    hits = {tool.name: _hits(tool.name, tool.description, terms) for tool in tools}
+    weights = _weights(terms, list(hits.values()), len(tools))
+    asked = sum(weights.values())  # the whole query, weighted
+    # Query words that some tool carries in its name.
+    named = {term for found in hits.values() for term, at in found.items() if at == _IN_NAME}
+    scored: list[tuple[float, str, ToolDefinition, bool]] = []
+    for tool in tools:
+        found = hits[tool.name]
+        if terms and not found:
             continue
-        seen.add(tool.name)
-        haystack = f"{tool.name} {tool.description}".lower()
-        # A verbose description must not win merely by repeating keywords.
-        base = (
-            sum((3 if term in tool.name.lower() else 1) for term in terms if term in haystack)
-            if terms
-            else 1
-        )
-        if terms and base == 0:
-            continue
+        base = _relevance(found, weights, asked) if terms else 1
         source = classify_source(tool)
         score = base * _RELIABILITY.get(source, 0.9) - _RISK_DEMOTION.get(tool.risk, 0.0)
         if tool.name == query:
             score += 10  # exact tool-name match wins outright
-        if (tool.manifest or {}).get("configured_service"):
+        preferred = bool((tool.manifest or {}).get("configured_service")) and _fits_the_query(
+            found, named
+        )
+        if preferred:
             # Backed by a service the owner chose (V2-1): it goes before a
             # skill's or an MCP server's tool that does the same.
             score += 5
-        scored.append((score, tool.name, tool))
+        scored.append((score, tool.name, tool, preferred))
     # By match, then by name: never by which server connected or registered
     # first (C6). Rounded so float noise cannot break a tie.
     scored.sort(key=lambda item: (-round(item[0], 6), item[1]))
     results: list[dict] = []
-    for score, _, tool in scored[: max(1, limit)]:
+    for score, _, tool, preferred in scored[: max(1, limit)]:
         row = {
             "name": tool.name,
             "source": classify_source(tool),
@@ -171,8 +276,48 @@ def search_capabilities(
         server = (tool.manifest or {}).get("server")
         if server and row["source"] == SOURCE_MCP:
             row["server"] = str(server)
+        if preferred:
+            row[_PREFERRED] = True
         results.append(row)
     return results
+
+
+def _weights(terms: list[str], hits: list[dict[str, int]], total: int) -> dict[str, float]:
+    """A word found in fewer tools says more about which one is meant.
+
+    «image» and «with» match many tools; «video» only the one that makes
+    videos. Without this, two common words in a name outweighed the word
+    that named the task.
+    """
+    weights = {}
+    for term in terms:
+        count = sum(1 for found in hits if term in found)
+        weights[term] = math.log(1 + total / count) if count else 0.0
+    return weights
+
+
+def _relevance(found: dict[str, int], weights: dict[str, float], asked: float) -> float:
+    """The words a tool matches, weighted, times the share of the query they cover.
+
+    «run shell command» in a tool's name answers half of «scheduled task run
+    shell command periodically»; the scheduler, whose description covers
+    nearly all of it, goes first.
+    """
+    matched = sum(weights[term] * at for term, at in found.items())
+    return matched * sum(weights[term] for term in found) / asked if asked else matched
+
+
+def _fits_the_query(found: dict[str, int], named: set[str]) -> bool:
+    """Whether a chosen service's tool may take its +5 for this query.
+
+    It must match two words of it, filler words aside, and no other tool may
+    carry in its name a word this one does not match at all: «generate video
+    with a reference image» is not a job for the image service because a
+    video tool names «video», and a query that names an MCP server asks for
+    that server.
+    """
+    meaningful = [term for term in found if term not in _FILLER]
+    return len(meaningful) >= _CONFIGURED_MIN_TERMS and all(term in found for term in named)
 
 
 # Results outside the list that come back with their schema and exact call:
@@ -246,8 +391,7 @@ def search_skills(skills, query: str, limit: int = 5) -> list[dict]:
     scored = []
     for row in skills:
         name = str(row.get("name") or "")
-        haystack = f"{name} {row.get('description') or ''}".lower()
-        score = sum((3 if term in name.lower() else 1) for term in terms if term in haystack)
+        score = sum(_hits(name, str(row.get("description") or ""), terms).values())
         if score:
             scored.append((score, name, row))
     scored.sort(key=lambda item: (-item[0], item[1]))
@@ -301,14 +445,11 @@ def capability_search_tool(registry: ToolRegistry, skills=None) -> ToolDefinitio
                 skill_matches = search_skills(skills(), query)
             except Exception:
                 skill_matches = []
+        # The chosen service is named only when it fits the query (A5): one
+        # stray word used to make every search say «use the image service».
+        preferred = [item for item in results if item.pop(_PREFERRED, False)]
         configured = next(
-            (
-                item
-                for item in results
-                if (registry.get(item["name"]) is not None)
-                and (registry.get(item["name"]).manifest or {}).get("configured_service")
-            ),
-            None,
+            (item for item in preferred if registry.get(item["name"]) is not None), None
         )
         native = [item["name"] for item in results if item.get("source") == "native"][:3]
         if configured is not None:
