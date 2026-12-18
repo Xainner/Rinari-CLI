@@ -402,11 +402,11 @@ def test_e2e_mcp_structured_content_variants() -> None:
     for value in ({"v": 1}, [1, 2], 42, "text", True, None):
 
         class FakeClient:
-            def call_tool(self, tool, arguments, _value=value):
+            def call_tool(self, tool, arguments, _value=value, *, cancellation=None):
                 return {"content": [], "structuredContent": _value}
 
         class FakeService(McpService):
-            def _client(self, name, project=None):
+            def _client(self, name, project=None, *, cancellation=None):
                 return FakeClient()
 
         service = FakeService.__new__(FakeService)

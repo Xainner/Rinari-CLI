@@ -207,7 +207,7 @@ class _FakeMcp:
         self.calls: list[tuple[str, str]] = []
         self.saved: list[tuple[str, str, dict]] = []
 
-    def invoke(self, server, tool, arguments, project=None):
+    def invoke(self, server, tool, arguments, project=None, *, cancellation=None):
         self.calls.append((server, tool))
         return {"content": [{"type": "text", "text": f"{server}:{tool}"}]}
 

@@ -141,9 +141,12 @@ def _list_handler(arguments: dict, ctx) -> ToolResult:
     servers: list[dict[str, Any]] = []
     for name in names:
         try:
-            items = service.list_resources(name, project)
+            items = service.list_resources(
+                name, project, cancellation=getattr(ctx, "cancellation", None)
+            )
         except Exception as exc:  # McpError: reported for that server
-            if len(names) == 1:
+            if len(names) == 1 or getattr(exc, "code", None) == "MCP_CANCELLED":
+                # A cancelled turn stops the whole listing, not one server.
                 return _from_mcp_error(exc)
             servers.append({"server": name, "error": str(getattr(exc, "message", exc))})
             continue
@@ -177,7 +180,12 @@ def _read_handler(arguments: dict, ctx) -> ToolResult:
     if refused is not None:
         return refused
     try:
-        result = service.read_resource(server, uri, getattr(ctx, "project_root", None))
+        result = service.read_resource(
+            server,
+            uri,
+            getattr(ctx, "project_root", None),
+            cancellation=getattr(ctx, "cancellation", None),
+        )
     except Exception as exc:
         return _from_mcp_error(exc)
     contents = result.get("contents") if isinstance(result, dict) else None

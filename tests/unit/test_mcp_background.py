@@ -62,11 +62,11 @@ class FakeServer:
         server = self
 
         class _Transport(InProcessTransport):
-            def send(self, payload: str, timeout_s: float):
+            def send(self, payload: str, timeout_s: float, cancellation=None):
                 method = json.loads(payload).get("method")
                 if method == "tools/call" and server.call_error is not None:
                     raise server.call_error
-                return super().send(payload, timeout_s)
+                return super().send(payload, timeout_s, cancellation)
 
         transport = _Transport(self.handle)
         self.transports.append(transport)
