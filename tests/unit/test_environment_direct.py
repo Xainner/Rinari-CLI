@@ -836,3 +836,38 @@ def test_capability_search_gives_the_same_reason(tmp_path):
     found = search.handler({"query": "environment.errand"}, ctx).data["results"]
     errand = next(item for item in found if item["name"] == "environment.errand")
     assert errand["available"] is False and "linked to the owner's other" in errand["reason"]
+
+
+def test_a_direct_use_acts_on_what_the_one_before_looked_at(server, monkeypatch):
+    """Each tool she runs here is a turn: the click comes in the turn after the look."""
+    clock = [1000.0]
+    monkeypatch.setattr(turns_module.time, "monotonic", lambda: clock[0])
+    record = SimpleNamespace(id="ses_pc", brief={"direct": True})
+    first = server.turns._direct_hands(record)
+    assert first.look is None
+    seen = object()
+    first.look, first.paused, first.waits = seen, True, 2
+    clock[0] += 5
+    second = server.turns._direct_hands(record)
+    # The look goes on; the owner's touch and the waits belong to the turn that saw them.
+    assert second.look is seen and second.paused is False and second.waits == 0
+    # Another conversation and a turn that is not a direct use start with nothing.
+    assert (
+        server.turns._direct_hands(SimpleNamespace(id="ses_otra", brief={"direct": True})).look
+        is None
+    )
+    assert server.turns._direct_hands(SimpleNamespace(id="ses_pc", brief={})) is None
+    # Long after, the screen is looked at again.
+    clock[0] += turns_module.DIRECT_LOOK_S + 1
+    assert server.turns._direct_hands(record).look is None
+
+
+def test_the_desktop_of_a_direct_use_carries_its_hands(server, services, tmp_path, monkeypatch):
+    server.turns.desktop_backend = SimpleNamespace()
+    record = SimpleNamespace(id="ses_pc", brief={"direct": True}, lineage_kind="errand")
+    turn = SimpleNamespace(remote_target=None, channel=None)
+    host = server.turns._desktop_host(turn, record)
+    host.hands.look = seen = object()
+    assert server.turns._desktop_host(turn, record).hands.look is seen
+    chat = SimpleNamespace(id="ses_chat", brief=None, lineage_kind=None)
+    assert server.turns._desktop_host(turn, chat).hands is None

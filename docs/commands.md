@@ -5431,7 +5431,8 @@ desk starts):
 - `messages.setup` changes what she watches; only from the owner's own
   message. Its `list` adds `page` to a page inbox the last signal placed on
   another computer: open there, read with `environment.use` (or not usable
-  from here now).
+  from here now). Her runtime facts name the enabled inboxes (`inboxes`), so
+  asked to check one by its name she reads it there, not in a desktop app.
 - `messages.check`, `messages.propose` and `messages.sent`.
 
 ## Conversation by voice (`voice_conversation_v1`, idea-conversacion.md)
@@ -6008,7 +6009,9 @@ another PC. Conversations live in one; devices and chats are only windows.
     environment, direct {run_id, tool, arguments}, environment, session_id,
     request, owner_message?, via?}`; it has no model of its own (a summary or
     a title uses the conversation's model). A use that arrives while another
-    runs waits for it.
+    runs waits for it. Its desktop starts from the conversation's last look
+    (`desktop.snapshot`) for 5 minutes, so a click can follow the look of the
+    use before it; the rest of the hands start again with each use.
   - When it ends the Engine emits `environment.tool.finished {run {run_id,
     session_id, turn_id, tool, ok, observation, images, truncated?, external,
     error?}}`: `observation` is what the model reads of that tool, and the

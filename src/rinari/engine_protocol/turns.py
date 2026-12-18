@@ -73,6 +73,10 @@ def _errand_owner_text(origin: dict[str, Any] | None) -> str:
 
 
 _UNSET_DESKTOP = object()
+#: How long a direct use's conversation keeps its last desktop look for the
+#: next tool (`TurnManager._direct_hands`): the calls of one answer come
+#: seconds apart; after this the screen is looked at again.
+DIRECT_LOOK_S = 300.0
 
 
 def _origin_kind(origin: dict[str, Any] | None) -> str:
@@ -383,6 +387,9 @@ class TurnManager:
         # The owner's desktop (plan 0.4.6 §8): the platform's backend, found
         # on first use; None where this system has no desktop. Tests set it.
         self.desktop_backend: Any = _UNSET_DESKTOP
+        # The last look of each direct use's conversation (`_direct_hands`):
+        # ``session_id -> (monotonic time, Hands)``.
+        self._direct_looks: dict[str, tuple[float, Any]] = {}
         from rinari.engine_protocol.errands import Errands
 
         # Errands between environments (plan «Entornos», E6a).
@@ -2549,7 +2556,32 @@ class TurnManager:
             backend,
             loaded=getattr(record, "lineage_kind", None) == "presence",
             confirm=confirm_irreversible(self._services.ctx.config_repo),
+            hands=self._direct_hands(record),
         )
+
+    def _direct_hands(self, record: Any) -> Any:
+        """The hands of a direct use's turn: they start from the last look.
+
+        Each tool Presencia runs here from a server is a turn of its own, so a
+        look (desktop.snapshot) and the click it allows came in two turns and
+        the click never had a look to use. Its conversation keeps the last one
+        for DIRECT_LOOK_S; the rest of the hands (the owner took the mouse back,
+        the waits) start again with each turn. Any other turn: None (fresh).
+        """
+        brief = getattr(record, "brief", None)
+        if not (isinstance(brief, dict) and brief.get("direct") is True):
+            return None
+        from rinari.desktop.hands import Hands
+
+        now = time.monotonic()
+        with self._lock:
+            for key, (seen, _) in list(self._direct_looks.items()):
+                if now - seen > DIRECT_LOOK_S:
+                    del self._direct_looks[key]
+            kept = self._direct_looks.get(record.id)
+            hands = Hands(look=kept[1].look if kept else None)
+            self._direct_looks[record.id] = (now, hands)
+        return hands
 
     def desktop_backend_now(self) -> Any:
         """This PC's desktop, made the first time it is needed; None without one."""
