@@ -12,6 +12,12 @@
 All satisfy the `McpTransport` contract: start / send / notify / close, plus
 the optional `on_notification` callback the client sets. The remote
 Streamable HTTP transport lives in `http_transport.py`.
+
+Cancellation: `send` takes the turn's cancellation token. When it fires, the
+wait ends at once with `TRANSPORT_CANCELLED` and the request is forgotten, so
+an answer that comes later is dropped; the client then tells the server with
+`notifications/cancelled`. A cancelled request is not a broken connection:
+the transport stays open for the next one.
 """
 
 from __future__ import annotations
@@ -31,6 +37,8 @@ from .protocol import McpMessage, parse_message
 
 # A call that keeps reporting progress may wait this long in all.
 MAX_PROGRESS_WAIT_S = 30 * 60.0
+# How often a cancellable wait looks at the turn's cancellation.
+CANCEL_POLL_S = 0.05
 # Put in a waiting request's box when another frame arrives: renews the wait.
 _TICK = object()
 
@@ -48,6 +56,7 @@ class TransportError(Exception):
     ) -> None:
         super().__init__(message)
         # TRANSPORT_START | TRANSPORT_CLOSED | TRANSPORT_TIMEOUT | TRANSPORT_IO
+        # | TRANSPORT_CANCELLED (the turn was cancelled: not a failure)
         # HTTP: TRANSPORT_AUTH | TRANSPORT_UNREACHABLE | TRANSPORT_TLS
         # | TRANSPORT_NOT_FOUND | TRANSPORT_SESSION_EXPIRED | TRANSPORT_HTTP
         # | TRANSPORT_PROTOCOL | TRANSPORT_UNSUPPORTED
@@ -55,6 +64,19 @@ class TransportError(Exception):
         self.message = message
         self.http_status = http_status
         self.hint = hint
+
+
+def is_cancelled(cancellation: Any) -> bool:
+    """Whether a cancellation token (or None: not cancellable) has fired."""
+    return cancellation is not None and bool(getattr(cancellation, "cancelled", False))
+
+
+def cancelled_error() -> TransportError:
+    return TransportError(
+        "TRANSPORT_CANCELLED",
+        "the request was cancelled before the server answered",
+        hint="cancelled",
+    )
 
 
 class McpTransport:
@@ -66,7 +88,10 @@ class McpTransport:
 
     def start(self) -> None: ...
 
-    def send(self, payload: str, timeout_s: float) -> McpMessage: ...
+    def send(self, payload: str, timeout_s: float, cancellation: Any = None) -> McpMessage:
+        """The answer to one request. `cancellation` (the turn's token, never
+        given for `initialize`) ends the wait with `TRANSPORT_CANCELLED`."""
+        ...
 
     def notify(self, payload: str) -> None: ...
 
@@ -171,7 +196,7 @@ class StdioTransport(McpTransport):
             }
         self.notify(json.dumps(reply, separators=(",", ":")))
 
-    def send(self, payload: str, timeout_s: float) -> McpMessage:
+    def send(self, payload: str, timeout_s: float, cancellation: Any = None) -> McpMessage:
         if self._closed:
             raise TransportError("TRANSPORT_CLOSED", "transport is closed")
         try:
@@ -191,29 +216,46 @@ class StdioTransport(McpTransport):
                     self._process.stdin.flush()
                 except (OSError, ValueError) as exc:
                     raise TransportError("TRANSPORT_IO", f"write failed: {exc}") from exc
-            return self._wait_for_response(box, timeout_s)
+            return self._wait_for_response(box, timeout_s, cancellation)
         finally:
+            # Answered, timed out or cancelled: the request is forgotten, so
+            # an answer that arrives later finds no box and is dropped.
             with self._pending_lock:
                 self._pending.pop(expected, None)
 
-    def _wait_for_response(self, box: queue.Queue, timeout_s: float) -> McpMessage:
+    def _wait_for_response(
+        self, box: queue.Queue, timeout_s: float, cancellation: Any = None
+    ) -> McpMessage:
         # Every frame from the server restarts the wait, so progress
         # notifications keep a long call alive; the ceiling bounds it in all.
-        ceiling = time.monotonic() + max(timeout_s, MAX_PROGRESS_WAIT_S)
+        # A cancellable wait goes in short slices and looks at the turn's
+        # cancellation between them.
+        start = time.monotonic()
+        ceiling = start + max(timeout_s, MAX_PROGRESS_WAIT_S)
+        idle_until = start + timeout_s
         while True:
-            if time.monotonic() > ceiling:
+            if is_cancelled(cancellation):
+                raise cancelled_error()
+            now = time.monotonic()
+            if now > ceiling:
                 raise TransportError(
                     "TRANSPORT_TIMEOUT", f"server did not answer within {MAX_PROGRESS_WAIT_S:g}s"
                 )
-            try:
-                item = box.get(timeout=timeout_s)
-            except queue.Empty as exc:
+            if now >= idle_until:
                 raise TransportError(
                     "TRANSPORT_TIMEOUT", f"server did not answer within {timeout_s}s"
-                ) from exc
+                )
+            wait = idle_until - now
+            if cancellation is not None:
+                wait = min(wait, CANCEL_POLL_S)
+            try:
+                item = box.get(timeout=wait)
+            except queue.Empty:
+                continue
             if item is None:
                 raise TransportError("TRANSPORT_IO", "server closed the connection")
             if item is _TICK:
+                idle_until = time.monotonic() + timeout_s
                 continue
             return item
 
@@ -256,7 +298,8 @@ class InProcessTransport(McpTransport):
     def start(self) -> None:
         return None
 
-    def send(self, payload: str, timeout_s: float) -> McpMessage:
+    def send(self, payload: str, timeout_s: float, cancellation: Any = None) -> McpMessage:
+        # The handler answers synchronously: there is no wait to cancel.
         if self._closed:
             raise TransportError("TRANSPORT_CLOSED", "transport is closed")
         frame = self._handler(payload)
@@ -283,4 +326,12 @@ class InProcessTransport(McpTransport):
         self._closed = True
 
 
-__all__ = ["InProcessTransport", "McpTransport", "StdioTransport", "TransportError"]
+__all__ = [
+    "CANCEL_POLL_S",
+    "InProcessTransport",
+    "McpTransport",
+    "StdioTransport",
+    "TransportError",
+    "cancelled_error",
+    "is_cancelled",
+]

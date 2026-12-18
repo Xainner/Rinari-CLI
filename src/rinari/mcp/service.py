@@ -8,6 +8,10 @@ are made in the background, in parallel, without ever making a turn wait
 `disabled`, or `idle` before anything was tried) and an event when it
 changes. Project-scope servers require project trust before any connection.
 
+A tool call carries the turn's cancellation: cancelling stops its wait (for
+the answer, or for the server to connect) at once. A cancelled call is not a
+failure of the server: its state, health and connection stay as they were.
+
 Transports: `stdio` (subprocess) and `http` (Streamable HTTP, remote).
 Configuration and secret handling live in `config.py`: literal secrets
 (bearer tokens, secret headers, stdio env values) go to the CredentialStore
@@ -20,6 +24,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import queue
 import threading
 import time
 import weakref
@@ -60,7 +65,13 @@ from .config import (
 )
 from .http_transport import StreamableHttpTransport
 from .resources import resource_tools
-from .transport import InProcessTransport, McpTransport, StdioTransport
+from .transport import (
+    CANCEL_POLL_S,
+    InProcessTransport,
+    McpTransport,
+    StdioTransport,
+    is_cancelled,
+)
 
 # Kept for compatibility with callers of the original (misspelled) name.
 TRANSPORT_STDLIO = TRANSPORT_STDIO
@@ -937,13 +948,23 @@ class McpService:
         if self._autoconnect:
             self._spawn(name, state.project)
 
-    def _client(self, name: str, project: Path | None = None, *, force: bool = False) -> McpClient:
+    def _client(
+        self,
+        name: str,
+        project: Path | None = None,
+        *,
+        force: bool = False,
+        cancellation: Any = None,
+    ) -> McpClient:
         """The connected client of `name`, connecting it in this thread if needed.
 
         A call joins an attempt already in flight. Without `force` (a tool
         call), a server that failed is retried only once its wait is over,
         and one that needs a new sign-in is not retried at all: the call
         fails at once with the stored reason instead of waiting a timeout.
+        With `cancellation` the connecting runs on its own thread and the
+        call stops waiting for it when the turn is cancelled; `initialize`
+        itself is never cancelled (MCP spec) and finishes in the background.
         """
         self._check_trust(project)
         with self._lock:
@@ -977,9 +998,9 @@ class McpService:
         self._flush()
         failure: McpError | None = None
         if claimed is not None:
-            failure = self._attempt(name, project, claimed[1], claimed[0])
+            failure = self._attempt_for_call(name, project, claimed, cancellation)
         elif joining is not None:
-            joining.wait(self._join_timeout(name))
+            _wait_unless_cancelled(joining, self._join_timeout(name), cancellation, name)
         with self._lock:
             client = self._clients.get(name)
             state = self._states.get(name)
@@ -995,6 +1016,40 @@ class McpService:
         if failure is not None:
             raise _plain(failure, name)
         raise McpError("MCP_NOT_CONNECTED", f"server {name} is not connected", retryable=True)
+
+    def _attempt_for_call(
+        self,
+        name: str,
+        project: Path | None,
+        claimed: tuple[threading.Event, int],
+        cancellation: Any,
+    ) -> McpError | None:
+        """The attempt a call claimed: in this thread, or on its own when
+        the call can be cancelled (the attempt then ends on its own)."""
+        done, generation = claimed
+        if cancellation is None:
+            return self._attempt(name, project, generation, done)
+        outcome: queue.Queue = queue.Queue(maxsize=1)
+
+        def run() -> None:
+            try:
+                outcome.put(self._attempt(name, project, generation, done))
+            except Exception as exc:  # the caller never waits for nothing
+                outcome.put(
+                    McpError(
+                        "MCP_DEPENDENCY",
+                        f"connect failed: {type(exc).__name__}",
+                        hint="server_error",
+                    )
+                )
+
+        threading.Thread(target=run, name=f"mcp-connect-{name}", daemon=True).start()
+        while True:
+            try:
+                return outcome.get(timeout=CANCEL_POLL_S)
+            except queue.Empty:
+                if is_cancelled(cancellation):
+                    raise _connect_cancelled(name) from None
 
     def _join_timeout(self, name: str) -> float:
         row = self._find_row(name)
@@ -1442,7 +1497,13 @@ class McpService:
             return list(state.tools or ()) if state is not None else []
 
     def _failed_call(self, name: str, client: McpClient, exc: McpError) -> None:
-        """What a failed call says about the connection (C1: `reauth_required`)."""
+        """What a failed call says about the connection (C1: `reauth_required`).
+
+        A cancelled call says nothing about it: the server keeps its state.
+        """
+        if exc.code == "MCP_CANCELLED":
+            self._log_entry(name, "info", exc.message)
+            return
         with self._lock:
             state = self._states.get(name)
             if state is None or self._clients.get(name) is not client:
@@ -1464,10 +1525,14 @@ class McpService:
         tool: str,
         arguments: dict,
         project: Path | None = None,
+        *,
+        cancellation: Any = None,
     ) -> dict:
-        client = self._client(name, project)
+        """Call one tool. `cancellation` (the turn's token) ends the wait with
+        `MCP_CANCELLED` and tells the server (`notifications/cancelled`)."""
+        client = self._client(name, project, cancellation=cancellation)
         try:
-            result = client.call_tool(tool, arguments)
+            result = client.call_tool(tool, arguments, cancellation=cancellation)
         except McpError as exc:
             self._failed_call(name, client, exc)
             raise _plain(exc, name)  # noqa: B904 - the same error, or said plainly
@@ -1478,26 +1543,32 @@ class McpService:
             payload["structuredContent"] = result["structuredContent"]
         return payload
 
-    def _resources_client(self, name: str, project: Path | None) -> McpClient:
-        client = self._client(name, project)
+    def _resources_client(
+        self, name: str, project: Path | None, cancellation: Any = None
+    ) -> McpClient:
+        client = self._client(name, project, cancellation=cancellation)
         if "resources" not in (client.capabilities or {}):
             raise McpError(
                 "MCP_NOT_FOUND", f"server {name} does not offer resources", hint="no_resources"
             )
         return client
 
-    def list_resources(self, name: str, project: Path | None = None) -> list[dict]:
-        client = self._resources_client(name, project)
+    def list_resources(
+        self, name: str, project: Path | None = None, *, cancellation: Any = None
+    ) -> list[dict]:
+        client = self._resources_client(name, project, cancellation)
         try:
-            return client.list_resources()
+            return client.list_resources(cancellation=cancellation)
         except McpError as exc:
             self._failed_call(name, client, exc)
             raise _plain(exc, name)  # noqa: B904 - the same error, or said plainly
 
-    def read_resource(self, name: str, uri: str, project: Path | None = None) -> dict:
-        client = self._resources_client(name, project)
+    def read_resource(
+        self, name: str, uri: str, project: Path | None = None, *, cancellation: Any = None
+    ) -> dict:
+        client = self._resources_client(name, project, cancellation)
         try:
-            return client.read_resource(uri)
+            return client.read_resource(uri, cancellation=cancellation)
         except McpError as exc:
             self._failed_call(name, client, exc)
             raise _plain(exc, name)  # noqa: B904 - the same error, or said plainly
@@ -1581,6 +1652,30 @@ class McpService:
             return _failure(name, draft.transport, exc)
         timeout = min(draft.timeout_s or DEFAULT_TIMEOUT_S, TEST_TIMEOUT_CAP_S)
         return _diagnose(name, draft.transport, transport, timeout)
+
+
+def _connect_cancelled(name: str) -> McpError:
+    return McpError(
+        "MCP_CANCELLED",
+        f"the turn was cancelled while MCP server {name} was still connecting; nothing was "
+        "sent to it and it keeps connecting in the background",
+        hint="cancelled",
+    )
+
+
+def _wait_unless_cancelled(
+    event: threading.Event, timeout_s: float, cancellation: Any, name: str
+) -> None:
+    """`event.wait(timeout_s)`, in slices that end on the turn's cancel."""
+    if cancellation is None:
+        event.wait(timeout_s)
+        return
+    deadline = time.monotonic() + timeout_s
+    while not event.wait(max(0.0, min(CANCEL_POLL_S, deadline - time.monotonic()))):
+        if is_cancelled(cancellation):
+            raise _connect_cancelled(name)
+        if time.monotonic() >= deadline:
+            return
 
 
 def canonical_root(path: str | Path) -> str:

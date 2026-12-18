@@ -134,6 +134,8 @@ _ERROR_CODES = {
     "MCP_PROTOCOL": ToolErrorCode.UNKNOWN,
     "MCP_TOOL_FAILED": ToolErrorCode.UNKNOWN,
     "MCP_NOT_FOUND": ToolErrorCode.NOT_FOUND,
+    # The turn was cancelled: the call stopped waiting and the server was told.
+    "MCP_CANCELLED": ToolErrorCode.CANCELLED,
 }
 
 
@@ -171,7 +173,13 @@ def _make_handler(server: str, raw_tool: str):
                 origin="mcp",
             )
         try:
-            payload = service.invoke(server, raw_tool, arguments or {}, project=ctx.project_root)
+            payload = service.invoke(
+                server,
+                raw_tool,
+                arguments or {},
+                project=ctx.project_root,
+                cancellation=getattr(ctx, "cancellation", None),
+            )
         except Exception as exc:  # McpError + transport errors
             return ToolResult(ok=False, error=tool_error(exc), origin="mcp")
         return ToolResult(ok=True, data=payload, origin="mcp")

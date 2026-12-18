@@ -1225,6 +1225,14 @@ owner must fix (`check_credentials`, `secret_missing`, …) are never retried
 on a timer. Connected servers that offer resources add two on-demand reads
 for the model, `mcp.resources.list {server?}` and `mcp.resources.read
 {server, uri}` (`mcp.read`); binary contents are described, not inlined.
+Cancelling a turn cancels its MCP calls (`tools/call` and the resource
+reads): the call stops waiting at once, the server gets
+`notifications/cancelled` with the request id, and the tool result is
+`CANCELLED` (the connector error behind it is `MCP_CANCELLED`, hint
+`cancelled`); an answer that arrives later is dropped. It is not a failure of the server: its status,
+attempts and connection stay as they were. A call still waiting for its
+server to connect stops waiting too, while `initialize` (never cancelled, as
+the MCP spec says) finishes in the background.
 
 OAuth for remote MCP (`mcp_oauth_v1`, plan de conectores C1): `initialize`
 asks for MCP `2025-06-18` and follows the server down to `2025-03-26` or
