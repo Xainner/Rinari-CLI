@@ -5429,7 +5429,9 @@ when it looks important). A group is answered only by a rule that names it.
 **Her tools** (on demand, only in her conversation, loaded in the turns the
 desk starts):
 - `messages.setup` changes what she watches; only from the owner's own
-  message.
+  message. Its `list` adds `page` to a page inbox the last signal placed on
+  another computer: open there, read with `environment.use` (or not usable
+  from here now).
 - `messages.check`, `messages.propose` and `messages.sent`.
 
 ## Conversation by voice (`voice_conversation_v1`, idea-conversacion.md)
@@ -5985,22 +5987,28 @@ another PC. Conversations live in one; devices and chats are only windows.
     `direct` and say how.
   - The host gets `channel.requested` (binding `environment`, tool
     `environment.use`) with `{run_id, environment {id, name}, tool,
-    arguments, from {session_id, title?, environment?}, owner_message?,
-    via?}`. The call waits for `channel.resolve` (10 minutes at most) with
-    `{ok: true, data: {ok, observation, images?: [{mime, data}], external?,
-    truncated?, error?: {code, message}}}`, or `{ok: false, error}` when it
-    could not reach the computer. The result says where it ran; its images
-    are kept in the conversation, and `external` marks the turn's guard for
-    outside content as if the tool had run here.
+    arguments, from {session_id, title?, environment?, permission_profile?},
+    owner_message?, via?}`; `permission_profile` is the asking
+    conversation's. The call waits for `channel.resolve` (10 minutes at most)
+    with `{ok: true, data: {ok, observation, images?: [{mime, data}],
+    external?, truncated?, error?: {code, message}}}`, or `{ok: false,
+    error}` when it could not reach the computer. The result says where it
+    ran; its images are kept in the conversation, and `external` marks the
+    turn's guard for outside content as if the tool had run here. When the
+    observation names `artifact://` files (a big output saved there), a
+    `note` says they are read on that computer with `environment.use`.
   - In the computer, the host calls `environment.tool.run` with those fields
     (refused while `direct` is off there). It returns `{run {run_id,
     session_id}}` at once and runs the tool as a turn in that computer's
     conversation of the asking one (`lineage_kind` `errand`, `brief.direct`
-    true), with that computer's permissions: approvals are asked there like
-    any other. The turn's origin is `{kind: environment, direct {run_id,
-    tool, arguments}, environment, session_id, request, owner_message?,
-    via?}`; it has no model of its own (a summary or a title uses the
-    conversation's model). A use that arrives while another runs waits for it.
+    true), under that computer's policy with the asking conversation's
+    `permission_profile` when it comes (a kept conversation follows it and
+    emits `session.permission.changed`; without it, it keeps its own):
+    approvals are asked there like any other. The turn's origin is `{kind:
+    environment, direct {run_id, tool, arguments}, environment, session_id,
+    request, owner_message?, via?}`; it has no model of its own (a summary or
+    a title uses the conversation's model). A use that arrives while another
+    runs waits for it.
   - When it ends the Engine emits `environment.tool.finished {run {run_id,
     session_id, turn_id, tool, ok, observation, images, truncated?, external,
     error?}}`: `observation` is what the model reads of that tool, and the

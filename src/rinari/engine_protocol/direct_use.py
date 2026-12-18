@@ -9,9 +9,11 @@ server runs one of her tools on that computer as if she lived there:
   a computer with `direct`. The host gets `channel.requested` (binding
   `environment`, tool `environment.use`) and the call waits for its answer;
 - doing (the computer's Engine): `environment.tool.run` runs it in one
-  conversation of its own per asking conversation, with that computer's
-  permissions: what is irreversible asks the owner there, and the host passes
-  the question on to the chat he talks from. Its end is
+  conversation of its own per asking conversation, under that computer's
+  policy and with the asking conversation's permission profile (her
+  full-access there asks for nothing here either; workspace asks what it
+  asks): a question is asked there, and the host passes it on to the chat he
+  talks from. Its end is
   `environment.tool.finished`: the observation the model reads, its images and
   whether it read outside content, which the host hands back to the server.
 
@@ -70,6 +72,8 @@ FAMILIES = frozenset(
         "desktop",
     }
 )
+#: The permission profiles a direct conversation can take from the asking one.
+PROFILES = frozenset({"read-only", "workspace", "full-access"})
 #: How long the asking turn waits for the result (the tool's own limits apply there).
 WAIT_S = 600
 #: Images handed back with a result, and the bytes of each.
@@ -169,11 +173,17 @@ class DirectUse:
         services = self._services
         run_id = services.ctx.ids.new("direct")
         title = None
+        profile = None
         with contextlib.suppress(Exception):
-            title = services.sessions.show(turn.session_id).title
+            asking = services.sessions.show(turn.session_id)
+            title = asking.title
+            profile = asking.permission_profile
         source: dict[str, Any] = {"session_id": turn.session_id}
         if title:
             source["title"] = title
+        if profile in PROFILES:
+            # Her permissions go with her: the computer's conversation takes them.
+            source["permission_profile"] = profile
         here = self._here()
         if here is not None:
             source["environment"] = here
@@ -223,6 +233,13 @@ class DirectUse:
             # What that computer's tool read from outside is outside content here too.
             ctx.turn_state.mark_external(f"{tool} on {name}", f"environment:{target['id']}")
         data = {"environment": name, "tool": tool, "output": str(run.get("observation") or "")}
+        if "artifact://" in data["output"]:
+            # A big output was saved there: its saved file is read there, not here.
+            data["note"] = (
+                f"The artifact:// paths in this output are files on «{name}», not here: read "
+                "them there with environment.use (tool fs.read_lines or fs.search_text, path = "
+                "that artifact:// path)."
+            )
         if run.get("ok") is True:
             return ToolResult(
                 ok=True,
@@ -329,6 +346,10 @@ class DirectUse:
         environment = _environment_ref(source.get("environment"), "from.environment")
         source_session = _ident(source.get("session_id"), "from.session_id")
         source_title = _text(source.get("title"), "from.title", 200)
+        # An older server or Gateway does not send it: the conversation keeps its own.
+        source_profile = source.get("permission_profile")
+        if source_profile not in PROFILES:
+            source_profile = None
         tool = _text(params.get("tool"), "tool", 128, required=True) or ""
         if tool.split(".")[0] not in FAMILIES:
             raise EngineProtocolError(INVALID_PARAMS, f"Tool {tool!r} is not run from outside.")
@@ -342,7 +363,9 @@ class DirectUse:
         with self._lock:
             if run_id in self._runs:
                 return {"run": {"run_id": run_id, "session_id": self._runs[run_id].session_id}}
-            session_id = self._conversation(environment, source_session, source_title)
+            session_id = self._conversation(
+                environment, source_session, source_title, source_profile
+            )
         origin: dict[str, Any] = {
             "kind": ORIGIN_KIND,
             "direct": {"run_id": run_id, "tool": tool, "arguments": arguments},
@@ -452,9 +475,16 @@ class DirectUse:
         return {"cancelled": None}
 
     def _conversation(
-        self, environment: dict[str, str], source_session: str, title: str | None
+        self,
+        environment: dict[str, str],
+        source_session: str,
+        title: str | None,
+        profile: str | None = None,
     ) -> str:
-        """The conversation here of that asking conversation, made again if gone."""
+        """The conversation here of that asking conversation, made again if gone.
+
+        With `profile`, it has the asking conversation's permission profile: a
+        new one is born with it and a kept one follows when it changed there."""
         services = self._services
         repo = services.ctx.config_repo
         key = f"{environment['id']}:{source_session}"
@@ -467,6 +497,8 @@ class DirectUse:
             with contextlib.suppress(Exception):
                 record = services.sessions.show(existing)
                 if record.state not in _CLOSED:
+                    if profile is not None and record.permission_profile != profile:
+                        self._follow_profile(record.id, profile)
                     return record.id
         cwd: Path = services.ctx.home / "workspaces" / services.ctx.ids.new("chat")
         cwd.mkdir(parents=True, exist_ok=True)
@@ -475,6 +507,7 @@ class DirectUse:
             title=title or None,
             forced_chat=True,
             default_mode="build",
+            permission_profile=profile,
         )
         brief = {
             "environment_id": environment["id"],
@@ -503,6 +536,25 @@ class DirectUse:
                 )
             )
         return record.id
+
+    def _follow_profile(self, session_id: str, profile: str) -> None:
+        """The asking conversation changed its profile: this one follows, and says so."""
+        services = self._services
+        with contextlib.suppress(Exception):
+            record = services.sessions.set_permission(session_id, profile)
+            from rinari.engine_protocol.snapshots import session_to_dict
+
+            view = session_to_dict(record)
+            self._turns.emit_external(
+                event(
+                    "session.permission.changed",
+                    {
+                        "session_id": record.id,
+                        "permission_profile": view["permission_profile"],
+                        "effective_permission_profile": view["effective_permission_profile"],
+                    },
+                )
+            )
 
     @staticmethod
     def spec(turn: Any) -> dict[str, Any] | None:

@@ -360,6 +360,44 @@ def test_it_goes_to_the_host_and_brings_back_the_result_with_its_images(server, 
     assert "environment:env_pc" in ctx.turn_state.origins
 
 
+def test_a_big_output_saved_there_is_read_there(server, services, tmp_path):
+    _declare(server, PC)
+    sid = _presencia(server, services, tmp_path)
+    turn = _live_turn(server, sid)
+    worker, outcome = _use(
+        server,
+        turn,
+        {"environment": "pc de casa", "tool": "browser.snapshot", "arguments": {}},
+        _ctx(sid, tmp_path),
+    )
+    saved = "artifact://ses_pc/runtime/snapshot.json"
+    observation = json.dumps({"ok": True, "data": {"result_ref": saved, "delivery_partial": True}})
+    _resolve(
+        server,
+        _requested(server, sid),
+        {"ok": True, "data": {"ok": True, "observation": observation}},
+    )
+    worker.join(timeout=5)
+    note = outcome["result"].data["note"]
+    assert "files on «PC de casa», not here" in note and "environment.use" in note
+    assert "fs.read_lines" in note
+
+
+def test_the_computer_reads_what_it_saved_for_her(server, services, tmp_path, monkeypatch):
+    monkeypatch.setattr(agent_runtime, "_caller_for", lambda s, r: FakeModel())
+    _ok(server, "environment.update", {"direct": True})
+    events = Events(server)
+    sid = _run(server, "direct_1", "fs.list", {"path": str(tmp_path)})["run"]["session_id"]
+    events.finished("direct_1")
+    _wait_idle(server)
+    saved = Path(services.ctx.layout.artifacts_dir) / sid / "runtime" / "big.json"
+    saved.parent.mkdir(parents=True, exist_ok=True)
+    saved.write_text("primera\nCodex Resets Alert\n", encoding="utf-8")
+    _run(server, "direct_2", "fs.read_lines", {"path": f"artifact://{sid}/runtime/big.json"})
+    read = events.finished("direct_2")
+    assert read["ok"] is True and "Codex Resets Alert" in read["observation"]
+
+
 def test_what_failed_there_fails_here_and_says_where(server, services, tmp_path):
     _declare(server, PC)
     sid = _presencia(server, services, tmp_path)
@@ -424,17 +462,20 @@ def test_no_answer_in_time_says_what_is_not_known(server, services, tmp_path, mo
 # -- doing (the computer) -----------------------------------------------------------
 
 
-def _run(server, run_id, tool, arguments, *, session="ses_srv_presence", **extra):
+def _run(server, run_id, tool, arguments, *, session="ses_srv_presence", profile=None, **extra):
+    source = {
+        "environment": {"id": "env_srv", "name": "Servidor"},
+        "session_id": session,
+        "title": "Rinari",
+    }
+    if profile is not None:
+        source["permission_profile"] = profile
     return _ok(
         server,
         "environment.tool.run",
         {
             "run_id": run_id,
-            "from": {
-                "environment": {"id": "env_srv", "name": "Servidor"},
-                "session_id": session,
-                "title": "Rinari",
-            },
+            "from": source,
             "tool": tool,
             "arguments": arguments,
             **extra,
@@ -503,6 +544,80 @@ def test_the_computer_runs_it_in_her_conversation_with_its_permissions(
             "arguments": {},
         },
     )
+
+
+def test_her_permission_profile_goes_with_the_call(server, services, tmp_path):
+    _declare(server, PC)
+    sid = _presencia(server, services, tmp_path)
+    services.sessions.set_permission(sid, "full-access")
+    turn = _live_turn(server, sid)
+    worker, _outcome = _use(
+        server,
+        turn,
+        {"environment": "pc de casa", "tool": "fs.read", "arguments": {"path": "a.txt"}},
+        _ctx(sid, tmp_path),
+    )
+    asked = _requested(server, sid)
+    assert asked["arguments"]["from"]["permission_profile"] == "full-access"
+    _resolve(server, asked, {"ok": False, "error": {"code": "NETWORK_ERROR", "message": "x"}})
+    worker.join(timeout=5)
+
+
+def test_the_computers_conversation_takes_her_permission_profile(
+    server, services, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(agent_runtime, "_caller_for", lambda s, r: FakeModel())
+    _ok(server, "environment.update", {"direct": True})
+    outside = tmp_path / "fuera"
+    outside.mkdir()
+    events = Events(server)
+    # Her full access there asks for nothing here: writing outside its folder runs.
+    first = _run(
+        server,
+        "direct_1",
+        "fs.write",
+        {"path": str(outside / "a.txt"), "content": "hola"},
+        session="ses_srv_full",
+        profile="full-access",
+    )["run"]
+    sid = first["session_id"]
+    assert services.sessions.show(sid).permission_profile == "full-access"
+    assert events.finished("direct_1")["ok"] is True
+    assert (outside / "a.txt").read_text(encoding="utf-8") == "hola"
+    _wait_idle(server)
+    # She moves to Project there: the conversation here follows, says so, and asks.
+    server.drain_events()
+    events = Events(server)
+    second = _run(
+        server,
+        "direct_2",
+        "fs.write",
+        {"path": str(outside / "b.txt"), "content": "hola"},
+        session="ses_srv_full",
+        profile="workspace",
+    )["run"]
+    assert second["session_id"] == sid
+    changed = events.named("session.permission.changed", sid)["payload"]
+    assert changed["permission_profile"] == "workspace"
+    asked = events.named("approval.requested", sid)["payload"]
+    _ok(server, "approval.resolve", {"approval_id": asked["approval_id"], "decision": "deny"})
+    assert events.finished("direct_2")["ok"] is False
+    _wait_idle(server)
+    # An older server sends none (or one it does not know): it keeps its own.
+    _run(server, "direct_3", "fs.read", {"path": str(outside / "a.txt")}, session="ses_srv_full")
+    events.finished("direct_3")
+    _wait_idle(server)
+    _run(
+        server,
+        "direct_4",
+        "fs.read",
+        {"path": str(outside / "a.txt")},
+        session="ses_srv_full",
+        profile="root",
+    )
+    events.finished("direct_4")
+    _wait_idle(server)
+    assert services.sessions.show(sid).permission_profile == "workspace"
 
 
 def test_two_uses_at_once_run_one_after_the_other(server, tmp_path, monkeypatch):

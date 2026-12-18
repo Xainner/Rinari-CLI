@@ -497,7 +497,7 @@ class MessageDesk:
         action = args.get("action") or "list"
         settings = self.settings()
         if action == "list":
-            return {"messages": settings}
+            return {"messages": self._with_places(settings)}
         if not owner:
             raise InvalidUsageError(
                 "Only the owner sets what you watch and how you answer: tell them what you "
@@ -547,6 +547,33 @@ class MessageDesk:
             raise InvalidUsageError(str(exc)) from None
         self._autonomy.messages_changed()
         return {"messages": updated}
+
+    def _with_places(self, settings: dict[str, Any]) -> dict[str, Any]:
+        """The settings, with where each page inbox open on another computer is:
+        asked for directly («revisa mi Telegram»), she reads it there and not in
+        a browser of her own that cannot see it (what the last signal said)."""
+        with self._lock:
+            pages = dict(self._pages)
+        if not pages:
+            return settings
+        inboxes = []
+        for inbox in settings.get("inboxes") or []:
+            computer = (
+                self._computer(pages.get(inbox.get("id")))
+                if inbox.get("kind") == "browser"
+                else None
+            )
+            if computer is not None:
+                where = (
+                    f"open in the browser of «{computer['name']}»: read and work it there with "
+                    "environment.use (its browser.* tools)"
+                    if computer["usable"]
+                    else f"open in the browser of «{computer['name']}», which you cannot use from "
+                    "here now"
+                )
+                inbox = {**inbox, "page": where}
+            inboxes.append(inbox)
+        return {**settings, "inboxes": inboxes}
 
     def _check(self, args: dict[str, Any], now: float) -> dict[str, Any]:
         settings = self.settings()
