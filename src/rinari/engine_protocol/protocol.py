@@ -482,6 +482,10 @@ CAPABILITIES: dict[str, bool] = {
     # callback that the host heard on its own computer.
     "secret_copy_v1": True,
     "oauth_relay_v1": True,
+    # The same for a subscription login (D31): provider.auth.start {relay: true}
+    # opens no listener here and answers its redirect_uri; the host listens on
+    # its own computer and passes the query with provider.auth.callback.
+    "provider_auth_relay_v1": True,
 }
 
 

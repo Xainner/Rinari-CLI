@@ -828,6 +828,7 @@ class EngineServer:
         self._dispatcher.register("provider.auth.start", self._provider_auth_start)
         self._dispatcher.register("provider.auth.get", self._provider_auth_get)
         self._dispatcher.register("provider.auth.cancel", self._provider_auth_cancel)
+        self._dispatcher.register("provider.auth.callback", self._provider_auth_callback)
         self._dispatcher.register("provider.auth.logout", self._provider_auth_logout)
         self._dispatcher.register("provider.usage.get", self._provider_usage)
         self._dispatcher.register("provider.diagnostics.get", self._provider_diagnostics)
@@ -5455,7 +5456,27 @@ class EngineServer:
                 "Sign-in for this provider belongs to the Claude Code CLI.",
                 hint="Run `claude auth login --claudeai`, then check again.",
             )
-        return self._auth_event(self._auth_service().start(ref, params.get("method", "browser")))
+        return self._auth_event(
+            self._auth_service().start(
+                ref, params.get("method", "browser"), relay=params.get("relay") is True
+            )
+        )
+
+    def _provider_auth_callback(self, params):
+        """`provider.auth.callback {ref, operation_id, query}` (D31): the host heard
+        the browser come back on its own computer for a `relay` login and passes
+        the query on. Answers the page the browser shows."""
+        ref = self._need_str(params, "ref")
+        operation_id = self._need_str(params, "operation_id")
+        query = params.get("query")
+        if not isinstance(query, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in query.items()
+        ):
+            raise EngineProtocolError(INVALID_PARAMS, "Param 'query' must map names to text.")
+        service = self._auth_service()
+        status, text = service.callback(ref, operation_id, query)
+        view = self._auth_event(service.get(ref, operation_id))
+        return {"provider_id": view["provider_id"], "status": status, "text": text}
 
     def _provider_auth_get(self, params):
         ref = self._need_str(params, "ref")

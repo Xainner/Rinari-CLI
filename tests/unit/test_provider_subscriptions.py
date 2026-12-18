@@ -1003,3 +1003,121 @@ def test_a_window_that_reset_is_read_again_whatever_its_age(app_ctx):
     now[0] += 25  # 45 s after the read, past the reset
     assert usage.get(p.id)["windows"][0]["remaining_percent"] == 98
     assert len(calls) == 2
+
+
+def test_a_relayed_browser_login_opens_no_listener_and_takes_the_host_callback(
+    app_ctx, monkeypatch
+):
+    """An Engine on a server (D31): the browser comes back to the owner's PC, which
+    passes the query on. Same checks as the local listener, nothing bound here."""
+    from urllib.parse import parse_qs, urlsplit
+
+    import rinari.providers.auth as module
+
+    seen = []
+    s, p = setup(
+        app_ctx,
+        lambda req: (
+            seen.append(req)
+            or httpx.Response(200, json={"access_token": "relay-token", "refresh_token": "r"})
+        ),
+        product="chatgpt",
+        auth="oauth",
+    )
+
+    def no_listener(*args):
+        raise AssertionError("a relayed login must not listen on this computer")
+
+    monkeypatch.setattr(module, "HTTPServer", no_listener)
+    auth = ProviderAuthService(s.providers)
+    try:
+        op = auth.start(p.id, "browser", relay=True)
+        assert op["status"] == "waiting"
+        assert op["redirect_uri"] == module.REDIRECT
+        assert "verifier" not in op and "state" not in op
+        state = parse_qs(urlsplit(op["authorization_url"]).query)["state"][0]
+        # Polling a relayed login waits; it is not a device login.
+        assert auth.get(p.id, op["operation_id"])["status"] == "waiting"
+        # Another state (another tab, an old link) is refused and changes nothing.
+        assert auth.callback(p.id, op["operation_id"], {"state": "other", "code": "x"})[0] == 400
+        assert auth.callback(p.id, op["operation_id"], {"state": "ñ", "code": "x"})[0] == 400
+        assert seen == []
+        status, text = auth.callback(p.id, op["operation_id"], {"state": state, "code": "c0de"})
+        assert (status, text) == (200, "Rinari is connected. You can close this tab.")
+        assert b"code_verifier=" in seen[0].content
+        assert auth.get(p.id, op["operation_id"])["status"] == "connected"
+        assert s.providers.resolve_secret(p) == "relay-token"
+        # Finished: the same return again is refused.
+        assert auth.callback(p.id, op["operation_id"], {"state": state, "code": "c0de"})[0] == 400
+        # A local login's operation cannot be finished by a relayed callback.
+        with pytest.raises(Exception, match="Unknown login operation"):
+            auth.callback(p.id, "missing", {"state": state, "code": "c0de"})
+    finally:
+        auth.close()
+
+
+def test_the_protocol_relays_a_subscription_login_for_another_computer(
+    app_ctx, monkeypatch, tmp_path
+):
+    """`provider.auth.start {relay: true}` + `provider.auth.callback`, as the app's
+    relay drives them for an Engine on a server, and the schema declares them."""
+    from pathlib import Path
+    from urllib.parse import parse_qs, urlsplit
+
+    import rinari.providers.auth as module
+    from rinari.engine_protocol.protocol import CAPABILITIES
+    from rinari.engine_protocol.server import EngineServer
+
+    s, p = setup(
+        app_ctx,
+        lambda req: httpx.Response(200, json={"access_token": "relay-token", "refresh_token": "r"}),
+        product="chatgpt",
+        auth="oauth",
+    )
+    monkeypatch.setattr(
+        module, "HTTPServer", lambda *a: (_ for _ in ()).throw(AssertionError("no listener"))
+    )
+    engine = EngineServer(s, user_home=tmp_path)
+
+    ids = iter(range(1, 100))
+
+    def rpc(method, params):
+        line = json.dumps({"id": next(ids), "method": method, "params": params})
+        reply = engine.handle_line(line)
+        return reply if isinstance(reply, dict) else json.loads(reply)
+
+    try:
+        assert CAPABILITIES["provider_auth_relay_v1"] is True
+        schema = Path(__file__).parents[2] / "src/rinari/engine_protocol/schema/v1.json"
+        assert '"provider.auth.callback"' in schema.read_text(encoding="utf-8")
+        started = rpc("provider.auth.start", {"ref": p.id, "method": "browser", "relay": True})
+        view = started["result"]
+        assert view["status"] == "waiting" and view["redirect_uri"] == module.REDIRECT
+        state = parse_qs(urlsplit(view["authorization_url"]).query)["state"][0]
+        refused = rpc(
+            "provider.auth.callback",
+            {"ref": p.id, "operation_id": view["operation_id"], "query": {"state": "x"}},
+        )
+        assert refused["result"]["status"] == 400
+        bad = rpc(
+            "provider.auth.callback",
+            {"ref": p.id, "operation_id": view["operation_id"], "query": {"state": 1}},
+        )
+        assert bad["error"]["code"] == "INVALID_PARAMS"
+        done = rpc(
+            "provider.auth.callback",
+            {
+                "ref": p.id,
+                "operation_id": view["operation_id"],
+                "query": {"state": state, "code": "c0de"},
+            },
+        )
+        assert done["result"] == {
+            "provider_id": p.id,
+            "status": 200,
+            "text": "Rinari is connected. You can close this tab.",
+        }
+        got = rpc("provider.auth.get", {"ref": p.id, "operation_id": view["operation_id"]})
+        assert got["result"]["status"] == "connected"
+    finally:
+        engine.close()
