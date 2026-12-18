@@ -75,6 +75,44 @@ def test_payment_required_and_quota_codes_win_over_the_status(status, body) -> N
     assert err.details["http_status"] == status
 
 
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        # Anthropic: no quota code, a 400 invalid_request_error with the reason.
+        (
+            400,
+            {
+                "type": "error",
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": "Your credit balance is too low to access the Anthropic API. "
+                    "Please go to Plans & Billing to upgrade or purchase credits.",
+                },
+            },
+        ),
+        (403, {"error": {"message": "Insufficient credits on this account"}}),
+    ],
+)
+def test_no_credit_said_only_in_the_message_is_a_quota(status, body) -> None:
+    err = classify_http_error(_resp(status, body), "https://x.test")
+    assert err.error_code == ProviderErrorCode.QUOTA_EXHAUSTED
+    assert err.details["limit_kind"] == "quota"
+    assert err.retryable is False
+
+
+def test_credit_words_on_a_429_or_another_400_are_not_a_quota() -> None:
+    rate = classify_http_error(
+        _resp(429, {"error": {"message": "Too many requests, insufficient credit window"}}),
+        "https://x.test",
+    )
+    assert rate.error_code == ProviderErrorCode.RATE_LIMIT
+    other = classify_http_error(
+        _resp(400, {"error": {"type": "invalid_request_error", "message": "bad field"}}),
+        "https://x.test",
+    )
+    assert other.error_code != ProviderErrorCode.QUOTA_EXHAUSTED
+
+
 def test_a_429_without_a_code_does_not_claim_to_know_which_limit() -> None:
     err = classify_http_error(_resp(429, {"error": {"message": "Slow down"}}), "https://x.test")
     assert err.error_code == ProviderErrorCode.RATE_LIMIT
