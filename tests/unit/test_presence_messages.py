@@ -286,6 +286,130 @@ def test_a_signal_for_an_unknown_or_disabled_inbox(server) -> None:
     assert not bad["ok"]
 
 
+# -- a page on another computer ----------------------------------------------------------
+#
+# She lives on a server and the page is open in the browser of the owner's PC,
+# whose app watches it and names that computer in the signal.
+
+PC = {"id": "env_pc", "name": "PC de casa"}
+
+
+def _declare(server, *environments) -> None:
+    _ok(
+        _call(
+            server,
+            "host.declare",
+            {"kind": "gateway", "channels": ["telegram"], "environments": list(environments)},
+        )
+    )
+
+
+def test_a_page_on_another_computer_is_worked_there_with_environment_use(server) -> None:
+    _presence(server)
+    _declare(server, {**PC, "online": True, "direct": True})
+    started = _record_starts(server)
+    inbox_id = _page(server, {"who": "*", "mode": "notify"})
+    _call(
+        server,
+        "presence.inbox.signal",
+        {"inbox_id": inbox_id, "count": 0, "baseline": True, "environment": PC},
+    )
+    assert _ok(
+        _call(
+            server, "presence.inbox.signal", {"inbox_id": inbox_id, "count": 2, "environment": PC}
+        )
+    )["news"]
+    server._turns.autonomy.tick()
+    assert len(started) == 1
+    message = started[0]["message"]
+    assert "in the browser of «PC de casa», another computer" in message
+    assert "environment.use (environment «PC de casa»)" in message
+    assert "says 2 unread" in message and "a page kept open in your browser" not in message
+    assert "environment.use" in started[0]["activate_tools"]
+
+    # The page is here again (she lives where it is): her own browser.
+    started.clear()
+    _call(server, "presence.inbox.signal", {"inbox_id": inbox_id, "count": 0})
+    _call(server, "presence.inbox.signal", {"inbox_id": inbox_id, "count": 1})
+    server._turns.autonomy.tick()
+    assert "a page kept open in your browser" in started[0]["message"]
+    assert "environment.use" not in started[0]["activate_tools"]
+
+
+@pytest.mark.parametrize(
+    "listed",
+    [
+        {**PC, "online": True},  # does not let her use it directly
+        {**PC, "online": False, "direct": True},  # not connected
+        None,  # not among the host's computers
+    ],
+)
+def test_a_page_on_a_computer_she_cannot_use_is_kept_for_the_owner(server, listed) -> None:
+    _presence(server)
+    _declare(server, *([listed] if listed else []))
+    started = _record_starts(server)
+    inbox_id = _page(server, {"who": "*", "mode": "notify"})
+    _call(server, "presence.inbox.signal", {"inbox_id": inbox_id, "count": 3, "environment": PC})
+    server._turns.autonomy.tick()
+    # She could not read it: no wake for nothing, and the owner sees it.
+    assert started == []
+    kept = _ok(_call(server, "presence.inbox.list"))["items"]
+    assert kept[0]["status"] == "filed" and kept[0]["attention"] == "later"
+    assert kept[0]["detail"] == "3 unread"
+
+
+def test_an_approved_reply_for_a_page_on_another_computer(server) -> None:
+    _presence(server)
+    _declare(server, {**PC, "online": True, "direct": True})
+    inbox_id = _page(server, {"who": "Ana", "mode": "propose"})
+    _call(
+        server,
+        "presence.inbox.signal",
+        {"inbox_id": inbox_id, "count": 0, "baseline": True, "environment": PC},
+    )
+    desk = server._turns.autonomy.messages
+
+    def approve(text: str) -> str:
+        proposal = desk.call(
+            HERS, "messages.propose", {"inbox_id": inbox_id, "who": "Ana", "text": text}, False
+        )["proposal"]
+        _ok(
+            _call(
+                server,
+                "presence.proposal.resolve",
+                {"proposal_id": proposal["id"], "action": "send"},
+            )
+        )
+        return proposal["id"]
+
+    started = _record_starts(server)
+    sending = approve("Sí, a las 7")
+    server._turns.autonomy.tick()
+    assert len(started) == 1
+    assert "open in the browser of «PC de casa», another computer" in started[0]["message"]
+    assert "environment.use" in started[0]["activate_tools"]
+    desk.call(HERS, "messages.sent", {"proposal_id": sending}, False)
+
+    # That computer stops letting her use it: the reply cannot be sent, and it says why.
+    _declare(server, {**PC, "online": True})
+    started.clear()
+    blocked = approve("Llego tarde")
+    server._turns.autonomy.tick()
+    assert started == []
+    reply = desk.message(blocked)
+    assert reply["status"] == "failed" and "«PC de casa»" in reply["error"]
+
+
+def test_the_computer_in_a_signal_is_checked(server) -> None:
+    _presence(server)
+    inbox_id = _page(server)
+    for bad in ("env_pc", {"name": "PC"}, {"id": "", "name": "PC"}, {"id": "x" * 200}):
+        refused = _call(
+            server, "presence.inbox.signal", {"inbox_id": inbox_id, "count": 1, "environment": bad}
+        )
+        assert not refused["ok"] and refused["error"]["code"] == "INVALID_PARAMS"
+
+
 # -- her tools ---------------------------------------------------------------------------
 
 

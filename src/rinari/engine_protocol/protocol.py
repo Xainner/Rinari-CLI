@@ -349,8 +349,10 @@ CAPABILITIES: dict[str, bool] = {
     # presence.autonomy.changed and presence.attention.
     "presence_autonomy_v1": True,
     # «Rinari atiende tus mensajes» (plan 0.4.6 §11.2): presence.messages.get/set,
-    # presence.inbox.signal (the host's page inboxes), presence.proposal.resolve,
-    # the message.received event and presence.get's `messages`.
+    # presence.inbox.signal (the host's page inboxes; `environment` {id, name}
+    # when the page is open on another computer than this Engine's),
+    # presence.proposal.resolve, the message.received event and presence.get's
+    # `messages`.
     "presence_messages_v1": True,
     # session.turn.start / steer `context {session_id}`: the chat the owner has open
     # (side panel, @Rinari); Presencia's turns also name the owner's window.
