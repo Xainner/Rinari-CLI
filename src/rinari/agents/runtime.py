@@ -399,21 +399,32 @@ class _SubagentRunner:
             if source is not None
             else all_native_tools()
         )
+        # What it does not get is said by name when it asks for it (A6).
+        parents_only = "A sub-agent does not get it; the conversation that started this agent does."
         for tool in tools:
+            if tool is None:
+                continue
             # The live checklist is the main conversation's: a child's steps
             # are not the user's list.
-            if tool is None or tool.name.startswith(
+            if tool.name.startswith(
                 ("agent.", "channel.", "capability.", "checklist.", "followup.")
             ):
+                registry.withheld[tool.name] = parents_only
                 continue
             # Artifact import is the channel-bound half of attachment
             # delivery. Children must not inherit it with a stale host binding.
             if tool.name == "artifact.import":
+                registry.withheld[tool.name] = parents_only
                 continue
             # turn.finish is how any agent hands its answer in (0.4.6), not a
             # capability an allowlist grants or withholds.
             if definition.allows(tool.name) or tool.name == "turn.finish":
                 registry.register(tool)
+            else:
+                registry.withheld[tool.name] = (
+                    f"This agent ({definition.name}) was not given it; the conversation that "
+                    "started it can run it."
+                )
         # Discovery closures must search the restricted child catalog.
         from rinari.capability_search import capability_activation_tools, capability_search_tool
 

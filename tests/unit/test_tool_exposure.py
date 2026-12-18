@@ -209,6 +209,24 @@ def test_activation_tools_give_the_call_and_leave_the_list(registry: ToolRegistr
     assert gone.ok and gone.data["deactivated"] == []
 
 
+def test_activating_a_tool_this_conversation_lacks_says_why(registry: ToolRegistry) -> None:
+    """2026-12 tool review, A6: «unknown» read as an activation that had expired."""
+    activate = {t.name: t for t in capability_activation_tools(registry)}["capability.activate"]
+
+    class Ctx:
+        exposure = ToolExposure()
+
+    alone = activate.handler({"names": ["desktop.click"]}, Ctx())
+    assert not alone.ok and alone.error.code.value == "UNSUPPORTED"
+    assert "not available in this conversation: desktop.click:" in alone.error.message
+    assert "unknown" not in alone.error.message
+    mixed = activate.handler({"names": ["fs.read", "chat.open", "nope.missing"]}, Ctx())
+    assert mixed.ok and mixed.data["in_list"] == ["fs.read"]
+    assert "Presencia" in mixed.data["unavailable"]["chat.open"]
+    assert mixed.data["unknown"] == ["nope.missing"]
+    assert "Not available in this conversation: chat.open:" in mixed.data["note"]
+
+
 def test_schema_cost_counts_the_description_the_provider_also_receives() -> None:
     from rinari.tools.exposure import _schema_tokens
 

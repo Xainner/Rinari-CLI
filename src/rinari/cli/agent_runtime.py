@@ -57,6 +57,7 @@ from rinari.tools.definition import ToolContext
 from rinari.tools.exposure import ToolExposure
 from rinari.tools.index import connected_index, deferred_index
 from rinari.tools.native import all_native_tools
+from rinari.tools.native.environment import SUBAGENT as SUBAGENT_REFUSAL
 from rinari.tools.native.process import ProcessRegistry
 from rinari.tools.registry import ToolRegistry
 from rinari.tools.runtime import ToolRuntime
@@ -1504,6 +1505,7 @@ def build_agent_session(
     errand_host=None,
     owner_text: str = "",
     direct_host=None,
+    direct_refusal: str = "",
 ) -> AgentSession:
     def preparing(stage: str) -> None:
         if activity_sink is not None:
@@ -1594,6 +1596,7 @@ def build_agent_session(
         owner_host=owner_host,
         errand_host=errand_host,
         direct_host=direct_host,
+        direct_refusal=direct_refusal,
         owner_text=owner_text,
         host=getattr(services, "host", None),
         origin_kind=origin_kind,
@@ -1608,7 +1611,14 @@ def build_agent_session(
         root,
         token,
         # Subagents never inherit the owner's channel binding nor their chats.
-        replace(tool_ctx, channel_host=None, owner_host=None, errand_host=None, direct_host=None),
+        replace(
+            tool_ctx,
+            channel_host=None,
+            owner_host=None,
+            errand_host=None,
+            direct_host=None,
+            direct_refusal=SUBAGENT_REFUSAL,
+        ),
         policy,
         gateway,
         activity_sink,

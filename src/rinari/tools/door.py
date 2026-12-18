@@ -172,31 +172,208 @@ def _not_connected(name: str, registry) -> ToolResult | None:
     )
 
 
+# Doors one call may pass through (2026-12 review, 1): a model that wrapped
+# its call in tool.call twice still means the tool inside. A fourth is refused.
+_MAX_DOORS = 3
+_DOOR_KEYS = frozenset({"name", "arguments"})
+# Added by the registry to many schemas; it says nothing about which tool fits.
+_INCIDENTAL_KEYS = frozenset({"request_id"})
+
+
+def _empty_call() -> dict[str, Any]:
+    return {"name": "<tool name>", "arguments": {}}
+
+
+def _lookup(name: str, registry) -> ToolDefinition | None:
+    """The registered tool `name` means, with the separator spellings resolved."""
+    from rinari.tools.runtime import resolve_tool_name
+
+    tool = registry.get(name)
+    if tool is None:
+        resolved = resolve_tool_name(name, registry.names())
+        tool = registry.get(resolved) if resolved else None
+    return tool
+
+
+def _is_door(name: str, registry) -> bool:
+    """`tool.call`, or a spelling of it the rest of the Engine resolves too
+    (`tool_call`), unless a registered tool has that exact name."""
+    if name == DOOR_TOOL:
+        return True
+    if not name or registry.get(name) is not None:
+        return False
+    from rinari.tools.runtime import resolve_tool_name
+
+    names = registry.names()
+    if DOOR_TOOL not in names:
+        names = [*names, DOOR_TOOL]
+    return resolve_tool_name(name, names) == DOOR_TOOL
+
+
+def _as_object(raw: Any) -> dict[str, Any] | None:
+    """`arguments` as an object (given as one, as JSON text, or absent), or None."""
+    if raw is None or raw == "":
+        return {}
+    if isinstance(raw, dict):
+        return raw
+    try:
+        parsed = json.loads(str(raw))
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _carries_call(inner: dict[str, Any], registry) -> bool:
+    """Whether a door's `arguments` is itself a door call: {name, arguments}."""
+    if "name" not in inner or not set(inner) <= _DOOR_KEYS:
+        return False
+    name = str(inner.get("name") or "").strip()
+    if not name:
+        return False
+    # {"name": ...} alone is a call only when it names a tool: it could be
+    # the arguments of a tool that takes a `name`.
+    return "arguments" in inner or _is_door(name, registry) or _lookup(name, registry) is not None
+
+
+def _required_met(schema: dict[str, Any], keys: set[str]) -> bool:
+    """Whether `keys` hold every key the schema requires, alternatives included."""
+    if not set(schema.get("required") or ()) <= keys:
+        return False
+    for keyword in ("oneOf", "anyOf", "allOf"):
+        clauses = [c for c in schema.get(keyword) or () if isinstance(c, dict)]
+        if not clauses:
+            continue
+        met = sum(set(c.get("required") or ()) <= keys for c in clauses)
+        if keyword == "allOf" and met != len(clauses):
+            return False
+        if keyword == "anyOf" and met == 0:
+            return False
+        if keyword == "oneOf" and met != 1:
+            return False
+    return True
+
+
+def _accepting(keys: set[str], registry) -> list[ToolDefinition]:
+    """Up to three tools of this conversation whose schema takes exactly `keys`.
+
+    Every required key is there and none is left over. A schema that takes
+    any key fits everything, so it is never offered: no guess is better than
+    a wrong one.
+    """
+    if not keys:
+        return []
+    from rinari.tools.availability import availability
+    from rinari.tools.schema import declared_properties
+
+    ctx = getattr(registry, "context", None)
+    fits: list[tuple[int, str, ToolDefinition]] = []
+    for name in registry.names():
+        tool = registry.get(name)
+        if tool is None or name == DOOR_TOOL:
+            continue
+        schema = tool.input_schema or {}
+        declared = declared_properties(schema)
+        if declared is None or not keys <= declared or not _required_met(schema, keys):
+            continue
+        if availability(name, ctx)["available"] is False:
+            continue
+        # The tightest fit first: the fewest parameters left unused.
+        fits.append((len(declared - keys - _INCIDENTAL_KEYS), name, tool))
+    fits.sort(key=lambda item: (item[0], item[1]))
+    return [tool for _, _, tool in fits[:_MATCHES]]
+
+
+def _by_arguments(keys: set[str], registry) -> tuple[str, dict[str, Any]]:
+    """The sentence and details that name the tools taking these arguments."""
+    found = _accepting(keys, registry)
+    listed = ", ".join(sorted(keys))
+    if found:
+        return (
+            f" Tools here that take {listed}: {', '.join(t.name for t in found)}.",
+            {"matches": [how_to_call(t) for t in found]},
+        )
+    if keys:
+        return (
+            f" No tool here takes exactly {listed}; find the tool with capability.search.",
+            {"call": _empty_call()},
+        )
+    return " Find the tool with capability.search.", {"call": _empty_call()}
+
+
+def _needs_name(arguments: dict[str, Any]) -> set[str]:
+    """The keys a door call without `name` brought: the tool's own arguments."""
+    inner = _as_object(arguments.get("arguments"))
+    if inner:
+        return set(inner)
+    return {key for key in arguments if key not in _DOOR_KEYS}
+
+
+def _not_here(name: str, registry) -> ToolResult | None:
+    """A tool Rinari has that this conversation does not, with why (A6), or None."""
+    from rinari.tools.availability import absent_reason
+
+    reason = absent_reason(name, getattr(registry, "context", None), registry)
+    if reason is None:
+        return None
+    return ToolResult(
+        ok=False,
+        error=ToolErrorInfo(
+            ToolErrorCode.UNSUPPORTED,
+            f"{name} is not available in this conversation. {reason}",
+            False,
+            {"tool": name, "available": False, "reason": reason},
+        ),
+        origin="capability",
+    )
+
+
 def unwrap(call: ToolCall, registry) -> tuple[ToolCall, ToolResult | None]:
     """The real call a `tool.call` carries, or the error that explains how to fix it.
 
     Any other call comes back unchanged. The id stays the same, so the
-    result still answers the model's own call.
+    result still answers the model's own call. Unwrapping only changes what
+    is called: the real call then goes through policy and approvals as if the
+    model had named it.
     """
-    if call.name != DOOR_TOOL:
+    if not _is_door(call.name, registry):
         return call, None
-    from rinari.tools.runtime import resolve_tool_name
-
     arguments = call.arguments if isinstance(call.arguments, dict) else {}
-    requested = str(arguments.get("name") or "").strip()
-    failed = ToolCall(id=call.id, name=requested or DOOR_TOOL, arguments=arguments)
-    if call.arguments_invalid or not requested:
-        return failed, _error(
-            "tool.call needs `name` (the exact tool name) and `arguments` (a JSON object as "
-            "text); find the tool and its exact call with capability.search.",
-            {"call": {"name": "<tool name>", "arguments": "{}"}},
-        )
-    tool = registry.get(requested)
-    if tool is None:
-        resolved = resolve_tool_name(requested, registry.names())
-        tool = registry.get(resolved) if resolved else None
+    doors = 1
+    while True:
+        requested = str(arguments.get("name") or "").strip()
+        if call.arguments_invalid or not requested:
+            hint, details = _by_arguments(_needs_name(arguments), registry)
+            return ToolCall(id=call.id, name=requested or DOOR_TOOL, arguments=arguments), _error(
+                "tool.call needs `name` (the exact tool name) and `arguments` (that tool's own "
+                "arguments as an object, {} for none); find the tool and its exact call with "
+                "capability.search." + hint,
+                details,
+            )
+        if not _is_door(requested, registry):
+            break
+        inner = _as_object(arguments.get("arguments"))
+        if inner is None or not _carries_call(inner, registry):
+            # The door named as the tool to run, with that tool's arguments.
+            hint, details = _by_arguments(set(inner or ()), registry)
+            return ToolCall(id=call.id, name=DOOR_TOOL, arguments=arguments), _error(
+                "`name` is the tool you want to run, not tool.call itself; put that tool's "
+                "own arguments in `arguments`." + hint,
+                details,
+            )
+        doors += 1
+        if doors > _MAX_DOORS:
+            return ToolCall(id=call.id, name=DOOR_TOOL, arguments=arguments), _error(
+                f"The call is wrapped in tool.call more than {_MAX_DOORS} times. Call tool.call "
+                "once: `name` is the tool to run and `arguments` its own arguments.",
+                {"call": _empty_call()},
+            )
+        arguments = inner
+    failed = ToolCall(id=call.id, name=requested, arguments=arguments)
+    tool = _lookup(requested, registry)
     if tool is None and (waiting := _not_connected(requested, registry)) is not None:
         return failed, waiting
+    if tool is None and (absent := _not_here(requested, registry)) is not None:
+        return failed, absent
     if tool is None or tool.name == DOOR_TOOL:
         matches = _matches(requested, registry)
         found = [registry.get(n) for n in matches if registry.get(n) is not None]

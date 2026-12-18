@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import os
 import shutil
 
@@ -27,6 +28,18 @@ TOOL_HOSTS = {
 }
 
 
+def _missing_host(name: str, family: str, ctx) -> str:
+    """Why a tool whose host this turn lacks cannot run, as precisely as is known."""
+    from rinari.tools.native import environment
+
+    if name == environment.USE_TOOL:
+        # Which of its conditions failed (2026-12 review, 2).
+        return environment.direct_use_unavailable(ctx)
+    if name == environment.ERRAND_TOOL:
+        return environment.ERRAND_UNAVAILABLE
+    return f"This session has no {family} service."
+
+
 def availability(name: str, ctx=None) -> dict:
     family = name.split(".")[0]
     if family == "pty" and os.name == "nt":
@@ -46,7 +59,7 @@ def availability(name: str, ctx=None) -> dict:
     if ctx is not None and host and getattr(ctx, host, None) is None:
         return {
             "available": False,
-            "reason": f"This session has no {family} service.",
+            "reason": _missing_host(name, family, ctx),
             "requires": [host],
         }
     return {
@@ -54,3 +67,90 @@ def availability(name: str, ctx=None) -> dict:
         "reason": "Permissions and resource availability are checked at execution.",
         "requires": [host] if host else [],
     }
+
+
+# Tools only some conversations get, by what brings them (2026-12 review, A6).
+# A conversation without one heard «unknown tool», and a model took it for an
+# activation that had expired and gave the task up.
+SCOPED_REASONS = {
+    "presence": (
+        "It is only in Presencia's own conversation, in a turn from the Rinari app (not one "
+        "that came from a channel or runs on a remote destination)."
+    ),
+    "desktop": (
+        "The desktop tools are only in a local turn (not one that came from a channel or "
+        "runs on a remote destination), on a computer with a desktop whose owner lets Rinari "
+        "use it."
+    ),
+    "children": (
+        "Separate sessions are opened only from a turn of the Rinari app, not from one that "
+        "came from a channel or runs on a remote destination."
+    ),
+    "agency": (
+        "It belongs to Rinari Agency: only an agent's own conversations have it, and "
+        "Presencia's for leaving a team an errand."
+    ),
+    "channel": "It is only in a conversation bound to a chat channel.",
+    "agents": "Sub-agents are only in a main conversation, with sub-agents turned on in settings.",
+}
+NOT_HERE = "It is not among this conversation's tools."
+
+
+def _pack_names() -> dict[str, list[str]]:
+    """The tools of each scoped pack, by name: read from the packs themselves."""
+    from rinari.agency.tools import TeamToolHost, direct_tools, presence_tools, team_tools
+    from rinari.agents.tools import AgentToolHost, agent_tools
+    from rinari.tools.native.autonomy import autonomy_tools
+    from rinari.tools.native.channel import BASE, NATIVE, channel_tools
+    from rinari.tools.native.chat_hands import chat_hand_tools
+    from rinari.tools.native.children import child_tools
+    from rinari.tools.native.desktop import desktop_tools
+    from rinari.tools.native.messages import message_tools
+
+    team = TeamToolHost(None, None)
+    packs = {
+        "presence": lambda: [*chat_hand_tools(None), *autonomy_tools(None), *message_tools(None)],
+        "desktop": lambda: desktop_tools(None),
+        "children": lambda: child_tools(None),
+        "agency": lambda: [*team_tools(team), *direct_tools(team), *presence_tools(team)],
+        "channel": lambda: channel_tools(None, [*BASE, *NATIVE]),
+        "agents": lambda: agent_tools(AgentToolHost(orchestrator=None)),
+    }
+    names: dict[str, list[str]] = {}
+    for pack, build in packs.items():
+        try:
+            names[pack] = [tool.name for tool in build()]
+        except Exception:  # a pack that cannot be listed is simply not explained
+            names[pack] = []
+    return names
+
+
+@functools.cache
+def _scoped() -> dict[str, str]:
+    return {name: pack for pack, names in _pack_names().items() for name in names}
+
+
+@functools.cache
+def _catalog() -> frozenset[str]:
+    from rinari.tools.catalog import builtin_catalog
+
+    return frozenset(builtin_catalog().names())
+
+
+def absent_reason(name: str, ctx=None, registry=None) -> str | None:
+    """Why a tool Rinari has is not in this conversation, or None for a name it has not.
+
+    A sub-agent's registry says what it was not given (`registry.withheld`);
+    a tool only some conversations get says which; a built-in tool this
+    conversation lacks (a remote destination, a channel) says only that.
+    """
+    withheld = getattr(registry, "withheld", None) or {}
+    if name in withheld:
+        return withheld[name]
+    pack = _scoped().get(name)
+    if pack is not None:
+        return SCOPED_REASONS[pack]
+    if name in _catalog():
+        info = availability(name, ctx)
+        return info["reason"] if info["available"] is False else NOT_HERE
+    return None

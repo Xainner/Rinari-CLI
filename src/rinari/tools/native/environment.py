@@ -61,16 +61,63 @@ USE_SCHEMA = {
 }
 
 
+# Why a turn has no `direct_host` (DirectUse.refusal), in the words the model
+# hears (2026-12 review, 2). One fixed text could not say which condition
+# failed, so the model could not tell the owner what to change.
+NOT_PRESENCE = "not_presence"
+IN_ERRAND = "in_errand"
+REMOTE_TARGET = "remote_target"
+NO_COMPUTER = "no_computer"
+SUBAGENT = "subagent"
+DIRECT_REFUSALS = {
+    NOT_PRESENCE: (
+        "Using another computer directly is only for Presencia's own conversation, and this "
+        "conversation is not hers."
+    ),
+    IN_ERRAND: (
+        "This turn does an errand for another environment, and an errand does not use "
+        "another computer directly."
+    ),
+    REMOTE_TARGET: (
+        "This turn works on a remote destination over SSH, where using another computer "
+        "directly is not offered."
+    ),
+    NO_COMPUTER: (
+        "No computer of the owner lets you use it directly now: the owner turns on «Allow "
+        "Rinari to use this computer from your server» in that computer's Settings."
+    ),
+    SUBAGENT: (
+        "A sub-agent does not use other computers directly; the conversation that started it can."
+    ),
+}
+DIRECT_UNAVAILABLE = (
+    "Using another computer directly needs Presencia living on a Rinari server and a "
+    "computer whose owner allowed it; it is not available here."
+)
+ERRAND_UNAVAILABLE = (
+    "Asking another environment needs the Rinari app or a Rinari server hosting this "
+    "conversation, linked to the owner's other environments; it is not available here."
+)
+
+
+def direct_use_unavailable(ctx, refusal: str | None = None) -> str:
+    """Why environment.use cannot run in this turn, and what can (errands) if anything.
+
+    `refusal` replaces the turn's own reason (`ctx.direct_refusal`).
+    """
+    code = refusal if refusal is not None else getattr(ctx, "direct_refusal", "") or ""
+    reason = DIRECT_REFUSALS.get(code, DIRECT_UNAVAILABLE)
+    if getattr(ctx, "errand_host", None) is not None:
+        reason += f" For a step on another of the owner's environments, use {ERRAND_TOOL}."
+    return reason
+
+
 def _use_handler(args, ctx):
     host = getattr(ctx, "direct_host", None)
     if host is None:
         return ToolResult(
             ok=False,
-            error=ToolErrorInfo(
-                ToolErrorCode.UNSUPPORTED,
-                "Using another computer directly needs Presencia living on a Rinari server "
-                "and a computer whose owner allowed it; it is not available here.",
-            ),
+            error=ToolErrorInfo(ToolErrorCode.UNSUPPORTED, direct_use_unavailable(ctx)),
         )
     return host(args, ctx)
 
@@ -80,12 +127,7 @@ def _handler(args, ctx):
     if host is None:
         return ToolResult(
             ok=False,
-            error=ToolErrorInfo(
-                ToolErrorCode.UNSUPPORTED,
-                "Asking another environment needs the Rinari app or a Rinari server hosting "
-                "this conversation, linked to the owner's other environments; it is not "
-                "available here.",
-            ),
+            error=ToolErrorInfo(ToolErrorCode.UNSUPPORTED, ERRAND_UNAVAILABLE),
         )
     return host(args, ctx)
 

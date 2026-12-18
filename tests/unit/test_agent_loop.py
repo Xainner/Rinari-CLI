@@ -582,6 +582,47 @@ def test_a_door_that_cannot_open_says_how_to_fix_it(env) -> None:
     assert missing["details"]["how_to_call"]["parameters"]["required"] == ["a", "b"]
 
 
+def test_a_call_nested_in_the_door_still_asks_for_its_approval(env) -> None:
+    """2026-12 tool review, 1: unwrapping happens before policy, so a door inside
+    the door changes what runs, never whether the owner is asked."""
+    import json
+
+    _door_env(env)
+    asked: list = []
+    env["runtime"].approvals = ApprovalEngine(prompt=lambda request: asked.append(request) or "n")
+    write = {"name": "fs.write", "arguments": {"path": "../outside.txt", "content": "x"}}
+    model = FakeModel(
+        scripted=[
+            ModelResponse(
+                content="",
+                tool_calls=(
+                    ToolCall("n1", "tool.call", {"name": "tool.call", "arguments": write}),
+                    ToolCall("n2", "tool_call", {"name": "tool.call", "arguments": write}),
+                ),
+            ),
+            ModelResponse(content="done"),
+        ]
+    )
+    activity: list = []
+    loop = AgentLoop(
+        model,
+        env["runtime"],
+        env["assembler"],
+        activity_sink=lambda name, payload: activity.append((name, payload)),
+    )
+    loop.turn(env["ctx"], "write outside")
+    assert [p["tool"] for name, p in activity if name == "tool.requested"] == [
+        "fs.write",
+        "fs.write",
+    ]
+    assert len(asked) == 2 and all("fs.write" in request.description for request in asked)
+    assert not (env["tmp"] / "outside.txt").exists()
+    results = {
+        m.tool_call_id: json.loads(m.content) for m in env["ctx"].history if m.role == "tool"
+    }
+    assert {results[i]["error"]["code"] for i in ("n1", "n2")} == {"APPROVAL_DENIED"}
+
+
 def test_gateway_switch_changes_provider_mid_session(env) -> None:
     from rinari.runtime.model_caller import SessionModelGateway
 
