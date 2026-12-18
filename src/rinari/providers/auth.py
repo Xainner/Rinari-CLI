@@ -163,7 +163,10 @@ class ProviderAuthService:
             )
         }
 
-    def start(self, ref, method="browser"):
+    def start(self, ref, method="browser", relay=False):
+        """Start a subscription login. With `relay` the browser comes back to the
+        owner's computer, not this one: no listener opens here and the host passes
+        what came back with `callback` (an Engine on a server, D31)."""
         provider = self.providers.get(ref)
         product = product_for(provider)
         if provider.auth_method != "oauth" or product not in ("chatgpt", "github-copilot"):
@@ -184,7 +187,7 @@ class ProviderAuthService:
         self.operations[op["operation_id"]] = op
         try:
             if product == "chatgpt" and method == "browser":
-                self._browser(op)
+                self._browser(op, relay=relay)
             elif product == "chatgpt":
                 data = request_json(
                     self.providers,
@@ -217,9 +220,12 @@ class ProviderAuthService:
                 status="error",
                 detail="Could not start login. For an occupied callback port, choose device login.",
             )
-        return self._view(op)
+        view = self._view(op)
+        if op.get("relay") and op["status"] == "waiting":
+            view["redirect_uri"] = REDIRECT
+        return view
 
-    def _browser(self, op):
+    def _browser(self, op, relay=False):
         verifier = secrets.token_urlsafe(48)
         state = secrets.token_urlsafe(32)
         challenge = (
@@ -227,70 +233,8 @@ class ProviderAuthService:
             .rstrip(b"=")
             .decode()
         )
-        owner = self
-
-        class Callback(BaseHTTPRequestHandler):
-            def setup(self):
-                self.request.settimeout(5)
-                super().setup()
-
-            def log_message(self, *args):
-                pass
-
-            def do_GET(self):
-                parsed = urlsplit(self.path)
-                args = parse_qs(parsed.query)
-                valid = parsed.path == "/auth/callback" and secrets.compare_digest(
-                    args.get("state", [""])[0], state
-                )
-                if not valid or op["status"] != "waiting" or time.time() > op["expires_at"]:
-                    self.send_response(400)
-                    self.end_headers()
-                    return
-                step = "authorization"
-                try:
-                    code = args.get("code", [None])[0]
-                    if not code:
-                        # The provider redirects with `error` instead of a code.
-                        raise InvalidUsageError(
-                            f"The provider returned no authorization code "
-                            f"({_safe_param(args.get('error', ['none'])[0])})."
-                        )
-                    step = "token exchange"
-                    tokens = request_json(
-                        owner.providers,
-                        "POST",
-                        ISSUER + "/oauth/token",
-                        data={
-                            "grant_type": "authorization_code",
-                            "code": code,
-                            "redirect_uri": REDIRECT,
-                            "client_id": OPENAI_CLIENT,
-                            "code_verifier": verifier,
-                        },
-                    )
-                    step = "saving the credential"
-                    owner._complete(op, tokens)
-                except Exception as exc:
-                    reason = _failure_reason(exc)
-                    print(f"[auth] subscription login failed at {step}: {reason}", file=sys.stderr)
-                    op.update(
-                        status="error",
-                        detail=f"Login could not be completed ({step}): {reason} Start again.",
-                    )
-                connected = op["status"] == "connected"
-                self.send_response(200)
-                self.send_header("Content-Type", "text/plain; charset=utf-8")
-                self.end_headers()
-                self.wfile.write(
-                    b"Rinari is connected. You can close this tab."
-                    if connected
-                    else b"Login could not be completed. Return to Rinari for details."
-                )
-
-        server = HTTPServer(("127.0.0.1", 1455), Callback)
-        server.timeout = 0.5
-        op["server"] = server
+        op["verifier"] = verifier
+        op["state"] = state
         op["authorization_url"] = (
             ISSUER
             + "/oauth/authorize?"
@@ -308,6 +252,35 @@ class ProviderAuthService:
                 }
             )
         )
+        if relay:
+            # The host listens on its own computer and calls `callback`.
+            op["relay"] = True
+            return
+        owner = self
+
+        class Callback(BaseHTTPRequestHandler):
+            def setup(self):
+                self.request.settimeout(5)
+                super().setup()
+
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                parsed = urlsplit(self.path)
+                if parsed.path != "/auth/callback":
+                    status, text = 400, "Not found."
+                else:
+                    query = {k: v[0] for k, v in parse_qs(parsed.query).items() if v}
+                    status, text = owner._deliver(op, query)
+                self.send_response(status)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(text.encode())
+
+        server = HTTPServer(("127.0.0.1", 1455), Callback)
+        server.timeout = 0.5
+        op["server"] = server
 
         def listen():
             try:
@@ -319,6 +292,63 @@ class ProviderAuthService:
                 server.server_close()
 
         threading.Thread(target=listen, daemon=True, name="rinari-oauth-callback").start()
+
+    def _deliver(self, op, query):
+        """The browser came back with `query`, here or on the host's computer.
+
+        Returns the status and text of the page the browser shows. Another state
+        or a finished login is a 400 and changes nothing: the right return can
+        still come. The code is useless without the verifier, which never leaves
+        this Engine."""
+        state = query.get("state", "")
+        valid = isinstance(state, str) and secrets.compare_digest(
+            state.encode(), op["state"].encode()
+        )
+        if not valid or op["status"] != "waiting" or time.time() > op["expires_at"]:
+            return 400, "This is not the sign-in Rinari is waiting for. Return to Rinari."
+        step = "authorization"
+        try:
+            code = query.get("code")
+            if not code:
+                # The provider redirects with `error` instead of a code.
+                raise InvalidUsageError(
+                    f"The provider returned no authorization code "
+                    f"({_safe_param(query.get('error', 'none'))})."
+                )
+            step = "token exchange"
+            tokens = request_json(
+                self.providers,
+                "POST",
+                ISSUER + "/oauth/token",
+                data={
+                    "grant_type": "authorization_code",
+                    "code": code,
+                    "redirect_uri": REDIRECT,
+                    "client_id": OPENAI_CLIENT,
+                    "code_verifier": op["verifier"],
+                },
+            )
+            step = "saving the credential"
+            self._complete(op, tokens)
+        except Exception as exc:
+            reason = _failure_reason(exc)
+            print(f"[auth] subscription login failed at {step}: {reason}", file=sys.stderr)
+            op.update(
+                status="error",
+                detail=f"Login could not be completed ({step}): {reason} Start again.",
+            )
+        if op["status"] == "connected":
+            return 200, "Rinari is connected. You can close this tab."
+        return 200, "Login could not be completed. Return to Rinari for details."
+
+    def callback(self, ref, operation_id, query):
+        """What the browser brought back to the host's computer for a `relay`
+        login: checked here exactly as the local listener checks it."""
+        provider = self.providers.get(ref)
+        op = self.operations.get(operation_id) if isinstance(operation_id, str) else None
+        if not op or op["provider_id"] != provider.id or not op.get("relay"):
+            raise InvalidUsageError("Unknown login operation. Start login again.")
+        return self._deliver(op, query)
 
     def _complete(self, op, tokens):
         with self.lock:
@@ -366,7 +396,7 @@ class ProviderAuthService:
                 return self._view(op)
             if time.time() >= op["expires_at"]:
                 op.update(status="expired", detail="Login expired. Start again.")
-            elif "server" not in op and time.time() >= op["next_poll"]:
+            elif "server" not in op and not op.get("relay") and time.time() >= op["next_poll"]:
                 op["next_poll"] = time.time() + op["interval"]
                 try:
                     if op["product"] == "chatgpt":
