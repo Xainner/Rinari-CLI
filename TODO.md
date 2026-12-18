@@ -35,12 +35,6 @@ instrucciones de un proyecto que no es de confianza.
       «Read-only», pero su perfil es `inherit` (`agents/definition.py`).
       Con su prueba (2517).
 
-## MCP
-
-- [ ] Cancelación real: al cancelar el turno, mandar
-      `notifications/cancelled` y dejar de esperar, en vez de aguantar hasta
-      el timeout (`mcp/client.py`). Con su prueba (1896, 2504).
-
 ## Navegador
 
 - [ ] Perfiles con sesión iniciada para reutilizar logins, con su UX y su

@@ -2075,7 +2075,13 @@ remote operation keeps `ssh.inspect` core, since it is its only tool.
 
 - `capability.search` — rank capabilities across native, plugin, MCP,
   OpenAPI and the browser fallback (typed connector first, browser
-  DOM last; exact name matches win outright).
+  DOM last; exact name matches win outright). Query words match whole
+  words of a tool's name or description, give or take a short ending
+  (`scheduled`/`schedule`, `imagen`/`image`); words under three letters
+  are ignored. A word found in fewer tools weighs more, and a tool scores
+  by the share of the query it covers. A service the owner chose goes
+  first only when it matches two words of the query and no other tool
+  names a word it lacks (review 2026-12, A5).
 - `capability.activate` — expose tools by exact name, scope `turn`
   (decays after ~4 model rounds, `ttl_rounds` 1–32) or `session`.
 - `capability.deactivate` — drop previously activated tools.

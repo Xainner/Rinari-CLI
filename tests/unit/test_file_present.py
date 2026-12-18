@@ -201,3 +201,27 @@ def test_a_made_image_saved_in_the_project_is_one_card_with_its_dated_copy(tmp_p
     )
     assert len(first) == 1 and late == []
     assert len(events) == 1
+
+
+def test_a_long_caption_is_trimmed_not_refused(ctx, seen):
+    """Review 2026-12, A8: the schema refused a caption the handler trims anyway,
+    so a long one cost the whole call."""
+    from rinari.policy.approvals import ApprovalEngine
+    from rinari.policy.engine import PolicyEngine
+    from rinari.tools.native.present import MAX_CAPTION_CHARS
+    from rinari.tools.registry import ToolRegistry
+    from rinari.tools.runtime import ToolRuntime
+
+    (ctx.cwd / "informe.md").write_text("# Informe", encoding="utf-8")
+    registry = ToolRegistry()
+    registry.register(TOOL)
+    runtime = ToolRuntime(
+        registry, PolicyEngine(), ApprovalEngine(prompt=lambda req: "n"), clock=FakeClock()
+    )
+    caption = "palabra " * 100
+    result = runtime.execute(
+        "file.present", {"items": [{"path": "informe.md", "caption": caption}]}, ctx
+    )
+    assert result.ok, result.error
+    shown = seen[0][1]["items"][0]["caption"]
+    assert len(shown) == MAX_CAPTION_CHARS and caption.startswith(shown)

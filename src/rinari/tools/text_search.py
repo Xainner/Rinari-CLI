@@ -5,7 +5,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from rinari.repo.search import walk_files
+from rinari.repo.search import is_text_file, walk_files
 from rinari.tools.definition import ToolErrorCode, ToolErrorInfo, ToolResult
 from rinari.tools.native.shell import shell_exec
 
@@ -62,9 +62,46 @@ def search_text(root, arguments, ctx, *, literal=False, ignore_case=None, relati
         )
     data = json.loads(result.data["stdout"])
     data["truncated"] |= len(paths) > 5000
+    if not data["matches"]:
+        note = _nothing_searched(root, paths[:5000], arguments.get("include"))
+        if note:
+            data["note"] = note
     if relative:
         for row in data["matches"]:
             row["file"] = (
                 Path(row["file"]).relative_to(root).as_posix() if root.is_dir() else root.name
             )
     return ToolResult(ok=True, data=data, truncated=data["truncated"])
+
+
+# The scan skips larger files (scan_worker, rg --max-filesize).
+_MAX_TEXT_BYTES = 2 * 1024 * 1024
+
+
+def _nothing_searched(root: Path, paths: list[str], include) -> str | None:
+    """Why an empty result means nothing, or None when text was searched.
+
+    An empty search over a PDF, or over a folder with no file to read, came
+    back as a plain «no matches»: models changed the pattern three times
+    instead of the tool (review 2026-12, A11). Stops at the first text file.
+    """
+    if not paths:
+        if include:
+            where = f"no file name under {root} matches include={include!r}"
+        else:
+            where = f"{root} has no file this conversation may read"
+        return f"No file was searched: {where}. Check the path before changing the pattern."
+    for name in paths:
+        path = Path(name)
+        try:
+            if path.stat().st_size <= _MAX_TEXT_BYTES and is_text_file(path):
+                return None
+        except OSError:
+            continue
+    example = Path(paths[0]).name
+    return (
+        f"No text file was searched: the {len(paths)} file(s) here (such as {example}) are "
+        "binary or larger than 2 MiB, so no pattern can match. Read the text of PDF and "
+        "office documents with documents.read, look at PDF pages with fs.read_pdf_pages "
+        "and at images with fs.read_image."
+    )

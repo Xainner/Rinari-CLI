@@ -89,6 +89,9 @@ class Connection:
     last_output_ms: float = -1000
     boundary_seq: int = 0
     previous_model: tuple[str, str] | None = None
+    # What each turn this call started asked, to start it again on the chat's
+    # model if the model fixed for voice cannot be used (turn id → request, display).
+    requests: dict = field(default_factory=dict, repr=False)
     # Seconds since the conversation's last call ended, when it was moments ago.
     recalled_s: float | None = None
     seen_events: set = field(default_factory=set, repr=False)

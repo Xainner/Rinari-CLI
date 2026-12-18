@@ -778,6 +778,8 @@ def fs_search_text(input: dict, ctx: ToolContext) -> ToolResult:
         and not regex
         and isinstance(result.data, dict)
         and not result.data.get("matches")
+        # «No text file was searched» comes first: no pattern would match.
+        and not result.data.get("note")
         and looks_like_regex(pattern)
     ):
         # Models pass `a|b` or `foo\.bar` here; a silent zero sent them on

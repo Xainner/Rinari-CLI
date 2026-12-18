@@ -63,6 +63,39 @@ def _fail(code: ToolErrorCode, message: str, *, retryable: bool = False) -> Tool
     )
 
 
+def _request_failure(exc: WebRequestError, target: str, *, search: bool = False) -> ToolResult:
+    """The transport error as a result; a 403 says it will not change.
+
+    A 403 read as «authentication/forbidden» sent models back to the same
+    site again and again (review 2026-12, A3): the site refused this client,
+    and asking again gets the same answer. `target` is the URL, or the query
+    of a search.
+    """
+    if exc.status != 403:
+        return _fail(ToolErrorCode(exc.code), exc.message, retryable=exc.retryable)
+    if search:
+        message = (
+            "HTTP 403 from the search service: it rejected this client and will reject it "
+            "again, so do not retry web.search now. Open a page you already know with "
+            "web.fetch, or search in the browser (browser.open)."
+        )
+        details = {"status": 403, "query": target}
+    else:
+        host = urlparse(target).hostname or target
+        message = (
+            f"HTTP 403 from {host}: the site rejected this client and will reject it again, "
+            "so do not retry this URL. Try another source for the same information, "
+            "http.request, or the browser (browser.open)."
+        )
+        details = {"status": 403, "url": target}
+    return ToolResult(
+        ok=False,
+        error=ToolErrorInfo(
+            code=ToolErrorCode.PERMISSION_DENIED, message=message, retryable=False, details=details
+        ),
+    )
+
+
 def _validate_url(value: Any) -> str | None:
     if not isinstance(value, str) or not value.strip():
         return None
@@ -202,7 +235,7 @@ def _fetch_guarded(
             ctx.web_snapshots[url] = (time.monotonic(), fetched, now_iso(ctx.clock))
         return fetched, None
     except WebRequestError as exc:
-        return None, _fail(ToolErrorCode(exc.code), exc.message, retryable=exc.retryable)
+        return None, _request_failure(exc, url)
 
 
 # -- web.search -----------------------------------------------------------------
@@ -248,7 +281,7 @@ def web_search(input: dict, ctx: ToolContext) -> ToolResult:
             query.strip(), client_factory=_client_factory(ctx), max_results=max_results
         )
     except WebRequestError as exc:
-        return _fail(ToolErrorCode(exc.code), exc.message, retryable=exc.retryable)
+        return _request_failure(exc, query.strip(), search=True)
     return _ok({"query": query.strip(), "results": results})
 
 
@@ -473,7 +506,7 @@ def web_download(input: dict, ctx: ToolContext) -> ToolResult:
             is_cancelled=(lambda: ctx.cancellation.cancelled) if ctx.cancellation else None,
         )
     except WebRequestError as exc:
-        return _fail(ToolErrorCode(exc.code), exc.message, retryable=exc.retryable)
+        return _request_failure(exc, url)
     except OSError as exc:
         return _fail(
             ToolErrorCode.PERMISSION_DENIED, f"Download write failed: {exc.__class__.__name__}"

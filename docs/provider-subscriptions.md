@@ -11,6 +11,16 @@ consumes `provider.catalog.get`, `provider.auth.start/get/cancel/logout`,
 Feature negotiation uses `provider_catalog_v1`, `provider_usage_v1` and
 `provider_subscription_auth_v1`. Auth and usage update events contain no tokens.
 
+A browser login for an Engine on another computer (a server, D31,
+`provider_auth_relay_v1`) cannot come back to that computer's `localhost`.
+The app starts it with `provider.auth.start {ref, method: browser, relay: true}`:
+no listener opens here and the answer adds `redirect_uri`. The app listens on
+that port on its own computer, opens the system browser and passes what comes
+back with `provider.auth.callback {ref, operation_id, query}` →
+`{provider_id, status, text}` (the page for the browser). State and PKCE
+verifier are checked here exactly as for the local listener; another state is
+a 400 and the login keeps waiting. Polling and cancelling are unchanged.
+
 `providers/metadata.py` is shared with context window resolution. Endpoint
 metadata wins over the bundled models.dev snapshot; explicit saved overrides
 win over both. Refresh the bundled snapshot for a release using

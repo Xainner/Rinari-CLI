@@ -48,17 +48,34 @@ def read_batch(paths, ctx, handler):
 
     shares = _shares(paths, ctx)
     rows = map_reads(read, paths, limit=ctx.max_concurrency)
-    success = all(row["ok"] for row in rows)
+    data = {"files": rows, "file_count": len(rows)}
+    failed = [row for row in rows if not row["ok"]]
+    if not failed:
+        return ToolResult(ok=True, data=data)
+    missing = [row for row in failed if row["error"]["code"] == ToolErrorCode.NOT_FOUND.value]
+    summary = _summary(len(rows), missing, [row for row in failed if row not in missing])
+    if len(missing) == len(failed) < len(rows):
+        # A path that does not exist is an answer, not a failed batch: the
+        # model went to find out what «Some reads failed» already held, four
+        # times out of four (review 2026-12, A4).
+        return ToolResult(ok=True, data={**data, "note": summary})
+    other = next((row for row in failed if row not in missing), failed[0])
     return ToolResult(
-        ok=success,
-        data={"files": rows, "file_count": len(rows)},
-        error=None
-        if success
-        else ToolErrorInfo(
-            ToolErrorCode(next(row["error"]["code"] for row in rows if row["error"])),
-            "Some reads failed; inspect each file result",
-        ),
+        ok=False, data=data, error=ToolErrorInfo(ToolErrorCode(other["error"]["code"]), summary)
     )
+
+
+def _summary(total: int, missing: list[dict], other: list[dict]) -> str:
+    """«1 of 2 does not exist: notes.md» and, after it, what failed for another reason."""
+    parts = []
+    if missing:
+        verb = "does" if len(missing) == 1 else "do"
+        names = ", ".join(row["path"] for row in missing)
+        parts.append(f"{len(missing)} of {total} {verb} not exist: {names}")
+    if other:
+        reasons = "; ".join(f"{row['path']} ({row['error']['message']})" for row in other)
+        parts.append(f"{len(other)} of {total} failed: {reasons}")
+    return "; ".join(parts)
 
 
 def _shares(paths, ctx) -> dict:

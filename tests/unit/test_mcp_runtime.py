@@ -239,15 +239,20 @@ class _FakeInvokeService:
     def __init__(self, payload):
         self.payload = payload
 
-    def invoke(self, server, tool, arguments, project=None):
+    def invoke(self, server, tool, arguments, project=None, *, cancellation=None):
+        self.cancellation = cancellation
         return self.payload
 
 
 def test_adapter_handler_invokes_service(tmp_path):
     defs = mcp_tool_definitions("srv", [McpToolInfo.from_raw(RO_TOOL)])
-    result = defs[0].handler({"id": "1"}, make_ctx(tmp_path, _FakeInvokeService({"content": []})))
+    service = _FakeInvokeService({"content": []})
+    ctx = make_ctx(tmp_path, service)
+    result = defs[0].handler({"id": "1"}, ctx)
     assert result.ok is True
     assert result.data == {"content": []}
+    # The turn's cancellation reaches the call, so cancelling stops it.
+    assert service.cancellation is ctx.cancellation
 
 
 def test_adapter_handler_without_service_reports_dependency(tmp_path):

@@ -2,11 +2,19 @@
 
 Thin, synchronous wrapper over a transport. The service owns one client per
 connected server; the agent loop never talks JSON-RPC directly.
+
+Cancellation: the methods a tool call uses take the turn's cancellation
+token. When the turn is cancelled the call stops waiting, the server is told
+with `notifications/cancelled` and the call fails with `MCP_CANCELLED`. It is
+not a server failure: the client stays connected for the next call, and the
+answer that arrives late is dropped. `initialize` is never cancelled (MCP
+spec), so `connect` takes no token.
 """
 
 from __future__ import annotations
 
 import contextlib
+import threading
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -22,16 +30,20 @@ from .protocol import (
     METHOD_TOOLS_CALL,
     METHOD_TOOLS_LIST,
     McpMessage,
+    cancelled_notification,
     initialize_params,
+    next_id,
     notification,
     request,
 )
-from .transport import McpTransport, TransportError
+from .transport import McpTransport, TransportError, is_cancelled
 
 #: Server notification that its tool list changed (MCP `tools.listChanged`).
 TOOLS_LIST_CHANGED = "notifications/tools/list_changed"
 #: Pages read from one paginated list before giving up (a broken cursor loop).
 MAX_LIST_PAGES = 50
+#: `reason` of the `notifications/cancelled` sent when a turn is cancelled.
+CANCEL_REASON = "The user cancelled the turn"
 
 
 class McpError(Exception):
@@ -48,7 +60,7 @@ class McpError(Exception):
     ) -> None:
         super().__init__(message)
         # MCP_NOT_CONNECTED | MCP_PROTOCOL | MCP_TIMEOUT | MCP_DEPENDENCY
-        # | MCP_TOOL_FAILED | MCP_NOT_FOUND | MCP_SPAWN_FAILED
+        # | MCP_TOOL_FAILED | MCP_NOT_FOUND | MCP_SPAWN_FAILED | MCP_CANCELLED
         # | MCP_AUTH_REJECTED | MCP_UNREACHABLE | MCP_TLS | MCP_HTTP_ERROR
         # | MCP_TRANSPORT_UNSUPPORTED | MCP_SESSION_EXPIRED | MCP_SECRET_MISSING
         self.code = code
@@ -197,13 +209,20 @@ class McpClient:
 
     # -- methods ---------------------------------------------------------------
 
-    def _call(self, method: str, params: dict[str, Any] | None) -> Any:
+    def _call(self, method: str, params: dict[str, Any] | None, cancellation: Any = None) -> Any:
         if not self._started:
             raise McpError("MCP_NOT_CONNECTED", "client is not connected")
+        if is_cancelled(cancellation):
+            raise _call_cancelled(method, sent=False)
+        request_id = next_id()
         try:
-            frame = request(method, params)
-            message = self._transport.send(frame, self._timeout_s)
+            frame = request(method, params, request_id)
+            message = self._transport.send(frame, self._timeout_s, cancellation=cancellation)
         except TransportError as exc:
+            if exc.code == "TRANSPORT_CANCELLED":
+                # Not a failure of the server: the client stays connected.
+                self._tell_cancelled(request_id)
+                raise _call_cancelled(method, sent=True) from exc
             if exc.code in ("TRANSPORT_SESSION_EXPIRED", "TRANSPORT_CLOSED", "TRANSPORT_IO"):
                 # The session or the process is gone: the next use reconnects
                 # (the service drops clients that are no longer connected).
@@ -216,13 +235,23 @@ class McpClient:
             raise McpError("MCP_PROTOCOL", f"{method} failed: {error.get('message', error)}")
         return message.result
 
-    def _list_all(self, method: str, key: str) -> list[Any]:
+    def _tell_cancelled(self, request_id: Any) -> None:
+        """`notifications/cancelled` on its own thread: the cancelled call
+        returns at once even when the server is slow to take it (HTTP)."""
+
+        def send() -> None:
+            with contextlib.suppress(Exception):  # fire-and-forget, like any notification
+                self._transport.notify(cancelled_notification(request_id, CANCEL_REASON))
+
+        threading.Thread(target=send, name="mcp-cancelled", daemon=True).start()
+
+    def _list_all(self, method: str, key: str, cancellation: Any = None) -> list[Any]:
         """Every page of a paginated list (`nextCursor`), in order."""
         items: list[Any] = []
         cursor: str | None = None
         for _page in range(MAX_LIST_PAGES):
             params = {"cursor": cursor} if cursor else None
-            result = self._call(method, params)
+            result = self._call(method, params, cancellation)
             items.extend(_as_list(result, key))
             following = result.get("nextCursor") if isinstance(result, dict) else None
             if not isinstance(following, str) or not following or following == cursor:
@@ -234,7 +263,13 @@ class McpClient:
         tools = self._list_all(METHOD_TOOLS_LIST, "tools")
         return [McpToolInfo.from_raw(t) for t in tools if isinstance(t, dict) and t.get("name")]
 
-    def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+    def call_tool(
+        self,
+        name: str,
+        arguments: dict[str, Any] | None = None,
+        *,
+        cancellation: Any = None,
+    ) -> dict[str, Any]:
         # A progress token lets the server send notifications/progress while
         # it works; each one renews the wait (plan 0.4.0 #48), so a long job
         # that reports progress is not cut at the server timeout.
@@ -243,7 +278,7 @@ class McpClient:
             "arguments": arguments or {},
             "_meta": {"progressToken": f"rinari-{uuid.uuid4().hex[:12]}"},
         }
-        result = self._call(METHOD_TOOLS_CALL, params)
+        result = self._call(METHOD_TOOLS_CALL, params, cancellation)
         if not isinstance(result, dict):
             return {"content": [], "raw": result}
         if result.get("isError"):
@@ -251,12 +286,12 @@ class McpClient:
             raise McpError("MCP_TOOL_FAILED", text or "MCP tool returned an error")
         return result
 
-    def list_resources(self) -> list[dict[str, Any]]:
-        resources = self._list_all(METHOD_RESOURCES_LIST, "resources")
+    def list_resources(self, *, cancellation: Any = None) -> list[dict[str, Any]]:
+        resources = self._list_all(METHOD_RESOURCES_LIST, "resources", cancellation)
         return [r for r in resources if isinstance(r, dict)]
 
-    def read_resource(self, uri: str) -> dict[str, Any]:
-        result = self._call(METHOD_RESOURCES_READ, {"uri": uri})
+    def read_resource(self, uri: str, *, cancellation: Any = None) -> dict[str, Any]:
+        result = self._call(METHOD_RESOURCES_READ, {"uri": uri}, cancellation)
         return result if isinstance(result, dict) else {"raw": result}
 
     def list_prompts(self) -> list[dict[str, Any]]:
@@ -287,6 +322,18 @@ _DEFAULT_HINTS = {
     "TRANSPORT_IO": "server_exited",
     "TRANSPORT_CLOSED": "server_exited",
 }
+
+
+def _call_cancelled(method: str, *, sent: bool) -> McpError:
+    """`MCP_CANCELLED`: the turn was cancelled before `method` was answered."""
+    if not sent:
+        message = f"MCP request {method} was not sent: the turn was cancelled"
+    else:
+        message = (
+            f"MCP request {method} was cancelled with the turn; the server was told to stop, "
+            "but it may already have done part of the work. Check before repeating it."
+        )
+    return McpError("MCP_CANCELLED", message, hint="cancelled")
 
 
 def _transport_code(exc: TransportError) -> str:

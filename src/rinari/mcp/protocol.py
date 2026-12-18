@@ -21,6 +21,8 @@ METHOD_RESOURCES_LIST = "resources/list"
 METHOD_RESOURCES_READ = "resources/read"
 METHOD_PROMPTS_LIST = "prompts/list"
 METHOD_PROMPTS_GET = "prompts/get"
+#: Either side stops a request it sent (never `initialize`, by the spec).
+METHOD_CANCELLED = "notifications/cancelled"
 
 #: Asked for on `initialize` (MCP authorization is normative since 2025-06-18).
 LATEST_PROTOCOL_VERSION = "2025-06-18"
@@ -120,6 +122,14 @@ def notification(method: str, params: dict[str, Any] | None = None) -> str:
     return json.dumps(payload, separators=(",", ":"))
 
 
+def cancelled_notification(request_id: Any, reason: str | None = None) -> str:
+    """`notifications/cancelled` for a request this side sent."""
+    params: dict[str, Any] = {"requestId": request_id}
+    if reason:
+        params["reason"] = reason
+    return notification(METHOD_CANCELLED, params)
+
+
 def initialize_params(protocol_version: str | None = None) -> dict[str, Any]:
     """`initialize` params; transports may ask for a newer version (HTTP)."""
     return {
@@ -131,6 +141,7 @@ def initialize_params(protocol_version: str | None = None) -> dict[str, Any]:
 
 __all__ = [
     "LATEST_PROTOCOL_VERSION",
+    "METHOD_CANCELLED",
     "METHOD_INITIALIZE",
     "METHOD_INITIALIZED",
     "METHOD_PROMPTS_GET",
@@ -141,6 +152,7 @@ __all__ = [
     "METHOD_TOOLS_LIST",
     "SUPPORTED_PROTOCOL_VERSIONS",
     "McpMessage",
+    "cancelled_notification",
     "initialize_params",
     "next_id",
     "notification",

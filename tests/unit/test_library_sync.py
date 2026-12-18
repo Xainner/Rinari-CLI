@@ -848,6 +848,7 @@ NOT_THE_LIBRARY = {
     "project.instructions.resolve": "the repo's own instructions",
     "project.move_profile": "a project's profile is this place's",
     "project.trust": "trusting a folder is this place's",
+    "provider.auth.callback": "a subscription sign-in never travels",
     "provider.auth.cancel": "a subscription sign-in never travels",
     "provider.auth.logout": "a subscription sign-in never travels",
     "provider.auth.start": "a subscription sign-in never travels",

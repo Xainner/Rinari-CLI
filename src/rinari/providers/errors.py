@@ -39,8 +39,9 @@ class ProviderErrorCode(StrEnum):
 
 
 # What the provider's own error fields (code, type, status) say about a
-# limit. These are protocol values the providers document, never words read
-# out of the human-readable message. Anything else keeps HTTP semantics.
+# limit. These are protocol values the providers document; the message is read
+# only for a provider with no such code (_NO_CREDIT_PHRASES, below). Anything
+# else keeps HTTP semantics.
 _QUOTA_CODES = frozenset(
     {
         "insufficient_quota",
@@ -89,6 +90,27 @@ _CONTEXT_PHRASES = (
 def _says_context_overflow(text: str | None) -> bool:
     lowered = (text or "").lower()
     return any(phrase in lowered for phrase in _CONTEXT_PHRASES)
+
+
+# What providers without a quota code put in the message of a request refused
+# because the account has no credit left. Anthropic answers it as a 400
+# invalid_request_error («Your credit balance is too low to access the
+# Anthropic API»), which read as «the model or endpoint is not compatible».
+# Read only on a 400 or a 403, never on a 429: there a rate limit may mention
+# credits too.
+_NO_CREDIT_PHRASES = (
+    "credit balance is too low",
+    "insufficient credit",
+    "insufficient balance",
+    "insufficient funds",
+    "out of credits",
+    "exceeded your current quota",
+)
+
+
+def _says_no_credit(text: str | None) -> bool:
+    lowered = (text or "").lower()
+    return any(phrase in lowered for phrase in _NO_CREDIT_PHRASES)
 
 
 _OVERLOAD_CODES = frozenset(
@@ -289,7 +311,11 @@ def _classify_http_error(
         "model": model,
     }
     limit = _limit_kind(provider_error_code, provider_error_type)
-    if limit == "quota" or status == 402:
+    if (
+        limit == "quota"
+        or status == 402
+        or (status in (400, 403) and _says_no_credit(error_message))
+    ):
         result = ProviderError(
             message,
             code=ProviderErrorCode.QUOTA_EXHAUSTED,
