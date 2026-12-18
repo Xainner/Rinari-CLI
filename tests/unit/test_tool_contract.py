@@ -385,23 +385,28 @@ def test_mcp_output_with_nothing_usable_fails(project) -> None:
 
 #: The core every request carries (docs/tools.md §63, AGENTS.md «Herramientas»). A
 #: tool joins it only by the owner's decision: everything else is found on demand.
+#: 2026-12-17 (tool review B5/B2, owner's «Dale a todo»): the nine follow-up tools
+#: (rinari.tools.follow_ups) and verify.plan/verify.evaluate left it, 56 -> 45.
 CORE_TOOLS = frozenset(
     {
-        "agent.cancel", "agent.message", "agent.result", "agent.spawn", "agent.status",
-        "agent.synthesize", "agent.wait", "artifact.read", "audio.transcribe",
+        "agent.spawn", "agent.wait", "artifact.read", "audio.transcribe",
         "capability.activate", "capability.search", "checklist.update", "file.present",
         "followup.suggest", "fs.glob", "fs.list", "fs.patch", "fs.read", "fs.read_image",
         "fs.read_lines", "fs.read_pdf_pages", "fs.search_text", "fs.stat", "fs.write",
         "git.diff", "git.status", "goal.update", "http.request", "memory.episodic",
         "memory.propose", "memory.recall", "memory.remember", "process.list",
-        "process.logs", "process.output", "process.signal", "process.start",
-        "process.stop", "process.wait", "search.regex", "shell.exec", "skills.activate",
-        "skills.deactivate", "skills.list", "skills.read", "skills.show", "turn.finish",
-        "user.ask",
-        "verify.evaluate", "verify.plan", "verify.record", "wait.for", "web.download",
-        "web.fetch", "web.open", "web.search",
+        "process.output", "process.start", "process.stop", "search.regex", "shell.exec",
+        "skills.activate", "skills.list", "skills.read", "skills.show", "turn.finish",
+        "user.ask", "verify.record", "wait.for", "web.download", "web.fetch", "web.open",
+        "web.search",
     }
 )  # fmt: skip
+
+#: What the core costs in every request: name + description + input schema, in
+#: characters (json.dumps of the schema, as the tool review 2026-12 measured it:
+#: 34 473 with 56 tools, 28 774 with 45 after it). It grows only on purpose:
+#: raise it in the same change that says why, never to make a test pass.
+CORE_MAX_CHARS = 28_800
 
 
 def test_the_always_loaded_core_does_not_grow_by_itself():
@@ -416,3 +421,36 @@ def test_the_always_loaded_core_does_not_grow_by_itself():
         f"added: {sorted(core - CORE_TOOLS)}, removed: {sorted(CORE_TOOLS - core)} — "
         "the core changes only by the owner's decision (AGENTS.md «Herramientas»)"
     )
+
+
+def test_the_core_does_not_grow_in_size_unnoticed():
+    """A longer description or a new field in the core is paid in every request
+    of every conversation (tool review 2026-12, B5)."""
+    import json
+
+    from rinari.tools.catalog import builtin_catalog
+
+    registry = builtin_catalog()
+    sizes = {
+        name: len(name) + len(tool.description) + len(json.dumps(tool.input_schema))
+        for name in registry.names()
+        if (tool := registry.get(name)).always_loaded
+    }
+    largest = sorted(sizes.items(), key=lambda item: -item[1])[:5]
+    assert sum(sizes.values()) <= CORE_MAX_CHARS, (
+        f"the core weighs {sum(sizes.values())} characters (max {CORE_MAX_CHARS}); "
+        f"largest: {largest}"
+    )
+
+
+def test_follow_up_tools_and_verify_planning_are_on_demand():
+    """They only make sense after another tool, whose result names them; the
+    gate never read verify.plan or verify.evaluate (tool review 2026-12)."""
+    from rinari.tools.catalog import builtin_catalog
+    from rinari.tools.follow_ups import FOLLOW_UP_TOOLS
+
+    registry = builtin_catalog()
+    for name in (*FOLLOW_UP_TOOLS, "verify.plan", "verify.evaluate"):
+        assert registry.get(name) is not None, name
+        assert registry.get(name).always_loaded is False, name
+    assert registry.get("verify.plan").bookkeeping and registry.get("verify.evaluate").bookkeeping

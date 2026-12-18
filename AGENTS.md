@@ -65,7 +65,13 @@ secciones de «TODO.md», a `roadmap-v1.md`.
   por decisión del dueño. La prueba
   `test_the_always_loaded_core_does_not_grow_by_itself`
   (`tests/unit/test_tool_contract.py`) fija la lista: cambiarla es cambiar
-  esta regla.
+  esta regla. `test_the_core_does_not_grow_in_size_unnoticed` fija su tamaño
+  en caracteres: una descripción más larga en el núcleo se sube a propósito,
+  en el mismo cambio que dice por qué.
+- **Las herramientas de seguimiento van a demanda** (2026-12-17): las que solo
+  sirven después de otra (`agent.status` tras `agent.spawn`, `process.logs`
+  tras `process.start`…). El resultado de la madre da su llamada exacta
+  (`rinari.tools.follow_ups`).
 - **Si un modelo no sabe que algo existe, se le dice en una línea**, no se le
   carga el esquema: un hecho de la conversación (`_runtime_facts`), la
   sección de su equipo o una skill. Ejemplo: `schedule.propose` sigue bajo

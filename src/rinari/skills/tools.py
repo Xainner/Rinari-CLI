@@ -235,6 +235,10 @@ def skill_tools(host: SkillToolHost):
         # back here with their exact tool.call, in a text that is the same
         # every time; a policy decision still applies to each when it runs.
         through_door = _door_calls(ctx, m.required_tools)
+        # skills.deactivate is on demand (tool review 2026-12, B5).
+        from rinari.tools.follow_ups import AFTER_SKILLS_ACTIVATE, follow_ups
+
+        then = follow_ups(ctx, AFTER_SKILLS_ACTIVATE)
         # The procedure comes back in this result, so it enters the
         # conversation where it was activated (F43, like Claude Code): the
         # system prompt and the skill catalog stay the same, and so does the
@@ -251,6 +255,7 @@ def skill_tools(host: SkillToolHost):
                 "active": True,
                 "procedure": procedure,
                 **({"tools_through_door": through_door} if through_door else {}),
+                **({"follow_up_tools": then} if then else {}),
                 "note": "This is the skill's procedure: follow it from here on.",
             },
             origin="skills",
@@ -536,6 +541,7 @@ def skill_tools(host: SkillToolHost):
         ),
         ToolDefinition(
             name="skills.deactivate",
+            always_loaded=False,
             description="Unpin a skill from this session.",
             input_schema={
                 "type": "object",

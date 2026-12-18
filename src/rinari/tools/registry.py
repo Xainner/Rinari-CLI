@@ -84,8 +84,7 @@ class ToolRegistry:
                     "minLength": 1,
                     "maxLength": 128,
                     "description": (
-                        "Optional deduplication key; reuse only for the same operation "
-                        "in this live runtime (last 256 requests)."
+                        "Optional deduplication key; reuse it only for the same operation."
                     ),
                 },
             }

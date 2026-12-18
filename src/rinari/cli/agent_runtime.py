@@ -1230,15 +1230,17 @@ def _task_state_text(services: ServiceContainer, root: Path) -> str:
             status = task.get("status")
             title = task.get("title") or ""
             lines.append(f"- [{marker}] {task['id']} {title} ({status})")
+    # Review 2026-12 B2: the gate reads only recorded evidence, and a check run
+    # with `verifies` records its own; verify.plan and verify.evaluate changed
+    # nothing in it and are on demand.
     lines.append(
-        "Completion contract: when a turn changes code or files that need checking, "
-        "call verify.plan with the files you changed before declaring the work complete, "
-        "run the planned checks (shell.exec), record each real check once with "
-        "verify.record (kind, result, output tail as detail), then confirm with "
-        "verify.evaluate. Answers, lookups and small edits need no verify chain. The "
-        "harness re-evaluates this gate after every turn; 'DONE' only happens when the "
-        "latest recorded evidence for the required kinds passes, so a claim of 'fixed' "
-        "without recorded passing evidence is reported as IMPLEMENTED_UNVERIFIED or PARTIAL."
+        "Completion contract: when a turn changes code or files that need checking, run "
+        "your checks with shell.exec and `verifies` (test, lint or build): exit 0 records "
+        "the evidence. A check that is not a command goes to verify.record. Answers, "
+        "lookups and small edits need none. The harness re-evaluates this gate after every "
+        "turn; 'DONE' only happens when the latest evidence for the required kinds passes "
+        "and the workspace did not change after it, so a claim of 'fixed' without it is "
+        "reported as IMPLEMENTED_UNVERIFIED or PARTIAL."
     )
     return "\n".join(lines)
 

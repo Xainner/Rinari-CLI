@@ -71,6 +71,11 @@ def _agent_tools(host: AgentToolHost):
         except Exception as exc:
             return _err(getattr(exc, "code", ""), str(exc))
         data = orch.status(agent_id)
+        from rinari.tools.follow_ups import AFTER_AGENT_SPAWN, follow_ups
+
+        # agent.status, agent.message… are on demand: this result says how
+        # to call them (tool review 2026-12, B5).
+        then = follow_ups(ctx, AFTER_AGENT_SPAWN)
         return ToolResult(
             ok=True,
             data={
@@ -84,6 +89,7 @@ def _agent_tools(host: AgentToolHost):
                     "max_depth": orch.max_depth,
                     "max_total": orch.max_total,
                 },
+                **({"follow_up_tools": then} if then else {}),
             },
             origin="agents",
         )
@@ -234,7 +240,7 @@ def _agent_tools(host: AgentToolHost):
             description=(
                 "Spawn a specialist subagent (explore, reviewer, debugger, "
                 "researcher, implementer, verifier) with a bounded objective. "
-                "Returns agent_id; use agent.wait/agent.status to track it. "
+                "Returns agent_id; collect its result with agent.wait. "
                 "Concurrent/depth/total limits are enforced."
             ),
             input_schema={
@@ -277,6 +283,7 @@ def _agent_tools(host: AgentToolHost):
         ),
         ToolDefinition(
             name="agent.status",
+            always_loaded=False,
             description="Non-blocking status of one agent (or all when agent_id omitted).",
             input_schema={
                 "type": "object",
@@ -288,6 +295,7 @@ def _agent_tools(host: AgentToolHost):
         ),
         ToolDefinition(
             name="agent.message",
+            always_loaded=False,
             description=(
                 "Send a follow-up instruction to a subagent. A running agent reads it "
                 "before its next step; a finished one runs again on it, with its "
@@ -309,6 +317,7 @@ def _agent_tools(host: AgentToolHost):
         ),
         ToolDefinition(
             name="agent.cancel",
+            always_loaded=False,
             description="Cancel a running subagent; propagates to its model call and tools.",
             input_schema={
                 "type": "object",
@@ -323,6 +332,7 @@ def _agent_tools(host: AgentToolHost):
         ),
         ToolDefinition(
             name="agent.result",
+            always_loaded=False,
             description="Fetch the structured AgentResult of an agent (null while still running).",
             input_schema={
                 "type": "object",
@@ -335,6 +345,7 @@ def _agent_tools(host: AgentToolHost):
         ),
         ToolDefinition(
             name="agent.synthesize",
+            always_loaded=False,
             description=(
                 "Merge several subagent results: per-agent summaries, "
                 "duplicate-work detection, validation contradictions, and the "

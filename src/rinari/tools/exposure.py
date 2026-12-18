@@ -136,6 +136,9 @@ class ToolExposure:
     requests_seen: int = 0
     activations_total: int = 0
     registry: Any = None
+    #: Tools outside the list whose exact call a result already gave
+    #: (`tools.follow_ups`): later results name them instead of repeating it.
+    introduced: set[str] = field(default_factory=set)
 
     # -- mutation ------------------------------------------------------
     def activate(
@@ -160,6 +163,12 @@ class ToolExposure:
     def deactivate(self, names: list[str]) -> list[str]:
         return [str(n) for n in names if self.activated.pop(str(n), None) is not None]
 
+    def introduce(self, names: list[str]) -> list[str]:
+        """The names whose call this list was not given yet; they count as given now."""
+        fresh = [str(n) for n in dict.fromkeys(names) if str(n) not in self.introduced]
+        self.introduced.update(fresh)
+        return fresh
+
     def note_used(self, name: str) -> None:
         """Kept for metrics only: use never moves or adds a tool."""
         name = str(name)
@@ -182,6 +191,8 @@ class ToolExposure:
         self.key = dict(key)
         self.fixed = None
         self.activated.clear()
+        # A compaction dropped the results that gave those calls.
+        self.introduced.clear()
         return True
 
     # -- views ----------------------------------------------------------

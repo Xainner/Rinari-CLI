@@ -357,7 +357,8 @@ class AgentOrchestrator:
                 notices.append(
                     f"[Runtime note, not from the user] Subagent {state['id']} "
                     f"({state['agent']}) has finished: {result.status}. Read its report "
-                    "with agent.result; agent.message to it now starts a follow-up run."
+                    "with agent.wait (it returns at once); agent.message to it now starts a "
+                    "follow-up run."
                 )
         return notices
 

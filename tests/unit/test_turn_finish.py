@@ -184,6 +184,37 @@ def test_finish_with_bookkeeping_runs_after_it(env):  # noqa: F811
     assert done == ["k1", "f1"]
 
 
+def test_finish_with_verify_evaluate_is_accepted(env):  # noqa: F811
+    """verify.evaluate reads the gate and changes nothing: it cost a whole extra
+    round when it went with turn.finish (tool review 2026-12, B2)."""
+    from dataclasses import replace
+
+    from rinari.verify.gate import OUTCOME_DONE, GateDecision
+
+    class _Gate:
+        def has_test_suite(self, root):
+            return False
+
+        def evaluate(self, root, **_kwargs):
+            return GateDecision(outcome=OUTCOME_DONE, reasons=["all required kinds passed"])
+
+    env["ctx"].tool_ctx = replace(env["ctx"].tool_ctx, validation=_Gate())
+    model, loop, activity, _ = _loop(
+        env,
+        [
+            ModelResponse(
+                content="",
+                tool_calls=(ToolCall("v1", "verify.evaluate", {}), _finish(call_id="f1")),
+            ),
+        ],
+    )
+    result = loop.turn(env["ctx"], "Comprueba y cierra")
+    assert result.content == SUMMARY
+    assert len(model.requests) == 1
+    done = [p["tool_call_id"] for name, p in activity if name == "tool.completed"]
+    assert done == ["v1", "f1"]
+
+
 def test_a_failed_bookkeeping_call_keeps_the_turn_open(env):  # noqa: F811
     env["runtime"].registry.register(_keep_tool("note.broken", ok=False))
     model, loop, activity, _ = _loop(

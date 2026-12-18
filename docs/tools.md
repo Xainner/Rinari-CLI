@@ -1041,20 +1041,33 @@ PTY (Windows) `pty.start` devuelve `DEPENDENCY_ERROR` señalando `process.*`
 - `workflow.join`
 
 ### Verification (fase 3)
+- `shell.exec` con `verifies` (`test`, `lint` o `build`, revisión de
+  herramientas 2026-12, B2): el modelo declara que la orden es la
+  comprobación del proyecto y, si sale con 0, el Engine guarda la evidencia
+  él mismo (`kind`, `passed`, la orden y el final de la salida como
+  detalle). Nunca se deduce del texto de la orden. La puerta aplica las
+  comprobaciones de siempre: un «0 passed» o una línea `FAILED` con salida 0
+  cuenta como fallo, y editar después la deja caducada. Con salida distinta
+  de 0 no se guarda nada; con `background=true` se rechaza (no hay código de
+  salida que leer). El resultado de la orden trae `evidence`.
 - `verify.plan` — decide qué verificar para un set de files cambiados
   (targeted tests vía test-map del repo index o convenciones, adjacent tests,
   escalada a la suite completa si cambió config/shared, risk level,
   discovered lint/typecheck/build commands).
 - `verify.record` — persiste una unidad de evidencia de validación
   (`kind` ∈ test|lint|typecheck|build|schema|manual|custom,
-  `result` ∈ passed|failed|error|skipped + command/summary/detail).
+  `result` ∈ passed|failed|error|skipped + command/summary/detail). Queda
+  para lo que no es una orden (una comprobación manual).
 - `verify.evaluate` — evalúa el completion gate con la evidencia más
   reciente: `DONE | IMPLEMENTED_UNVERIFIED | PARTIAL | BLOCKED | FAILED`.
   Rechaza falso-éxito (marca de failure en la salida de un `passed`) y
   "no tests ran".
 
 Notas: los tools clasifican como `state.read`/`state.write` (persistencia de
-evidencia local, sin efecto externo) y nunca piden approval. El harness
+evidencia local, sin efecto externo) y nunca piden approval. `verify.plan` y
+`verify.evaluate` van a demanda y son trámite (`bookkeeping`): un
+`turn.finish` junto a ellas ya no se rechaza. El contrato de cierre solo pide
+correr las comprobaciones con `verifies`. El harness
 re-evalúa el gate tras cada turno con activity (evento `CompletionGateEvaluated`);
 un claim de "fixed" sin evidencia pasada queda como `IMPLEMENTED_UNVERIFIED`/
 `PARTIAL`. Sin CLI dedicada: la evidencia queda en el trace de la sesión.
@@ -2038,7 +2051,22 @@ it by ~40%, so the budget never bound). Besides browser/MCP/OpenAPI/
 plugins, rarely used native packs are on demand (`always_loaded=False`):
 `documents.*`, `rinari.*`, `lsp.*`, `pty.*`, `context.*`, `ssh.*`,
 `artifact.metadata` and `artifact.export`. `artifact.read` stays core
-because every spilled observation points at it. On-demand tools become
+because every spilled observation points at it.
+
+Follow-up tools are on demand too (tool review 2026-12, B5): they only
+make sense after another tool, whose result names them with the exact
+`tool.call` (`follow_up_tools`, the same `how_to_call` that
+`capability.search` gives; later results in the same list only name them).
+`agent.status`, `agent.result`, `agent.message`, `agent.cancel` and
+`agent.synthesize` follow `agent.spawn`; `process.logs`, `process.wait` and
+`process.signal` follow `process.start` (and `shell.exec` in the
+background); `skills.deactivate` follows `skills.activate`
+(`rinari.tools.follow_ups`). What helps discover stays core even if rarely
+called: `process.list`, `skills.list`, `skills.show`, `web.open`.
+`verify.plan` and `verify.evaluate` are on demand as well: the completion
+gate never read them. `test_the_always_loaded_core_does_not_grow_by_itself`
+fixes the list (45 tools) and `test_the_core_does_not_grow_in_size_unnoticed`
+its size in characters (name + description + input schema). On-demand tools become
 visible through `capability.search` with `load=true`,
 `capability.activate`, a skill that requires them, a subagent definition
 that names them, or by being called by exact name (the registry resolves
