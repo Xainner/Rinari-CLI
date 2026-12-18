@@ -385,12 +385,12 @@ def test_mcp_invoke_keeps_scalar_structured_content() -> None:
     seen: dict = {}
 
     class FakeClient:
-        def call_tool(self, tool, arguments):
+        def call_tool(self, tool, arguments, *, cancellation=None):
             seen["tool"] = tool
             return {"content": [], "structuredContent": 42}
 
     class FakeService(McpService):
-        def _client(self, name, project=None):
+        def _client(self, name, project=None, *, cancellation=None):
             return FakeClient()
 
     service = FakeService.__new__(FakeService)
