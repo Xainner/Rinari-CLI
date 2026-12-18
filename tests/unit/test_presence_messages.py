@@ -336,6 +336,37 @@ def test_a_page_on_another_computer_is_worked_there_with_environment_use(server)
     assert "environment.use" not in started[0]["activate_tools"]
 
 
+def test_asked_directly_she_learns_where_a_page_is_open(server) -> None:
+    _presence(server)
+    _declare(server, {**PC, "online": True, "direct": True})
+    inbox_id = _page(server, {"who": "*", "mode": "notify"})
+    desk = server._turns.autonomy.messages
+
+    def page() -> str | None:
+        listed = desk.call(HERS, "messages.setup", {"action": "list"}, False)["messages"]
+        return next(i for i in listed["inboxes"] if i["id"] == inbox_id).get("page")
+
+    # No signal yet: nothing is known, nothing is said.
+    assert page() is None
+    _call(
+        server,
+        "presence.inbox.signal",
+        {"inbox_id": inbox_id, "count": 0, "baseline": True, "environment": PC},
+    )
+    assert page() == (
+        "open in the browser of «PC de casa»: read and work it there with environment.use "
+        "(its browser.* tools)"
+    )
+    # Offline now: she knows she cannot reach it instead of trying.
+    _declare(server, {**PC, "online": False, "direct": True})
+    assert "which you cannot use from here now" in page()
+    # The page is here again: no note, her own browser.
+    _call(server, "presence.inbox.signal", {"inbox_id": inbox_id, "count": 0})
+    assert page() is None
+    # What is stored does not change: the note is only in what she reads.
+    assert "page" not in desk.settings()["inboxes"][0]
+
+
 @pytest.mark.parametrize(
     "listed",
     [
