@@ -632,3 +632,90 @@ def test_what_is_not_its_own_loop_goes_to_the_real_model():
     lone = DirectCaller({"run_id": "r", "tool": "fs.read", "arguments": {}}, None, "s")
     with pytest.raises(RuntimeError):
         lone.invoke(_request())
+
+
+# -- 2026-12 tool review, 2: why it is not offered ------------------------------------
+
+
+def test_the_turn_knows_which_condition_failed(server, services, tmp_path):
+    from rinari.tools.native import environment
+
+    sid = _presencia(server, services, tmp_path)
+    record = services.sessions.show(sid)
+    refusal = server.turns.direct.refusal
+    assert refusal(_live_turn(server, sid), record) == environment.NO_COMPUTER
+    _declare(server, LAPTOP)
+    assert refusal(_live_turn(server, sid), record) == environment.NO_COMPUTER
+    _declare(server, PC, LAPTOP)
+    assert refusal(_live_turn(server, sid), record) is None
+    other = _ok(server, "session.create", {"cwd": str(tmp_path), "chat": True})["session"]["id"]
+    assert (
+        refusal(_live_turn(server, other), services.sessions.show(other))
+        == environment.NOT_PRESENCE
+    )
+    errand = _live_turn(server, sid, origin={"kind": "environment", "errand_id": "e1"})
+    assert refusal(errand, record) == environment.IN_ERRAND
+    remote = _live_turn(server, sid, remote_target={"id": "box", "revision": 1})
+    assert refusal(remote, record) == environment.REMOTE_TARGET
+
+
+def test_the_prepared_turn_hands_its_tools_the_reason(server, services, tmp_path):
+    other = _ok(server, "session.create", {"cwd": str(tmp_path), "chat": True})["session"]["id"]
+    session = server.turns._prepare_session(
+        _live_turn(server, other), services.sessions.show(other), None
+    )
+    try:
+        tool_ctx = session.context.tool_ctx
+        assert tool_ctx.direct_host is None and tool_ctx.direct_refusal == "not_presence"
+    finally:
+        session.end()
+    _declare(server, PC)
+    sid = _presencia(server, services, tmp_path)
+    session = server.turns._prepare_session(
+        _live_turn(server, sid), services.sessions.show(sid), None
+    )
+    try:
+        tool_ctx = session.context.tool_ctx
+        assert tool_ctx.direct_host is not None and tool_ctx.direct_refusal == ""
+    finally:
+        session.end()
+
+
+@pytest.mark.parametrize(
+    ("refusal", "says"),
+    [
+        ("not_presence", "only for Presencia's own conversation"),
+        ("in_errand", "does an errand for another environment"),
+        ("no_computer", "No computer of the owner lets you use it directly now"),
+    ],
+)
+@pytest.mark.parametrize("errands", [True, False])
+def test_the_tool_says_the_reason_and_offers_errands_only_where_they_exist(refusal, says, errands):
+    from rinari.tools.catalog import builtin_catalog
+
+    ctx = SimpleNamespace(
+        direct_host=None,
+        direct_refusal=refusal,
+        errand_host=(lambda *a: None) if errands else None,
+    )
+    result = builtin_catalog().get("environment.use").handler({}, ctx)
+    assert result.ok is False and result.error.code.value == "UNSUPPORTED"
+    assert says in result.error.message
+    assert ("environment.errand" in result.error.message) is errands
+
+
+def test_capability_search_gives_the_same_reason(tmp_path):
+    from rinari.capability_search import capability_search_tool
+    from rinari.tools.catalog import builtin_catalog
+
+    registry = builtin_catalog()
+    search = capability_search_tool(registry)
+    ctx = SimpleNamespace(direct_host=None, direct_refusal="not_presence", errand_host=None)
+    found = search.handler({"query": "environment.use"}, ctx).data["results"]
+    row = next(item for item in found if item["name"] == "environment.use")
+    assert row["available"] is False
+    assert "only for Presencia's own conversation" in row["reason"]
+    assert "no environment service" not in row["reason"]
+    found = search.handler({"query": "environment.errand"}, ctx).data["results"]
+    errand = next(item for item in found if item["name"] == "environment.errand")
+    assert errand["available"] is False and "linked to the owner's other" in errand["reason"]

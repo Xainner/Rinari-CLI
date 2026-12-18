@@ -142,7 +142,8 @@ def coerce_types(schema: Any, value: Any, path: str = "$") -> tuple[Any, list[st
     for a boolean or `"3"` for a number. Each one cost a round trip. Only a
     string whose declared type is a single non-string type is touched, and
     only when it parses to exactly that type; anything else is left for
-    validation to reject. Returns the value and one note per conversion.
+    validation to reject. A number where text goes becomes its text: nothing
+    is lost (A9). Returns the value and one note per conversion.
     """
     notes: list[str] = []
     if not isinstance(schema, dict):
@@ -153,6 +154,14 @@ def coerce_types(schema: Any, value: Any, path: str = "$") -> tuple[Any, list[st
         if converted is not _NO_VALUE:
             notes.append(f"used {path[2:] or 'value'} as {expected} (received it as text)")
             value = converted
+    elif (
+        expected == "string"
+        and isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    ):
+        value = json.dumps(value)
+        notes.append(f"used {path[2:] or 'value'} as text (received it as a number)")
     if isinstance(value, dict) and isinstance(schema.get("properties"), dict):
         rewritten = dict(value)
         for key, sub in schema["properties"].items():
@@ -279,11 +288,7 @@ def _validate(schema: dict[str, Any], value: Any, path: str, errors: list[str]) 
                 else:
                     # Say what to send: "does not match oneOf" taught a
                     # model nothing it could correct.
-                    which = "exactly one" if keyword == "oneOf" else "at least one"
-                    got = "more than one" if matches > 1 else "none"
-                    errors.append(
-                        f"{path}: provide {which} of: {' | '.join(alternatives)} (got {got})"
-                    )
+                    errors.append(_alternatives_error(path, keyword, alternatives, matches, value))
                 return
     for branch in schema.get("allOf", []):
         _validate(branch, value, path, errors)
@@ -317,23 +322,24 @@ def _validate(schema: dict[str, Any], value: Any, path: str, errors: list[str]) 
             elif isinstance(additional, dict):
                 _validate(additional, value[key], f"{path}.{key}", errors)
 
+    # With the numbers (A7): «exceeds maxLength» did not say by how much.
     if isinstance(value, str):
         if len(value) < schema.get("minLength", 0):
-            errors.append(f"{path}: string is shorter than minLength")
+            errors.append(f"{path}: has {len(value)} characters; minimum {schema['minLength']}")
         if "maxLength" in schema and len(value) > schema["maxLength"]:
-            errors.append(f"{path}: string exceeds maxLength")
+            errors.append(f"{path}: has {len(value)} characters; maximum {schema['maxLength']}")
         if "pattern" in schema:
             try:
                 if re.search(schema["pattern"], value) is None:
-                    errors.append(f"{path}: string does not match pattern")
+                    errors.append(f"{path}: does not match the pattern {schema['pattern']}")
             except re.error:
                 errors.append(f"{path}: invalid schema pattern")
 
     if isinstance(value, list):
         if len(value) < schema.get("minItems", 0):
-            errors.append(f"{path}: array has fewer than minItems")
+            errors.append(f"{path}: has {len(value)} items; minimum {schema['minItems']}")
         if "maxItems" in schema and len(value) > schema["maxItems"]:
-            errors.append(f"{path}: array exceeds maxItems")
+            errors.append(f"{path}: has {len(value)} items; maximum {schema['maxItems']}")
         if schema.get("uniqueItems") and any(item in value[:i] for i, item in enumerate(value)):
             errors.append(f"{path}: array items must be unique")
 
@@ -349,6 +355,41 @@ def _validate(schema: dict[str, Any], value: Any, path: str, errors: list[str]) 
             errors.append(f"{path}: value {value} is below minimum {schema['minimum']}")
         if "maximum" in schema and value > schema["maximum"]:
             errors.append(f"{path}: value {value} is above maximum {schema['maximum']}")
+
+
+def _alternatives_error(
+    path: str, keyword: str, alternatives: list[str], matches: int, value: Any
+) -> str:
+    """Which forms there are, what arrived and what each begun form still needs.
+
+    «(got none)» alone, with half of a form sent, had a model repeat the same
+    call three times and then rewrite the whole file (2026-12 review, A1).
+    """
+    which = "exactly one" if keyword == "oneOf" else "at least one"
+    head = f"{path}: provide {which} of: {' | '.join(alternatives)}"
+    if not isinstance(value, dict):
+        return f"{head} (got {'more than one' if matches > 1 else 'none'})"
+    forms = [alternative.split(" + ") for alternative in alternatives]
+    complete = [" + ".join(form) for form in forms if all(key in value for key in form)]
+    if len(complete) > 1:
+        return f"{head} (got more than one: {' and '.join(complete)}); send only one"
+    if not value:
+        return f"{head} (got none)"
+    begun = [
+        (form, [key for key in form if key not in value])
+        for form in forms
+        if any(key in value for key in form)
+    ]
+    text = f"{head}; received {', '.join(sorted(value))}"
+    if not begun:
+        return text + ", which starts none of them"
+    return (
+        text
+        + "; "
+        + "; ".join(
+            f"{' + '.join(form)} still needs {', '.join(missing)}" for form, missing in begun
+        )
+    )
 
 
 def _matches_type(expected: str | list[str], value: Any) -> bool:

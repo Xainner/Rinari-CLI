@@ -977,18 +977,27 @@ def filesystem_tools() -> list[ToolDefinition]:
         ),
         ToolDefinition(
             name="fs.patch",
+            # One line per field (2026-12 review, A2): without them one call
+            # in four took a wrong shape.
             description=(
                 "Replace unique text (path, old_string, new_string), or supply "
                 "files=[{path, edits:[{old_string, new_string}]}] for a prevalidated "
-                "multi-file patch. Rollback never overwrites concurrent changes."
+                "multi-file patch. A whole file is fs.write. Rollback never overwrites "
+                "concurrent changes."
             ),
             input_schema={
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string"},
-                    "old_string": {"type": "string"},
-                    "new_string": {"type": "string"},
-                    "replace_all": {"type": "boolean"},
+                    "path": {"type": "string", "description": "The file to edit."},
+                    "old_string": {
+                        "type": "string",
+                        "description": "Exact text now in the file (once, unless replace_all).",
+                    },
+                    "new_string": {"type": "string", "description": "The text that replaces it."},
+                    "replace_all": {
+                        "type": "boolean",
+                        "description": "Replace every match of old_string.",
+                    },
                     "files": FILES_SCHEMA,
                     "expected_hash": {
                         "type": "string",

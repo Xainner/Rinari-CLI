@@ -1812,10 +1812,11 @@ class TurnManager:
                         else {}
                     ),
                     owner_text=_errand_owner_text(turn.origin),
+                    # Without it, the turn's tools say why (2026-12 review, 2).
                     **(
                         {"direct_host": lambda args, ctx: self.direct.request(turn, args, ctx)}
-                        if self.direct.offered(turn, record)
-                        else {}
+                        if (refusal := self.direct.refusal(turn, record)) is None
+                        else {"direct_refusal": refusal}
                     ),
                     **self._direct_model(turn, record),
                 )

@@ -333,3 +333,32 @@ def test_bound_remote_operations_keep_their_read_only_surface(setup):
         "ssh.inspect": False,
         "ssh.run": False,
     }
+
+
+def test_an_unknown_destination_names_the_registered_ones(setup, monkeypatch):
+    """2026-12 tool review, A12: the refusal did not say which destinations exist."""
+    store, ctx, _registry, _policy = setup
+    monkeypatch.setattr(ssh.subprocess, "Popen", lambda *a, **kw: pytest.fail("must not dial"))
+    tools = {tool.name: tool for tool in ssh.ssh_tools(store)}
+    for tool in tools.values():
+        assert tool.input_schema["properties"]["target_id"].get("description")
+    registry = ToolRegistry()
+    registry.register_all(tools.values())
+    rt = ToolRuntime(registry, PolicyEngine(), ApprovalEngine(prompt=lambda request: "n"))
+    # Refused before asking (ssh.run's precheck) and in the handler alike.
+    asked = rt.execute("ssh.run", {"target_id": "nowhere", "script": "id"}, ctx)
+    inspected = tools["ssh.inspect"].handler({"target_id": ""}, ctx)
+    for result in (asked, inspected):
+        assert result.error.code == "INVALID_ARGUMENT"
+        assert "Registered destinations: Fixture (fixture)." in result.error.message
+    assert "No SSH destination 'nowhere'." in asked.error.message
+    assert inspected.data == {"target_ids": ["fixture"]}
+    bound = ssh.ssh_tools(store, store.get("fixture"))[0]
+    refused = bound.handler({"target_id": "other"}, ctx)
+    assert "This conversation works on Fixture (fixture): use target_id fixture." in (
+        refused.error.message
+    )
+    empty = ssh.ssh_tools(TargetStore(store.root.parent / "empty"))[0]
+    assert (
+        "No SSH destination is registered" in empty.handler({"target_id": "x"}, ctx).error.message
+    )

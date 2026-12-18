@@ -483,6 +483,10 @@ class ToolContext:
     # whose owner lets her use it directly (idea-presencia §7.2, RC-17). None
     # outside her conversation or when no such computer is declared.
     direct_host: Any = None
+    # Why this turn has no `direct_host` (tools.native.environment
+    # DIRECT_REFUSALS): environment.use and capability.search say it. Empty
+    # outside an Engine turn.
+    direct_refusal: str = ""
     # The owner's own words behind a turn that was asked from another environment
     # (an errand, D17): what needs the owner's words reads them, never the
     # instruction Rinari wrote. Set by the Engine from the turn's origin.
