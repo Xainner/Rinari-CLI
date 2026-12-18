@@ -169,15 +169,71 @@ def test_partial_failure_keeps_successful_reads_visible(tmp_path):
     from rinari.tools.read_batch import read_batch
 
     def read(arguments, ctx):
-        if arguments["path"] == "gone":
-            raise FileNotFoundError("gone")
+        if arguments["path"] == "locked":
+            raise PermissionError("locked")
         return ToolResult(ok=True, data="kept")
 
-    result = read_batch(["exists", "gone"], _ctx(tmp_path, tmp_path), read)
+    result = read_batch(["exists", "locked"], _ctx(tmp_path, tmp_path), read)
     observation = json.loads(result.to_model_text())
     assert not observation["ok"]
     assert observation["data"]["files"][0]["data"] == "kept"
-    assert observation["data"]["files"][1]["error"]["code"] == "NOT_FOUND"
+    assert observation["data"]["files"][1]["error"]["code"] == "INVALID_ARGUMENT"
+    # The message names what failed instead of «Some reads failed».
+    assert observation["error"]["message"] == "1 of 2 failed: locked (PermissionError)"
+
+
+def test_a_batch_with_a_missing_path_succeeds_and_names_it(tmp_path):
+    """Review 2026-12, A4: one missing path failed the whole batch with «Some reads
+    failed», and the model went to find out what the result already held."""
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / "notes.md").write_text("kept", encoding="utf-8")
+    (root / "todo.md").write_text("also kept", encoding="utf-8")
+    ctx = _ctx(tmp_path, root)
+    runtime, _ = _runtime(ctx, tmp_path)
+
+    result = runtime.execute("fs.read", {"paths": ["notes.md", "gone.md"]}, ctx)
+    assert result.ok, result.error
+    assert result.data["note"] == "1 of 2 does not exist: gone.md"
+    files = {row["path"]: row for row in result.data["files"]}
+    assert files["notes.md"]["data"]["text"] == "kept"
+    assert files["gone.md"]["error"]["code"] == "NOT_FOUND"
+
+    two = runtime.execute("fs.stat", {"paths": ["gone.md", "notes.md", "lost.md"]}, ctx)
+    assert two.ok and two.data["note"] == "2 of 3 do not exist: gone.md, lost.md"
+
+    whole = runtime.execute("fs.read", {"paths": ["notes.md", "todo.md"]}, ctx)
+    assert whole.ok and "note" not in whole.data
+
+
+def test_a_batch_where_nothing_exists_still_fails(tmp_path):
+    root = tmp_path / "project"
+    root.mkdir()
+    ctx = _ctx(tmp_path, root)
+    runtime, _ = _runtime(ctx, tmp_path)
+    result = runtime.execute("fs.read", {"paths": ["gone.md", "lost.md"]}, ctx)
+    assert not result.ok
+    assert result.error.code.value == "NOT_FOUND"
+    assert result.error.message == "2 of 2 do not exist: gone.md, lost.md"
+
+
+def test_a_missing_path_next_to_another_failure_is_named_with_it(tmp_path):
+    from rinari.tools.definition import ToolResult
+    from rinari.tools.read_batch import read_batch
+
+    def read(arguments, ctx):
+        if arguments["path"] == "gone":
+            raise FileNotFoundError("gone")
+        if arguments["path"] == "locked":
+            raise PermissionError("locked")
+        return ToolResult(ok=True, data="kept")
+
+    result = read_batch(["gone", "locked", "exists"], _ctx(tmp_path, tmp_path), read)
+    assert not result.ok
+    assert result.error.code.value == "INVALID_ARGUMENT"
+    assert result.error.message == (
+        "1 of 3 does not exist: gone; 1 of 3 failed: locked (PermissionError)"
+    )
 
 
 def test_nested_outputs_spill_and_redact_before_artifact(tmp_path):
