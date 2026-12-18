@@ -22,6 +22,9 @@ class ToolRegistry:
         self._lock = threading.RLock()
         self.diagnostics: list[dict[str, str]] = []
         self.context = None
+        # Tools this conversation's source had and left out here, with why
+        # (a sub-agent's allowlist): said instead of «unknown tool» (A6).
+        self.withheld: dict[str, str] = {}
         # Live sources that update this registry (McpService.follow); kept
         # here so they live exactly as long as the registry.
         self.followers: list = []

@@ -11,8 +11,11 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import difflib
+import errno
 import hashlib
 import json
+import os
+import socket
 import threading
 import time
 from collections import OrderedDict
@@ -191,6 +194,66 @@ def resolve_tool_name(name: str, names: list[str]) -> str | None:
     return matches[0] if len(matches) == 1 else None
 
 
+#: What an operating-system error raised by a tool means (2026-12 review, A10).
+#: All of them came out as «filesystem operation failed» with code NOT_FOUND,
+#: without the path, so a locked file read as a missing one.
+_OS_ERRORS: tuple[tuple[type[OSError], ToolErrorCode, str], ...] = (
+    (FileNotFoundError, ToolErrorCode.NOT_FOUND, "it does not exist"),
+    (
+        PermissionError,
+        ToolErrorCode.PERMISSION_DENIED,
+        "the system denied access (on Windows also when another program has it open)",
+    ),
+    (FileExistsError, ToolErrorCode.ALREADY_EXISTS, "it already exists"),
+    (IsADirectoryError, ToolErrorCode.INVALID_ARGUMENT, "it is a folder, not a file"),
+    (NotADirectoryError, ToolErrorCode.INVALID_ARGUMENT, "a part of the path is not a folder"),
+    (ConnectionError, ToolErrorCode.NETWORK_ERROR, "the connection failed"),
+    (socket.gaierror, ToolErrorCode.NETWORK_ERROR, "the host name could not be resolved"),
+)
+
+
+def _argument_for(path: str, arguments: Any) -> str | None:
+    """The top-level argument that named `path`, as given or as the tool resolved it."""
+    if not isinstance(arguments, dict):
+        return None
+    target = os.path.normcase(os.path.normpath(path))
+    for key, value in arguments.items():
+        if not isinstance(value, str) or not value.strip():
+            continue
+        given = os.path.normcase(os.path.normpath(value.strip()))
+        if given in (".", os.sep):
+            continue
+        if target == given or target.endswith(os.sep + given.lstrip(os.sep)):
+            return str(key)
+    return None
+
+
+def os_error(exc: OSError, arguments: Any) -> tuple[ToolErrorCode, str, dict[str, Any]]:
+    """Code, message and details of an OSError a tool did not handle itself."""
+    code, meaning = next(
+        ((code, meaning) for kind, code, meaning in _OS_ERRORS if isinstance(exc, kind)),
+        (None, None),
+    )
+    if code is None:
+        if exc.errno == errno.ENOSPC:
+            code, meaning = ToolErrorCode.RESOURCE_EXHAUSTED, "the disk is full"
+        else:
+            code, meaning = ToolErrorCode.UNKNOWN, exc.strerror or "the operation failed"
+    paths = [str(p) for p in (exc.filename, exc.filename2) if p not in (None, "")]
+    details: dict[str, Any] = {"error": type(exc).__name__}
+    where = ""
+    if paths:
+        details["path"] = paths[0]
+        where = f" on {paths[0]}"
+        if (argument := _argument_for(paths[0], arguments)) is not None:
+            details["argument"] = argument
+            where += f" (argument {argument})"
+        if len(paths) > 1:
+            details["other_path"] = paths[1]
+            where += f" and {paths[1]}"
+    return code, f"{type(exc).__name__}{where}: {meaning}.", details
+
+
 #: M-11: what the model hears when an approval lapsed. It read «denied» and told the
 #: owner it would not go around «your decision» when nobody had decided anything.
 APPROVAL_EXPIRED_TEXT = (
@@ -363,6 +426,17 @@ class ToolRuntime:
                 resolved_from, tool_name = tool_name, resolved
                 tool = self.registry.get(tool_name)
         if tool is None:
+            from rinari.tools.availability import absent_reason
+
+            reason = absent_reason(tool_name, ctx, self.registry)
+            if reason is not None:
+                # It exists in Rinari, not here: say why, not «unknown» (A6).
+                return self._error(
+                    ctx,
+                    ToolErrorCode.UNSUPPORTED,
+                    f"{tool_name} is not available in this conversation. {reason}",
+                    details={"tool": tool_name, "available": False, "reason": reason},
+                )
             return self._error(
                 ctx,
                 ToolErrorCode.TOOL_NOT_FOUND,
@@ -797,11 +871,8 @@ class ToolRuntime:
                 f"Invalid tool arguments ({type(exc).__name__})",
             )
         except OSError as exc:
-            return self._error(
-                ctx,
-                ToolErrorCode.NOT_FOUND,
-                f"filesystem operation failed: {exc.__class__.__name__}",
-            )
+            code, message, details = os_error(exc, arguments)
+            return self._error(ctx, code, message, details=details)
         except Exception as exc:
             return self._error(
                 ctx,

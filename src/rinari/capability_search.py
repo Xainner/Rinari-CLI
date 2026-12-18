@@ -423,15 +423,34 @@ def capability_activation_tools(registry: ToolRegistry) -> list[ToolDefinition]:
                 error=ToolErrorInfo(ToolErrorCode.INVALID_ARGUMENT, "names is required"),
                 origin="capability",
             )
-        unknown = [n for n in names if registry.get(n) is None]
-        known = [n for n in names if n not in unknown]
+        from rinari.tools.availability import absent_reason
+
+        missing = [n for n in names if registry.get(n) is None]
+        # A tool Rinari has that this conversation does not says why:
+        # «unknown» read as an activation that had expired (A6).
+        unavailable: dict[str, str] = {}
+        for name in missing:
+            reason = absent_reason(name, ctx, registry)
+            if reason is not None:
+                unavailable[name] = reason
+        unknown = [n for n in missing if n not in unavailable]
+        known = [n for n in names if n not in missing]
+        not_here = "; ".join(f"{name}: {reason}" for name, reason in unavailable.items())
         if not known:
+            parts = []
+            if unavailable:
+                parts.append(f"not available in this conversation: {not_here}")
+            if unknown:
+                parts.append(
+                    f"unknown tools: {_with_suggestions(registry, unknown)}; "
+                    "search with capability.search"
+                )
             return ToolResult(
                 ok=False,
                 error=ToolErrorInfo(
-                    ToolErrorCode.INVALID_ARGUMENT,
-                    f"unknown tools: {_with_suggestions(registry, unknown)}; "
-                    "search with capability.search",
+                    ToolErrorCode.UNSUPPORTED if not unknown else ToolErrorCode.INVALID_ARGUMENT,
+                    " ".join(parts),
+                    details={"unavailable": unavailable} if unavailable else None,
                 ),
                 origin="capability",
             )
@@ -446,6 +465,9 @@ def capability_activation_tools(registry: ToolRegistry) -> list[ToolDefinition]:
             if outside
             else "These tools are already in your list: call them directly."
         )
+        if unavailable:
+            data["unavailable"] = unavailable
+            data["note"] += f" Not available in this conversation: {not_here}"
         if unknown:
             data["unknown"] = unknown
             data["note"] += (

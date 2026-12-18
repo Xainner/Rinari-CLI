@@ -144,6 +144,80 @@ def test_unknown_tool(project) -> None:
     assert result.error.code is ToolErrorCode.TOOL_NOT_FOUND
 
 
+def test_a_tool_rinari_has_elsewhere_says_why_it_is_not_here(project) -> None:
+    """2026-12 tool review, A6: a call by name to a tool only some
+    conversations get is not «unknown»."""
+    tmp_path, root, _ = project
+    runtime, _ = _runtime(_ctx(tmp_path, root), tmp_path)
+    result = runtime.execute("chat.open", {}, _ctx(tmp_path, root))
+    assert result.error.code is ToolErrorCode.UNSUPPORTED
+    assert result.error.message.startswith("chat.open is not available in this conversation.")
+    assert "Presencia" in result.error.message
+    assert result.error.details["available"] is False
+
+
+def _raising(exc: OSError) -> ToolDefinition:
+    from rinari.tools.definition import ClassifiedAction
+
+    def handler(_arguments, _ctx):
+        raise exc
+
+    return ToolDefinition(
+        name="test.os",
+        description="raises",
+        input_schema={
+            "type": "object",
+            "properties": {"path": {"type": "string"}, "host": {"type": "string"}},
+        },
+        capabilities=("state.read",),
+        classify=lambda _input: ClassifiedAction("state.read"),
+        handler=handler,
+        namespace="test",
+    )
+
+
+@pytest.mark.parametrize(
+    ("exc", "code", "says"),
+    [
+        (PermissionError(13, "Permission denied", "LOCKED"), "PERMISSION_DENIED", "denied access"),
+        (FileNotFoundError(2, "No such file", "LOCKED"), "NOT_FOUND", "does not exist"),
+        (IsADirectoryError(21, "Is a directory", "LOCKED"), "INVALID_ARGUMENT", "is a folder"),
+        (FileExistsError(17, "File exists", "LOCKED"), "ALREADY_EXISTS", "already exists"),
+    ],
+)
+def test_an_os_error_names_the_path_its_argument_and_the_right_code(
+    project, exc, code, says
+) -> None:
+    """2026-12 tool review, A10: every OSError was «filesystem operation failed»
+    with code NOT_FOUND and no path."""
+    tmp_path, root, _ = project
+    target = root / "src" / "locked.txt"
+    exc.filename = str(target)
+    ctx = _ctx(tmp_path, root)
+    runtime, _ = _runtime(ctx, tmp_path)
+    runtime.registry.register(_raising(exc))
+    result = runtime.execute("test.os", {"path": "src/locked.txt"}, ctx)
+    assert result.error.code.value == code
+    assert str(target) in result.error.message and "(argument path)" in result.error.message
+    assert says in result.error.message
+    assert "filesystem operation failed" not in result.error.message
+    assert result.error.details == {
+        "error": type(exc).__name__,
+        "path": str(target),
+        "argument": "path",
+    }
+
+
+def test_an_os_error_without_a_path_still_gets_its_own_code(project) -> None:
+    tmp_path, root, _ = project
+    ctx = _ctx(tmp_path, root)
+    runtime, _ = _runtime(ctx, tmp_path)
+    runtime.registry.register(_raising(ConnectionRefusedError(111, "Connection refused")))
+    result = runtime.execute("test.os", {"host": "example.test"}, ctx)
+    assert result.error.code is ToolErrorCode.NETWORK_ERROR
+    assert result.error.message == "ConnectionRefusedError: the connection failed."
+
+
 def test_invalid_arguments(project) -> None:
     tmp_path, root, _ = project
     runtime, _ = _runtime(_ctx(tmp_path, root), tmp_path)

@@ -104,12 +104,26 @@ class DirectUse:
     def offered(self, turn: Any, record: Any) -> bool:
         """Whether this turn may use another computer directly: Presencia's own
         conversation, never inside an errand, with a computer that allows it."""
+        return self.refusal(turn, record) is None
+
+    def refusal(self, turn: Any, record: Any) -> str | None:
+        """Why this turn may not use another computer directly, or None if it may.
+
+        The turn hands the reason to its tools, so environment.use and
+        capability.search say which condition failed (2026-12 review, 2).
+        """
+        from rinari.tools.native import environment
+
         if getattr(record, "lineage_kind", None) != "presence":
-            return False
-        if turn.remote_target or self._turns.errands.in_errand(turn):
-            return False
+            return environment.NOT_PRESENCE
+        if turn.remote_target:
+            return environment.REMOTE_TARGET
+        if self._turns.errands.in_errand(turn):
+            return environment.IN_ERRAND
         host = self._turns.host
-        return host is not None and any(item.get("direct") for item in host.environments())
+        if host is None or not any(item.get("direct") for item in host.environments()):
+            return environment.NO_COMPUTER
+        return None
 
     def request(self, turn: Any, args: dict[str, Any], ctx: Any) -> Any:
         """`environment.use`: ask the host to run it there and wait for the result."""
@@ -118,10 +132,12 @@ class DirectUse:
         host = self._turns.host
         direct = [item for item in (host.environments() if host else []) if item.get("direct")]
         if not direct:
+            from rinari.tools.native.environment import NO_COMPUTER, direct_use_unavailable
+
+            # The computer turned it off since the turn began.
             return _refuse(
                 ToolErrorCode.UNSUPPORTED,
-                "No computer of the owner lets you use it directly now. Use environment.errand "
-                "for a step there, or tell the owner it is off in that computer's Settings.",
+                direct_use_unavailable(ctx, NO_COMPUTER),
             )
         names = [item["name"] for item in direct]
         wanted = str(args.get("environment") or "")

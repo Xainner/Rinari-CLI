@@ -826,6 +826,56 @@ def test_cancelled_subagent_reports_cancelled(tmp_path, monkeypatch, git_repo):
 # ---------------------------------------------------------------------------
 
 
+def test_the_turn_reason_for_no_direct_use_reaches_its_tools_and_children(
+    app_ctx, git_repo, monkeypatch
+) -> None:
+    """2026-12 tool review, 2: environment.use says why it is not offered; a
+    sub-agent is told it never uses another computer directly."""
+    from types import SimpleNamespace
+
+    import rinari.agents.runtime as agents_runtime
+    from rinari.application.provider_service import AddProviderInput
+    from rinari.application.services import build_services
+    from rinari.cli.agent_runtime import build_agent_session
+
+    user_home = git_repo.parent / "home"
+    user_home.mkdir()
+    services = build_services(app_ctx, user_home=user_home)
+    services.providers.add(
+        AddProviderInput(
+            alias="fake",
+            provider_type="openai",
+            endpoint="http://127.0.0.1:9/v1",
+            secret="dummy-secret-not-real",
+        )
+    )
+    services.models.add("fake", "fake-model-1", "fake-one")
+    services.providers.use("fake")
+    record = services.sessions.start(git_repo).session
+    configs: list = []
+    real_runner = agents_runtime.make_subagent_runner
+    monkeypatch.setattr(
+        agents_runtime,
+        "make_subagent_runner",
+        lambda config: configs.append(config) or real_runner(config),
+    )
+    caller = SimpleNamespace(capabilities=lambda: None)
+    session = build_agent_session(
+        services,
+        record,
+        interactive=False,
+        user_home=user_home,
+        model_caller=caller,
+        direct_refusal="not_presence",
+    )
+    try:
+        assert session.context.tool_ctx.direct_refusal == "not_presence"
+        assert configs and configs[0].parent_session_ctx.direct_refusal == "subagent"
+        assert configs[0].parent_session_ctx.direct_host is None
+    finally:
+        session.end()
+
+
 def test_cli_session_wires_agent_tools_end_to_end(app_ctx, git_repo, monkeypatch) -> None:
     """A PROJECT session exposes agent.* tools; spawn/wait/synthesize flow
     through the real ToolRuntime, PolicyEngine, and AgentOrchestrator.
@@ -1162,6 +1212,51 @@ def test_child_uses_parent_ssh_catalog_and_session_grants(tmp_path):
     assert "custom" in prompts[0].description
     spec.token.cancel()
     assert prompts[0].cancellation.cancelled
+
+
+def test_a_child_asking_for_what_it_was_not_given_hears_why(tmp_path):
+    """2026-12 tool review, A6: «unknown tool» for a tool the parent has."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from rinari.agents.runtime import SubagentRuntimeConfig, make_subagent_runner
+    from rinari.models.types import ToolCall
+    from rinari.policy.approvals import ApprovalEngine
+    from rinari.policy.engine import PolicyEngine
+    from rinari.tools.door import unwrap
+    from rinari.tools.native import all_native_tools
+    from rinari.tools.registry import ToolRegistry
+
+    registry = ToolRegistry()
+    registry.register_all(all_native_tools())
+    runtime = SimpleNamespace(registry=registry, approvals=ApprovalEngine(prompt=None))
+    config = SubagentRuntimeConfig(
+        None,
+        None,
+        CancellationToken(),
+        PolicyEngine(),
+        None,
+        _ParentCtx(tmp_path, FakeClock()),
+        parent_runtime=lambda: runtime,
+    )
+    spec = SubagentRunSpec(
+        agent_id="a",
+        definition=AgentDefinition("reader", "", "", tool_allowlist=("fs.read",)),
+        objective="read",
+        project_root=tmp_path,
+        session_id="parent",
+    )
+    child = make_subagent_runner(config)._build_registry(spec)
+    assert "fs.write" not in child.names()
+    _real, error = unwrap(ToolCall("1", "tool.call", {"name": "fs.write", "arguments": {}}), child)
+    assert error is not None and "Unknown tool" not in error.error.message
+    assert "This agent (reader) was not given it" in error.error.message
+    _real, error = unwrap(
+        ToolCall("2", "tool.call", {"name": "checklist.update", "arguments": {}}), child
+    )
+    assert "A sub-agent does not get it" in error.error.message
+    unrestricted = replace(spec, definition=AgentDefinition("all", "", ""))
+    assert "fs.write" in make_subagent_runner(config)._build_registry(unrestricted).names()
 
 
 def test_child_activity_contains_output_without_parent_model_collision(git_repo, monkeypatch):

@@ -213,6 +213,36 @@ def test_fs_patch_with_both_forms_that_differ_keeps_files_and_says_so() -> None:
     assert "left out the separate path/old_string/new_string" in notes[0]
 
 
+def test_fs_patch_with_only_a_repeated_path_beside_files_loses_nothing_and_says_nothing(
+    project,
+) -> None:
+    """2026-12 tool review, A13: the note claimed an edit was left out."""
+    edits = [{"old_string": "a", "new_string": "b"}]
+    rewritten, notes = normalize.fs_patch({"path": "a", "files": [{"path": "a", "edits": edits}]})
+    assert rewritten == {"files": [{"path": "a", "edits": edits}]}
+    assert notes == []
+    _, flagged = normalize.fs_patch(
+        {"path": "a", "replace_all": True, "files": [{"path": "a", "edits": edits}]}
+    )
+    assert flagged == ["used files; replace_all applies only to a single old_string"]
+    tmp_path, root, _ = project
+    ctx = _ctx(tmp_path, root)
+    runtime, _ = _runtime(ctx, tmp_path)
+    result = runtime.execute(
+        "fs.patch",
+        {
+            "path": "src/a.py",
+            "files": [
+                {"path": "src/a.py", "edits": [{"old_string": "world", "new_string": "there"}]}
+            ],
+        },
+        ctx,
+    )
+    assert result.ok, result.error
+    assert not any("left out" in note for note in result.notes)
+    assert (root / "src" / "a.py").read_text(encoding="utf-8") == "hello\nthere\n"
+
+
 def test_fs_read_with_a_line_range_points_to_fs_read_lines(project) -> None:
     tmp_path, root, _ = project
     ctx = _ctx(tmp_path, root)
