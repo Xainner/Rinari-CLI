@@ -4,6 +4,10 @@ owner's inboxes and Presencia.
 - The host says a page's unread counter went up (`presence.inbox.signal`), or
   a connector inbox's tool returned something new (the scheduler). Either
   becomes a `message.received` event in her autonomy, kept per inbox.
+- A page lives in the browser of the computer that watches it. When that is
+  another computer (she lives on a server, the page on the owner's PC), the
+  signal names it (`environment`) and she works the page there with
+  `environment.use`; one she cannot use from here is kept for the owner.
 - When a rule could act on it, she is woken (within the autonomy's limits:
   on, not paused, budget, one turn at a time, wakes per hour) with the rules
   of that inbox and how to work them.
@@ -47,6 +51,25 @@ TOOLS = ("messages.setup", "messages.check", "messages.propose", "messages.sent"
 logger = logging.getLogger(__name__)
 
 
+#: Presencia's way to run one of her tools on another computer (direct_use.py).
+DIRECT_TOOL = "environment.use"
+#: The longest id or name of a computer a signal may carry.
+COMPUTER_CHARS = 128
+
+
+def _computer_ref(value: Any) -> dict[str, str] | None:
+    """The `environment` of a signal: ``{id, name}`` of the computer whose
+    browser has the page, or None (this one)."""
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise InvalidUsageError("environment must be {id, name}: the computer with the page.")
+    env_id, name = value.get("id"), " ".join(str(value.get("name") or "").split())
+    if not isinstance(env_id, str) or not 1 <= len(env_id) <= COMPUTER_CHARS:
+        raise InvalidUsageError("environment.id must be the computer's environment id.")
+    return {"id": env_id, "name": name[:COMPUTER_CHARS] or env_id}
+
+
 def _clip(text: Any, limit: int) -> str:
     value = " ".join(str(text or "").split())
     return value if len(value) <= limit else value[: limit - 1] + "…"
@@ -58,6 +81,9 @@ class MessageDesk:
         self._lock = threading.Lock()
         #: The last unread count each page reported: only a rise is news.
         self._counts: dict[str, int] = {}
+        #: The computer each page lives on, when it is not this one (the last
+        #: signal said it): ``{id, name}``.
+        self._pages: dict[str, dict[str, str]] = {}
         #: Connector inboxes: when each was last checked, the fingerprint of
         #: what its tool returned, and the ones being checked now.
         self._checked: dict[str, float] = {}
@@ -80,6 +106,7 @@ class MessageDesk:
         count = params.get("count")
         if not isinstance(count, int) or isinstance(count, bool) or count < 0:
             raise InvalidUsageError("count must be a whole number, 0 or more.")
+        computer = _computer_ref(params.get("environment"))
         settings = self.settings()
         inbox = presence_messages.inbox(settings, inbox_id)
         if inbox is None or inbox["kind"] != "browser":
@@ -87,6 +114,10 @@ class MessageDesk:
         with self._lock:
             before = self._counts.get(inbox_id, 0)
             self._counts[inbox_id] = count
+            if computer is None:
+                self._pages.pop(inbox_id, None)
+            else:
+                self._pages[inbox_id] = computer
         # `baseline`: what was unread when the host began to watch the page is
         # the mark, not news (opening the app does not wake her for old ones).
         if (
@@ -105,6 +136,7 @@ class MessageDesk:
                 "new": count - before,
                 "source": "browser",
                 "title": _clip(params.get("title"), 160),
+                **({"environment": computer} if computer else {}),
             },
         )
         return {"news": True}
@@ -136,7 +168,7 @@ class MessageDesk:
         stamp = iso_utc(now)
         data = {
             key: payload[key]
-            for key in ("inbox_id", "count", "new", "source", "title", "result")
+            for key in ("inbox_id", "count", "new", "source", "title", "result", "environment")
             if key in payload
         }
         detail = (
@@ -220,6 +252,12 @@ class MessageDesk:
         if inbox is None:
             self._autonomy._file(batch, now)
             return False
+        computer = self._computer(_loads(batch[-1].get("data_json")).get("environment"))
+        if computer is not None and not computer["usable"]:
+            # A page on a computer she cannot use from here: she could not read
+            # it, so it is kept for the owner instead of waking her for nothing.
+            self._autonomy._file(batch, now)
+            return False
         message = (
             "[Messages: new messages came in to the owner. This is not a message from the "
             f"owner.]\n{AWAKE}\n"
@@ -237,14 +275,38 @@ class MessageDesk:
             display=inbox["name"],
             rows=batch,
             now=now,
-            tools=("autonomy.note", *TOOLS),
+            tools=("autonomy.note", *TOOLS, *((DIRECT_TOOL,) if computer else ())),
         )
 
-    @staticmethod
-    def _where(inbox: dict[str, Any], rows: list[dict[str, Any]]) -> str:
+    def _computer(self, ref: Any) -> dict[str, Any] | None:
+        """The other computer a page lives on, as the host lists it now:
+        ``{id, name, usable}``; None when the page is here. ``usable``: it is
+        connected and lets her use it directly (environment.use)."""
+        ref = _computer_ref(ref)
+        if ref is None:
+            return None
+        host = getattr(self._autonomy._turns, "host", None)
+        listed = host.environment(ref["id"]) if host is not None else None
+        return {
+            "id": ref["id"],
+            "name": (listed or {}).get("name") or ref["name"],
+            "usable": bool(listed and listed.get("direct") and listed.get("online")),
+        }
+
+    def _where(self, inbox: dict[str, Any], rows: list[dict[str, Any]]) -> str:
         data = _loads(rows[-1].get("data_json"))
         if inbox["kind"] == "browser":
             count = data.get("count")
+            computer = self._computer(data.get("environment"))
+            if computer is not None:
+                return (
+                    f"Inbox «{inbox['name']}» (id {inbox['id']}): a page kept open in the browser "
+                    f"of «{computer['name']}», another computer: {inbox['url']}. Its title says "
+                    f"{count} unread. Your own browser tools act here and do not see it: work it "
+                    f"there with {DIRECT_TOOL} (environment «{computer['name']}»), browser.tabs "
+                    "to find its tab and browser.snapshot on that tab to read it, and the same "
+                    "way to write or send."
+                )
             return (
                 f"Inbox «{inbox['name']}» (id {inbox['id']}): a page kept open in your browser, "
                 f"{inbox['url']}. Its title says {count} unread. Find it with browser.tabs "
@@ -372,11 +434,28 @@ class MessageDesk:
         if inbox is None:
             self._set_status(row["id"], "failed", now, error="the inbox was removed")
             return
-        where = (
-            f"the page {inbox['url']} (one of your browser tabs)"
-            if inbox["kind"] == "browser"
-            else f"the connector {inbox['server']} (its own tools)"
+        computer = (
+            self._computer(self._pages.get(inbox["id"])) if inbox["kind"] == "browser" else None
         )
+        if computer is not None and not computer["usable"]:
+            self._set_status(
+                row["id"],
+                "failed",
+                now,
+                error=f"the page is open on «{computer['name']}», which Rinari cannot use from "
+                "here right now",
+            )
+            return
+        if computer is not None:
+            where = (
+                f"the page {inbox['url']}, open in the browser of «{computer['name']}», another "
+                f"computer: your own browser tools act here, so use it there with {DIRECT_TOOL} "
+                f"(environment «{computer['name']}», browser.tabs to find its tab)"
+            )
+        elif inbox["kind"] == "browser":
+            where = f"the page {inbox['url']} (one of your browser tabs)"
+        else:
+            where = f"the connector {inbox['server']} (its own tools)"
         message = (
             "[Messages: the owner approved a reply. This is not a message from the owner.]\n"
             f"Send exactly this reply to «{row['who']}» in the inbox «{inbox['name']}» "
@@ -395,7 +474,7 @@ class MessageDesk:
             display=row["who"],
             rows=[],
             now=now,
-            tools=("autonomy.note", *TOOLS),
+            tools=("autonomy.note", *TOOLS, *((DIRECT_TOOL,) if computer else ())),
         )
         if not started:
             self._set_status(row["id"], "approved", now)
