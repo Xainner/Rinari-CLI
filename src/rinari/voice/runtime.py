@@ -31,6 +31,15 @@ FOLLOWED = frozenset(
     }
 )
 ENDED = frozenset({"turn.completed", "turn.failed", "turn.cancelled", "turn.stopped"})
+#: Failures that say the model itself cannot serve this account (no credit, a
+#: bad credential, gone), not that the request was wrong or the moment bad.
+#: With a model fixed for voice, the work then goes on with the chat's model.
+FIXED_MODEL_FAILURES = {
+    "QUOTA_EXHAUSTED": "it has no credit or quota left",
+    "AUTH": "its credential was refused",
+    "MODEL_NOT_FOUND": "it was not found",
+    "MODEL_UNAVAILABLE": "it is not available",
+}
 #: An append carries at most 500 tokens: a conservative UTF-8 bound.
 APPEND_BYTES = 1400
 
@@ -122,15 +131,18 @@ class VoiceRuntime:
                 state, turn_id = "steered", outcome.get("turn_id")
                 steer_id = outcome.get("steer_id") or outcome.get("id")
             else:
+                request = self._request(c, text, through_seq)
                 outcome = self.turns.start_turn(
                     session_id,
-                    self._request(c, text, through_seq),
+                    request,
                     c.settings.get("brain_reasoning"),
                     operation_id=operation_id,
                     display_message=text,
                     origin={"kind": "user", **spoken},
                 )
                 state, turn_id, steer_id = "running", outcome.get("turn_id"), None
+                if turn_id:
+                    c.requests[turn_id] = (request, text)
         except Exception:
             self.db.execute(
                 "UPDATE conversation_delegations SET state='failed' WHERE operation_id=?",
@@ -248,6 +260,8 @@ class VoiceRuntime:
             # Work the voice did not start (typed, or Presencia waking on her own)
             # is the chat's; the voice only hears about it if asked.
             return
+        if name == "turn.failed" and self._again_on_the_chats_model(c, rows[-1], payload):
+            return
         for row in rows:
             self.db.execute(
                 "UPDATE conversation_delegations SET state=? WHERE operation_id=?",
@@ -277,6 +291,76 @@ class VoiceRuntime:
                 "content": clip(message),
             },
         )
+
+    def _again_on_the_chats_model(
+        self, c: Any, row: dict[str, Any], payload: dict[str, Any]
+    ) -> bool:
+        """The model fixed for voice cannot serve: the same work on the chat's model.
+
+        Only when its first model call failed (nothing was done yet, so nothing
+        runs twice) and for a failure of the model itself. The call keeps the
+        chat's model from then on, and the answer and the voice say so.
+        """
+        if c.previous_model is None:
+            return False
+        error = payload.get("error") or {}
+        details = error.get("details") or {}
+        reason = FIXED_MODEL_FAILURES.get(str(details.get("provider_error_code") or ""))
+        turn_id = payload.get("turn_id")
+        asked = c.requests.pop(turn_id, None)
+        if reason is None or asked is None:
+            return False
+        calls = self.db.query_one(
+            "SELECT COUNT(*) AS n FROM session_events WHERE turn_id=? AND type='model.started'",
+            (turn_id,),
+        )
+        if calls and (calls["n"] or 0) > 1:
+            return False
+        session_id = payload["session_id"]
+        provider_id, model_id = c.previous_model
+        c.previous_model = None
+        fixed = str(details.get("model") or "the model fixed for voice calls")
+        note = (
+            f"\n\n(The model fixed for voice calls, {fixed}, could not be used: {reason}. "
+            "This runs on the chat's model instead; begin your answer by saying so in one "
+            "short line.)"
+        )
+        request, display = asked
+        try:
+            self.voice._use_model(session_id, provider_id, model_id)
+            outcome = self.turns.start_turn(
+                session_id,
+                request + note,
+                c.settings.get("brain_reasoning"),
+                operation_id=self.voice.services.ctx.ids.new("voiceop"),
+                display_message=display,
+                origin={
+                    "kind": "user",
+                    "voice": {"call_id": c.id, "delegation_id": row["remote_id"]},
+                },
+            )
+        except Exception:
+            return False
+        again = outcome.get("turn_id")
+        if not again:
+            return False
+        c.requests[again] = (request, display)
+        self.db.execute(
+            "UPDATE conversation_delegations SET state='running',turn_id=? WHERE operation_id=?",
+            (again, row["operation_id"]),
+        )
+        send(
+            c,
+            {
+                "type": "session.commentary.append",
+                "delegation_id": row["remote_id"],
+                "content": clip(
+                    f"The model fixed for voice calls could not be used ({reason}); the work "
+                    "goes on with the chat's model. Tell the owner in a few words."
+                ),
+            },
+        )
+        return True
 
     def _ask_approval(self, c: Any, payload: dict[str, Any]) -> None:
         description = str(payload.get("description") or payload.get("target") or "see the screen")

@@ -5467,7 +5467,12 @@ Settings (Ajustes → Conversación, all the user's choice):
     `voice.voice.design`.
   - `brain_model_id: null` means the chat's own model. With a model set, the
     chat runs on it during the call (`session.model.changed`) and gets its own
-    model back after the call, unless the user changed it meanwhile.
+    model back after the call, unless the user changed it meanwhile. If that
+    model cannot serve the account (no credit or quota, a refused credential,
+    a model that is gone) on the first model call of work the call delegated,
+    the call goes back to the chat's model for the rest of it and starts that
+    same work again there; the answer opens by saying so and the voice tells
+    the owner.
   - `daily_cap_usd: null` means no cap.
   - `language: "app"` follows the app's language (`voice.call.start language`).
 - `voice.voice.design {name, description}` → `{id, name}`. GPT-Live designs
