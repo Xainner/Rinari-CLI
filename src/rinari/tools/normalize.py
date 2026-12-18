@@ -136,7 +136,12 @@ def _patch_both_forms(arguments: dict, notes: list[str]) -> tuple[dict, list[str
         if isinstance(row, dict) and "expected_hash" not in row:
             kept["files"] = [{**row, "expected_hash": kept["expected_hash"]}]
         kept.pop("expected_hash")
-    if _simple_edit_in_files(simple, kept["files"]):
+    if "old_string" not in simple and "new_string" not in simple:
+        # Only a path (or the flag) beside files: no edit was left out, and
+        # saying one was sent the model looking for it (2026-12 review, A13).
+        if simple.get("replace_all"):
+            notes.append("used files; replace_all applies only to a single old_string")
+    elif _simple_edit_in_files(simple, kept["files"]):
         notes.append(
             "used files (path, old_string and new_string repeated an edit already in files)"
         )

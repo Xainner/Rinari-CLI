@@ -1621,7 +1621,8 @@ def test_every_provider_receives_projected_combinators_and_validation_keeps_them
         "$: provide exactly one of: command | argv (got none)"
     ]
     assert validate_against(original, {"command": "x", "argv": ["x"]}) == [
-        "$: provide exactly one of: command | argv (got more than one)"
+        "$: provide exactly one of: command | argv (got more than one: command and argv); "
+        "send only one"
     ]
     assert validate_against(original, {"command": "npm test"}) == []
 

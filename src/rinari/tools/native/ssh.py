@@ -267,6 +267,47 @@ def ssh_tools(store, bound=None):
         except (OSError, ValueError):
             return None
 
+    def unknown_target(args):
+        """A destination that is not known, refused with the ones that are (A12).
+
+        The bare refusal did not say which destinations exist, so the model
+        guessed names one call at a time.
+        """
+        wanted = str(args.get("target_id") or "").strip()
+        if bound is not None:
+            known = [bound]
+        else:
+            try:
+                known = store.list() if store is not None else []
+            except Exception:  # an unreadable store: the refusal stands without a list
+                known = []
+        shown = [
+            row["id"] if row.get("name") in (None, row["id"]) else f"{row['name']} ({row['id']})"
+            for row in known[:_TARGETS_SHOWN]
+        ]
+        more = len(known) - len(shown)
+        if bound is not None:
+            listed = f"This conversation works on {shown[0]}: use target_id {bound['id']}."
+        elif shown:
+            listed = (
+                "Registered destinations: "
+                + ", ".join(shown)
+                + (f" and {more} more" if more > 0 else "")
+                + ". A static ~/.ssh/config alias works too (no Match/Include/proxy)."
+            )
+        else:
+            listed = (
+                "No SSH destination is registered; a static ~/.ssh/config alias works "
+                "(no Match/Include/proxy), or the owner adds one in Rinari."
+            )
+        return _fail(
+            ToolErrorCode.INVALID_ARGUMENT,
+            (f"No SSH destination {wanted!r}. " if wanted else "No SSH destination given. ")
+            + listed
+            + " Repeating this call will not resolve it.",
+            data={"target_ids": [row["id"] for row in known]},
+        )
+
     def connect(args, ctx, source):
         """The destination and its identity, or the failure that stops the call."""
         from rinari.application.ssh_targets import TargetStoreUnavailable
@@ -276,7 +317,7 @@ def ssh_tools(store, bound=None):
         except TargetStoreUnavailable as exc:
             return None, None, _fail(ToolErrorCode.PERMISSION_DENIED, str(exc))
         if destination is None:
-            return None, None, _fail(ToolErrorCode.INVALID_ARGUMENT, UNKNOWN_TARGET)
+            return None, None, unknown_target(args)
         if ctx.network is None:
             return None, None, _fail(ToolErrorCode.POLICY_DENIED, "Missing network guard")
         ctx.network.assert_reachable(destination["host"], source=source)
@@ -290,7 +331,10 @@ def ssh_tools(store, bound=None):
     def inspect(args, ctx):
         args = {"section": "hardware", **args}
         if args.get("section") not in COMMANDS:
-            return _fail(ToolErrorCode.INVALID_ARGUMENT, UNKNOWN_TARGET)
+            return _fail(
+                ToolErrorCode.INVALID_ARGUMENT,
+                f"Unknown section {args.get('section')!r}; one of: {', '.join(COMMANDS)}.",
+            )
         destination, key, failure = connect(args, ctx, "ssh.inspect")
         if failure is not None:
             return failure
@@ -460,9 +504,17 @@ def ssh_tools(store, bound=None):
             known = target(args) is not None
         except TargetStoreUnavailable:
             return None  # the handler reports the store failure precisely
-        return None if known else _fail(ToolErrorCode.INVALID_ARGUMENT, UNKNOWN_TARGET)
+        return None if known else unknown_target(args)
 
-    target_schema = {"type": "string", **({"enum": [bound["id"]]} if bound else {})}
+    target_schema = (
+        {"type": "string", "description": "This conversation's destination.", "enum": [bound["id"]]}
+        if bound
+        else {
+            "type": "string",
+            "description": "The destination: its ID or unique name, or a static ~/.ssh/config "
+            "alias.",
+        }
+    )
     tools = [
         ToolDefinition(
             name="ssh.inspect",
@@ -540,9 +592,5 @@ def ssh_tools(store, bound=None):
     return tools
 
 
-UNKNOWN_TARGET = (
-    "Unknown registered SSH target or inspection. This tool uses your "
-    "registered targets and static OpenSSH aliases (no Match/Include/proxy). "
-    "Configure the target "
-    "or use an authorized shell connection; repeating this call will not resolve it."
-)
+# Registered destinations named in a refusal, at most.
+_TARGETS_SHOWN = 20
