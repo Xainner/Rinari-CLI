@@ -114,15 +114,35 @@ def _fold(text: str) -> str:
 
 
 def _terms(text: str) -> list[str]:
-    words = re.findall(r"[^\W_]+", _fold(text))
+    folded = _fold(text)
+    words = re.findall(r"[^\W_]+", folded)
     words = [w for w in words if len(w) >= MIN_TERM_CHARS] or words
-    return list(dict.fromkeys([*words, *(_INTENT_TERMS[w] for w in words if w in _INTENT_TERMS)]))
+    # A name or a piece of one («tool_7», «fs.read», «get_job») also counts
+    # whole: split, «tool_7» would only say «tool».
+    names = [
+        token
+        for token in (raw.strip("._-") for raw in re.findall(r"[\w.-]+", folded))
+        if _is_name(token)
+    ]
+    return list(
+        dict.fromkeys([*names, *words, *(_INTENT_TERMS[w] for w in words if w in _INTENT_TERMS)])
+    )
+
+
+def _is_name(term: str) -> bool:
+    return bool(re.search(r"[._-]", term)) and bool(re.search(r"[^\W_]", term))
 
 
 @functools.lru_cache(maxsize=512)
 def _word(term: str) -> re.Pattern[str]:
-    """`term` as a whole word, give or take a short ending on either side."""
+    """`term` as a whole word, give or take a short ending on either side.
+
+    A name («tool_7») matches only whole: not inside «tool_70» or
+    «fs.read_lines».
+    """
     escaped = re.escape(term)
+    if _is_name(term):
+        return re.compile(rf"(?<![\w-]){escaped}(?![\w-])")
     if len(term) < MIN_TERM_CHARS:
         forms = [escaped]
     elif len(term) == MIN_TERM_CHARS:

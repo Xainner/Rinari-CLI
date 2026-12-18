@@ -377,3 +377,14 @@ def test_a_chosen_service_needs_two_words_of_the_query_for_its_boost(tmp_path):
     assert fits.data["results"][0]["name"] == "image.remove_background"
     assert fits.data["guidance"].startswith("The owner chose a service for this: use ")
     assert all("_owner_choice" not in row for row in fits.data["results"])
+
+
+def test_a_tool_name_in_the_query_counts_whole():
+    """Split into words, «tool_7» would only say «tool» and tie with every tool."""
+    registry = ToolRegistry()
+    registry.register_all(
+        [_tool(f"plugin.tool_{i}", f"Widget tool number {i}.", source="plugin") for i in range(80)]
+    )
+    assert _names(registry, "tool_7")[0] == "plugin.tool_7"
+    assert _names(registry, "plugin.tool_70")[0] == "plugin.tool_70"
+    assert _names(_registry(), "fs.read")[0] == "fs.read"
