@@ -563,6 +563,97 @@ def test_a_model_fixed_for_voice_runs_the_call_and_the_chat_gets_its_own_back(vo
     until(lambda: services.sessions.show(session.id).model_id == session.model_id)
 
 
+def _delegate(layer, words, delegation="d1", seq=1):
+    layer.socket.events.put(
+        {
+            "type": "session.input_transcript.delta",
+            "event_id": f"w{seq}",
+            "delta": words,
+            "start_ms": seq * 1000,
+            "end_ms": seq * 1000 + 500,
+        }
+    )
+    layer.socket.events.put(
+        {
+            "type": "session.delegation.created",
+            "event_id": f"d{seq}",
+            "delegation": {"id": delegation, "target": "client"},
+        }
+    )
+
+
+def _failed(code, turn_id="turn_1", session_id=None):
+    return {
+        "session_id": session_id,
+        "turn_id": turn_id,
+        "error": {
+            "code": "PROVIDER_MODEL_FAILURE",
+            "details": {"provider_error_code": code, "model": "brain-b"},
+        },
+    }
+
+
+def test_a_fixed_voice_model_without_credit_hands_the_work_to_the_chats(voice_env):
+    """The owner chose it (2026-12-18): a call whose fixed model has no credit
+    goes on with the chat's model instead of leaving the owner without an answer."""
+    services, openai, session = voice_env
+    other = services.models.add(openai.id, "brain-b", "brain-b")
+    _turn_on(services, openai, brain_model_id=other.id)
+    voice, layer, turns, owner = _call(services, session)
+    assert services.sessions.show(session.id).model_id == other.id
+    _delegate(layer, "enciende el aire")
+    until(lambda: turns.started)
+    turns.active.discard(session.id)
+    turns.emit("turn.failed", _failed("QUOTA_EXHAUSTED", session_id=session.id))
+    until(lambda: len(turns.started) == 2)
+    again = turns.started[1]
+    assert again["display_message"] == "enciende el aire"
+    assert again["message"].startswith(turns.started[0]["message"])
+    assert "could not be used: it has no credit or quota left" in again["message"]
+    assert again["operation_id"] != turns.started[0]["operation_id"]
+    assert services.sessions.show(session.id).model_id == session.model_id
+    until(
+        lambda: any(
+            "goes on with the chat's model" in i.get("content", "") for i in layer.socket.sent
+        )
+    )
+    # The second turn's end is the answer the voice hears.
+    turns.emit(
+        "turn.completed",
+        {"session_id": session.id, "turn_id": "turn_2", "content": "Listo, encendido."},
+    )
+    until(lambda: any(i.get("content", "").startswith("Result: Listo") for i in layer.socket.sent))
+    # Hanging up does not bring the fixed model back: the chat already has its own.
+    voice.hang_up_request(owner)
+    until(lambda: voice.get(owner)["state"] == "closed")
+    assert services.sessions.show(session.id).model_id == session.model_id
+
+
+@pytest.mark.parametrize("code", ["RATE_LIMIT", "SERVER_ERROR", "CONTEXT_OVERFLOW"])
+def test_other_failures_of_the_voice_model_are_not_retried_elsewhere(voice_env, code):
+    services, openai, session = voice_env
+    other = services.models.add(openai.id, "brain-b", "brain-b")
+    _turn_on(services, openai, brain_model_id=other.id)
+    _voice, layer, turns, _owner = _call(services, session)
+    _delegate(layer, "enciende el aire")
+    until(lambda: turns.started)
+    turns.emit("turn.failed", _failed(code, session_id=session.id))
+    until(lambda: any("details are on screen" in i.get("content", "") for i in layer.socket.sent))
+    assert len(turns.started) == 1
+    assert services.sessions.show(session.id).model_id == other.id
+
+
+def test_without_a_fixed_voice_model_a_failure_is_only_reported(voice_env):
+    services, openai, session = voice_env
+    _turn_on(services, openai)
+    _voice, layer, turns, _owner = _call(services, session)
+    _delegate(layer, "enciende el aire")
+    until(lambda: turns.started)
+    turns.emit("turn.failed", _failed("QUOTA_EXHAUSTED", session_id=session.id))
+    until(lambda: any("details are on screen" in i.get("content", "") for i in layer.socket.sent))
+    assert len(turns.started) == 1
+
+
 def test_the_daily_cap_ends_a_call_that_reaches_it(voice_env):
     services, openai, session = voice_env
     _turn_on(services, openai, daily_cap_usd=0.01)
