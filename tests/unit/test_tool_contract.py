@@ -404,9 +404,11 @@ CORE_TOOLS = frozenset(
 
 #: What the core costs in every request: name + description + input schema, in
 #: characters (json.dumps of the schema, as the tool review 2026-12 measured it:
-#: 34 473 with 56 tools, 28 774 with 45 after it). It grows only on purpose:
-#: raise it in the same change that says why, never to make a test pass.
-CORE_MAX_CHARS = 28_800
+#: 34 473 with 56 tools, 28 774 with 45 after it, 29 007 once fs.patch described
+#: each of its fields: the review's A2, a failure models kept making). It grows
+#: only on purpose: raise it in the same change that says why, never to make a
+#: test pass.
+CORE_MAX_CHARS = 29_050
 
 
 def test_the_always_loaded_core_does_not_grow_by_itself():
