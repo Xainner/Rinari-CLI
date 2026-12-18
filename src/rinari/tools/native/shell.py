@@ -160,8 +160,7 @@ SHELL_SCHEMA = {
     "type": "string",
     "enum": list(SHELLS),
     "description": (
-        "Shell for `command`: default is cmd.exe on Windows and /bin/sh elsewhere; "
-        "powershell or bash run the command with that syntax."
+        "Default: cmd.exe on Windows, /bin/sh elsewhere; powershell and bash take their own syntax."
     ),
 }
 
@@ -337,6 +336,22 @@ def shell_exec(input: dict, ctx: ToolContext) -> ToolResult:
         return _fail(ToolErrorCode.INVALID_ARGUMENT, "command or argv is required")
     if "argv" in input and "command" in input:
         return _fail(ToolErrorCode.INVALID_ARGUMENT, "Use command or argv, not both")
+    verifies = input.get("verifies")
+    if verifies is not None:
+        from rinari.tools.native.verify import COMMAND_KINDS
+
+        if verifies not in COMMAND_KINDS:
+            return _fail(
+                ToolErrorCode.INVALID_ARGUMENT,
+                f"verifies must be one of: {', '.join(COMMAND_KINDS)}",
+            )
+        if input.get("background"):
+            # Evidence comes from the exit code, which a background run has not got.
+            return _fail(
+                ToolErrorCode.INVALID_ARGUMENT,
+                "verifies needs the command's exit code: run the check in the foreground "
+                "(with a longer timeout_s if it is slow), not with background=true",
+            )
     if input.get("background"):
         from rinari.tools.native.process import process_start
 
@@ -501,6 +516,8 @@ def shell_exec(input: dict, ctx: ToolContext) -> ToolResult:
                 "stderr": stderr.text()[-4000:],
                 "note": f"{why}: {moved}. Its output keeps arriving; read it with "
                 "process.logs or wait with process.wait.",
+                **_follow_ups(ctx),
+                **_not_recorded(input, "it is still running, with no exit code yet"),
             }
         )
 
@@ -521,6 +538,25 @@ def shell_exec(input: dict, ctx: ToolContext) -> ToolResult:
         # longer counts as an incident nor dirties the metrics (F4, F27).
         data["expected_exit"] = expected
         data["as_expected"] = True
+    if verifies is not None:
+        # Review 2026-12 B2: the check the model declared leaves its own
+        # evidence, without a verify.record call that repeats the run. Only
+        # exit 0 counts, even with expect_exit: a red expected is no pass.
+        if cancelled or timed_out:
+            data.update(_not_recorded(input, "it did not finish"))
+        elif exit_code != 0:
+            data.update(_not_recorded(input, f"it exited with {exit_code}"))
+        else:
+            from rinari.tools.definition import command_text
+            from rinari.tools.native.verify import record_command_evidence
+
+            data["evidence"] = record_command_evidence(
+                ctx,
+                verifies,
+                command_text(input),
+                stdout.tail_text(),
+                stderr.tail_text(),
+            )
     if cancelled:
         result = _fail(ToolErrorCode.CANCELLED, "Command cancelled", data=data)
     elif timed_out:
@@ -537,21 +573,32 @@ def shell_exec(input: dict, ctx: ToolContext) -> ToolResult:
     return replace(result, captured_output=capture.result() if data["truncated"] else None)
 
 
+def _follow_ups(ctx: ToolContext) -> dict:
+    from rinari.tools.native.process import _follow_ups as process_follow_ups
+
+    return process_follow_ups(ctx)
+
+
+def _not_recorded(input: dict, why: str) -> dict:
+    """What a check declared with `verifies` left when it did not pass."""
+    if input.get("verifies") is None:
+        return {}
+    return {"evidence": {"recorded": False, "why": why}}
+
+
 def shell_tools() -> list[ToolDefinition]:
     return [
         ToolDefinition(
             name="shell.exec",
+            # Trimmed in the tool review 2026-12 (B5): what the schema already
+            # says left; what prevents a failure seen stayed (quoting, stdin,
+            # cmd.exe, waiting by sleeping). Timeouts are said on timeout_s.
             description=(
-                "Run command or argv in the session working directory. Prefer argv for literal "
-                "arguments without shell quoting; background=true returns a process handle. "
-                "Returns exit code and "
-                "bounded stdout/stderr. Use for builds, tests, git, and anything without a "
-                "dedicated structured tool. This is non-interactive (stdin is closed). "
-                "On Windows `command` runs in cmd.exe unless `shell` says otherwise: chain "
-                "with &&, there is no grep/head/tail; set shell=powershell or shell=bash to "
-                "write in those syntaxes. Set a short explicit timeout for SSH and network "
-                "probes, and an explicit longer timeout for builds/tests. To wait for a server, "
-                "port, file or log line use wait.for, never sleep."
+                "Run command or argv in the session working directory: builds, tests, git, "
+                "what has no dedicated tool. argv avoids shell quoting; background=true "
+                "returns a process handle; stdin is closed. On Windows `command` runs in "
+                "cmd.exe unless `shell` says otherwise: chain with &&, no grep/head/tail. To "
+                "wait for a server, port, file or log line use wait.for, never sleep."
             ),
             input_schema={
                 "type": "object",
@@ -569,8 +616,8 @@ def shell_tools() -> list[ToolDefinition]:
                         "type": "string",
                         "enum": ["exit", "failure", "never", "wake"],
                         "description": (
-                            "With background: when to be told it ended (default: failure); "
-                            "wake also starts a new turn here when it ends after your turn."
+                            "With background: when to be told it ended (default failure); "
+                            "wake starts a new turn if it ends after yours."
                         ),
                     },
                     "cwd": {"type": "string"},
@@ -578,8 +625,9 @@ def shell_tools() -> list[ToolDefinition]:
                         "type": "number",
                         "minimum": 1,
                         "description": (
-                            "Seconds; default 60, max 600. A longer-running command moves to "
-                            "the background (process handle) unless timeout_s <= 30."
+                            "Seconds (default 60, max 600): short for SSH/network probes, long "
+                            "for builds/tests. Past it the command goes to the background "
+                            "unless timeout_s <= 30."
                         ),
                     },
                     "env": {"type": "object"},
@@ -588,11 +636,16 @@ def shell_tools() -> list[ToolDefinition]:
                         "type": ["integer", "array"],
                         "items": {"type": "integer"},
                         "description": (
-                            "Exit code(s) that mean the command did what you expected, e.g. 1 "
-                            "for tests you expect to fail before a fix. Default 0. Some "
-                            "programs report success with codes other than 0 (their "
-                            "documentation lists them); pass those codes here so the run "
-                            "is not counted as a failure."
+                            "Exit codes that mean success here (default 0): 1 for a test "
+                            "that must fail before the fix, or a program's documented ones."
+                        ),
+                    },
+                    "verifies": {
+                        "type": "string",
+                        "enum": ["test", "lint", "build"],
+                        "description": (
+                            "This is the project's test, lint or build check: exit 0 "
+                            "records it as evidence."
                         ),
                     },
                 },

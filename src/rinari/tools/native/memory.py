@@ -637,9 +637,8 @@ def memory_episodic(input: dict, ctx: ToolContext) -> ToolResult:
 
 #: Where to keep it (#75): the model chooses, the owner can change it on the card.
 _SCOPE_GUIDE = (
-    "Where it applies: user = about the owner, everywhere (preferences, who they are); "
-    "profile = only for the active Rinari profile's role; project = this project; "
-    "chat = only this conversation (details of this one piece of work)."
+    "Where it applies: user = the owner, everywhere; profile = the active profile's role; "
+    "project = this project; chat = this conversation."
 )
 
 
@@ -648,20 +647,16 @@ def memory_tools() -> list[ToolDefinition]:
         ToolDefinition(
             name="memory.remember",
             bookkeeping=True,
+            # Trimmed in the tool review 2026-12 (B5): every refusal the model
+            # can avoid stays (own turn, project session, secrets, Do not retry).
             description=(
-                "Store one explicit durable memory. scope=user: a preference/rule/"
-                "fact about the owner or their environment that should survive "
-                "across sessions, written in your own words (store only what the "
-                "owner said or you verified — never speculation); only in a turn the "
-                "owner started. Sensitive personal data (health, money, identity) is "
-                "saved as a proposal for the owner to approve. "
-                "scope=project: a stable fact/rule/convention of this project "
-                "(only in a session with a project). "
-                "scope=pattern: a reusable procedure. "
-                "A re-statement with the same kind+topic refreshes the record; "
-                "a conflicting statement supersedes the old one. Secrets are rejected. "
-                "A refusal that says 'Do not retry' will fail again: tell the owner. "
-                "About yourself, first person ('my built-in browser')."
+                "Store one durable memory in your own words. scope=user: what the owner said "
+                "or you verified, never speculation, only in a turn they started; sensitive "
+                "personal data (health, money, identity) waits for their approval. "
+                "scope=project: a stable fact of this project (needs a project session). "
+                "scope=pattern: a reusable procedure. Same kind+topic updates it. Secrets are "
+                "rejected; after 'Do not retry', tell the owner. About yourself, first person "
+                "('my built-in browser')."
             ),
             input_schema={
                 "type": "object",
@@ -691,16 +686,13 @@ def memory_tools() -> list[ToolDefinition]:
             name="memory.propose",
             bookkeeping=True,
             description=(
-                "Keep a stable fact you learned while working, so the owner does not have to "
-                "repeat it: environment/infrastructure (hosts, ports, paths, which machine "
-                "runs what), how a project is started, built or tested, a command that works "
-                "on this machine, or an owner preference you inferred. One short fact per "
-                "call, in your own words. Not for one-off details of this task, conventions "
-                "that only come from the current request's instructions, guesses, or "
-                "secrets (name where a secret lives, never its value). Depending on the "
-                "owner's setting it is saved at once or proposed for approval; the result "
-                "says which. scope=project only in a session with a project. About "
-                "yourself, first person."
+                "Keep a stable fact learned while working, so the owner need not repeat it: "
+                "hosts, ports, paths, which machine runs what, how a project runs or is "
+                "tested, a command that works here, an inferred preference. One short fact "
+                "per call, in your own words. Not for details of this task, rules from this "
+                "request, guesses or secrets (say where a secret lives, never its value). The "
+                "result says if it was saved or proposed. scope=project needs a project "
+                "session. About yourself, first person."
             ),
             input_schema={
                 "type": "object",
@@ -709,7 +701,7 @@ def memory_tools() -> list[ToolDefinition]:
                     "topic": {
                         "type": "string",
                         "maxLength": 128,
-                        "description": "short label, e.g. 'saturno ssh' or 'dev server'",
+                        "description": "short label, e.g. 'dev server'",
                     },
                     "kind": {"type": "string", "enum": list(LEARNED_KINDS), "default": "fact"},
                     "scope": {

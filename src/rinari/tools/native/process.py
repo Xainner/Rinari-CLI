@@ -509,6 +509,7 @@ def process_start(input: dict, ctx: ToolContext) -> ToolResult:
                 **_describe(existing),
                 "reused": True,
                 "note": "Already running; reused instead of starting it again.",
+                **_follow_ups(ctx),
             }
         )
     if port and _listening(port):
@@ -534,7 +535,17 @@ def process_start(input: dict, ctx: ToolContext) -> ToolResult:
     data = {**_describe(handle), "command": command}
     if ready_when:
         data.update(_wait_ready(handle, ready_when, ctx))
+    data.update(_follow_ups(ctx))
     return _ok(data)
+
+
+def _follow_ups(ctx: ToolContext) -> dict:
+    """process.logs, process.wait and process.signal are on demand: a started
+    process's result says how to call them (tool review 2026-12, B5)."""
+    from rinari.tools.follow_ups import AFTER_PROCESS_START, follow_ups
+
+    then = follow_ups(ctx, AFTER_PROCESS_START)
+    return {"follow_up_tools": then} if then else {}
 
 
 def _port_of(ready_when: dict | None) -> int | None:
@@ -831,9 +842,9 @@ def process_tools() -> list[ToolDefinition]:
         ToolDefinition(
             name="process.start",
             description=(
-                "Start a server or watcher; returns a handle. ready_when waits for a port, "
-                "url or line. A same command already running is reused. Max 8; stopped "
-                "when Rinari closes unless persist (the user is asked)."
+                "Start a server or watcher; returns a handle. ready_when waits for a port, url "
+                "or line. The same command already running is reused. Max 8; stopped when "
+                "the app closes unless persist (the user is asked)."
             ),
             input_schema={
                 "type": "object",
@@ -862,9 +873,8 @@ def process_tools() -> list[ToolDefinition]:
                         "type": "string",
                         "enum": list(NOTIFY_MODES),
                         "description": (
-                            "When to be told it ended (default: failure). wake: also start a "
-                            "new turn here when it ends after your turn did, so you can end "
-                            "your turn instead of waiting for long work."
+                            "When to be told it ended (default failure); wake starts a new "
+                            "turn if it ends after yours, so you need not wait."
                         ),
                     },
                     "persist": {"type": "boolean"},
@@ -882,6 +892,7 @@ def process_tools() -> list[ToolDefinition]:
         ),
         ToolDefinition(
             name="process.wait",
+            always_loaded=False,
             description=(
                 "Wait up to timeout_s seconds (default 60) for a started process to exit; "
                 "timed_out=true means it still runs."
@@ -934,6 +945,7 @@ def process_tools() -> list[ToolDefinition]:
         ),
         ToolDefinition(
             name="process.signal",
+            always_loaded=False,
             description=(
                 "Send a signal to a started process (INT, TERM, KILL on all platforms; "
                 "HUP, CONT on POSIX)."
@@ -956,6 +968,7 @@ def process_tools() -> list[ToolDefinition]:
         ),
         ToolDefinition(
             name="process.logs",
+            always_loaded=False,
             description=("Last lines of a process (handle or name); grep keeps matching lines."),
             input_schema={
                 "type": "object",
@@ -1021,7 +1034,7 @@ def processes_note(registry: ProcessRegistry | None, ended: list[_Handle]) -> st
     running = [handle for handle in registry.list() if handle.exit_code is None]
     lines: list[str] = []
     if running:
-        lines.append("Processes running in this conversation (process.logs / process.stop):")
+        lines.append("Processes running in this conversation (process.output / process.stop):")
         for handle in running:
             parts = [handle.id]
             if handle.name:

@@ -27,6 +27,7 @@ DESCRIPTION = (
     "list from the user); never for simple questions or chats. Send the whole list "
     "each call, one item in_progress at a time, completed only when really done, "
     "blocked with blocked_reason. Keep it true when the plan changes; [] clears it. "
+    "Send it together with your next work call. "
     "Close it (last items completed) before your final summary, never after it; "
     "turn.finish closes it for you when nothing is left."
 )

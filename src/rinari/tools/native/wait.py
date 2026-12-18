@@ -302,6 +302,8 @@ def wait_for(input: dict, ctx: ToolContext) -> ToolResult:
     }
     if process is not None:
         data["process"] = process
+    if state == "owner_wrote":
+        data["note"] = "The user wrote while you waited; their message comes next."
     if state == "timed_out":
         data["timeout"] = timeout
         # A wait that only let time pass is a timer in disguise (22-oct: a file that
@@ -382,16 +384,14 @@ def wait_tools() -> list[ToolDefinition]:
     return [
         ToolDefinition(
             name="wait.for",
+            # Trimmed in the tool review 2026-12 (B5): the result says what it
+            # returns, and an owner_wrote end explains itself there.
             description=(
-                "Wait until a condition holds instead of sleeping (never sleep, ping, "
-                "timeout or Start-Sleep through the shell). Exactly one condition: port "
-                "(TCP accepts, host defaults to localhost), url (answers with a status in "
-                "status_min..status_max, default 200..499), output (text, or a regex with "
-                "regex=true, appears in a process handle's output) or file (exists). "
-                "handle also stops the wait if that process exits. Returns state "
-                "ready/timed_out/exited, elapsed_s and the last observation. It ends early "
-                "(owner_wrote) when the user writes: their message comes next. It waits for "
-                "a condition, never for time: later or repeated work is scheduled with "
+                "Wait for a condition instead of sleeping (never sleep, ping, timeout or "
+                "Start-Sleep in the shell). Exactly one: port (accepts TCP), url (status in "
+                "status_min..status_max, default 200..499), output (text, or regex=true, in a "
+                "process handle's output) or file (exists). handle also ends the wait if that "
+                "process exits. Never a wait for time: later or repeated work goes to "
                 "schedule.propose."
             ),
             input_schema={
@@ -406,7 +406,7 @@ def wait_tools() -> list[ToolDefinition]:
                     "regex": {"type": "boolean"},
                     "handle": {
                         "type": "string",
-                        "description": "Process handle (process.start or shell.exec background).",
+                        "description": "From process.start or shell.exec background.",
                     },
                     "file": {"type": "string"},
                     "timeout_s": {

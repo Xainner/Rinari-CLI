@@ -1,11 +1,12 @@
 """Verification tools: record evidence, plan verification, evaluate the gate.
 
-The completion gate is a harness decision, not a model claim: the agent
-records raw evidence (`verify.record`), the planner turns changed files into
-concrete checks (`verify.plan`), and the gate folds the latest evidence into
-a completion outcome (`verify.evaluate`). The harness re-evaluates the gate
-after every turn with tool activity (finalize transition), so a "fixed"
-claim without passing recorded evidence cannot become DONE.
+The completion gate is a harness decision, not a model claim. A check command
+run with `shell.exec` `verifies` records its own evidence when it exits 0
+(`record_command_evidence`); `verify.record` keeps what is not a command (a
+manual check). The planner (`verify.plan`) and the gate preview
+(`verify.evaluate`) are on demand: the harness re-evaluates the gate after
+every turn with tool activity (finalize transition), so a "fixed" claim
+without passing recorded evidence cannot become DONE.
 """
 
 from __future__ import annotations
@@ -97,6 +98,64 @@ def verify_record(input: dict, ctx: ToolContext) -> ToolResult:
         "created_at": record["created_at"],
     }
     return _ok(data)
+
+
+#: What a command can declare it checks (`shell.exec` `verifies`, review 2026-12 B2).
+COMMAND_KINDS = ("test", "lint", "build")
+# The end of a run is where test runners and builds print their summary.
+_STDOUT_TAIL = 3000
+_STDERR_TAIL = 1500
+
+
+def record_command_evidence(
+    ctx: ToolContext, kind: str, command: str, stdout: str, stderr: str
+) -> dict:
+    """Record what a check command that exited 0 showed, as verify.record would.
+
+    The model declares what the command checks (`verifies`); the Engine never
+    guesses it from the command text. The record says `passed` because the
+    command exited 0, and the completion gate reads its output with the same
+    checks as any other record (`gate.is_false_success`): «0 passed» or a
+    FAILED line still counts as a failure. A later change to the workspace
+    makes it stale, as it does any evidence.
+    """
+    from rinari.verify.gate import detect_failure_markers, detect_zero_run, is_false_success
+
+    service = _service(ctx)
+    root = _root(ctx)
+    if service is None or root is None:
+        return {"recorded": False, "why": "this session keeps no validation evidence"}
+    out = stdout[-_STDOUT_TAIL:].rstrip()
+    err = stderr[-_STDERR_TAIL:].rstrip()
+    detail = "\n".join(
+        part
+        for part in (
+            f"--- stdout (end) ---\n{out}" if out else "",
+            f"--- stderr (end) ---\n{err}" if err else "",
+        )
+        if part
+    )
+    lines = [line.strip() for line in f"{out}\n{err}".splitlines() if line.strip()]
+    summary = f"{kind}: exit 0" + (f", {lines[-1][:200]}" if lines else "")
+    try:
+        record = service.record(
+            root,
+            kind=kind,
+            result="passed",
+            command=command,
+            summary=summary,
+            detail=detail,
+            session_ref=ctx.session_id,
+        )
+    except Exception as exc:
+        return {"recorded": False, "why": getattr(exc, "message", str(exc))}
+    evidence = {"recorded": True, "id": record["id"], "kind": kind, "result": "passed"}
+    if is_false_success(record):
+        text = f"{record.get('summary') or ''}\n{record.get('detail') or ''}"
+        markers = detect_failure_markers(text) or (["nothing ran"] if detect_zero_run(text) else [])
+        evidence["counts_as"] = "failed"
+        evidence["why"] = f"the output shows {', '.join(markers[:3])}"
+    return evidence
 
 
 def verify_plan(input: dict, ctx: ToolContext) -> ToolResult:
@@ -214,10 +273,10 @@ def verify_tools() -> list[ToolDefinition]:
             name="verify.record",
             bookkeeping=True,
             description=(
-                "Record one unit of validation evidence for this project. Run the "
-                "commands you planned, then record each outcome here (kind, result, "
-                "and the meaningful tail of the output as detail) before declaring "
-                "work complete."
+                "Record one unit of validation evidence for this project: a check that "
+                "is not a command (a manual check), or a run whose shell.exec had no "
+                "verifies. Give kind, result and the meaningful tail of the output as "
+                "detail, before declaring work complete."
             ),
             input_schema={
                 "type": "object",
@@ -241,6 +300,10 @@ def verify_tools() -> list[ToolDefinition]:
         ),
         ToolDefinition(
             name="verify.plan",
+            # On demand and bookkeeping (review 2026-12, B2): the completion gate
+            # does not read them, and turn.finish may go with them.
+            always_loaded=False,
+            bookkeeping=True,
             description=(
                 "Plan what to verify for a set of changed files: targeted tests "
                 "(from the repository index or conventions), adjacent tests, whether "
@@ -271,6 +334,10 @@ def verify_tools() -> list[ToolDefinition]:
         ),
         ToolDefinition(
             name="verify.evaluate",
+            # On demand and bookkeeping (review 2026-12, B2): the completion gate
+            # does not read them, and turn.finish may go with them.
+            always_loaded=False,
+            bookkeeping=True,
             description=(
                 "Evaluate the completion gate from the latest recorded evidence. "
                 "Returns outcome DONE | IMPLEMENTED_UNVERIFIED | PARTIAL | BLOCKED | "

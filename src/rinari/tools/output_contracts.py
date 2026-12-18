@@ -47,7 +47,8 @@ FIELDS = {
     "git.log": "entries:a truncated:b",
     "git.show": "ref:s stat:s truncated:b",
     "git.branch": "current:s? branches:a",
-    "shell.exec": "exit_code:i stdout:s stderr:s truncated:b handle:s running:b",
+    # exit_code is null while a background (or moved-to-background) command runs.
+    "shell.exec": "exit_code:i? stdout:s stderr:s truncated:b handle:s running:b",
     "process.start": "handle:s pid:i? running:b name:s? port:i? ready:b? reused:b?",
     "process.wait": "handle:s exit_code:i? timed_out:b",
     "process.output": "handle:s stdout:s stderr:s cursor:o has_more:b running:b exit_code:i?",
