@@ -258,6 +258,8 @@ def test_the_tool_is_hers_on_demand_announced_and_denied_where_it_must_be(servic
     hers = agent_runtime._environments_fact(services, direct=True)
     assert "PC de casa (online, direct)" in hers and "Portátil (online)" in hers
     assert "environment.use" in hers
+    # What she opened on that computer (a tab, a window) is followed up there too.
+    assert "close it through environment.use" in hers
     policy = PolicyEngine()
 
     def decided(profile):
