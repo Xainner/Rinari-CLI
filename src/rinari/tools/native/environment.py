@@ -86,9 +86,7 @@ DIRECT_REFUSALS = {
         "No computer of the owner lets you use it directly now: the owner turns on «Allow "
         "Rinari to use this computer from your server» in that computer's Settings."
     ),
-    SUBAGENT: (
-        "A sub-agent does not use other computers directly; the conversation that started it can."
-    ),
+    SUBAGENT: "A sub-agent does not use other computers directly.",
 }
 DIRECT_UNAVAILABLE = (
     "Using another computer directly needs Presencia living on a Rinari server and a "
