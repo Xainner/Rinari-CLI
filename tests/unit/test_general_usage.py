@@ -170,7 +170,11 @@ def test_a_reply_in_another_script_is_caught() -> None:
 
 
 def test_work_that_is_not_code_accepts_any_check() -> None:
-    passed = [{"id": "v1", "kind": "manual", "result": "passed", "summary": "ok", "detail": ""}]
+    from rinari.verify.records import meta_line
+    from rinari.verify.revision import PREFIX
+
+    looked = f"{PREFIX}r1\n{meta_line({'by': 'declared', 'observed': True})}"
+    passed = [{"id": "v1", "kind": "manual", "result": "passed", "summary": "ok", "detail": looked}]
     assert evaluate_gate(records=passed, required_kinds=()).outcome == "DONE"
     assert evaluate_gate(records=[], required_kinds=()).outcome == "IMPLEMENTED_UNVERIFIED"
     failed = [{"id": "v2", "kind": "manual", "result": "failed", "summary": "no", "detail": ""}]

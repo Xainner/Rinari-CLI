@@ -249,10 +249,8 @@ class ChecklistService:
         is not this answer's to close. Returns the list when it changed.
         """
         with self._lock:
-            current = self.get(session_id)
-            if current is None or current.state != "active":
-                return None
-            if current.turn_id != self._current_turn.get(session_id):
+            current = self._turn_list(session_id)
+            if current is None:
                 return None
             if not any(item["status"] in ("pending", "in_progress") for item in current.items):
                 return None
@@ -270,6 +268,23 @@ class ChecklistService:
                 state="active" if blocked else "completed",
                 items=items,
             )
+
+    def blocked_steps(self, session_id: str) -> list[dict]:
+        """The blocked steps of the list this turn works on, for its verdict."""
+        with self._lock:
+            current = self._turn_list(session_id)
+        if current is None:
+            return []
+        return [dict(item) for item in current.items if item["status"] == "blocked"]
+
+    def _turn_list(self, session_id: str) -> Checklist | None:
+        """The list this turn works on (active and its own), or None."""
+        current = self.get(session_id)
+        if current is None or current.state != "active":
+            return None
+        if current.turn_id != self._current_turn.get(session_id):
+            return None
+        return current
 
     def complete_all(self, session_id: str) -> Checklist | None:
         """The owner marks a list left open as done (plan 0.4.0 #59)."""

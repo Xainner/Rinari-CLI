@@ -66,17 +66,27 @@ def test_a_check_that_exits_zero_leaves_its_evidence_and_the_gate_says_done(app_
     assert _gate(ctx, evidence).outcome == OUTCOME_DONE
 
 
-def test_a_check_that_exits_non_zero_leaves_nothing(app_ctx, tmp_path):
+def test_a_check_that_exits_non_zero_is_recorded_as_failed(app_ctx, tmp_path):
+    """A red left nothing, so a pass of another check hid it (2026-12 review)."""
     ctx = _ctx(app_ctx, tmp_path)
     result = shell_exec({"argv": _printing("1 failed", code=1), "verifies": "test"}, ctx)
     assert result.data["exit_code"] == 1
-    assert result.data["evidence"] == {"recorded": False, "why": "it exited with 1"}
-    # An expected red is still no pass.
+    evidence = result.data["evidence"]
+    assert evidence["recorded"] is True and evidence["result"] == "failed"
+    assert "same command passes again" in evidence["why"]
+    (record,) = ctx.validation.latest(ctx.project_root)
+    assert record["result"] == "failed" and record["summary"].startswith("test: exit 1")
+    assert _gate(ctx, evidence).outcome == OUTCOME_FAILED
+    # A red the model expected (the test that must fail before the fix) is
+    # no evidence either way.
     expected = shell_exec(
         {"argv": _printing("1 failed", code=1), "verifies": "test", "expect_exit": 1}, ctx
     )
-    assert expected.data["evidence"]["recorded"] is False
-    assert ctx.validation.latest(ctx.project_root) == []
+    assert expected.data["evidence"] == {
+        "recorded": False,
+        "why": "it exited with 1, as expected",
+    }
+    assert len(ctx.validation.latest(ctx.project_root)) == 1
 
 
 def test_exit_zero_with_a_failure_text_counts_as_a_failure(app_ctx, tmp_path):

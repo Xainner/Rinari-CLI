@@ -5211,6 +5211,32 @@ Events on the turn: `followup.suggested {suggestion}` and `followup.resolved
   No such answer or item → `NOT_FOUND`. Every note carries `origin`
   (`rinari` | `owner`) and `from_left` (`null` for Rinari's).
 
+## The turn's verdict (completion gate)
+
+A project turn that changed files ends with `verification.started {record_ids}`
+and `verification.completed {outcome, reasons, evidence, turn_kind}` (also kept
+as `CompletionGateEvaluated`). `outcome` is `DONE | IMPLEMENTED_UNVERIFIED |
+PARTIAL | BLOCKED | FAILED`; the shape is unchanged, and since 0.4.6 it is
+decided like this (2026-12 review), first match wins:
+
+- `BLOCKED`: a step of the turn's checklist is `blocked`, or the model gave
+  `verify.evaluate` a `blocked_reason` this turn (`reasons`: `blocked: …`);
+- `FAILED`: a check of this turn failed (any kind, not only the required one)
+  and no later pass of the same check resolved it: the same command in the
+  same folder, or any later pass of the kind for a failure recorded without a
+  command. A `passed` whose output shows failures also fails; «0 failed» does
+  not;
+- `PARTIAL`: the answer's `left` names something (`left: what (why); …`);
+- `IMPLEMENTED_UNVERIFIED`: a check failed before the last change and was not
+  run again (`failed before the last change and not run again: …`), the checks
+  are stale (`stale evidence: …`), the only manual check was recorded before
+  the turn looked at what it delivered (`declared, not observed: …`), or there
+  is no evidence. A `skipped` check is no evidence;
+- `PARTIAL` when a required kind is missing, `DONE` otherwise.
+
+A test is required only when the turn edited source code and the project has
+a test suite, the rule `verify.evaluate` applies with no `required_kinds`.
+
 ## Woken by a watched connector job (`job.watch`)
 
 The model can leave a connector job watched (`job.watch {server, tool,

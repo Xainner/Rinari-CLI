@@ -283,6 +283,8 @@ def verify(
                 hint="Pass a command: rinari verify pytest -q",
             )
         result = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=600)
+        from rinari.tools.native.verify import check_identity
+
         record = s.verification.record(
             root,
             kind="test",
@@ -290,6 +292,9 @@ def verify(
             command=" ".join(cmd),
             summary=f"exit {result.returncode}",
             detail=(result.stdout or "")[-4000:],
+            # The same run as shell.exec `verifies`: only a later pass of this
+            # command in this folder resolves its failure (2026-12 review).
+            meta={"by": "command", "check": check_identity(" ".join(cmd), root)},
         )
         data = {
             "command": " ".join(cmd),

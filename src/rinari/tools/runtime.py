@@ -48,6 +48,7 @@ from rinari.tools.definition import (
     ToolErrorCode,
     ToolErrorInfo,
     ToolResult,
+    work_path,
 )
 from rinari.tools.registry import ToolRegistry
 from rinari.tools.schema import (
@@ -159,6 +160,66 @@ def _external_source(action, tool, ctx=None) -> tuple[str, str] | None:
     if action.capability == "desktop.read" and action.target == "screen":
         # What apps and pages show (a look at the owner's screen, level 3).
         return "desktop screen", "desktop:screen"
+    return None
+
+
+# What the turn writes and looks at, by tool (2026-12 review): the completion
+# gate counts a manual check only after the turn looked at what it delivered.
+# Decided by the tool, never by a file's type.
+_WRITES = frozenset({"fs.write", "fs.patch"})
+_FILE_LOOKS = frozenset(
+    {
+        "fs.read",
+        "fs.read_lines",
+        "fs.read_image",
+        "fs.read_pdf_pages",
+        "documents.read",
+        "documents.inspect",
+        "documents.render",
+        "documents.validate",
+        "documents.review",
+    }
+)
+_PAGE_LOADS = frozenset({"browser.open", "browser.navigate"})
+_PAGE_LOOKS = frozenset({"browser.snapshot", "browser.screenshot"})
+
+
+def _note_work(tool_name: str, arguments: dict, ctx: ToolContext) -> None:
+    state = ctx.turn_state
+    if tool_name in _WRITES:
+        rows = arguments.get("files") if isinstance(arguments.get("files"), list) else [arguments]
+        paths = [
+            path
+            for row in rows
+            if isinstance(row, dict) and (path := work_path(row.get("path"), ctx.cwd))
+        ]
+        if paths:
+            state.note_write(paths)
+    elif tool_name in _FILE_LOOKS:
+        key = "document" if tool_name.startswith("documents.") else "path"
+        values = arguments.get("paths") if isinstance(arguments.get("paths"), list) else []
+        for value in [arguments.get(key), *values]:
+            if path := work_path(value, ctx.cwd):
+                state.note_look("file", path)
+    elif tool_name in _PAGE_LOADS:
+        state.page = _local_page(arguments.get("url"), ctx)
+        if state.page:
+            state.note_look("page", state.page)
+    elif tool_name in _PAGE_LOOKS and state.page:
+        state.note_look("page", state.page)
+
+
+def _local_page(url: object, ctx: ToolContext) -> str | None:
+    """The page a navigation loads when it is on this machine: a local file
+    (normalized path) or an address served here (loopback); None otherwise."""
+    from rinari.browser.local_pages import local_page_path
+    from rinari.library.kinds import is_loopback
+
+    local = local_page_path(url)
+    if local is not None:
+        return work_path(local, ctx.cwd)
+    if isinstance(url, str) and url.startswith(("http://", "https://")) and is_loopback(url):
+        return url.split("#", 1)[0]
     return None
 
 
@@ -710,6 +771,9 @@ class ToolRuntime:
                 break
             if cancellation is not None:
                 cancellation.throw_if_cancelled()
+        if result.ok and ctx.turn_state is not None:
+            with contextlib.suppress(Exception):  # a courtesy to the gate, never a failed call
+                _note_work(tool_name, arguments, ctx)
         return self._postprocess(result, ctx, tool_call_id, tool)
 
     def _check_output_schema(
@@ -889,7 +953,11 @@ class ToolRuntime:
             execution_context.reset(scope_token)
             if call_ctx.change_tracker is not None:
                 with contextlib.suppress(Exception):
-                    call_ctx.change_tracker.after_tool(observation)
+                    changed = call_ctx.change_tracker.after_tool(observation)
+                    if changed and call_ctx.turn_state is not None:
+                        # A command that rewrote files is a write too (2026-12
+                        # review): a look before it saw an older delivery.
+                        call_ctx.turn_state.note_write(work_path(path, None) for path in changed)
 
         if not isinstance(result, ToolResult):
             result = ToolResult(ok=True, data=result)

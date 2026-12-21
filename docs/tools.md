@@ -1043,13 +1043,17 @@ PTY (Windows) `pty.start` devuelve `DEPENDENCY_ERROR` señalando `process.*`
 ### Verification (fase 3)
 - `shell.exec` con `verifies` (`test`, `lint` o `build`, revisión de
   herramientas 2026-12, B2): el modelo declara que la orden es la
-  comprobación del proyecto y, si sale con 0, el Engine guarda la evidencia
-  él mismo (`kind`, `passed`, la orden y el final de la salida como
-  detalle). Nunca se deduce del texto de la orden. La puerta aplica las
+  comprobación del proyecto y el Engine guarda la evidencia él mismo
+  (`kind`, la orden y el final de la salida como detalle): `passed` con
+  salida 0, `failed` con otra salida y `error` si pasó su tiempo (revisión
+  2026-12). Nunca se deduce del texto de la orden. La puerta aplica las
   comprobaciones de siempre: un «0 passed» o una línea `FAILED` con salida 0
-  cuenta como fallo, y editar después la deja caducada. Con salida distinta
-  de 0 no se guarda nada; con `background=true` se rechaza (no hay código de
-  salida que leer). El resultado de la orden trae `evidence`.
+  cuenta como fallo («0 failed» no), y editar después la deja caducada. Un
+  fallo solo se resuelve con un pase posterior de la misma orden en la misma
+  carpeta; el pase de otra comprobación no lo tapa. No se guarda un rojo que
+  el modelo esperaba (`expect_exit`) ni una orden que el dueño detuvo; con
+  `background=true` se rechaza (no hay código de salida que leer). El
+  resultado de la orden trae `evidence` (`recorded`, `result`, `why`).
 - `verify.plan` — decide qué verificar para un set de files cambiados
   (targeted tests vía test-map del repo index o convenciones, adjacent tests,
   escalada a la suite completa si cambió config/shared, risk level,
@@ -1057,11 +1061,17 @@ PTY (Windows) `pty.start` devuelve `DEPENDENCY_ERROR` señalando `process.*`
 - `verify.record` — persiste una unidad de evidencia de validación
   (`kind` ∈ test|lint|typecheck|build|schema|manual|custom,
   `result` ∈ passed|failed|error|skipped + command/summary/detail). Queda
-  para lo que no es una orden (una comprobación manual).
+  para lo que no es una orden (una comprobación manual). Un `manual`
+  `passed` cuenta solo si, después de su última escritura, el turno miró lo
+  que entregó (leyó un archivo que escribió, abrió o capturó una página
+  local, validó un documento); si no, queda «declarado, no observado» y el
+  resultado trae `counts_as: declared` con el porqué.
 - `verify.evaluate` — evalúa el completion gate con la evidencia más
   reciente: `DONE | IMPLEMENTED_UNVERIFIED | PARTIAL | BLOCKED | FAILED`.
-  Rechaza falso-éxito (marca de failure en la salida de un `passed`) y
-  "no tests ran".
+  Solo un pase es evidencia (`skipped` no); un fallo de cualquier tipo
+  impide `DONE`. Rechaza falso-éxito (marca de failure en la salida de un
+  `passed`) y "no tests ran". Su `blocked_reason` queda también en el
+  veredicto del turno.
 
 Notas: los tools clasifican como `state.read`/`state.write` (persistencia de
 evidencia local, sin efecto externo) y nunca piden approval. `verify.plan` y

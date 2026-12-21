@@ -541,11 +541,14 @@ def shell_exec(input: dict, ctx: ToolContext) -> ToolResult:
     if verifies is not None:
         # Review 2026-12 B2: the check the model declared leaves its own
         # evidence, without a verify.record call that repeats the run. Only
-        # exit 0 counts, even with expect_exit: a red expected is no pass.
-        if cancelled or timed_out:
+        # exit 0 is a pass; a red is recorded as failed, and one past its time
+        # as an error, so a pass of another check cannot hide it (2026-12
+        # review). A red the model expected (a test that must fail before the
+        # fix) and a run the owner stopped say nothing about the work.
+        if cancelled:
             data.update(_not_recorded(input, "it did not finish"))
-        elif exit_code != 0:
-            data.update(_not_recorded(input, f"it exited with {exit_code}"))
+        elif exit_code != 0 and data.get("as_expected"):
+            data.update(_not_recorded(input, f"it exited with {exit_code}, as expected"))
         else:
             from rinari.tools.definition import command_text
             from rinari.tools.native.verify import record_command_evidence
@@ -556,6 +559,8 @@ def shell_exec(input: dict, ctx: ToolContext) -> ToolResult:
                 command_text(input),
                 stdout.tail_text(),
                 stderr.tail_text(),
+                cwd=cwd,
+                exit_code=None if timed_out else exit_code,
             )
     if cancelled:
         result = _fail(ToolErrorCode.CANCELLED, "Command cancelled", data=data)
@@ -644,8 +649,8 @@ def shell_tools() -> list[ToolDefinition]:
                         "type": "string",
                         "enum": ["test", "lint", "build"],
                         "description": (
-                            "This is the project's test, lint or build check: exit 0 "
-                            "records it as evidence."
+                            "The project's test, lint or build check: its result (pass "
+                            "or fail) is recorded."
                         ),
                     },
                 },

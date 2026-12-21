@@ -1,7 +1,7 @@
 """Verification tools: record evidence, plan verification, evaluate the gate.
 
 The completion gate is a harness decision, not a model claim. A check command
-run with `shell.exec` `verifies` records its own evidence when it exits 0
+run with `shell.exec` `verifies` records its own evidence, passed or failed
 (`record_command_evidence`); `verify.record` keeps what is not a command (a
 manual check). The planner (`verify.plan`) and the gate preview
 (`verify.evaluate`) are on demand: the harness re-evaluates the gate after
@@ -23,6 +23,7 @@ from rinari.tools.definition import (
     ToolErrorCode,
     ToolErrorInfo,
     ToolResult,
+    work_path,
 )
 
 
@@ -75,6 +76,16 @@ def verify_record(input: dict, ctx: ToolContext) -> ToolResult:
     result = input.get("result")
     if not isinstance(kind, str) or not isinstance(result, str):
         return _fail(ToolErrorCode.INVALID_ARGUMENT, "kind and result are required strings")
+    meta: dict = {"by": "declared"}
+    manual_pass = (kind.strip().lower(), result.strip().lower()) == ("manual", "passed")
+    if manual_pass:
+        # A manual check proves something only when the turn looked at what
+        # it delivered after its last write (2026-12 review): a <button> the
+        # model never opened was «verified» by a record alone.
+        state = getattr(ctx, "turn_state", None)
+        meta["observed"] = state is not None and state.looked_since_last_write(
+            work_path(str(root), None)
+        )
     try:
         record = service.record(
             root,
@@ -87,6 +98,7 @@ def verify_record(input: dict, ctx: ToolContext) -> ToolResult:
             if isinstance(input.get("artifact_ref"), str)
             else None,
             session_ref=ctx.session_id,
+            meta=meta,
         )
     except Exception as exc:
         return _fail(ToolErrorCode.INVALID_ARGUMENT, getattr(exc, "message", str(exc)))
@@ -97,6 +109,12 @@ def verify_record(input: dict, ctx: ToolContext) -> ToolResult:
         "summary": record["summary"],
         "created_at": record["created_at"],
     }
+    if manual_pass and not meta["observed"]:
+        data["counts_as"] = "declared"
+        data["why"] = (
+            "nothing this turn delivered was looked at after its last write: open, read "
+            "or capture the result, then record the check again"
+        )
     return _ok(data)
 
 
@@ -107,17 +125,37 @@ _STDOUT_TAIL = 3000
 _STDERR_TAIL = 1500
 
 
+def check_identity(command: str, cwd: str | Path | None) -> str:
+    """Which check a command run is: its text with spaces collapsed, and the
+    folder it ran in. Only a later pass of the same run resolves its failure."""
+    import hashlib
+    import os
+
+    folder = os.path.normcase(os.path.realpath(str(cwd))) if cwd else ""
+    text = " ".join(str(command or "").split())
+    return hashlib.sha256(f"{text}\0{folder}".encode()).hexdigest()[:16]
+
+
 def record_command_evidence(
-    ctx: ToolContext, kind: str, command: str, stdout: str, stderr: str
+    ctx: ToolContext,
+    kind: str,
+    command: str,
+    stdout: str,
+    stderr: str,
+    *,
+    cwd: str | Path | None = None,
+    exit_code: int | None = 0,
 ) -> dict:
-    """Record what a check command that exited 0 showed, as verify.record would.
+    """Record what a check command showed, as verify.record would.
 
     The model declares what the command checks (`verifies`); the Engine never
-    guesses it from the command text. The record says `passed` because the
-    command exited 0, and the completion gate reads its output with the same
-    checks as any other record (`gate.is_false_success`): «0 passed» or a
-    FAILED line still counts as a failure. A later change to the workspace
-    makes it stale, as it does any evidence.
+    guesses it from the command text. Exit 0 records `passed`, another exit
+    `failed` and a run past its time (`exit_code` None) `error`: a failed
+    check stays a failure for the gate until a later pass of the same command
+    in the same folder (2026-12 review). The completion gate reads a pass's
+    output with the same checks as any other record (`gate.is_false_success`):
+    «0 passed» or a FAILED line still counts as a failure. A later change to
+    the workspace makes it stale, as it does any evidence.
     """
     from rinari.verify.gate import detect_failure_markers, detect_zero_run, is_false_success
 
@@ -136,21 +174,28 @@ def record_command_evidence(
         if part
     )
     lines = [line.strip() for line in f"{out}\n{err}".splitlines() if line.strip()]
-    summary = f"{kind}: exit 0" + (f", {lines[-1][:200]}" if lines else "")
+    result = "passed" if exit_code == 0 else "error" if exit_code is None else "failed"
+    ended = "timed out" if exit_code is None else f"exit {exit_code}"
+    summary = f"{kind}: {ended}" + (f", {lines[-1][:200]}" if lines else "")
     try:
         record = service.record(
             root,
             kind=kind,
-            result="passed",
+            result=result,
             command=command,
             summary=summary,
             detail=detail,
             session_ref=ctx.session_id,
+            meta={"by": "command", "check": check_identity(command, cwd or ctx.cwd)},
         )
     except Exception as exc:
         return {"recorded": False, "why": getattr(exc, "message", str(exc))}
-    evidence = {"recorded": True, "id": record["id"], "kind": kind, "result": "passed"}
-    if is_false_success(record):
+    evidence = {"recorded": True, "id": record["id"], "kind": kind, "result": result}
+    if result != "passed":
+        evidence["why"] = (
+            "a failed check counts until this same command passes again in the same folder"
+        )
+    elif is_false_success(record):
         text = f"{record.get('summary') or ''}\n{record.get('detail') or ''}"
         markers = detect_failure_markers(text) or (["nothing ran"] if detect_zero_run(text) else [])
         evidence["counts_as"] = "failed"
@@ -226,6 +271,14 @@ def verify_evaluate(input: dict, ctx: ToolContext) -> ToolResult:
         return _fail(ToolErrorCode.INVALID_ARGUMENT, "blocked_reason must be a string")
     if not isinstance(require_evidence, bool) and require_evidence is not None:
         return _fail(ToolErrorCode.INVALID_ARGUMENT, "require_evidence must be a boolean")
+    state = getattr(ctx, "turn_state", None)
+    if state is not None:
+        # The turn's own verdict keeps it (2026-12 review: the tool said
+        # BLOCKED and the turn closed as DONE); evaluating again without one
+        # withdraws it.
+        state.blocked = (
+            blocked_reason.strip() if blocked_reason and blocked_reason.strip() else None
+        )
     try:
         decision = service.evaluate(
             root,
