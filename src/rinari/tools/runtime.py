@@ -199,11 +199,16 @@ def _note_work(tool_name: str, arguments: dict, ctx: ToolContext, result=None) -
     state = ctx.turn_state
     data = getattr(result, "data", None)
     if tool_name == "shell.exec" and isinstance(data, dict) and data.get("exit_code") == 0:
-        # A command that ended well backs a pass the model records by hand.
+        # A command that ended well backs a pass the model records by hand. A
+        # pipe hides the exit code of what it filters («pytest | tail»): the
+        # output says whether something failed.
         from rinari.tools.definition import command_text
+        from rinari.verify.gate import is_false_success
 
-        folder = work_path(str(data.get("cwd") or ctx.cwd or ""), None) or ""
-        state.note_run(command_text(arguments), folder)
+        shown = f"{data.get('stdout') or ''}\n{data.get('stderr') or ''}"
+        if not is_false_success({"result": "passed", "detail": shown}):
+            folder = work_path(str(data.get("cwd") or ctx.cwd or ""), None) or ""
+            state.note_run(command_text(arguments), folder)
     elif tool_name in _WRITES:
         rows = arguments.get("files") if isinstance(arguments.get("files"), list) else [arguments]
         paths = [

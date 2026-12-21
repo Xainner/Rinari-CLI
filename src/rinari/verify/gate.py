@@ -28,6 +28,7 @@ from __future__ import annotations
 import os
 import posixpath
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from rinari.verify.records import record_meta
@@ -144,6 +145,7 @@ def evaluate_gate(
     tasks: list[dict] | None = None,
     require_evidence: bool = True,
     left: tuple[str, ...] = (),
+    exists: Callable[[str], bool] | None = None,
 ) -> GateDecision:
     """Evaluate the evidence: the latest record of each check decides it.
 
@@ -152,7 +154,8 @@ def evaluate_gate(
     DONE. `left` is what the answer itself says is still to do (PARTIAL);
     `blocked_reason` what keeps the work waiting (BLOCKED). A record marked
     `stale` (the workspace changed after it) still says that its check ran,
-    but proves nothing about the work as it is now.
+    but proves nothing about the work as it is now. `exists` tells a path from
+    a bare word in a command line (`broader_run`).
     """
     latest: dict[tuple[str, str], dict] = {}
     pending: dict[tuple[str, str], dict] = {}
@@ -179,7 +182,7 @@ def evaluate_gate(
         return any(
             p["kind"] == kind
             and _record_sort_key(p) > _record_sort_key(rec)
-            and (not check or check == record_meta(p).get("check") or broader_run(p, rec))
+            and (not check or check == record_meta(p).get("check") or broader_run(p, rec, exists))
             for p in passes
         )
 
@@ -341,16 +344,18 @@ def _fails(rec: dict) -> bool:
     return str(rec.get("result") or "").lower() in ("failed", "error") or is_false_success(rec)
 
 
-def broader_run(later: dict, earlier: dict) -> bool:
+def broader_run(later: dict, earlier: dict, exists: Callable[[str], bool] | None = None) -> bool:
     """Whether the command `later` ran is a broader run of `earlier`'s check.
 
-    Same kind and program, and every other word of `later` appears in
-    `earlier` or is a path that contains one of its paths, while every path
-    of `earlier` it leaves out lies inside one of its own. No path at all,
-    `.`, `./...` and a trailing wildcard contain everything; an option
-    without a value is ignored, and one with a value `earlier` did not have
-    may narrow the run, so it does not count. Purely textual (Windows
-    spellings included): no runner is known (2026-12 review).
+    Same kind and program. Every path of `earlier` lies inside a path `later`
+    names, or inside its folder when it names none; and every word of `later`
+    appears in `earlier` or contains one of its paths, or it may narrow the
+    run (a filter, one file), as may an option with a value `earlier` did not
+    have; one without a value is ignored. `.`, `./...` and a trailing wildcard contain
+    everything under their folder. A leading `cd folder &&` is the folder it
+    runs in, and a pipe or a redirection is not part of the run. Purely
+    textual (Windows spellings included): no runner is known; `exists` says
+    whether a bare word (`tests`) is a path there (2026-12 review).
     """
     if later.get("kind") != earlier.get("kind"):
         return False
@@ -362,44 +367,77 @@ def broader_run(later: dict, earlier: dict) -> bool:
         str(meta_later.get("cwd") or ""),
         str(earlier.get("command") or ""),
         str(meta_earlier.get("cwd") or ""),
+        exists,
     )
 
 
-def broader_command(later: str, later_cwd: str, earlier: str, earlier_cwd: str) -> bool:
+def broader_command(
+    later: str,
+    later_cwd: str,
+    earlier: str,
+    earlier_cwd: str,
+    exists: Callable[[str], bool] | None = None,
+) -> bool:
     """`broader_run` on two command lines and the folders they ran in."""
-    words, before = _words(later), _words(earlier)
+    words, here = _run(later, later_cwd)
+    before, there = _run(earlier, earlier_cwd)
     if not words or not before or _program(words[0]) != _program(before[0]):
         return False
     words, before = words[1:], before[1:]
-    known = set(before)
-    paths = [_path(word, earlier_cwd) for word in before if not word.startswith("-")]
-    scopes = []
+    # `npm test -- a.test.js`: what goes before the `--` is the command itself.
+    command = {word for run in (words, before) if "--" in run for word in run[: run.index("--")]}
+
+    def is_path(word: str, cwd: str) -> bool:
+        if re.search(r"[\\/*]|\w\.\w+$|^\.+$", word):
+            return True
+        return word not in command and exists is not None and exists(_path(word, cwd))
+
+    targets = [
+        _path(word, there) for word in before if not word.startswith("-") and is_path(word, there)
+    ] or [_path(".", there)]
+    scopes: list[str] = []
+    bare = False
     for word in words:
         if word.startswith("-"):
-            if "=" in word and word not in known:
+            if "=" in word and word not in before:
                 return False  # a value the earlier run did not have may narrow it
-            continue  # an option without a value is ignored
-        scope = _scope(word, later_cwd)
-        scopes.append(scope)
-        if word in known or scope is None:
             continue
-        if not any(_inside(path, scope) for path in paths or [_path(".", earlier_cwd)]):
+        scope = _scope(word, here)
+        if word in before and not is_path(word, here):
+            bare = True  # a subcommand, or a value both runs have
+        elif word in before or any(_inside(target, scope) for target in targets):
+            scopes.append(scope)
+        else:
+            return False  # a word only this run has may narrow it
+    if not scopes:
+        # Everything in its folder. In another folder the same words may well
+        # be another check: `npm test` in two packages.
+        if bare and _path(".", here) != _path(".", there):
             return False
-    if not scopes or None in scopes:
-        return True  # it names no path, or one that contains everything
-    kept = set(words)
-    return all(
-        word in kept or any(_inside(_path(word, earlier_cwd), scope) for scope in scopes)
-        for word in before
-        if not word.startswith("-")
-    )
+        scopes = [_path(".", here)]
+    return all(any(_inside(target, scope) for scope in scopes) for target in targets)
 
 
 _WORD = re.compile(r"""(?:"[^"]*"|'[^']*'|[^\s"']+)+""")
+_ENTERS = re.compile(
+    r"""\s*cd\s+(?:/d\s+)?("[^"]*"|'[^']*'|[^\s;&|"']+)\s*(?:&&|;)""", re.IGNORECASE
+)
+# Where the output goes: `2>&1`, `> log.txt`, `| tail -20` (never `||`).
+_OUTPUT = re.compile(r"[\d&*]?[<>]|\|(?!\|)")
 
 
-def _words(command: str) -> list[str]:
-    return [re.sub(r"[\"']", "", word) for word in _WORD.findall(command or "")]
+def _run(command: str, cwd: str) -> tuple[list[str], str]:
+    """The words of the run a command line makes, and the folder it runs in."""
+    command = command or ""
+    while entered := _ENTERS.match(command):
+        cwd = _path(re.sub(r"[\"']", "", entered[1]), cwd)
+        command = command[entered.end() :]
+    words = []
+    for word in _WORD.findall(command):
+        if _OUTPUT.match(word):
+            break
+        words.append(re.sub(r"[\"']", "", word))
+    return words, cwd
 
 
 def _program(word: str) -> str:
@@ -422,21 +460,20 @@ def _path(word: str, cwd: str) -> str:
     return text
 
 
-def _scope(word: str, cwd: str) -> str | None:
-    """What a path word covers: its path, or None for everything (`.`,
-    `./...`, `*`); a trailing wildcard (`tests/*`, `pkg/...`) covers what
-    comes before it."""
+def _scope(word: str, cwd: str) -> str:
+    """What a path word covers: its path; a trailing wildcard (`tests/*`,
+    `pkg/...`) covers what comes before it, and one alone its folder."""
     text = word.replace("\\", "/").rstrip("/")
     head, _, last = text.rpartition("/")
     while last in ("*", "**", "..."):
         text = head
         head, _, last = text.rpartition("/")
-    if text in ("", "."):
-        return None
-    return _path(text, cwd)
+    return _path(text or ".", cwd)
 
 
 def _inside(path: str, scope: str) -> bool:
+    if scope == ".":  # the folder is not known: it holds every relative path
+        return not re.match(r"/|[A-Za-z]:/", path)
     return path == scope or path.startswith(scope.rstrip("/") + "/")
 
 

@@ -379,7 +379,7 @@ class TurnState:
         # The last look at each (kind, target): a cap on the log forgot the
         # look at what was delivered once enough other reads came after it.
         self._looks: dict[tuple[str, str], int] = {}
-        # Commands that ended well (exit 0), by text and folder: their step.
+        # Commands that ended well, by text and folder: their step.
         self._runs: dict[tuple[str, str], int] = {}
 
     def owner_is_waiting(self, session_id: str | None) -> bool:
@@ -406,18 +406,19 @@ class TurnState:
         self._looks[(kind, target)] = self._step
 
     def note_run(self, command: str, cwd: str) -> None:
-        """A command that ended well (exit 0) in `cwd`."""
+        """A command that ended well in `cwd`: exit 0, no failure in its output."""
         self._step += 1
         self._runs[(command, cwd)] = self._step
 
-    def ran_since_last_write(self, command: str | None = None, cwd: str = "") -> bool:
-        """Whether a command ended well after the turn's last write: `command`
-        (run in `cwd`) or a broader run of it, or any command when None."""
+    def ran_since_last_write(self, command: str, cwd: str = "") -> bool:
+        """Whether `command` (run in `cwd`), or a broader run of it, ended well
+        after the turn's last write."""
+        import os
+
         from rinari.verify.gate import broader_command
 
         return any(
-            step > self._last_write
-            and (command is None or broader_command(text, folder, command, cwd))
+            step > self._last_write and broader_command(text, folder, command, cwd, os.path.exists)
             for (text, folder), step in self._runs.items()
         )
 

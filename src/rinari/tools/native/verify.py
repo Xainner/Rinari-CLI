@@ -79,24 +79,19 @@ def verify_record(input: dict, ctx: ToolContext) -> ToolResult:
     meta: dict = {"by": "declared"}
     passed = result.strip().lower() == "passed"
     command = str(input.get("command") or "").strip()
-    # What a command can back: the one the record names, or any for a kind a
-    # command proves.
-    by_command = bool(command) or kind.strip().lower() in COMMAND_PROVES
+    by_command = kind.strip().lower() in COMMAND_PROVES
     if passed:
         # A pass the model only declares proves something only when the
         # runtime saw, after the turn's last write, what backs it (2026-12
-        # review): a look at what the turn delivered, or that command ending
-        # well. A <button> never opened, or a test never run, was «verified»
-        # by a record alone.
+        # review): the command it names ending well or, for a kind no command
+        # proves, a look at what the turn delivered. A <button> never opened,
+        # or a test never run, was «verified» by a record alone; reading a
+        # file back, or any other command, says nothing about a test.
         state = getattr(ctx, "turn_state", None)
+        folder = work_path(str(ctx.cwd or root), None) or ""
         meta["observed"] = state is not None and (
-            state.looked_since_last_write(work_path(str(root), None))
-            or (
-                by_command
-                and state.ran_since_last_write(
-                    command or None, work_path(str(ctx.cwd or root), None) or ""
-                )
-            )
+            (bool(command) and state.ran_since_last_write(command, folder))
+            or (not by_command and state.looked_since_last_write(work_path(str(root), None)))
         )
     try:
         record = service.record(
@@ -124,19 +119,22 @@ def verify_record(input: dict, ctx: ToolContext) -> ToolResult:
     if passed and not meta["observed"]:
         data["counts_as"] = "declared"
         data["why"] = (
-            "no command ended well after the turn's last write to back it: run the check "
-            "with shell.exec verifies, which records it"
-            if by_command
-            else "nothing this turn delivered was looked at after its last write: open, read "
+            "nothing this turn delivered was looked at after its last write: open, read "
             "or capture the result, then record the check again"
+            if not by_command
+            else "that command did not end well after the turn's last write: run the check "
+            "with shell.exec verifies, which records it"
+            if command
+            else "it names no command: record it again with the `command` that proved it, or "
+            "run the check with shell.exec verifies, which records it"
         )
     return _ok(data)
 
 
 #: What a command can declare it checks (`shell.exec` `verifies`, review 2026-12 B2).
 COMMAND_KINDS = ("test", "lint", "build")
-#: The kinds a command proves: a pass of one recorded by hand needs a command
-#: that ended well after the turn's last write (or a look at what it delivered).
+#: The kinds a command proves: a pass of one recorded by hand needs the command
+#: it names to have ended well after the turn's last write.
 COMMAND_PROVES = ("test", "lint", "typecheck", "build", "schema")
 # The end of a run is where test runners and builds print their summary.
 _STDOUT_TAIL = 3000
@@ -368,8 +366,8 @@ def verify_tools() -> list[ToolDefinition]:
             description=(
                 "Record one unit of validation evidence for this project: a check that "
                 "is not a command (a manual check), or a run whose shell.exec had no "
-                "verifies. Give kind, result and the meaningful tail of the output as "
-                "detail, before declaring work complete."
+                "verifies (name its command). Give kind, result and the meaningful tail "
+                "of the output as detail, before declaring work complete."
             ),
             input_schema={
                 "type": "object",

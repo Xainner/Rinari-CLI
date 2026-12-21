@@ -38,6 +38,12 @@ _terminal_states = ("completed", "failed", "cancelled", "budget")
 _SUCCESS_STATES = ("completed",)
 
 
+#: How long a run stopped at its deadline gets to end. Most end at once, and
+#: say what they had done; one that does not is named without it.
+STOP_GRACE_S = 2.0
+_PAST_DEADLINE = "It ran past its deadline and was stopped: its part is not done."
+
+
 class Returned(str):
     """What delegated work brought back, as the model reads it.
 
@@ -329,10 +335,11 @@ class AgentOrchestrator:
         """Join delegated work before finalizing; keep user cancellation responsive.
 
         Every run the model has not heard from: each finished one with its
-        report, and each one stopped at its deadline named as such, once. A
-        stuck run used to raise and lose the reports of the others, already
-        marked delivered (2026-12 review). Nothing is marked here: the text
-        returned does it (`Returned.delivered`) once the model has it.
+        report, and each one stopped at its deadline named as such, once, with
+        what it had done if it ends within `STOP_GRACE_S`. A stuck run used to
+        raise and lose the reports of the others, already marked delivered
+        (2026-12 review). Nothing is marked here: the text returned does it
+        (`Returned.delivered`) once the model has it.
         """
         import json
         from dataclasses import asdict
@@ -346,21 +353,11 @@ class AgentOrchestrator:
                 continue
             state = self._state(agent_id)
             run = (agent_id, state.get("follow_ups", 0))
-            result = None
-            while result is None:
-                cancel.throw_if_cancelled()
-                try:
-                    result = self.wait(agent_id, timeout_s=0.1)
-                except OrchestratorError as exc:
-                    if exc.code != "AGENT_NOT_TERMINAL":
-                        raise
-                    if time.monotonic() - state["started_at"] > state["timeout_s"]:
-                        self.cancel(agent_id, reason="timeout")
-                        break
-            if result is not None:
-                reports.append(agent_id)
-                collected.append({"agent_id": agent_id, **asdict(result)})
-            elif run not in self._named_late:
+            named = run in self._named_late
+            result, stopped = self._ended(state, cancel, grace_s=0 if named else STOP_GRACE_S)
+            if named and (result is None or result.status == "cancelled"):
+                continue  # already said; its end reaches the model as a one-line notice
+            if result is None:
                 late.append(run)
                 collected.append(
                     {
@@ -368,10 +365,16 @@ class AgentOrchestrator:
                         "agent": state["agent"],
                         "objective": state["objective"],
                         "status": "timeout",
-                        "summary": "It ran past its deadline and was stopped: its part is "
-                        "not done.",
+                        "summary": _PAST_DEADLINE,
                     }
                 )
+                continue
+            reports.append(agent_id)
+            entry = {"agent_id": agent_id, **asdict(result)}
+            if stopped and result.status == "cancelled":
+                entry["status"] = "timeout"
+                entry["summary"] = f"{_PAST_DEADLINE}\n{result.summary}".strip()
+            collected.append(entry)
         if not collected:
             return None
 
@@ -380,6 +383,28 @@ class AgentOrchestrator:
             self._named_late.update(late)
 
         return Returned(json.dumps(collected, ensure_ascii=True), delivered)
+
+    def _ended(
+        self, state: dict, cancel: CancellationToken, *, grace_s: float
+    ) -> tuple[AgentResult | None, bool]:
+        """A run's result once it ends, and whether it was stopped here. One past
+        its deadline is stopped and gets `grace_s` to end; None if it has not."""
+        stopped_at = None
+        while True:
+            cancel.throw_if_cancelled()
+            try:
+                return self.wait(state["id"], timeout_s=0.1), stopped_at is not None
+            except OrchestratorError as exc:
+                if exc.code != "AGENT_NOT_TERMINAL":
+                    raise
+            now = time.monotonic()
+            if now - state["started_at"] <= state["timeout_s"]:
+                continue
+            if stopped_at is None:
+                stopped_at = now
+                self.cancel(state["id"], reason="timeout")
+            if now - stopped_at >= grace_s:
+                return None, True
 
     def completion_notices(self) -> list[str]:
         """One line per agent run that ended since the last call.

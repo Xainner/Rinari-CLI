@@ -6,6 +6,7 @@ and gate math stay in the pure modules (`planner.py`, `gate.py`).
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from rinari.application.context import AppContext
@@ -205,4 +206,5 @@ class VerificationService:
             tasks=tasks,
             require_evidence=require_evidence,
             left=tuple(left or ()),
+            exists=os.path.exists,
         )

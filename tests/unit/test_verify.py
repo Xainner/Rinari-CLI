@@ -230,7 +230,7 @@ def _looked(ctx: ToolContext, name: str = "index.html") -> ToolContext:
     from rinari.tools.definition import TurnState, work_path
 
     (ctx.project_root / name).write_text("<p>ok</p>\n", encoding="utf-8")
-    state = TurnState()
+    state = ctx.turn_state or TurnState()
     state.note_look("file", work_path(name, ctx.cwd))
     return dataclasses.replace(ctx, turn_state=state)
 
@@ -528,12 +528,68 @@ def test_only_the_same_check_passing_later_resolves_a_command_failure():
         ("pytest", "pytest tests", False),
         ("python -m pytest tests/test_app.py", "pytest tests", False),  # another program
         ("npm test", "npm run lint", False),
+        # The folder it enters and where its output goes are not the run.
+        ("cd app && pytest tests/test_app.py", "cd app && pytest", True),
+        ("cd app; pytest tests/test_app.py", 'cd "app" && pytest -q tests', True),
+        ("pytest app/tests/test_app.py", "cd app && pytest tests", True),
+        ("cd app && pytest tests", "cd other && pytest tests", False),
+        ("cd app && npm test", "cd other && npm test", False),
+        ("cd app && pytest", "pytest", True),
+        ("cd app && pytest", "cd other && pytest", False),
+        # The whole of what ran in part, whatever comes before the paths.
+        ("python -m pytest tests/test_app.py", "python -m pytest", True),
+        ("npx vitest run src/a.test.ts", "npx vitest run", True),
+        ("npm test -- a.test.js", "npm test", True),
+        ("cargo test my_case", "cargo test", True),
+        ("pytest -k slow tests/test_app.py", "pytest tests", True),
+        ("pytest -p no:cacheprovider tests/a.py", "pytest -p no:cacheprovider", True),
+        ("bun test", "bun test src/a.test.ts", False),
+        ("npx vitest run", "npx vitest run src/a.test.ts", False),
+        ("npm test", "npm test -- a.test.js", False),
+        ("cargo test", "cargo test my_case", False),
+        ("pytest tests/a.py tests/b.py", "python -m pytest", False),
+        ("pytest tests/test_app.py", "pytest 2>&1 | tail -20", True),
+        ("pytest tests/test_app.py 2>&1 | tail -5", "pytest tests > log.txt", True),
+        ("pytest tests/a.py tests/b.py | tail -5", "pytest tests/a.py | tail -5", False),
+        ("pytest tests/test_app.py", "pytest tests || true", False),
+        ("pytest tests/test_app.py", "pytest tests && npm test", False),
     ],
 )
 def test_a_broader_run_of_the_same_check_is_told_from_the_text(failed, later, broader):
     from rinari.verify.gate import broader_command
 
     assert broader_command(later, "/proj", failed, "/proj") is broader
+
+
+def test_the_same_words_in_another_folder_are_another_check():
+    """`npm test` failing in one package was resolved by `npm test` in another."""
+    from rinari.verify.gate import broader_command
+
+    for command in ("npm test", "pytest tests", "pytest"):
+        assert not broader_command(command, "/proj/b", command, "/proj/a"), command
+        assert broader_command(command, "/proj/a", command, "/proj/a"), command
+    # The project's `npm test` may not run the package's; `pytest` finds it.
+    assert not broader_command("npm test", "/proj", "npm test", "/proj/a")
+    assert broader_command("pytest", "/proj", "pytest", "/proj/a")
+
+
+def test_a_bare_word_is_a_path_when_it_is_one_there():
+    """`pytest tests unit` and `cargo test my_case` read the same: the disk tells."""
+    from rinari.verify.gate import broader_command
+
+    def broader(later, earlier, *folders):
+        there = {f"/proj/{folder}" for folder in folders}
+        return broader_command(
+            later, "/proj", earlier, "/proj", lambda path: path.replace("c:", "") in there
+        )
+
+    assert broader("pytest tests", "pytest tests unit")  # nothing says they are folders
+    assert not broader("pytest tests", "pytest tests unit", "tests", "unit")
+    assert broader("pytest .", "pytest tests unit", "tests", "unit")
+    # The command itself is no path, even beside a folder with its name.
+    assert broader("npm test", "npm test -- a.test.js", "test", "a.test.js")
+    assert not broader("npm test -- a.test.js", "npm test", "test", "a.test.js")
+    assert not broader("bun test src/a.test.ts", "bun test", "test", "src/a.test.ts")
 
 
 def test_a_broader_run_reads_windows_spellings():
@@ -661,24 +717,29 @@ def test_a_pass_recorded_by_hand_counts_once_something_backs_it(app_ctx, tmp_pat
     assert _handler("verify.evaluate").handler({}, ctx).data["outcome"] == (
         OUTCOME_IMPLEMENTED_UNVERIFIED
     )
-    # A kind a command proves: any command that ended well after the last write.
-    ran = _ran(ctx, "make check")
-    assert "counts_as" not in record({"kind": "test", "result": "passed"}, ran).data
+    # A kind a command proves: the command it names, never any other thing the
+    # turn did (a listing that ended well, the file read back).
+    ran = _looked(_ran(ctx, "git status", "make check"))
+    unnamed = record({"kind": "test", "result": "passed"}, ran).data
+    assert unnamed["counts_as"] == "declared" and "names no command" in unnamed["why"]
+    made = {"kind": "test", "result": "passed", "command": "make check"}
+    assert "counts_as" not in record(made, ran).data
     # A custom check without a command: only a look at what was delivered.
-    assert record({"kind": "custom", "result": "passed"}, ran).data["counts_as"] == "declared"
-    looked = _looked(_ran(ctx))
-    assert "counts_as" not in record({"kind": "custom", "result": "passed"}, looked).data
+    only_ran = _ran(_tool_ctx_again(app_ctx, tmp_path, "a"), "make check")
+    assert record({"kind": "custom", "result": "passed"}, only_ran).data["counts_as"] == "declared"
+    assert "counts_as" not in record({"kind": "custom", "result": "passed"}, _looked(only_ran)).data
     # Naming a command: that command, or a broader run of it.
     named = {"kind": "test", "result": "passed", "command": "pytest tests"}
     narrower = _ran(_tool_ctx_again(app_ctx, tmp_path, "b"), "pytest tests/test_app.py")
-    assert record(named, narrower).data["counts_as"] == "declared"
+    other = record(named, narrower).data
+    assert other["counts_as"] == "declared" and "did not end well" in other["why"]
     assert "counts_as" not in record(named, _ran(narrower, "pytest")).data
     manual = {"kind": "manual", "result": "passed", "command": "pytest tests"}
     assert "counts_as" not in record(manual, _ran(narrower, "pytest tests")).data
     # A run before the turn's last write backs nothing.
     late = _ran(_tool_ctx_again(app_ctx, tmp_path, "c"), "make check")
     late.turn_state.note_write(["x"])
-    assert record({"kind": "test", "result": "passed"}, late).data["counts_as"] == "declared"
+    assert record(made, late).data["counts_as"] == "declared"
 
 
 def _tool_ctx_again(app_ctx, tmp_path, name):

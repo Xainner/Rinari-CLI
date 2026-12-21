@@ -431,19 +431,27 @@ class _Delegated:
 
         class Runner:
             def run(runner, spec):
+                status = "completed"
                 if spec.objective == "stuck":
                     self.release.wait(timeout=5)
+                    status = "cancelled" if spec.token.cancelled else status
+                elif spec.objective == "slow":  # ends as soon as it is stopped
+                    while not spec.token.cancelled:
+                        self.release.wait(timeout=0.02)
+                    status = "cancelled"
                 return AgentResult(
                     agent="explore",
                     objective=spec.objective,
-                    status="completed",
+                    status=status,
                     summary=f"report of {spec.objective}",
                 )
 
         self.orch = AgentOrchestrator(Runner())
         self.ids = {
             objective: self.orch.spawn(
-                "explore", objective, timeout_s=deadline if objective == "stuck" else 600.0
+                "explore",
+                objective,
+                timeout_s=deadline if objective in ("stuck", "slow") else 600.0,
             )
             for objective in objectives
         }
@@ -476,6 +484,32 @@ def test_a_run_past_its_deadline_does_not_lose_the_reports_of_the_others():
         assert work.orch.result_delivered(work.ids["C"])
         # Each report once, and the stuck run named once.
         assert work.orch.collect_for_final(CancellationToken()) is None
+    finally:
+        work.release.set()
+
+
+def test_a_run_stopped_at_its_deadline_comes_back_once_with_what_it_had_done():
+    """Named as late, it came back again as «cancelled» once it had ended: the
+    answer was refused twice for the same run."""
+    import json
+
+    from rinari.runtime.cancellation import CancellationToken
+
+    work = _Delegated("slow", "stuck")
+    try:
+        returned = work.orch.collect_for_final(CancellationToken())
+        items = {item["agent_id"]: item for item in json.loads(returned)}
+        slow, stuck = items[work.ids["slow"]], items[work.ids["stuck"]]
+        assert slow["status"] == stuck["status"] == "timeout"
+        assert "ran past its deadline" in slow["summary"]
+        assert "report of slow" in slow["summary"] and "report of" not in stuck["summary"]
+        returned.delivered()
+        work.release.set()  # the stuck one ends now, cancelled
+        work.orch._state(work.ids["stuck"])["thread"].join(timeout=5)
+        assert work.orch.collect_for_final(CancellationToken()) is None
+        # Its end is one line that holds nothing back.
+        [notice] = work.orch.completion_notices()
+        assert work.ids["stuck"] in notice and "cancelled" in notice
     finally:
         work.release.set()
 

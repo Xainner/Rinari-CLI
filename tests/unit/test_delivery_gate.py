@@ -173,17 +173,30 @@ def test_a_pass_recorded_by_hand_with_nothing_behind_it_is_declared(workspace, t
     assert verdict["reasons"][0].startswith("declared, not observed")
 
 
-def test_a_test_pass_recorded_by_hand_counts_after_a_run_that_ended_well(workspace, tmp_path):
-    ran = ("shell.exec", {"argv": [sys.executable, "-c", "print('3 passed')"]})
+@pytest.mark.parametrize(
+    ("printed", "named", "outcome"),
+    [
+        ("3 passed", True, OUTCOME_DONE),
+        ("3 passed", False, OUTCOME_IMPLEMENTED_UNVERIFIED),
+        # Exit 0 is the pipe's: the output says a test failed.
+        ("1 failed, 2 passed", True, OUTCOME_IMPLEMENTED_UNVERIFIED),
+    ],
+    ids=["named", "not-named", "its-output-shows-a-failure"],
+)
+def test_a_test_pass_recorded_by_hand_counts_once_the_command_it_names_ended_well(
+    workspace, tmp_path, printed, named, outcome
+):
+    command = f"echo {printed}"
     verdict = _verdict(
         tmp_path,
         "backed",
         [_write("app.js", "export const buy = () => 2; // fixed\n")],
-        [ran],
-        [_record("test", "passed", summary="3 passed")],
+        [("shell.exec", {"command": command})],
+        [_read("app.js")],
+        [_record("test", "passed", summary="checked", **({"command": command} if named else {}))],
         answer("Done."),
     )
-    assert verdict["outcome"] == OUTCOME_DONE, verdict["reasons"]
+    assert verdict["outcome"] == outcome, verdict["reasons"]
 
 
 def test_a_page_with_no_record_is_unverified(workspace, tmp_path):

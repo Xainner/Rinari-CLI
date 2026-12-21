@@ -5219,7 +5219,8 @@ follow as a runtime note; 0.4.6), or once when the answer is written in another
 alphabet than the user's (the refusal lets the model send the same answer again
 when the user asked for that language, a translation for one; 0.4.6). A run
 past its deadline is stopped and named as such (`status: "timeout"`), once,
-next to the reports of the others, and a report is marked read only once it is
+with what it had done if it ends within two seconds, next to the reports of
+the others, and a report is marked read only once it is
 in the conversation. With no model call, cost or time left for another round,
 nothing is collected: the answer handed in (or the plain one) ends the turn,
 and the reports stay unread for the next turn, which hears of them. With
@@ -5323,28 +5324,33 @@ wins:
 - `PARTIAL` when a required kind is missing, `DONE` otherwise.
 
 A broader run of the same check is a later command of the same kind and
-program (its file name, `.exe` and case aside on Windows) where every other
-word appears in the failed command or is a path that contains one of its
-paths, and every path of the failed command it leaves out lies inside one of
-its own. No path at all, `.`, `./...` and a trailing wildcard (`tests/*`,
-`pkg/...`) contain everything; options without a value are ignored, and one
-with a value the failed command did not have (`--maxfail=1`, or `-k fast`,
-whose `fast` is no path of it) may narrow the run, so it does not count. It is
-purely textual, with Windows spellings (`\`, case, `\\?\`) and the folder each
-command ran in: `pytest tests/test_app.py` failing and, after the fix,
-`pytest tests` passing is `DONE`. Command evidence now keeps that folder in its
-record (`rinari-check: {"by": "command", "check", "cwd", "unfinished"?}`).
+program (its file name, `.exe` and case aside on Windows) such that every path
+of the failed command lies inside a path it names, or inside its folder when
+it names none (`python -m pytest`, `npm test`). Any word only the later command
+has must contain one of those paths: another one (a filter, one file), or an
+option with a value the failed one did not have (`-k fast`, `--maxfail=1`), may
+narrow the run, so it does not count; options without a value are ignored. `.`,
+`./...` and a trailing wildcard (`tests/*`, `pkg/...`) contain what is under
+their folder, a leading `cd folder &&` is the folder it runs in, and a pipe or a
+redirection (`2>&1 | tail -20`) is not part of the run. The same words in
+another folder (`npm test` in two packages) are another check. No runner is
+known: it reads the text, with Windows spellings (`\`, case, `\\?\`), and the
+disk says whether a bare word (`tests`) is a path. `pytest tests/test_app.py`
+failing and, after the fix, `pytest tests` passing is `DONE`. Command evidence
+keeps its folder in its record (`rinari-check: {"by": "command", "check", "cwd",
+"unfinished"?}`).
 A `shell.exec` check (`verifies`) stopped at its time says so and to run it
 again with more time or a narrower scope, with no «check its result before
 repeating it».
 
 A pass recorded with `verify.record` (`by: declared`), of any kind, counts
 only when the runtime saw something after the turn's last write that backs
-it: a look at what the turn delivered (a file it wrote read back, a local page
-shown), or, when the record names a command or is of a kind a command proves
-(`test`, `lint`, `typecheck`, `build`, `schema`), that command (or a broader
-run of it) ending well this turn, and any command that ended well when it
-names none. Until then its result says `counts_as: "declared"` and `why`.
+it: the command it names (or a broader run of it) ending well, with exit 0 and
+no failure in its output, or, for a kind no command proves (`manual`,
+`custom`…), a look at what the turn delivered (a file it wrote read back, a
+local page shown). A `test`, `lint`, `typecheck`, `build` or `schema` pass that
+names no command is only declared: reading a file back says nothing about a
+test. Until then its result says `counts_as: "declared"` and `why`.
 What `shell.exec` `verifies` and `rinari verify` record keeps counting as it
 does.
 
