@@ -48,7 +48,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from rinari.policy.approvals import grant_folder
+from rinari.policy.approvals import exact_binding, grant_folder
 from rinari.policy.mcp_tools import (
     DECISION_ALLOW,
     DECISION_ASK,
@@ -185,6 +185,11 @@ class ShellRisk:
 
     local_mutation: bool = False
     external_path_targets: tuple[str, ...] = ()
+    # What a grant for those writes covers (approvals.grant_folder), and
+    # whether one of them cannot be read (a variable, something the shell
+    # expands) or names a folder as wide as home: then only this exact command.
+    write_folders: tuple[str, ...] = ()
+    unbound_writes: bool = False
     remote_git_mutation: bool = False
     destructive: bool = False
     sensitive_target: bool = False
@@ -704,6 +709,11 @@ _HOME_PREFIX = re.compile(
 )
 
 
+#: A write target the shell expands into something the classifier cannot read:
+#: a variable, a command or an expression can name any folder.
+_UNREADABLE_TARGET = re.compile(r"[$`]|%[^%\s]+%")
+
+
 def _home_expanded(value: str, scope: SessionScope) -> str:
     """`~`, `$HOME`, `$env:USERPROFILE` and `%USERPROFILE%` as the owner's home."""
     match = _HOME_PREFIX.match(value)
@@ -726,6 +736,9 @@ def classify_shell_risk(command: str, scope: SessionScope) -> ShellRisk:
         candidates.append(next(value for value in match.groups() if value is not None))
     if mutation:
         for segment in re.split(r"[;&|]+", command):
+            # `a && cp x C:\out`: each command of a chain, not only the first
+            # (the space after the separator hid the verb from the pattern).
+            segment = segment.strip()
             if not _MUTATING_SHELL.search(segment):
                 continue
             tokens = [
@@ -763,12 +776,17 @@ def classify_shell_risk(command: str, scope: SessionScope) -> ShellRisk:
             if not token.startswith("-") and token not in candidates and token not in reads
         )
     external: list[str] = []
+    folders: list[str] = []
+    unbound = False
+    grant_home = scope.user_home if scope.user_home is not None else Path.home()
     sensitive = False
     private = False
     for raw, writes in [(item, True) for item in candidates] + [(item, False) for item in reads]:
         value = _home_expanded(raw.strip().rstrip(",)"), scope)
         if not value or value in {"-", "/dev/null"} or value.upper() in {"NUL", "NUL:"}:
             continue
+        if writes and _UNREADABLE_TARGET.search(value):
+            unbound = True
         if value.startswith("~"):
             value = str(Path(value).expanduser())
         looks_path = (
@@ -809,9 +827,20 @@ def classify_shell_risk(command: str, scope: SessionScope) -> ShellRisk:
             rendered = str(resolved)
             if rendered not in external:
                 external.append(rendered)
+            try:
+                directory = value.endswith(("/", "\\")) or resolved.is_dir()
+            except OSError:
+                directory = False
+            folder = grant_folder(resolved, directory, grant_home)
+            if folder is None:
+                unbound = True
+            elif str(folder) not in folders:
+                folders.append(str(folder))
     return ShellRisk(
         local_mutation=mutation,
         external_path_targets=tuple(external),
+        write_folders=tuple(sorted(folders)),
+        unbound_writes=unbound,
         remote_git_mutation=remote is not None,
         destructive=destructive,
         sensitive_target=sensitive,
@@ -1779,11 +1808,15 @@ class PolicyEngine:
                 risk=risk,
                 risk_class=risk_class,
                 rule_id="shell_external_mutation",
+                **self._shell_binding(
+                    scope, command, shell_risk.write_folders, shell_risk.unbound_writes
+                ),
             )
         outside = self._command_cwd_outside(scope)
         if outside is not None and not _is_inspection(command or ""):
             # Runs in another folder: `npm install`, `git commit`, a build...
             # change things there without any path token to check.
+            folder = grant_folder(Path(outside), True, self._home(scope))
             return self._ask(
                 CAPABILITY_SHELL,
                 f"command runs outside the workspace (in {outside})",
@@ -1791,6 +1824,12 @@ class PolicyEngine:
                 risk=risk,
                 risk_class=risk_class,
                 rule_id="shell_cwd_outside",
+                **self._shell_binding(
+                    scope,
+                    command,
+                    (str(folder),) if folder is not None else (),
+                    folder is None or shell_risk.unbound_writes,
+                ),
             )
         if shell_risk.destructive and _recursive_delete(command or ""):
             # A folder and everything in it, inside the project: asked in
@@ -1892,6 +1931,22 @@ class PolicyEngine:
     @staticmethod
     def _home(scope: SessionScope) -> Path:
         return scope.user_home if scope.user_home is not None else Path.home()
+
+    @staticmethod
+    def _shell_binding(
+        scope: SessionScope, command: str | None, folders: tuple[str, ...], unbound: bool
+    ) -> dict[str, Any]:
+        """What a grant of a command that writes or runs outside covers: the
+        folders, or exactly this command in its folder when one of them cannot
+        be read or would be as wide as home."""
+        if unbound or not folders:
+            cwd = scope.command_cwd if scope.command_cwd is not None else scope.cwd
+            try:
+                where = str(Path(cwd).resolve()) if cwd is not None else ""
+            except (OSError, RuntimeError, ValueError):
+                where = str(cwd)
+            return {"binding_mode": "exact", "grant_target": exact_binding(where, command)}
+        return {"grant_target": "\n".join(folders)}
 
     def _command_cwd_outside(self, scope: SessionScope) -> str | None:
         """The command's own cwd when it lies outside the workspace, else None.

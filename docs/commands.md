@@ -870,9 +870,11 @@ waiting that the new permissions refuse is withdrawn with
 permissions changed. One they would allow, or still ask for, keeps waiting.
 With `grant_binding_v1`, «allow for this conversation» binds where the rule
 is: an irreversible action on this PC (`desktop.commit`, rule
-`desktop_commit`) to its effect and app, and a write outside the project
-(`fs.write`, rule `write_outside_root`) to its folder. A different action, app
-or folder asks again.
+`desktop_commit`) to its effect and app, a write outside the project
+(`fs.write`, rule `write_outside_root`) to its folder, a command that writes
+outside (`shell_external_mutation`) to every folder it writes to, and one that
+runs in a folder outside (`shell_cwd_outside`) to that folder. A different
+action, app or folder asks again.
 
 - The app is that of the window that gets the input: the one looked at for a
   control by `ref`, the `window` named (an id or any piece of its title is its
@@ -881,14 +883,19 @@ or folder asks again.
   again, it asks for that app. When no app can be known, the grant covers
   exactly what the card showed.
 - A file whose folder is the home folder, one that holds it or a drive root is
-  bound to that file, never to the folder.
-- The card says what it binds to in `grant_target` (`send|outlook`, the folder
-  or that file). A desktop action's card carries its `target` as
+  bound to that file, never to the folder. A later call is covered only when
+  every folder it writes to (or runs in) is inside one the grant names. A
+  command with a target that cannot be read (a variable or anything the shell
+  expands), or that writes into the home folder itself, is bound to exactly
+  that command in that folder. A delete outside the project asks every time.
+- The card says what it binds to in `grant_target`: `send|outlook`, or the
+  folders, one per line; an exact one has `binding_mode: "exact"` and no
+  `grant_target`. A desktop action's card carries its `target` as
   `effect|what — app` (`send|click «Enviar» (button) — Outlook`), risk `high`,
   choices `deny`, `allow_once`, `allow_session`.
 - A session grant kept from before (no target) is bound, without asking, to
-  the first call it covers. A grant kept «always» from before that names a
-  folder as wide as the home folder asks once again.
+  the first call it covers. A grant kept «always» from before that names no
+  folder, or one as wide as the home folder, asks once again.
 
 `workspace.file.resolve` (`session_id`, `path`, `turn_id`) authorizes a file
 exactly like `workspace.file.read` (session root, turn provenance, private

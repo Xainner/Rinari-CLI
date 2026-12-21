@@ -24,9 +24,11 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-#: Rules whose grants are bound to where the call writes: the folder, or a
-#: file in a folder as wide as the home folder.
-PATH_BOUND = frozenset({"write_outside_root"})
+#: Rules whose grants are bound to where the call writes or runs: the folders
+#: (one per line), or a file in a folder as wide as the home folder, or an
+#: exact command (`exact_binding`) when nothing narrower can be named.
+PATH_BOUND = frozenset({"write_outside_root", "shell_external_mutation", "shell_cwd_outside"})
+_EXACT = "exact|"
 
 
 class GrantScope(StrEnum):
@@ -60,9 +62,9 @@ class ApprovalRequest:
     # approval the owner's new permissions refuse is withdrawn.
     recheck: Callable[[], str | None] | None = field(default=None, repr=False, compare=False)
     # What «allow for this conversation» binds to when narrower than the
-    # rule: `effect|app` for an irreversible action on this PC, the folder a
-    # write outside the project goes to (or that file, in a folder as wide as
-    # the home folder).
+    # rule: `effect|app` for an irreversible action on this PC, the folders a
+    # write or a command outside the project writes to or runs in (one per
+    # line), or for an exact request what makes it that exact call.
     grant_target: str | None = None
     # The owner's home folder: a folder as wide as it never covers a path-bound
     # call (a grant kept from before calls were bound narrower than that).
@@ -268,7 +270,9 @@ class ApprovalEngine:
         if request.binding_mode == "exact":
             # A wildcard grant never covers an exact request; the target must
             # match byte for byte.
-            return grant.target is not None and grant.target == request.target
+            return grant.target is not None and grant.target == (
+                request.grant_target or request.target
+            )
         if grant.target is None:
             return True
         if request.rule_id in PATH_BOUND:
@@ -336,7 +340,7 @@ def session_binding(request: ApprovalRequest) -> str | None:
     action on this PC, the folder of a write outside the project; None (the
     whole rule) otherwise."""
     if request.binding_mode == "exact":
-        return request.target
+        return request.grant_target or request.target
     if request.grant_target:
         return request.grant_target
     if request.rule_id == "write_outside_root" and request.target:
@@ -347,6 +351,11 @@ def session_binding(request: ApprovalRequest) -> str | None:
 def _has_project(request: ApprovalRequest) -> bool:
     """A loose chat (key "chats") has no project to keep an «always» grant in."""
     return bool(request.project_id) and request.project_id != "chats"
+
+
+def exact_binding(cwd: Any, command: str | None) -> str:
+    """What binds a grant to exactly one command run in one folder."""
+    return f"{_EXACT}{cwd or ''}|{command or ''}"
 
 
 def too_wide(folder: Any, home: Any = None) -> bool:
@@ -373,7 +382,11 @@ def grant_folder(target: Path, directory: bool, home: Any = None) -> Path | None
 
 def _covers(granted: str, request: ApprovalRequest) -> bool:
     """A path-bound grant covers a call when every folder (or file) the call
-    writes to is inside one it names. A folder too wide covers nothing."""
+    writes to or runs in is inside one it names. A grant for an exact command
+    covers only that command (see _matches), and a folder too wide covers
+    nothing."""
+    if granted.startswith(_EXACT):
+        return False
     folders = granted.split("\n")
     if not all(Path(folder).is_absolute() for folder in folders):
         return False

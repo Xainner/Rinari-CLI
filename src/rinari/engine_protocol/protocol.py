@@ -510,10 +510,11 @@ CAPABILITIES: dict[str, bool] = {
     # approval.resolved {decision: "deny", reason: "permission_changed"}.
     "permission_live_v1": True,
     # «Allow for this conversation» binds where the rule is: an irreversible
-    # action on this PC to its effect and app, a write outside the project to
-    # its folder (a file in the home folder to that file); a different action,
-    # app or folder asks again. Such a card (approval.requested) carries
-    # grant_target (`effect|app`, the folder or that file),
+    # action on this PC to its effect and app, a write or a command outside the
+    # project to the folders it writes to or runs in (a file in the home folder
+    # to that file); a different action, app or folder asks again. Such a card
+    # (approval.requested) carries grant_target (`effect|app`, or the folders,
+    # one per line),
     # and a desktop action's card its target `effect|what — app`. A grant kept
     # from before is bound to the first call it covers. schedule.grant keeps
     # the card's rule_id and binding (optional approval_id picks the card).

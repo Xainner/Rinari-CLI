@@ -809,6 +809,10 @@ def _write(runtime, ctx, path) -> bool:
     return runtime.execute("fs.write", {"path": str(path), "content": "x"}, ctx).ok
 
 
+def _run(runtime, ctx, command, **args) -> bool:
+    return runtime.execute("shell.exec", {"command": command, **args}, ctx).ok
+
+
 def test_a_write_allowed_for_this_chat_in_the_home_folder_covers_that_file_only(tmp_path):
     runtime, ctx, asked, _ran = _bound(tmp_path, ["s"], "fs.write")
     home = tmp_path / "home"
@@ -849,3 +853,68 @@ def test_an_always_grant_kept_for_a_folder_as_wide_as_home_asks_once_again(tmp_p
     assert str((home / "Documents").resolve()) in {row["target"] for row in store.list()}
     assert _write(runtime, ctx, home / "Documents" / "other.txt")
     assert len(asked) == 1
+
+
+def test_a_command_allowed_for_this_chat_covers_only_the_folders_it_writes_to(tmp_path):
+    runtime, ctx, asked, _ran = _bound(tmp_path, ["s"], "shell.exec")
+    home, backups = tmp_path / "home", tmp_path / "Backups"
+    assert _run(runtime, ctx, f"cp dist/app.zip {backups}/app.zip")
+    assert asked[0].rule_id == "shell_external_mutation"
+    assert asked[0].grant_target == str(backups.resolve())
+    assert _run(runtime, ctx, f"cp dist/app.zip {backups}/2026/app.zip")
+    assert len(asked) == 1
+    for later in (
+        f"cp evil.ps1 {home}/AppData/Startup/evil.ps1",
+        f"cp notes.txt {home}/Documents/thesis.txt",
+        f"cp dist/app.zip {backups}/app.zip && cp notes.txt {home}/Documents/thesis.txt",
+        f"echo hi > {home}/notes.txt",
+        # A delete outside the project asks every time, whatever was allowed.
+        f"rm {backups}/app.zip",
+    ):
+        assert not _run(runtime, ctx, later), later
+    assert len(asked) == 6
+    assert asked[-1].rule_id == "delete_outside_root"
+
+
+def test_a_command_whose_target_cannot_be_read_is_allowed_for_exactly_that_command(tmp_path):
+    runtime, ctx, asked, _ran = _bound(tmp_path, ["s", "n", "n", "n", "s", "n", "n"], "shell.exec")
+    home, backups = tmp_path / "home", tmp_path / "Backups"
+    first = f"cp dist/app.zip {backups}/app.zip && cp run.ps1 $env:APPDATA/Startup/run.ps1"
+    assert _run(runtime, ctx, first)
+    assert asked[0].binding_mode == "exact" and asked[0].grant_target is not None
+    assert _run(runtime, ctx, first)
+    assert len(asked) == 1
+    assert not _run(
+        runtime,
+        ctx,
+        f"cp dist/app.zip {backups}/app.zip && cp evil.ps1 $env:APPDATA/Startup/evil.ps1",
+    )
+    assert not _run(runtime, ctx, f"cp dist/app.zip {backups}/app.zip")
+    # The same text run elsewhere is another command.
+    (ctx.cwd / "sub").mkdir()
+    assert not _run(runtime, ctx, first, cwd=str(ctx.cwd / "sub"))
+    assert len(asked) == 4
+    # Into the home folder itself: nothing narrower than home names it.
+    assert _run(runtime, ctx, f"cp report.txt {home}/")
+    assert asked[4].binding_mode == "exact"
+    assert not _run(runtime, ctx, f"cp other.txt {home}/")
+    assert not _run(runtime, ctx, f"cp report.txt {home}/Documents/report.txt")
+    assert len(asked) == 7
+
+
+def test_a_command_run_in_another_folder_is_allowed_for_that_folder(tmp_path):
+    runtime, ctx, asked, _ran = _bound(tmp_path, ["s", "n", "s", "n"], "shell.exec")
+    home, other = tmp_path / "home", tmp_path / "other-app"
+    (other / "web").mkdir(parents=True)
+    assert _run(runtime, ctx, "npm install", cwd=str(other))
+    assert asked[0].rule_id == "shell_cwd_outside"
+    assert asked[0].grant_target == str(other.resolve())
+    assert _run(runtime, ctx, "npm run build", cwd=str(other / "web"))
+    assert len(asked) == 1
+    assert not _run(runtime, ctx, "npm install", cwd=str(home / "Documents"))
+    assert len(asked) == 2
+    # In the home folder itself: exactly that command there.
+    assert _run(runtime, ctx, "npm install", cwd=str(home))
+    assert asked[2].binding_mode == "exact"
+    assert not _run(runtime, ctx, "npm ci", cwd=str(home))
+    assert len(asked) == 4
