@@ -369,7 +369,9 @@ class TurnState:
         self.blocked: str | None = None
         self._step = 0
         self._last_write = 0
-        self._looks: list[tuple[int, str, str]] = []
+        # The last look at each (kind, target): a cap on the log forgot the
+        # look at what was delivered once enough other reads came after it.
+        self._looks: dict[tuple[str, str], int] = {}
         # Commands that ended well (exit 0), by text and folder: their step.
         self._runs: dict[tuple[str, str], int] = {}
 
@@ -384,8 +386,7 @@ class TurnState:
     def note_look(self, kind: str, target: str) -> None:
         """`kind` file (a file read back) or page (a local page the browser showed)."""
         self._step += 1
-        self._looks.append((self._step, kind, target))
-        del self._looks[:-64]
+        self._looks[(kind, target)] = self._step
 
     def note_run(self, command: str, cwd: str) -> None:
         """A command that ended well (exit 0) in `cwd`."""
@@ -411,7 +412,7 @@ class TurnState:
         import os
 
         prefix = root.rstrip(os.sep) + os.sep if root else None
-        for step, kind, target in self._looks:
+        for (kind, target), step in self._looks.items():
             if step <= self._last_write:
                 continue
             inside = prefix is not None and (target + os.sep).startswith(prefix)

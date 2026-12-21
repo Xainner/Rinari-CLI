@@ -455,6 +455,24 @@ def test_the_runtime_logs_writes_and_looks_by_tool(tmp_path):
     assert state.looked_since_last_write(root)
 
 
+def test_a_look_at_what_was_delivered_is_not_forgotten_after_many_reads(tmp_path):
+    """The log kept the last 64 looks: reading the delivered file back, then
+    70 other files, lost the look (2026-12 review)."""
+    from types import SimpleNamespace
+
+    from rinari.tools.definition import TurnState, work_path
+    from rinari.tools.runtime import _note_work
+
+    state = TurnState()
+    ctx = SimpleNamespace(turn_state=state, cwd=tmp_path)
+    root = work_path(str(tmp_path), None)
+    _note_work("fs.write", {"path": "docs/Report.md", "content": "# R"}, ctx)
+    _note_work("fs.read", {"path": "docs/Report.md"}, ctx)
+    for index in range(70):
+        _note_work("fs.read", {"path": f"src/module_{index}.py"}, ctx)
+    assert state.looked_since_last_write(root)
+
+
 def test_files_a_command_rewrote_count_as_a_write(tmp_path):
     """The change tracker reports what a tool changed; a look before is stale."""
     from rinari.tools.definition import (
