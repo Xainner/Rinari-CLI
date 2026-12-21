@@ -39,7 +39,12 @@ from typing import TYPE_CHECKING, Any
 
 from rinari.agency import AgencyError
 from rinari.agency.teams import OPEN_STATUSES, READY_STATUSES
-from rinari.engine_protocol.errors import AGENT_OVER_BUDGET, INVALID_PARAMS, EngineProtocolError
+from rinari.engine_protocol.errors import (
+    AGENT_OVER_BUDGET,
+    INVALID_PARAMS,
+    PRESENCE_OFF,
+    EngineProtocolError,
+)
 from rinari.engine_protocol.messages import event
 from rinari.shared.errors import NotFoundError
 
@@ -2086,6 +2091,9 @@ class AgencyTeams:
             if getattr(exc, "code", None) == AGENT_OVER_BUDGET:
                 self._budget_why[session_id] = why
                 return _OVER_BUDGET
+            if getattr(exc, "code", None) == PRESENCE_OFF:
+                # Turned off as it was starting: it waits for her, as above.
+                return _BUSY
             return why
         with self._lock:
             if self._live.get(session_id) is live:

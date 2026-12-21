@@ -543,7 +543,9 @@ class TurnManager:
         except EngineProtocolError as exc:
             with self._lock, contextlib.suppress(ValueError):
                 self._wakes[session_id].remove(now)
-            return "busy" if exc.code == errors.TURN_RUNNING else "refused"
+            # Presencia turned off while it was starting: it waits for her too.
+            busy = exc.code in (errors.TURN_RUNNING, errors.PRESENCE_OFF)
+            return "busy" if busy else "refused"
         return "started"
 
     def _wake_after_exit(self, session_id: str, processes: Any) -> None:
@@ -568,12 +570,16 @@ class TurnManager:
             "Its output is in the process note. Continue with what you were waiting for, "
             "or tell the owner the result."
         )
-        self.wake(
+        woken = self.wake(
             session_id,
             message,
             {"kind": "automation", "source": "process_exit", "source_label": names[:200]},
             message,
         )
+        if woken == "busy" and self.presence_asleep(session_id):
+            # Turned off while it was starting: kept for when she is on again.
+            with self._lock:
+                self._asleep_exits[session_id] = processes
 
     # -- Presencia turned off (owner, 0.4.6) -----------------------------------
     # Off means no model call in her conversation by any path but the owner's
@@ -1231,6 +1237,16 @@ class TurnManager:
             self._turns[turn_id] = turn
             turn.mode = record.mode
             turn.reasoning_effort = reasoning_effort
+        try:
+            # Presencia turned off between the check above and this registration:
+            # refused now, before anything of the turn is seen. From here on,
+            # turning her off finds this turn and stops it before its first
+            # model call (`presence_stopped`).
+            self._refuse_while_asleep(record.id, channel, memory_origin, origin)
+        except EngineProtocolError:
+            with self._lock:
+                self._turns.pop(turn_id, None)
+            raise
         self._activity_cb(turn)(
             "turn.started",
             {

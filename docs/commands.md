@@ -5394,7 +5394,10 @@ or a window of the server, voice included).
   stays off as before.
 - Turning her off stops an automation turn in flight in her conversation
   (`turn.cancelled`; an autonomous one is kept as `cancelled`, as with the
-  brake). The owner's own turn, typed or from a channel, finishes.
+  brake). The owner's own turn, typed or from a channel, finishes. One that
+  was starting at that moment never reaches the model: refused before it is
+  seen (what it was for waits for her, a scheduled run ends `blocked`), or
+  cut before its first model call.
 - Turning her on again (`enabled: true` after `false`) wakes her once with
   what waited: the first report starts a turn and the others join it.
 - `autonomy.paused` is unchanged: paused, reports of the chats she watches

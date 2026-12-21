@@ -431,6 +431,106 @@ def test_turned_off_between_its_admission_and_its_start_a_run_ends_blocked(serve
     ]
 
 
+def _off_as_her_turn_starts(server, services, monkeypatch, me) -> None:
+    """The owner turns her off once, right as a turn of hers is starting: after
+    its first check, before it is registered."""
+    touch = services.sessions.touch
+    fired: list[bool] = []
+
+    def touched(session_id):
+        record = touch(session_id)
+        if session_id == me and not fired:
+            fired.append(True)
+            _switch(server, False)
+        return record
+
+    monkeypatch.setattr(services.sessions, "touch", touched)
+
+
+def test_turned_off_as_her_turn_starts_it_never_reaches_the_model(
+    server, services, model, frames, monkeypatch
+) -> None:
+    me = _presence(server)
+    _off_as_her_turn_starts(server, services, monkeypatch, me)
+    ended = SimpleNamespace(name="build", id="proc_1", exit_code=0)
+    server._turns._wake_after_exit(me, SimpleNamespace(pending_wakes=lambda: [ended]))
+    _nothing_started(server, model, me)
+    assert [f for f in frames if f.get("event") == "turn.started"] == []
+    # The ended process waits for her, and reaches her once she is on again.
+    model.answers.append("El build terminó bien.")
+    _switch(server, True)
+    _idle(server, me)
+    assert len(model.requests) == 1
+    assert "Background work you asked to be woken for ended: build" in _said(model)
+
+
+def test_a_delivery_refused_as_she_is_turned_off_waits_for_her(
+    server, services, model, frames, monkeypatch
+) -> None:
+    me = _presence(server)
+    writer = _ok(_call(server, "agency.agent.create", {"agent": {"name": "Writer"}}))["agent"]
+    team = _ok(
+        _call(server, "agency.team.create", {"team": {"name": "Canal", "members": [writer["id"]]}})
+    )["team"]
+    errand = server._services.teams.create_errand(
+        team["id"], {"title": "Un guion", "to_agent_id": writer["id"]}, requester_session_id=me
+    )
+    repo = server._services.ctx.team_repo
+    repo.save_errand(
+        errand["id"], {**errand, "status": "delivered", "result": {"summary": "Guion listo"}}
+    )
+    waiting = {"team_id": team["id"], "errand_id": errand["id"]}
+    server._teams._direct.setdefault(me, []).append(waiting)
+    _off_as_her_turn_starts(server, services, monkeypatch, me)
+    server._teams.tick()
+    _nothing_started(server, model, me)
+    # Not a chain that could not start: the delivery waits for her.
+    assert server._teams._direct.get(me) == [waiting]
+    assert [f for f in frames if f.get("event") == "agency.chain.stopped"] == []
+    model.answers.append("Reviso el guion.")
+    _switch(server, True)
+    _idle(server, me)
+    assert len(model.requests) == 1
+    assert "[Errand delivered]" in _said(model) and "Guion listo" in _said(model)
+
+
+def test_a_run_refused_as_she_is_turned_off_ends_blocked(
+    server, services, model, monkeypatch
+) -> None:
+    me = _presence(server)
+    task = _here(server, me)
+    _off_as_her_turn_starts(server, services, monkeypatch, me)
+    [run_id] = server._schedule.tick(_due(server, task))
+    _nothing_started(server, model, me)
+    run = server._services.ctx.schedule_repo.run(run_id)
+    assert (run["status"], run["reason"]) == ("blocked", "presence_off")
+
+
+def test_turned_off_once_her_turn_is_registered_it_stops_before_the_model(
+    server, model, frames, monkeypatch
+) -> None:
+    me = _presence(server)
+    before_turn = server._turns.children.before_turn
+
+    def off_now(turn):
+        before_turn(turn)
+        if turn.session_id == me:
+            _switch(server, False)
+
+    monkeypatch.setattr(server._turns.children, "before_turn", off_now)
+    exited = {"kind": "automation", "source": "process_exit"}
+    assert server._turns.wake(me, "[Rinari] The build ended.", exited, "build") == "started"
+    _idle(server, me)
+    assert model.requests == []
+    ends = [
+        f["event"]
+        for f in frames
+        if f.get("event") in ("turn.completed", "turn.failed", "turn.cancelled")
+        and f["payload"].get("session_id") == me
+    ]
+    assert ends == ["turn.cancelled"]
+
+
 def test_turning_her_off_stops_her_automation_turn_in_flight(server, model, frames) -> None:
     hold = threading.Event()
     model.hold = hold

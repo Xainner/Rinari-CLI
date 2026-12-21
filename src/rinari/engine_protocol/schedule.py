@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from rinari.engine_protocol.errors import INVALID_PARAMS, TURN_RUNNING, EngineProtocolError
+from rinari.engine_protocol.errors import PRESENCE_OFF as PRESENCE_OFF_CODE
 from rinari.engine_protocol.messages import event
 from rinari.policy.approvals import ApprovalGrant, GrantScope
 from rinari.schedule.rules import CATCH_UP_WINDOW_S, SCHEDULER_TICK_S
@@ -498,6 +499,10 @@ class ScheduleRunner:
             except EngineProtocolError as exc:
                 with self._lock:
                     self._live.pop(session_id, None)
+                if exc.code == PRESENCE_OFF_CODE:
+                    # Turned off as it was starting: as if she had been off already.
+                    self._finish(task, run_id, "blocked", reason=PRESENCE_OFF)
+                    return
                 if exc.code != TURN_RUNNING:
                     self._finish(task, run_id, "failed", reason=str(exc.message)[:500])
                     return
