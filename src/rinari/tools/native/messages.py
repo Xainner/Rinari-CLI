@@ -31,7 +31,8 @@ CHECK_DESCRIPTION = (
     "or auto, its instructions, and may_send (true only for auto while you have not answered "
     "that person too many times on your own this hour). Check before answering anyone. With "
     "proposal_id, right before sending an approved reply: ready says whether the conversation "
-    "open in your tab (target_id) is the one it was approved for; send only when it is true."
+    "open in your tab (target_id) is the one it was approved for; send only when it is true, "
+    "and otherwise do what it says."
 )
 PROPOSE_DESCRIPTION = (
     "Leave a reply for the owner to approve: who it answers, incoming (the message, in short), "

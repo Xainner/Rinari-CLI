@@ -5577,21 +5577,29 @@ when it looks important). A group is answered only by a rule that names it.
 - **Sending.** An approved reply wakes her again to send exactly that text,
   through the page or the connector's own tools. She records what she sent.
 - **Where it goes** (`presence_reply_check_v1`). A reply keeps where it was
-  proposed: the tab, its page and origin (or the other computer, or the
-  connector) and who it answers. Right before she sends an approved one,
-  `messages.check` with its `proposal_id` compares them with what is open now.
-  If anything changed it goes back to `pending`, with `error` saying what
-  changed and `presence.attention {kind: proposal}`: one tap approves it
-  again. `presenceReply.destination` (`url`, `origin`, `target_id`,
-  `environment`, `server`, `tool`; null once it is sent, discarded or failed)
-  says where to look.
+  proposed: the site (or the connector), its tab, and who it answers. Right
+  before she sends an approved one, `messages.check` with its `proposal_id`
+  looks at what is open now. Another person, site or connector sends it back
+  to `pending`, with `error` saying what changed and `presence.attention
+  {kind: proposal}`: one tap approves it again. The page reloaded, opened in a
+  new tab or on another computer is still that conversation. Another tab while
+  the one it was proposed in is open only sends her to that one: two tabs of
+  a site can be two accounts. `presenceReply.destination` (`url`, `origin`,
+  `target_id`, `environment`, `server`, `tool`; null once it is sent,
+  discarded or failed) says where to look.
 - **Not confirmed.** A send whose outcome is not known is `unconfirmed`, with
-  `error` saying why and `presence.attention {kind: proposal}`: her turn
-  ended, failed or was stopped before she recorded it, the Engine restarted
-  while it was being sent, she moved meanwhile, or she says she sent it
-  somewhere that did not look like the approved conversation. It is never sent
-  again on its own and never pruned; the owner decides with
+  `error` saying why and `presence.attention {kind: proposal}`. It is never
+  sent again on its own and never pruned; the owner decides with
   `presence.proposal.resolve`.
+- **Why it waits again.** `presenceReply.reason` is a code to translate, null
+  when there is none: `conversation_changed` (it came back), or for an
+  `unconfirmed` one `not_recorded` (her turn ended without recording it),
+  `turn_failed`, `turn_stopped`, `restarted` (the Engine closed meanwhile),
+  `moved` (she moved to another computer), `elsewhere` (she says she sent it
+  somewhere that did not look like the approved conversation) or
+  `after_return` (she says she sent it after it came back). `seen_who` is who
+  that other conversation was with, when it was someone else. A client that
+  does not know a code shows its own general text, never `error` alone.
 - **The brake.** Per person, she sends at most `max_in_row` replies of her own
   in an hour. Names are compared without case or accents, as in the rules.
 
@@ -5605,7 +5613,8 @@ desk starts):
 - `messages.check`, `messages.propose` and `messages.sent`. `target_id` (her
   tab) in `messages.propose` keeps where a reply goes, and `messages.check`
   with `proposal_id` and `target_id` returns `ready` (send now) or `ready:
-  false` with `changed` (it went back to the owner).
+  false`, with `changed` (it went back to the owner) or only `do` (look in the
+  tab it names and check again).
 
 ## Conversation by voice (`voice_conversation_v1`, idea-conversacion.md)
 
