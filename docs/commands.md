@@ -2170,8 +2170,8 @@ rinari models test opus
 
 Use the smallest meaningful request to validate access and expected capabilities.
 An empty reply (no text, no reasoning, no output tokens) fails the test (0.4.6):
-a model that answers nothing does not pass. The Engine's `model.test` applies
-the same rule.
+a model that answers nothing does not pass, nor does one whose only output is
+an empty message item. The Engine's `model.test` applies the same rule.
 
 ---
 
