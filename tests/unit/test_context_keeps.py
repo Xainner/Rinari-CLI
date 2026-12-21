@@ -7,6 +7,8 @@ that projection, never on the raw history behind it.
 
 from __future__ import annotations
 
+import json
+from dataclasses import replace
 from itertools import pairwise
 
 from rinari.context.preparation import prepare
@@ -283,6 +285,114 @@ def test_a_forgotten_memory_is_not_sent_again_in_the_same_chat(app_ctx, tmp_path
     # The note is rewritten once: every later request extends the one before.
     for before, after in pairwise(later):
         assert _chat(after)[1 : len(_chat(before))] == _chat(before)[1:]
+
+
+# -- 6. the active procedure stays in the request ------------------------------------
+
+_SKILL = """---
+name: release-notes
+description: Write release notes.
+version: {version}
+risk: low
+---
+
+# Procedure
+{steps}
+"""
+
+
+def _write_skill(services, version: str, step: str) -> str:
+    folder = services.skills.user_skills_dir() / "release-notes"
+    folder.mkdir(parents=True, exist_ok=True)
+    steps = "\n".join(f"{n}. {step} {n}, and keep the changelog wording." for n in range(1, 40))
+    (folder / "SKILL.md").write_text(_SKILL.format(version=version, steps=steps), "utf-8")
+    return services.skills.load("release-notes", None)
+
+
+def test_an_active_skill_is_sent_again_once_its_result_is_settled_or_replaced(app_ctx, tmp_path):
+    from rinari.cli import agent_runtime
+    from rinari.models.types import ModelResponse
+    from rinari.runtime.agent import _without_handed_answers
+    from tests.unit.test_tool_list_session import _session
+
+    class Windowed(FakeModel):  # a known window: the settled boundary applies
+        def capabilities(self):
+            return replace(super().capabilities(), max_context_tokens=200_000)
+
+    services, record = _session(app_ctx, tmp_path)
+    services.sessions.name_from_first_message = lambda *a, **k: None
+    first = _write_skill(services, "1.0.0", "Check entry")
+    assert len(first) > 1200  # long enough to be settled
+    activate = ToolCall("c1", "skills.activate", {"name": "release-notes"})
+    model = Windowed(
+        scripted=[
+            ModelResponse(content="", tool_calls=(activate,)),
+            ModelResponse(content="activated"),
+            ModelResponse(content="still on it"),
+            ModelResponse(content="on the new one"),
+        ]
+    )
+    session = agent_runtime.build_agent_session(services, record, interactive=False)
+    session.loop._provider = model
+    agent_runtime.run_turn(session, "write the release notes")
+    result = next(m for m in model.requests[1].messages if m.tool_call_id == "c1")
+    assert json.loads(result.content)["data"]["procedure"] == first  # the result carries it
+    assert not [m for m in model.requests[1].messages if (m.origin or {}).get("source") == "skill"]
+
+    # Trimming settles the activation result: the procedure is no longer in it.
+    visible = _without_handed_answers(session.context.history)
+    session.context.settle_state.move_to(len(visible), visible)
+    agent_runtime.run_turn(session, "go on")
+    trimmed = model.requests[2].messages
+    result = next(m for m in trimmed if m.tool_call_id == "c1")
+    assert result.content.startswith("[Earlier result of skills.activate")
+    notes = [m for m in trimmed if (m.origin or {}).get("source") == "skill"]
+    assert len(notes) == 1 and first in notes[0].content
+
+    # A new version pinned elsewhere (the app) is what the next request sends.
+    second = _write_skill(services, "1.1.0", "Verify entry")
+    services.skills.activate("release-notes", record.id)
+    agent_runtime.run_turn(session, "the skill changed")
+    session.end()
+    latest = model.requests[3].messages
+    assert latest[0].content == trimmed[0].content  # the system prompt stays
+    notes = [m for m in latest if (m.origin or {}).get("source") == "skill"]
+    assert second in notes[-1].content and "version 1.1.0" in notes[-1].content
+
+
+def test_a_compaction_keeps_the_active_procedure_in_the_request(app_ctx):
+    service, ctx, caller, _calls, _rebuild = setup(app_ctx)
+    procedure = "# Procedure\n" + "\n".join(f"{n}. Keep entry {n} short." for n in range(1, 25))
+    call = ToolCall("c1", "skills.activate", {"name": "release-notes"})
+    activation = [
+        ChatMessage.user("use the release notes skill"),
+        ChatMessage.assistant("", (call,)),
+        ChatMessage.tool_result(
+            "c1",
+            "skills.activate",
+            json.dumps({"ok": True, "data": {"name": "release-notes", "procedure": procedure}}),
+        ),
+    ]
+    ctx.history[:0] = activation  # the oldest part: the summary replaces it
+    ctx.active_skills = lambda: (("release-notes", "1.0.0", procedure),)
+    loop = _loop(caller)
+    ctx.force_compaction, ctx.compaction_reason = True, "manual"
+    result = prepare(
+        service,
+        ctx,
+        loop._build_request(ctx),
+        caller,
+        lambda state, tools=None: loop._build_request(state, tools),
+        lambda *_: None,
+        CancellationToken(),
+    )
+    assert ctx.compacted and activation[2] not in ctx.history
+    notes = [m for m in result.messages if (m.origin or {}).get("source") == "skill"]
+    assert len(notes) == 1 and procedure in notes[0].content
+    assert notes[0] in ctx.history  # it stays: the next request does not add it again
+    assert not [
+        m for m in loop._build_request(ctx).messages[len(result.messages) :] if m.role == "user"
+    ]
 
 
 def test_a_scheduled_instruction_after_the_owner_is_kept_too():

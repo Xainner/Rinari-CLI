@@ -17,7 +17,7 @@ from rinari.context.compact_state import (
     merge_evidence,
 )
 from rinari.context.continuity import contradictions, repair_request
-from rinari.context.keep import missing_instructions
+from rinari.context.keep import SKILL_SOURCE, missing_instructions
 from rinari.context.projection import (
     ContextPreparationError,
     latest_exchange,
@@ -263,9 +263,10 @@ def prepare(service, ctx, request, caller, rebuild, emit, cancel):
         boundary = state.peek(shown) if state is not None else 0
         position = {m.message_id: index for index, m in enumerate(shown)}
         for message in removed:
-            if (message.origin or {}).get("source") == "turn-state":
+            if (message.origin or {}).get("source") in ("turn-state", SKILL_SOURCE):
                 # The state the harness kept is redone after compaction; old
-                # copies would come back as facts (mode, folder, servers).
+                # copies would come back as facts (mode, folder, servers). So
+                # is an active skill's procedure (AgentLoop._keep_skills).
                 continue
             index = position.get(message.message_id, len(shown))
             chunks.append(

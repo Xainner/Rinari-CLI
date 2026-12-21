@@ -9,12 +9,14 @@ holds what the request no longer carries:
 * the latest instruction survives a compaction word for word, wherever the
   runtime notes that follow it fall;
 * a memory that was forgotten, replaced or edited leaves the state notes
-  that carried it, once per change.
+  that carried it, once per change;
+* every active skill's procedure is in the request, in its current version.
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
 from collections.abc import Iterable, MutableSequence, Sequence
 from dataclasses import replace
 
@@ -137,10 +139,114 @@ def retire_memory(history: MutableSequence[ChatMessage], held: frozenset[str]) -
     return changed
 
 
+# -- skills -----------------------------------------------------------------------
+
+#: The tool whose result carries an activated skill's procedure (F43).
+ACTIVATE_TOOL = "skills.activate"
+#: Source of a skill procedure the harness sends again.
+SKILL_SOURCE = "skill"
+
+
+def _as_sent(procedure: str) -> str:
+    """A procedure as the provider receives it: tool output is redacted."""
+    from rinari.shared.redaction import redact_text
+
+    return redact_text(procedure)
+
+
+def skill_digest(procedure: str) -> str:
+    """Which procedure a delivery carries. Its version is not enough: a skill
+    can be edited without a new one."""
+    return _digest(_as_sent(procedure))
+
+
+def delivery(message: ChatMessage) -> tuple[str, str] | None:
+    """(skill name, procedure digest) when the message carries a procedure intact.
+
+    An activation result settled into a note (context.settle) carries none.
+    """
+    origin = message.origin or {}
+    if message.role == "user" and origin.get("source") == SKILL_SOURCE:
+        name, digest = origin.get("skill"), origin.get("digest")
+        return (name, digest) if isinstance(name, str) and isinstance(digest, str) else None
+    if message.role != "tool" or message.name != ACTIVATE_TOOL:
+        return None
+    try:
+        envelope = json.loads(message.content or "")
+    except (TypeError, ValueError):
+        return None
+    data = envelope.get("data") if isinstance(envelope, dict) else None
+    if not isinstance(data, dict):
+        return None
+    name, procedure = data.get("name"), data.get("procedure")
+    if isinstance(name, str) and isinstance(procedure, str) and procedure:
+        return name, skill_digest(procedure)
+    return None
+
+
+def skill_note(name: str, version: str, procedure: str) -> ChatMessage:
+    """The current procedure of an active skill, sent again."""
+    label = f" (version {version})" if version else ""
+    message = ChatMessage.harness(
+        f'<skill-procedure name="{name}">\n'
+        f"The procedure of the active skill {name}{label}, sent again because this "
+        "conversation no longer carries it as it is now. Follow it from here on; it "
+        f"replaces any earlier version.\n\n{_as_sent(procedure)}\n</skill-procedure>",
+        SKILL_SOURCE,
+    )
+    origin = {
+        **(message.origin or {}),
+        "skill": name,
+        "version": version,
+        "digest": skill_digest(procedure),
+    }
+    return replace(message, origin=origin)
+
+
+def keep_skills(
+    messages: Iterable[ChatMessage],
+    active: Iterable[tuple[str, str, str]],
+    in_prompt: Iterable = (),
+) -> list[ChatMessage]:
+    """Notes that send again the active procedures `messages` lack.
+
+    `active` is every skill in force as (name, version, procedure) and
+    `in_prompt` the ones the system prompt carries (`ActiveSkill`). Delivered
+    means carried intact, in its current version, by this request: an
+    activation result settled into a note or summarized away by a compaction
+    does not count, nor does another version of the procedure.
+    """
+    current = {
+        name: (version, procedure, skill_digest(procedure))
+        for name, version, procedure in active
+        if procedure
+    }
+    delivered = {
+        skill.name
+        for skill in in_prompt
+        if skill.name in current and skill_digest(skill.summary) == current[skill.name][2]
+    }
+    for message in messages:
+        found = delivery(message)
+        if found is not None and found[0] in current and found[1] == current[found[0]][2]:
+            delivered.add(found[0])
+    return [
+        skill_note(name, version, procedure)
+        for name, (version, procedure, _digest_) in current.items()
+        if name not in delivered
+    ]
+
+
 __all__ = [
+    "ACTIVATE_TOOL",
+    "SKILL_SOURCE",
+    "delivery",
     "held_memory",
     "instruction_indexes",
+    "keep_skills",
     "missing_instructions",
     "owner_written",
     "retire_memory",
+    "skill_digest",
+    "skill_note",
 ]

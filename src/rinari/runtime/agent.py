@@ -234,6 +234,10 @@ class AgentContext:
     # unknown. A forgotten or replaced record leaves the notes that carried
     # it (context.keep.retire_memory).
     live_memory: Callable[[], frozenset[str] | None] | None = None
+    # The skills in force as (name, version, procedure), read for each
+    # request; None when unknown. One whose procedure the request lacks is
+    # sent again (context.keep.keep_skills).
+    active_skills: Callable[[], tuple[tuple[str, str, str], ...] | None] | None = None
 
 
 def _prefix_hashes(request: ModelRequest) -> dict[str, str]:
@@ -1641,6 +1645,7 @@ class AgentLoop:
         messages.extend(settle_old_observations(visible, boundary=boundary))
         if ctx.session_state is not None and ctx.settle_state.to_json() != settled_before:
             ctx.session_state.put("settle", ctx.settle_state.to_json())
+        self._keep_skills(ctx, messages, context.skills)
         # Volatile state closes the request instead of opening it: the system
         # prompt and the history stay a byte-identical prefix between calls
         # and turns, which is what provider prompt caches reuse.
@@ -1705,6 +1710,24 @@ class AgentLoop:
         memory = ctx.assembler_base.memory
         if memory and held_memory(memory, held) != memory.strip():
             ctx.assembler_base = replace(ctx.assembler_base, memory=held_memory(memory, held))
+
+    @staticmethod
+    def _keep_skills(ctx: AgentContext, messages: list[ChatMessage], in_prompt) -> None:
+        """Send again an active skill's procedure the request lacks (F43).
+
+        Its activation result carried it into the conversation; a settled
+        result or a compaction drops it, and a newer version replaces it.
+        Checked on the request itself, never on the raw history; the note
+        joins the conversation like the state notes, so it is sent once.
+        """
+        active = ctx.active_skills() if ctx.active_skills is not None else None
+        if not active:
+            return
+        from rinari.context.keep import keep_skills
+
+        for note in keep_skills(messages, active, in_prompt):
+            ctx.history.append(note)
+            messages.append(note)
 
     def _check_pressure(self, ctx: AgentContext, response: Any, governor: TurnGovernor) -> None:
         """Let the governor authorize context compaction without risking the turn."""
