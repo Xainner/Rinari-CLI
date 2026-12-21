@@ -5206,6 +5206,30 @@ Events on the turn: `followup.suggested {suggestion}` and `followup.resolved
   No such answer or item → `NOT_FOUND`. Every note carries `origin`
   (`rinari` | `owner`) and `from_left` (`null` for Rinari's).
 
+## Woken by a watched connector job (`job.watch`)
+
+The model can leave a connector job watched (`job.watch {server, tool,
+arguments?, until, every_s?, max_minutes?, note?}`) and end its turn; the
+Engine polls the connector's read-only status tool and starts a new turn in
+the conversation with the last answer. `until` is `{path, in?, failed?}` (a
+field of the JSON answer and the values that mean done or failed; at least one
+list) or `{text}` (any of the strings appears). The woken turn's message has
+`origin {kind: automation, source, source_label}`, where `source` says what
+happened:
+
+- `job_done`: the field reached a value listed in `in`;
+- `job_reported_failure` (0.4.6): it reached a value listed in `failed`, so the
+  job itself failed;
+- `job_condition_met` (0.4.6): one of the `text` strings appeared. Only that:
+  «not completed» contains «completed», so this never says the job finished;
+- `job_timeout`: the watch ran out of time first (also when the status tool
+  was failing at that moment);
+- `job_failed`: the status tool could not be called five times in a row,
+  which says nothing about the job.
+
+A text watch used to wake as `job_done`. A client that does not know a
+`source` shows the wake without a label.
+
 ## Presencia's hands (`presence_hands_v1`, plan 0.4.6 §9.2)
 
 Presencia (`presence_v1`) can work on the owner's chats. The tools exist only
