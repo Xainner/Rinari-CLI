@@ -704,6 +704,27 @@ def test_a_run_the_chat_switches_off_while_it_waits_ends_cancelled(server, monke
     assert _prompts(fake, task["prompt"]) == 0
 
 
+def test_a_run_switched_off_right_after_its_admission_never_reaches_the_model(
+    server, monkeypatch
+) -> None:
+    gate, fake, session_id, task, run_id = _queued_behind_the_owner(server, monkeypatch)
+    admit = server.turns.queue_admit
+
+    def admitted_then_off(sid, origin):
+        allowed = admit(sid, origin)
+        if allowed and origin.get("kind") == "schedule":
+            # The owner switches the task off at this very moment.
+            _ok(_call(server, "schedule.update", {"task_id": task["id"], "enabled": False}))
+        return allowed
+
+    server.turns.queue_admit = admitted_then_off
+    gate.set()
+    _idle(server, session_id)
+    time.sleep(0.2)
+    assert _run(server, run_id)["status"] == "cancelled"
+    assert _prompts(fake, task["prompt"]) == 0
+
+
 @pytest.mark.parametrize("command", ["remove", "disable"])
 def test_a_run_the_terminal_cancels_while_it_waits_never_reaches_the_model(
     server, monkeypatch, command

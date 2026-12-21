@@ -62,6 +62,8 @@ _TERMINAL = {
     "turn.cancelled": "cancelled",
     "turn.stopped": "cancelled",
 }
+#: A run's row already says how it ended: a turn that starts for it must not run.
+_ENDED = ("completed", "failed", "cancelled", "blocked", "skipped")
 
 
 def _command_refused(command: str, cwd: str) -> str | None:
@@ -1020,11 +1022,23 @@ class ScheduleRunner:
             )
 
     def _queued_run_started(self, session_id: str, payload: dict[str, Any]) -> None:
-        """A «Repetir aquí» run that waited in the queue: its turn began."""
+        """A «Repetir aquí» run that waited in the queue: its turn began.
+
+        A run whose row already ended (its task switched off, cancelled or
+        deleted between its admission and this start) must not run: its turn
+        is cut here, on the starting thread, before the turn's own thread
+        reaches the model.
+        """
         origin = payload.get("origin") or {}
         run_id = origin.get("run_id") if origin.get("kind") == "schedule" else None
-        run = self._repo.run(run_id) if run_id else None
-        if run is None or run["status"] != "queued":
+        if not run_id:
+            return
+        run = self._repo.run(run_id)
+        if run is None or run["status"] in _ENDED:
+            with contextlib.suppress(EngineProtocolError):
+                self._turns.cancel_turn(session_id, turn_id=payload.get("turn_id"))
+            return
+        if run["status"] != "queued":
             return
         task = self._repo.get(run["task_id"])
         if task is None:
