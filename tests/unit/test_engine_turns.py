@@ -2435,7 +2435,7 @@ class _FailsAfterGate(FakeModel):
         raise RuntimeError("synthetic provider failure")
 
 
-@pytest.mark.parametrize("ending", ["stop", "failure"])
+@pytest.mark.parametrize("ending", ["stop", "failure", "complete"])
 def test_what_the_owner_sets_while_a_turn_runs_survives_its_stop_or_failure(
     server, services, tmp_path, monkeypatch, ending
 ) -> None:
@@ -2481,14 +2481,15 @@ def test_what_the_owner_sets_while_a_turn_runs_survives_its_stop_or_failure(
     else:
         gate.set()
     events = _collect_until(server, session_id)
-    assert events[-1]["event"] in ("turn.cancelled", "turn.failed")
+    ended = {"stop": "turn.cancelled", "failure": "turn.failed", "complete": "turn.completed"}
+    assert events[-1]["event"] == ended[ending]
     after = services.sessions.show(session_id)
     assert after.permission_profile == "read-only"
     assert after.mode == "plan"
     assert after.title == "Lo que el dueño puso"
     assert after.model_id == second
     assert after.current_cwd == str(elsewhere)
-    assert after.state == "interrupted"
+    assert (after.state == "interrupted") is (ending != "complete")
 
 
 @pytest.mark.parametrize("how", ["queued", "refused"])
