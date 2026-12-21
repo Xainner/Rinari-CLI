@@ -1,0 +1,360 @@
+"""Presencia turned off is off (owner, 0.4.6).
+
+Nothing but the owner's own typing starts a turn in her conversation while she
+is off: no watched chat's report, environment errand's report, child's report,
+ended process, connector job, scheduled run, channel message or autonomy wake.
+What came for her meanwhile is kept and reaches her once she is on again. Her
+automation turn in flight stops when she is turned off; the owner's own turn
+finishes.
+"""
+
+from __future__ import annotations
+
+import itertools
+import json
+import threading
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from rinari.application.provider_service import AddProviderInput
+from rinari.application.services import build_services
+from rinari.children.store import ChildRecord
+from rinari.cli import agent_runtime
+from rinari.engine_protocol.protocol import CAPABILITIES
+from rinari.engine_protocol.server import EngineServer
+from rinari.models.types import ModelRequest, ModelResponse, ProviderCapabilities, StopReason
+
+
+@pytest.fixture
+def services(app_ctx, tmp_path):
+    user_home = tmp_path / "home"
+    user_home.mkdir()
+    container = build_services(app_ctx, user_home=user_home)
+    container.providers.add(
+        AddProviderInput(
+            alias="fake",
+            provider_type="openai",
+            endpoint="http://127.0.0.1:9/v1",
+            secret="dummy-secret-not-real",
+        )
+    )
+    container.models.add("fake", "fake-model-1", "fake-one")
+    container.providers.use("fake")
+    return container
+
+
+@pytest.fixture
+def server(services, tmp_path):
+    engine = EngineServer(services, user_home=tmp_path / "home")
+    yield engine
+    engine.close()
+
+
+_ids = itertools.count(1)
+
+
+def _call(server, method, params=None):
+    line = {"id": f"off{next(_ids)}", "method": method, "params": params or {}}
+    response = server.handle_line(json.dumps(line))
+    assert response is not None
+    return response
+
+
+def _ok(response):
+    assert response["ok"], response
+    return response["result"]
+
+
+class _Model:
+    """Scripted answers; held while `hold` is clear."""
+
+    def __init__(self, *answers: str, hold: threading.Event | None = None) -> None:
+        self.answers = list(answers)
+        self.requests: list[ModelRequest] = []
+        self.hold = hold
+
+    def capabilities(self) -> ProviderCapabilities:
+        return ProviderCapabilities(streaming=False, tool_calls=True, structured_output=True)
+
+    def invoke(self, request: ModelRequest) -> ModelResponse:
+        self.requests.append(request)
+        if self.hold is not None:
+            self.hold.wait(10)
+        return ModelResponse(content=self.answers.pop(0), stop_reason=StopReason.END_TURN)
+
+
+@pytest.fixture
+def model(monkeypatch):
+    fake = _Model()
+    monkeypatch.setattr(agent_runtime, "_caller_for", lambda services, record: fake)
+    return fake
+
+
+@pytest.fixture
+def frames(server):
+    seen: list[dict] = []
+    server._turns.add_observer(seen.append)
+    return seen
+
+
+def _said(model: _Model) -> str:
+    return "\n".join(str(m.content or "") for request in model.requests for m in request.messages)
+
+
+def _presence(server) -> str:
+    return _ok(_call(server, "presence.set", {"enabled": True}))["presence"]["session"]["id"]
+
+
+def _switch(server, on: bool) -> None:
+    _ok(_call(server, "presence.set", {"enabled": on}))
+
+
+def _wait(until, timeout: float = 20.0) -> None:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if until():
+            return
+        time.sleep(0.02)
+    raise AssertionError("timed out")
+
+
+def _idle(server, session_id: str) -> None:
+    _wait(lambda: not server._turns.has_active_turn(session_id))
+
+
+def _nothing_started(server, model: _Model, session_id: str) -> None:
+    time.sleep(0.2)  # a turn would have started by now, on its own thread
+    assert model.requests == []
+    assert not server._turns.has_active_turn(session_id)
+
+
+def test_the_owner_still_talks_to_her_while_she_is_off(server, model) -> None:
+    me = _presence(server)
+    _switch(server, False)
+    model.answers.append("Aquí estoy.")
+    _ok(_call(server, "session.turn.start", {"session_id": me, "message": "hola"}))
+    _idle(server, me)
+    assert len(model.requests) == 1
+
+
+def test_a_channel_message_for_her_is_refused_with_a_code(server, model) -> None:
+    me = _presence(server)
+    _switch(server, False)
+
+    def start(operation_id: str, when_busy: str) -> dict:
+        return _call(
+            server,
+            "operation.start",
+            {
+                "operation_id": operation_id,
+                "session_id": me,
+                "message": "¿qué hay hoy?",
+                "memory_origin": "owner_channel",
+                "channel": {"binding_id": "telegram:1", "capabilities": ["channel.reply"]},
+                "when_busy": when_busy,
+            },
+        )
+
+    for when_busy in ("refuse", "queue"):
+        refused = start(f"gw-{when_busy}", when_busy)
+        assert refused["ok"] is False
+        assert refused["error"]["code"] == "PRESENCE_OFF"
+        assert refused["error"]["details"] == {"session_id": me}
+        # Nothing was kept of it: the same message can come again once she is on.
+        assert server._turns.operations.get(f"gw-{when_busy}") is None
+    _nothing_started(server, model, me)
+    assert CAPABILITIES["presence_off_v1"] is True
+    _switch(server, True)
+    model.answers.append("Nada pendiente.")
+    _ok(start("gw-refuse", "queue"))
+    _idle(server, me)
+    assert len(model.requests) == 1
+
+
+def test_a_watched_chats_report_waits_for_her_and_reaches_her_once_on(
+    server, services, model, tmp_path
+) -> None:
+    me = _presence(server)
+    chat = services.sessions.new(tmp_path, forced_chat=True, title="Despliegue")
+    services.ctx.db.execute(
+        "INSERT INTO chat_watches (watcher_session_id, session_id, turn_id, state, created_at, "
+        "updated_at) VALUES (?, ?, 'turn_gone', 'watching', 't0', 't0')",
+        (me, chat.id),
+    )
+    _switch(server, False)
+    server._turns.hands.recover()  # its turn ended: the report is ready
+    _nothing_started(server, model, me)
+    [row] = services.ctx.db.query("SELECT state FROM chat_watches", ())
+    assert row["state"] == "reported"
+    model.answers.append("El despliegue se cortó; lo miro.")
+    _switch(server, True)
+    _idle(server, me)
+    assert len(model.requests) == 1
+    assert "«Despliegue»" in _said(model)
+
+
+def test_an_environment_errands_report_waits_for_her_and_reaches_her_once_on(server, model) -> None:
+    me = _presence(server)
+    server._turns.errands.store.out_insert(
+        {
+            "errand_id": "err_off",
+            "session_id": me,
+            "turn_id": "turn_x",
+            "environment_id": "env_pc",
+            "environment_name": "PC de casa",
+            "instruction": "Busca el informe",
+        }
+    )
+    _switch(server, False)
+    reported = _call(
+        server,
+        "environment.errand.report",
+        {"errand_id": "err_off", "state": "done", "report": {"text": "Found C:/Docs/a.pdf"}},
+    )
+    assert _ok(reported) == {"status": "recorded"}
+    _nothing_started(server, model, me)
+    model.answers.append("Tu informe está en la PC.")
+    _switch(server, True)
+    _idle(server, me)
+    assert len(model.requests) == 1
+    assert "Found C:/Docs/a.pdf" in _said(model)
+
+
+def test_a_childs_report_waits_for_her_and_reaches_her_once_on(
+    server, services, model, tmp_path
+) -> None:
+    me = _presence(server)
+    child = services.sessions.new(tmp_path, forced_chat=True, title="Análisis")
+    store = server._turns.children.store
+    store.insert(ChildRecord(child_session_id=child.id, parent_session_id=me, origin="start"))
+    _switch(server, False)
+    store.set_state(child.id, "completed", {"text": "ANÁLISIS LISTO"})
+    assert server._turns.children.wake(me) is None
+    _nothing_started(server, model, me)
+    model.answers.append("El análisis quedó.")
+    _switch(server, True)
+    _idle(server, me)
+    assert len(model.requests) == 1
+    assert "«Análisis»" in _said(model)
+
+
+def test_an_ended_process_or_a_job_does_not_wake_her_and_autonomy_cannot(server, model) -> None:
+    me = _presence(server)
+    _switch(server, False)
+    ended = SimpleNamespace(name="build", id="proc_1", exit_code=0)
+    server._turns._wake_after_exit(me, SimpleNamespace(pending_wakes=lambda: [ended]))
+    # A connector job's watch tries again later, as with a busy turn.
+    job = {"kind": "automation", "source": "job_done"}
+    assert server._turns.wake(me, "The job is done.", job, "job") == "busy"
+    # Even a path that forgot to look is refused where turns start.
+    autonomy = server._turns.autonomy
+    autonomy._presence_id = me
+    started = autonomy._start_turn(
+        trigger="order", order=None, reason="x", message="m", display="d", rows=[], now=1.0
+    )
+    assert started is False
+    _nothing_started(server, model, me)
+    # On again, the ended process wakes her once.
+    model.answers.append("El build terminó bien.")
+    _switch(server, True)
+    _idle(server, me)
+    assert len(model.requests) == 1
+    assert "Background work you asked to be woken for ended: build" in _said(model)
+
+
+def _here(server, session_id: str) -> dict:
+    task = {
+        "name": "Recordar la factura",
+        "kind": "agent",
+        "schedule": {"kind": "interval", "minutes": 30},
+        "prompt": "Recuérdale al dueño pagar la factura.",
+        "target": "this_conversation",
+        "session_id": session_id,
+    }
+    return _ok(_call(server, "schedule.create", {"task": task}))["task"]
+
+
+def _due(server, task: dict) -> float:
+    return server._services.schedules.get(task["id"])["next_run_at"] + 1
+
+
+def test_a_scheduled_run_in_her_conversation_is_blocked_while_she_is_off(
+    server, model, frames
+) -> None:
+    me = _presence(server)
+    task = _here(server, me)
+    water = {
+        "name": "Agua",
+        "kind": "reminder",
+        "schedule": {"kind": "interval", "minutes": 30},
+        "prompt": "Toma agua.",
+    }
+    reminder = _ok(_call(server, "schedule.create", {"task": water}))["task"]
+    _switch(server, False)
+    runs = server._schedule.tick(max(_due(server, task), _due(server, reminder)))
+    repo = server._services.ctx.schedule_repo
+    by_task = {repo.run(run_id)["task_id"]: repo.run(run_id) for run_id in runs}
+    blocked = by_task[task["id"]]
+    assert (blocked["status"], blocked["reason"]) == ("blocked", "presence_off")
+    # The desktop hears it as a problem, like any run that could not run.
+    [told] = [
+        f["payload"]
+        for f in frames
+        if f.get("event") == "schedule.run.completed" and f["payload"]["run_id"] == blocked["id"]
+    ]
+    assert told["status"] == "blocked" and told["reason"] == "presence_off"
+    assert "quiet" not in told
+    # A reminder only tells the owner: it still does.
+    assert by_task[reminder["id"]]["status"] == "completed"
+    _nothing_started(server, model, me)
+
+
+def test_a_run_waiting_in_her_queue_does_not_start_once_she_is_off(server, model) -> None:
+    hold = threading.Event()
+    model.hold = hold
+    model.answers.append("Hola.")
+    me = _presence(server)
+    _ok(_call(server, "session.turn.start", {"session_id": me, "message": "hola"}))
+    _wait(lambda: len(model.requests) == 1)
+    task = _here(server, me)
+    [run_id] = server._schedule.tick(_due(server, task))
+    repo = server._services.ctx.schedule_repo
+    assert repo.run(run_id)["status"] == "queued"
+    _switch(server, False)
+    # The owner's own turn goes on.
+    assert server._turns.has_active_turn(me)
+    hold.set()
+    _wait(lambda: repo.run(run_id)["status"] != "queued")
+    _idle(server, me)
+    run = repo.run(run_id)
+    assert (run["status"], run["reason"]) == ("blocked", "presence_off")
+    time.sleep(0.2)
+    assert len(model.requests) == 1
+    assert all(m.content != task["prompt"] for request in model.requests for m in request.messages)
+
+
+def test_turning_her_off_stops_her_automation_turn_in_flight(server, model, frames) -> None:
+    hold = threading.Event()
+    model.hold = hold
+    model.answers.append("Sigo con eso.")
+    me = _presence(server)
+    exited = {"kind": "automation", "source": "process_exit"}
+    assert server._turns.wake(me, "[Rinari] The build ended.", exited, "build") == "started"
+    _wait(lambda: len(model.requests) == 1)
+
+    def ends() -> list[str]:
+        return [
+            f.get("event")
+            for f in frames
+            if f.get("event") in ("turn.completed", "turn.failed", "turn.cancelled")
+            and (f.get("payload") or {}).get("session_id") == me
+        ]
+
+    _switch(server, False)
+    # It ends while its model call is still out, as a stopped turn does.
+    _wait(lambda: ends() != [], timeout=10)
+    hold.set()
+    _idle(server, me)
+    assert ends() == ["turn.cancelled"]

@@ -237,6 +237,11 @@ class ScheduleService:
         # Set by the Engine server: a task a model changed or removed with its
         # tools (`schedule.changed`, so the desktop's lists follow).
         self.on_changed: Callable[[str, str], None] | None = None
+        # Set by the Engine server: the runs of a task cancelled, switched off
+        # or deleted that waited in a conversation's queue (already cancelled
+        # here) leave that queue. Without an Engine (the terminal) the queue
+        # it holds finds them cancelled when it gets to them.
+        self.on_runs_cancelled: Callable[[dict[str, Any], list[dict[str, Any]]], None] | None = None
         # Rinari Agency: checks where an agent's rule delivers (`deliver_to`)
         # and returns it with ids; raises ValueError with a safe message.
         self.check_delivery: Callable[[str, Any], dict[str, Any]] | None = None
@@ -454,10 +459,24 @@ class ScheduleService:
             # Still off, and not by the owner's hand now: who paused it stays known
             # («Detener a todos» switches back on only what it switched off).
             task["paused_by"] = current.get("paused_by")
-        return self.view(self._repo.save(task_id, task))
+        saved = self.view(self._repo.save(task_id, task))
+        if "enabled" in patch and not saved["enabled"]:
+            # Switched off is stopped: a run that waits for its conversation does
+            # not start later. Also when it was already off (a one-time task
+            # switches off as it fires, while its run may still wait).
+            self._cancel_waiting(saved)
+        return saved
 
     def delete(self, task_id: str) -> bool:
+        task = self._repo.get(task_id)
+        if task is not None:
+            self._cancel_waiting(task)
         return self._repo.delete(task_id)
+
+    def _cancel_waiting(self, task: dict[str, Any]) -> None:
+        runs = self._repo.cancel_queued_runs(task["id"], self._clock.now())
+        if runs and self.on_runs_cancelled is not None:
+            self.on_runs_cancelled(task, runs)
 
     def add_grant(self, task_id: str, capability: str, target: str | None) -> dict[str, Any]:
         task = self.get(task_id)

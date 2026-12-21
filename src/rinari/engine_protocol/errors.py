@@ -26,6 +26,9 @@ RESPONSE_TOO_LARGE = "RESPONSE_TOO_LARGE"
 # Rinari Agency: the conversation's agent spent its daily budget, or was archived.
 AGENT_OVER_BUDGET = "AGENT_OVER_BUDGET"
 AGENT_ARCHIVED = "AGENT_ARCHIVED"
+# Presencia is turned off: only the owner's own typing starts a turn in her
+# conversation (a channel message or an automation does not).
+PRESENCE_OFF = "PRESENCE_OFF"
 
 
 class EngineProtocolError(Exception):

@@ -1086,9 +1086,20 @@ running or messages waiting, the run is `queued` in the conversation's queue,
 whose entries carry their `origin` and `display_message`; it starts when the
 queue reaches it, a queue lost with the Engine is filled again on the next
 start (within the 12 h window), and `session.queue.clear` ends it `cancelled`
-(`cancelled_by_owner`). An archived conversation is used as it is and stays
-archived; a deleted one fails the run (`conversation_deleted`) and switches
-the task off. A conversation left out of memory still runs.
+(`cancelled_by_owner`). Cancelling, switching off or deleting the task, from
+any place (`schedule.update/delete`, the model's `schedule.update/cancel`,
+`rinari schedule disable/remove`, an Agency pause), ends its queued runs
+`cancelled` (`cancelled_by_owner`) in the database at once; the Engine takes
+them out of its queue, and before a queued run starts it checks that its row
+is still `queued` and its task still exists (not that it is switched on: a
+one-time task switches off as it fires). A run cancelled by another process
+is announced with `schedule.run.completed` (`quiet: true`) when the queue
+reaches it, and a restart does not bring it back. An archived conversation
+is used as it is and stays archived; a deleted one fails the run
+(`conversation_deleted`) and switches the task off. A conversation left out
+of memory still runs. In Presencia's conversation while she is turned off
+(`presence_off_v1`) the run does not start: it ends `blocked` with reason
+`presence_off`, announced like any other problem.
 Rinari Agency audit (`agency_audit_v1`, 2026-10-21). A chain of work stops
 at 8 hops (D-31; 5 mentions per message, 20 deliveries per chain). Whatever
 stops it (`too_many_hops`, `too_many_mentions`, `too_many_deliveries`,
@@ -1119,7 +1130,31 @@ the agents waiting for an approval plus those two. `agency.resume` →
 blocked go back as they were (in progress → pending) and the rules it paused
 (`paused_by: "agency_stop"`) are switched on again; errands a cut turn left
 during the stop, and rules the owner switched off, stay. While halted, the
-owner's own message in an agent's chat runs; nothing else wakes.
+owner's own message in an agent's chat runs; nothing else wakes. The owner
+acting in one team while its profile is halted (`agency.office.post`,
+`agency.errand.create`, `agency.errand.retry`, `agency.flow.start`, once the
+request is accepted: a refused one resumes nothing) puts that team alone
+back to work (0.4.6): what the stop blocked or paused of it goes back as
+with `agency.resume`, the other teams stay stopped and `agency.status`
+still says `stopped` until `agency.resume`. A new `agency.stop_all` stops
+it again. `agency.team.list` entries add `halted` (nothing of the team
+starts now: stopped alone, archived, or its profile halted and the owner did
+not go back to work in it).
+Flows (`agency_team_work_v1`): cancelling a run (`agency.flow.run.cancel`,
+deleting its flow, archiving its team) ends it `cancelled` first, then every
+errand of it and of its chain, in any team and a delivered one too, ends
+`cancelled`, the turns working in that chain are cut and what was queued for
+it is dropped. Reviewing an errand of a run that no longer runs is refused,
+and neither its errands nor a waiting review start. A cancelled errand
+settles its step like an accepted one: the run goes on, or ends `cancelled`
+when nothing of the step was accepted; a step nobody of the team can do any
+more ends it too. A run keeps the flow as it was when it started (0.4.6):
+editing the flow (`agency.flow.save`, or the chief's `flow.save` with the
+same name) changes no step, doer or approval of a run in progress, and the
+run's `flow`, `steps` and `step_name` stay those it started with; runs in
+progress when the Engine updates keep the flow they had then. A step saved
+with no `approval` is the chief's to approve (`chief`); a saved flow keeps
+the approvals it stored.
 `agency.agent.archive` → `{agent, left_teams, paused_rules}`: it leaves every
 team (as `agency.team.leave`: turn cut, errands to the chief, next member as
 chief), its rules are paused (`paused_by: "agent_archived"`) and its running
@@ -5247,6 +5282,32 @@ reason?}`.
   review it. She reviews only the errands she left.
 - `presence.set` takes `enabled`, `chat_permissions`, `autonomy` (below), or
   any of them; none → `INVALID_PARAMS`.
+
+### Turned off is off (`presence_off_v1`, 0.4.6)
+
+With `presence.set {enabled: false}` nothing calls the model in her
+conversation except the owner's own typing (`session.turn.start` from the app
+or a window of the server, voice included).
+
+- A message from a channel bound to her conversation (`operation.start` with
+  a `channel`, or any `memory_origin` other than `interactive`, with
+  `when_busy` `queue` too) is refused with `PRESENCE_OFF` (`details:
+  {session_id}`), before anything is claimed or queued: the same
+  `operation_id` can be sent again once she is on. A channel operation that
+  was already waiting in her queue ends with `turn.failed` and that code.
+- A scheduled run there ends `blocked` (`presence_off`); a reminder still
+  notifies.
+- A watched chat's report, an environment errand's report, a child's report,
+  an Agency errand's delivery, a process that ended with `notify=wake` and a
+  connector job's watch wait for her (kept as when she is busy). Autonomy
+  stays off as before.
+- Turning her off stops an automation turn in flight in her conversation
+  (`turn.cancelled`; an autonomous one is kept as `cancelled`, as with the
+  brake). The owner's own turn, typed or from a channel, finishes.
+- Turning her on again (`enabled: true` after `false`) wakes her once with
+  what waited: the first report starts a turn and the others join it.
+- `autonomy.paused` is unchanged: paused, reports of the chats she watches
+  still wake her.
 
 ## Presencia's autonomy (`presence_autonomy_v1`, idea-presencia §5)
 

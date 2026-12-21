@@ -155,3 +155,35 @@ def test_existing_memories_start_as_used_at_their_last_change(db_path, tmp_path)
     for table, memory_id in (("user_memory", "mem_u"), ("project_memory", "mem_p")):
         row = db.query_one(f"SELECT last_used_at FROM {table} WHERE id = ?", (memory_id,))
         assert row["last_used_at"] == changed
+
+
+def test_a_running_flow_run_keeps_its_flow_from_the_upgrade_on(db_path, tmp_path):
+    """0.4.6: a run in progress when the Engine updates takes its flow as it is then,
+    approvals unchanged, and a later edit of the flow does not reach it."""
+    import json
+
+    from rinari.storage.repositories.agency import TeamRepository
+
+    clock = _clock()
+    staged = _stage_migrations(tmp_path, 82)
+    db = Database(db_path)
+    MigrationRunner(db, clock, directory=staged).migrate()
+    steps = [{"name": "Uno", "agents": ["agt_1"], "instructions": "", "approval": "auto"}]
+    db.execute(
+        "INSERT INTO agency_flows (id, team_id, name, description, steps_json, created_at, "
+        "updated_at) VALUES ('flow_1', 'team_1', 'Pieza', 'Algo', ?, 1, 1)",
+        (json.dumps(steps),),
+    )
+    for run_id, status in (("run_live", "running"), ("run_done", "done")):
+        db.execute(
+            "INSERT INTO agency_flow_runs (id, flow_id, team_id, status, chain_id, created_at, "
+            "updated_at) VALUES (?, 'flow_1', 'team_1', ?, 'chain_1', 1, 1)",
+            (run_id, status),
+        )
+    MigrationRunner(db, clock).migrate()
+    repo = TeamRepository(db)
+    live = repo.flow_run("run_live")
+    assert live["definition"] == {"name": "Pieza", "description": "Algo", "steps": steps}
+    assert repo.flow_run("run_done")["definition"] is None
+    db.execute("UPDATE agency_flows SET steps_json = '[]' WHERE id = 'flow_1'")
+    assert repo.flow_run("run_live")["definition"]["steps"] == steps

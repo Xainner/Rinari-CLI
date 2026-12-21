@@ -647,3 +647,134 @@ def test_schedule_update_takes_its_fields_at_the_top_level_too(server) -> None:
     assert _ok(canonical)["task"]["name"] == "Anidada"
     empty = _call(server, "schedule.update", {"task_id": task["id"]})
     assert empty["ok"] is False and "patch" in empty["error"]["message"]
+
+
+# -- a cancelled run never starts (stop means stop, 0.4.6) -------------------------------
+
+
+def _prompts(fake: FakeModel, prompt: str) -> int:
+    """How many requests carried the task's prompt."""
+    return sum(any(m.content == prompt for m in request.messages) for request in fake.requests)
+
+
+def _queued_behind_the_owner(server, monkeypatch):
+    gate = threading.Event()
+    fake = FakeModel(["al dueño", "de la tarea"], gate=gate)
+    monkeypatch.setattr(agent_runtime, "_caller_for", lambda services, rec: fake)
+    session_id = _ok(_call(server, "session.create", {"chat": True}))["session"]["id"]
+    _ok(_call(server, "session.turn.start", {"session_id": session_id, "message": "hola"}))
+    task = _here(server, session_id)
+    [run_id] = server._schedule.tick(_due(server, task["id"]))
+    assert _run(server, run_id)["status"] == "queued"
+    return gate, fake, session_id, task, run_id
+
+
+def _idle(server, session_id) -> None:
+    _wait(
+        lambda: (
+            not server.turns.has_active_turn(session_id)
+            and server.turns.queue_list(session_id)["pending"] == 0
+        )
+    )
+
+
+def test_a_run_the_chat_cancels_while_it_waits_never_reaches_the_model(server, monkeypatch) -> None:
+    gate, fake, session_id, task, run_id = _queued_behind_the_owner(server, monkeypatch)
+    owner = SimpleNamespace(session_id=session_id, origin_kind="user")
+    assert _tools(server._services)["schedule.cancel"].handler({"task": task["id"]}, owner).ok
+    assert server.turns.queue_list(session_id)["pending"] == 0
+    assert _run(server, run_id) is None  # gone with its task
+    gate.set()
+    _idle(server, session_id)
+    time.sleep(0.2)
+    assert _prompts(fake, task["prompt"]) == 0
+    assert len(fake.requests) == 1
+
+
+def test_a_run_the_chat_switches_off_while_it_waits_ends_cancelled(server, monkeypatch) -> None:
+    gate, fake, session_id, task, run_id = _queued_behind_the_owner(server, monkeypatch)
+    owner = SimpleNamespace(session_id=session_id, origin_kind="user")
+    tools = _tools(server._services)
+    assert tools["schedule.update"].handler({"task": task["id"], "enabled": False}, owner).ok
+    run = _run(server, run_id)
+    assert (run["status"], run["reason"]) == ("cancelled", "cancelled_by_owner")
+    gate.set()
+    _idle(server, session_id)
+    time.sleep(0.2)
+    assert _prompts(fake, task["prompt"]) == 0
+
+
+@pytest.mark.parametrize("command", ["remove", "disable"])
+def test_a_run_the_terminal_cancels_while_it_waits_never_reaches_the_model(
+    server, monkeypatch, command
+) -> None:
+    """The terminal is another process: it cannot reach the Engine's queue, so the
+    queue checks the database before the run starts."""
+    from typer.testing import CliRunner
+
+    from rinari.cli.main import app as cli
+
+    gate, fake, session_id, task, run_id = _queued_behind_the_owner(server, monkeypatch)
+    result = CliRunner().invoke(cli, ["schedule", command, task["id"]], catch_exceptions=False)
+    assert result.exit_code == 0, result.output
+    gate.set()
+    _idle(server, session_id)
+    time.sleep(0.2)
+    assert _prompts(fake, task["prompt"]) == 0
+    assert len(fake.requests) == 1
+    run = _run(server, run_id)
+    assert run is None or run["status"] == "cancelled"
+
+
+@pytest.mark.parametrize("by", ["chat", "terminal"])
+def test_a_run_switched_off_while_the_engine_was_down_does_not_come_back(
+    server, monkeypatch, by
+) -> None:
+    from typer.testing import CliRunner
+
+    from rinari.cli.main import app as cli
+
+    fake = FakeModel(["de vuelta"])
+    monkeypatch.setattr(agent_runtime, "_caller_for", lambda services, rec: fake)
+    session_id = _ok(_call(server, "session.create", {"chat": True}))["session"]["id"]
+    task = _here(server, session_id)
+    repo = server._services.ctx.schedule_repo
+    now = server._services.ctx.clock.now()
+    # It waited in a queue that died with the Engine.
+    repo.save_run(
+        "run_waiting",
+        task_id=task["id"],
+        status="queued",
+        trigger="schedule",
+        scheduled_for=now,
+        session_id=session_id,
+    )
+    if by == "chat":
+        owner = SimpleNamespace(session_id=session_id, origin_kind="user")
+        handler = _tools(server._services)["schedule.update"].handler
+        assert handler({"task": task["id"], "enabled": False}, owner).ok
+    else:
+        result = CliRunner().invoke(cli, ["schedule", "disable", task["id"]])
+        assert result.exit_code == 0, result.output
+    # The Engine starts again: only what still waits is brought back.
+    server._schedule._recovered = False
+    server._schedule.tick(now)
+    time.sleep(0.2)
+    assert _run(server, "run_waiting")["status"] == "cancelled"
+    assert not server.turns.has_active_turn(session_id)
+    assert fake.requests == []
+
+
+def test_a_one_time_run_still_starts_from_the_queue(server, monkeypatch) -> None:
+    """A one-time task switches off as it fires: its waiting run is not cancelled."""
+    gate = threading.Event()
+    fake = FakeModel(["al dueño", "de la tarea"], gate=gate)
+    monkeypatch.setattr(agent_runtime, "_caller_for", lambda services, rec: fake)
+    session_id = _ok(_call(server, "session.create", {"chat": True}))["session"]["id"]
+    _ok(_call(server, "session.turn.start", {"session_id": session_id, "message": "hola"}))
+    task = _here(server, session_id, schedule={"kind": "once", "after": {"minutes": 30}})
+    [run_id] = server._schedule.tick(_due(server, task["id"]))
+    assert server._services.schedules.get(task["id"])["enabled"] is False
+    gate.set()
+    run = _finished(server, run_id)
+    assert run["status"] == "completed" and run["summary"] == "de la tarea"

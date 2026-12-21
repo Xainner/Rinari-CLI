@@ -487,6 +487,9 @@ class TeamService:
         errand = self.errand(errand_id)
         if errand["status"] != "delivered":
             raise AgencyError("Only a delivered errand can be reviewed.")
+        if self.run_stopped(errand):
+            # Sent back, it would be done again for a flow that no longer runs.
+            raise AgencyError("Its flow run is no longer running: there is nothing to review.")
         now = self._clock.now()
         if accepted:
             saved = self._repo.save_errand(
@@ -584,6 +587,15 @@ class TeamService:
             },
             profile,
         )
+
+    def run_stopped(self, errand: dict[str, Any]) -> bool:
+        """Whether the errand is a step of a flow run that no longer runs
+        (cancelled, or gone): no turn works on it any more."""
+        run_id = errand.get("production_run_id")
+        if not run_id:
+            return False
+        run = self._repo.flow_run(run_id)
+        return run is None or run["status"] != "running"
 
     def cancel(self, errand_id: Any) -> dict[str, Any]:
         errand = self.errand(errand_id)

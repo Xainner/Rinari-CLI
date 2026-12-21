@@ -148,12 +148,32 @@ class ScheduleRepository:
         """Turn a task on or off without validating it again («Detener a todos»).
 
         `paused_by` says who switched it off when it was not the owner, so
-        resuming switches back on only what that pause switched off.
+        resuming switches back on only what that pause switched off. Switched
+        off, its runs still waiting in a conversation's queue are cancelled.
         """
-        self._db.execute(
-            "UPDATE scheduled_tasks SET enabled = ?, paused_by = ?, updated_at = ? WHERE id = ?",
-            (int(enabled), None if enabled else paused_by, updated_at, task_id),
-        )
+        with self._db.transaction():
+            self._db.execute(
+                "UPDATE scheduled_tasks SET enabled = ?, paused_by = ?, updated_at = ? "
+                "WHERE id = ?",
+                (int(enabled), None if enabled else paused_by, updated_at, task_id),
+            )
+            if not enabled:
+                self.cancel_queued_runs(task_id, updated_at)
+
+    def cancel_queued_runs(
+        self, task_id: str, finished_at: float, reason: str = "cancelled_by_owner"
+    ) -> list[dict[str, Any]]:
+        """A task cancelled, switched off or deleted: its runs that still wait in a
+        conversation's queue end cancelled here, whatever process holds that
+        queue (the terminal cannot reach the Engine's). Returns them as they were."""
+        runs = self.queued_runs_of(task_id)
+        if runs:
+            self._db.execute(
+                "UPDATE scheduled_runs SET status = 'cancelled', finished_at = ?, reason = ? "
+                "WHERE task_id = ? AND status = 'queued'",
+                (finished_at, reason, task_id),
+            )
+        return runs
 
     def set_watch_fingerprint(self, task_id: str, fingerprint: str) -> None:
         """What a watched folder looked like at its last check (kept across restarts)."""

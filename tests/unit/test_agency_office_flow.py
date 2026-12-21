@@ -10,6 +10,8 @@ the posts presented with file.present never showed in the office.
 
 from __future__ import annotations
 
+import pytest
+
 from tests.unit.test_agency_teams import (  # noqa: F401  (fixtures)
     _agent,
     _call,
@@ -385,6 +387,107 @@ def test_the_owner_writing_in_a_stopped_teams_office_resumes_it(server, turns, m
     before = len(turns)
     _ok(_call(server, "agency.office.post", {"team_id": team["id"], "text": "@Writer sigue"}))
     assert len(turns) == before + 1
+
+
+# -- «Detener a todos»: the owner goes back to work in one team (0.4.6) ------------------------
+
+
+def _two_stopped_teams(server, turns, monkeypatch):
+    """Two teams of the profile, each with an errand at work, then «Detener a todos»."""
+    team, writer, image, video = _studio(server)
+    other, _o_writer, o_image, _o_video = _studio(server)
+    held = {}
+    for each, agent in ((team, image), (other, o_image)):
+        errand = {"title": "Algo", "to_agent_id": agent["id"]}
+        made = _ok(_call(server, "agency.errand.create", {"team_id": each["id"], "errand": errand}))
+        held[each["id"]] = made["errand"]["id"]
+    rule = _rule_in_post(server, writer, _post(team, writer))
+    other_rule = _rule_in_post(server, _o_writer, _post(other, _o_writer), name="Otra")
+    monkeypatch.setattr(server._turns, "cancel_turn", lambda sid, **kw: None)
+    _ok(_call(server, "agency.stop_all", {}))
+    for each, agent in ((team, image), (other, o_image)):
+        _finish(server, _post(each, agent), None, name="turn.cancelled")
+    return team, other, held, (rule, other_rule), (writer, image, video)
+
+
+def _sessions(team) -> set[str]:
+    return {post["session_id"] for post in team["posts"]}
+
+
+def _status(server, errand_id: str) -> str:
+    return server._services.ctx.team_repo.errand(errand_id)["status"]
+
+
+def _halted(server) -> dict[str, bool]:
+    return {t["id"]: t["halted"] for t in _ok(_call(server, "agency.team.list", {}))["teams"]}
+
+
+@pytest.mark.parametrize("act", ["office", "errand", "retry", "flow"])
+def test_acting_in_one_team_after_stop_all_resumes_that_team_alone(
+    server, turns, monkeypatch, act
+) -> None:
+    team, other, held, (rule, other_rule), (writer, _image, _video) = _two_stopped_teams(
+        server, turns, monkeypatch
+    )
+    if act == "flow":
+        flow = {"name": "Pieza", "steps": [{"name": "Uno", "agents": ["Image"]}]}
+        _ok(_call(server, "agency.flow.save", {"team_id": team["id"], "flow": flow}))
+    before = len(turns)
+    if act == "office":
+        _ok(_call(server, "agency.office.post", {"team_id": team["id"], "text": "@Writer sigue"}))
+    elif act == "errand":
+        errand = {"title": "Otra cosa", "to_agent_id": writer["id"]}
+        _ok(_call(server, "agency.errand.create", {"team_id": team["id"], "errand": errand}))
+    elif act == "retry":
+        _ok(_call(server, "agency.errand.retry", {"errand_id": held[team["id"]]}))
+    else:
+        _ok(_call(server, "agency.flow.start", {"team_id": team["id"], "flow_id": "Pieza"}))
+    server._teams.tick()
+    started = {t["session_id"] for t in turns[before:]}
+    assert started and started <= _sessions(team)
+    # That team works again, with what the stop blocked or paused of it.
+    assert _status(server, held[team["id"]]) in ("pending", "in_progress")
+    schedules = server._services.ctx.schedule_repo
+    assert schedules.get(rule)["enabled"] is True
+    # The other team stays stopped until «Reanudar»; the Agency says it is stopped.
+    assert _status(server, held[other["id"]]) == "blocked"
+    assert schedules.get(other_rule)["enabled"] is False
+    assert _ok(_call(server, "agency.status", {}))["stopped"] is True
+    assert _halted(server) == {team["id"]: False, other["id"]: True}
+    # «Reanudar» puts the rest back to work.
+    _ok(_call(server, "agency.resume", {}))
+    assert _status(server, held[other["id"]]) == "in_progress"
+    assert _halted(server) == {team["id"]: False, other["id"]: False}
+
+
+def test_a_refused_owner_request_resumes_nothing(server, turns, monkeypatch) -> None:
+    team, other, held, (rule, _other_rule), _agents = _two_stopped_teams(server, turns, monkeypatch)
+    before = len(turns)
+    for method, params in (
+        ("agency.office.post", {"team_id": team["id"], "text": "   "}),
+        ("agency.errand.create", {"team_id": team["id"], "errand": {"title": ""}}),
+        ("agency.flow.start", {"team_id": team["id"], "flow_id": "No existe"}),
+        ("agency.errand.retry", {"errand_id": "errand_nope"}),
+    ):
+        assert _call(server, method, params)["ok"] is False, method
+    server._teams.tick()
+    assert turns[before:] == []
+    assert _status(server, held[team["id"]]) == "blocked"
+    assert server._services.ctx.schedule_repo.get(rule)["enabled"] is False
+    assert _halted(server) == {team["id"]: True, other["id"]: True}
+
+
+def test_a_new_stop_all_stops_a_team_the_owner_went_back_to_work_in(
+    server, turns, monkeypatch
+) -> None:
+    team, other, _held, _rules, _agents = _two_stopped_teams(server, turns, monkeypatch)
+    _ok(_call(server, "agency.office.post", {"team_id": team["id"], "text": "Sigan"}))
+    assert _halted(server)[team["id"]] is False
+    _ok(_call(server, "agency.stop_all", {}))
+    assert _halted(server) == {team["id"]: True, other["id"]: True}
+    before = len(turns)
+    server._teams.tick()
+    assert turns[before:] == []
 
 
 def test_a_team_or_agent_is_deleted_only_archived_and_takes_what_is_only_its(
