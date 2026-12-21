@@ -912,9 +912,11 @@ class PolicyEngine:
                 risk_class=risk_class,
                 target=target,
             )
-            hard = usual.action is PolicyAction.DENY or (
-                usual.action is PolicyAction.ASK and not usual.reusable
-            )
+            if usual.action is PolicyAction.DENY:
+                # The catastrophic list and private restoration data are
+                # refused in every mode: read-only never offers them.
+                return usual
+            hard = usual.action is PolicyAction.ASK and not usual.reusable
             runner = detect_test_runner(command or "")
             if (
                 runner is not None

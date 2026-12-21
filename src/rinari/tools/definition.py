@@ -301,10 +301,14 @@ class ClassifiedAction:
         cwd: str | None = None,
         cost_basis: str | None = None,
         mcp: Any = None,
+        grant_key: str | None = None,
     ) -> None:
         self.capability = capability
         self.target = target
         self.mode = mode
+        # What «allow for this conversation» binds to when that is narrower
+        # than the rule: an irreversible desktop effect in one app (effect|app).
+        self.grant_key = grant_key
         # MCP calls: the tool's annotations and the owner's setting
         # (policy.mcp_tools.McpToolFacts, C5).
         self.mcp = mcp
@@ -395,6 +399,10 @@ class ToolContext:
     # TurnState of the running turn (untrusted-content guard); None outside a
     # turn, which the policy reads as "nothing external seen".
     turn_state: Any = None
+    # `(ctx) -> ctx` with the session's permissions as they are now (profile,
+    # read profile, sandbox), for a turn whose owner may change them while it
+    # runs: the runtime applies it before each call. None: they stay fixed.
+    current_permissions: Any = None
     # Session-scoped PtyRegistry (tools.native.pty); None on platforms without
     # a POSIX pty or for CHAT sessions that disable interactive processes.
     pty: Any = None

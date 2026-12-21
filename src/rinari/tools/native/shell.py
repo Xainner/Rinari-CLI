@@ -557,15 +557,18 @@ def shell_exec(input: dict, ctx: ToolContext) -> ToolResult:
                 stdout.tail_text(),
                 stderr.tail_text(),
             )
-    if cancelled:
-        result = _fail(ToolErrorCode.CANCELLED, "Command cancelled", data=data)
-    elif timed_out:
-        result = _fail(
-            ToolErrorCode.TIMEOUT,
-            timeout_message(timeout),
-            retryable=True,
-            data=data,
-        )
+    if cancelled or timed_out:
+        code = ToolErrorCode.CANCELLED if cancelled else ToolErrorCode.TIMEOUT
+        message = "Command cancelled" if cancelled else timeout_message(timeout)
+        if _only_reads(input):
+            # Reading again reads the same: a timeout may simply be tried again.
+            result = _fail(code, message, retryable=timed_out, data=data)
+        else:
+            # It ran until it was stopped: part of it (a push, a deploy, a
+            # write) may be done, and repeating it could do it twice.
+            from rinari.tools.outcome import uncertain_data, uncertain_message
+
+            result = _fail(code, uncertain_message(message), data=uncertain_data(data))
     else:
         result = _ok(data)
     from dataclasses import replace
@@ -577,6 +580,17 @@ def _follow_ups(ctx: ToolContext) -> dict:
     from rinari.tools.native.process import _follow_ups as process_follow_ups
 
     return process_follow_ups(ctx)
+
+
+def _only_reads(input: dict) -> bool:
+    """A command that only lists, reads or searches (the read-only profile's test)."""
+    from rinari.policy.read_only_commands import reads_only
+    from rinari.tools.definition import command_text
+
+    try:
+        return reads_only(command_text(input))
+    except Exception:
+        return False
 
 
 def _not_recorded(input: dict, why: str) -> dict:

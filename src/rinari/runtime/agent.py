@@ -2505,23 +2505,38 @@ def _transient_failure(exc: BaseException) -> str | None:
     return None
 
 
+# HTTP statuses of a server that failed or is busy, not of a request it refused.
+_OUTAGE_STATUSES = frozenset({408, 409, 425})
+
+
 def _fallback_reason(exc: BaseException) -> str | None:
-    """A technical failure the fallback model may cover; never a content refusal."""
+    """An outage or a spent quota, which the fallback model may cover.
+
+    Moving the conversation to another provider is only for a provider that is
+    down, busy or out of quota. A request it refused (a plain 400), a rejected
+    credential (401/403) or a model it does not have says nothing about the
+    fallback and is the turn's failure: the history stays where it was.
+    """
     from rinari.providers.errors import ProviderError, ProviderErrorCode
     from rinari.shared.errors import NetworkError
 
     if isinstance(exc, ProviderError):
         covered = (
-            ProviderErrorCode.SERVER_ERROR,
             ProviderErrorCode.TIMEOUT,
             ProviderErrorCode.STREAM_INTERRUPTED,
             ProviderErrorCode.RATE_LIMIT,
             ProviderErrorCode.QUOTA_EXHAUSTED,
             ProviderErrorCode.MODEL_UNAVAILABLE,
-            ProviderErrorCode.MODEL_NOT_FOUND,
-            ProviderErrorCode.AUTH,
         )
-        return str(exc.error_code) if exc.error_code in covered else None
+        if exc.error_code in covered:
+            return str(exc.error_code)
+        if exc.error_code is ProviderErrorCode.SERVER_ERROR:
+            # A 4xx without a more precise category is a refused request,
+            # classified SERVER_ERROR only for want of another code.
+            status = (getattr(exc, "details", None) or {}).get("http_status")
+            if not isinstance(status, int) or status >= 500 or status in _OUTAGE_STATUSES:
+                return str(exc.error_code)
+        return None
     if isinstance(exc, NetworkError):
         return "NETWORK"
     return None

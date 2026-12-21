@@ -147,8 +147,44 @@ def test_shell_timeout_reports_its_origin(project) -> None:
     result = runtime.execute("shell.exec", {"argv": sleep, "timeout_s": 1}, ctx)
 
     assert result.error.code is ToolErrorCode.TIMEOUT
-    assert result.error.message == "Command exceeded timeout_s=1s and was terminated"
+    assert result.error.message.startswith("Command exceeded timeout_s=1s and was terminated")
     assert result.data["timeout"] == {"requested_s": 1, "effective_s": 1.0, "source": "argument"}
+
+
+def test_a_command_cut_by_its_timeout_may_have_done_part_of_its_work(project) -> None:
+    from rinari.tools.outcome import MAY_HAVE_HAPPENED
+
+    tmp_path, root, _ = project
+    ctx = _ctx(tmp_path, root, profile="full-access")
+    runtime, _ = _runtime(ctx, tmp_path, answer="y")
+    # Anything that is not a plain reader: a deploy, a push, a script.
+    work = [sys.executable, "-c", "import time; time.sleep(30)"]
+
+    result = runtime.execute("shell.exec", {"argv": work, "timeout_s": 1}, ctx)
+
+    assert result.error.code is ToolErrorCode.TIMEOUT
+    assert result.error.retryable is False
+    assert MAY_HAVE_HAPPENED in result.error.message
+    assert result.data["outcome"] == "unknown"
+
+
+def test_a_reading_command_cut_by_its_timeout_stays_retryable(project, monkeypatch) -> None:
+    from rinari.policy import read_only_commands
+    from rinari.tools.outcome import MAY_HAVE_HAPPENED
+
+    tmp_path, root, _ = project
+    ctx = _ctx(tmp_path, root, profile="full-access")
+    runtime, _ = _runtime(ctx, tmp_path, answer="y")
+    # The read-only profile's own test decides what only reads.
+    monkeypatch.setattr(read_only_commands, "reads_only", lambda command: True)
+    slow_read = [sys.executable, "-c", "import time; time.sleep(30)"]
+
+    result = runtime.execute("shell.exec", {"argv": slow_read, "timeout_s": 1}, ctx)
+
+    assert result.error.code is ToolErrorCode.TIMEOUT
+    assert result.error.retryable is True
+    assert MAY_HAVE_HAPPENED not in result.error.message
+    assert "outcome" not in result.data
 
 
 def test_effective_timeout_respects_the_tool_deadline(project) -> None:

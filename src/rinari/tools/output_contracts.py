@@ -121,7 +121,8 @@ FIELDS = {
     # «Rinari atiende tus mensajes» (plan 0.4.6 §11.2).
     "messages.setup": "messages:o",
     "messages.check": (
-        "who:s mode:s rule:o? replies_on_your_own_last_hour:i max_in_row:i may_send:b"
+        "who:s mode:s rule:o? replies_on_your_own_last_hour:i max_in_row:i may_send:b "
+        "ready:b? changed:a? do:s?"
     ),
     "messages.propose": "proposal:o status:s",
     "messages.sent": "reply:o",

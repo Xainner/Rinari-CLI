@@ -29,13 +29,15 @@ SETUP_DESCRIPTION = (
 CHECK_DESCRIPTION = (
     "The owner's rule for someone who wrote in an inbox: mode nothing, notify, judge, propose "
     "or auto, its instructions, and may_send (true only for auto while you have not answered "
-    "that person too many times on your own this hour). Check before answering anyone."
+    "that person too many times on your own this hour). Check before answering anyone. With "
+    "proposal_id, right before sending an approved reply: ready says whether the conversation "
+    "open in your tab (target_id) is the one it was approved for; send only when it is true."
 )
 PROPOSE_DESCRIPTION = (
     "Leave a reply for the owner to approve: who it answers, incoming (the message, in short), "
-    "text (the reply, as the owner would write it to that person). The owner sends it as is, "
-    "changes it or discards it; when they send it you are woken to send exactly that. Never "
-    "send a proposed reply yourself before that."
+    "text (the reply, as the owner would write it to that person), target_id (the tab with "
+    "that conversation). The owner sends it as is, changes it or discards it; when they send "
+    "it you are woken to send exactly that. Never send a proposed reply yourself before that."
 )
 SENT_DESCRIPTION = (
     "Record a reply you sent: who, text, inbox_id, or proposal_id for one you proposed that the "
@@ -44,6 +46,8 @@ SENT_DESCRIPTION = (
 )
 
 _ID = {"type": "string", "minLength": 1, "maxLength": 64}
+#: Her tab, as the browser tools name it.
+_TAB = {"type": "string", "minLength": 1, "maxLength": 200}
 _WHO = {"type": "string", "minLength": 1, "maxLength": 120}
 _TEXT = {"type": "string", "minLength": 1, "maxLength": 2000}
 _SHORT = {"type": "string", "maxLength": 600}
@@ -107,7 +111,13 @@ def message_tools(host: Any) -> list[ToolDefinition]:
             "messages.check",
             "messages",
             CHECK_DESCRIPTION,
-            {"inbox_id": _ID, "who": _WHO, "group": {"type": "boolean"}},
+            {
+                "inbox_id": _ID,
+                "who": _WHO,
+                "group": {"type": "boolean"},
+                "proposal_id": _ID,
+                "target_id": _TAB,
+            },
             ["inbox_id", "who"],
             host,
             acts=False,
@@ -123,6 +133,7 @@ def message_tools(host: Any) -> list[ToolDefinition]:
                 "thread": {"type": "string", "maxLength": 200},
                 "incoming": _SHORT,
                 "text": _TEXT,
+                "target_id": _TAB,
             },
             ["inbox_id", "who", "text"],
             host,
@@ -142,6 +153,7 @@ def message_tools(host: Any) -> list[ToolDefinition]:
                 "text": _TEXT,
                 "failed": {"type": "boolean"},
                 "error": {"type": "string", "maxLength": 300},
+                "target_id": _TAB,
             },
             [],
             host,

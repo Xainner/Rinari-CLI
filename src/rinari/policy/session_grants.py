@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import sqlite3
 import threading
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -38,6 +39,7 @@ class SessionGrants(list):
                     project_id=row["project_id"],
                     granted_at=row["granted_at"],
                     rule_id=row["rule_id"],
+                    grant_id=str(row["id"]),
                 )
             )
 
@@ -47,7 +49,7 @@ class SessionGrants(list):
             return
         # A conversation that is not stored (a remote peer) keeps it in memory.
         with contextlib.suppress(sqlite3.Error):
-            self._db.execute(
+            cursor = self._db.execute(
                 "INSERT INTO session_approval_grants "
                 "(session_id, capability, rule_id, target, project_id, granted_at) "
                 "VALUES (?, ?, ?, ?, ?, ?)",
@@ -59,6 +61,23 @@ class SessionGrants(list):
                     grant.project_id,
                     grant.granted_at or datetime.now(UTC).isoformat(timespec="seconds"),
                 ),
+            )
+            row_id = getattr(cursor, "lastrowid", None)
+            if row_id is not None and self and self[-1] is grant:
+                super().__setitem__(len(self) - 1, replace(grant, grant_id=str(row_id)))
+
+    def rebind(self, grant: ApprovalGrant, bound: ApprovalGrant) -> None:
+        """Keep `bound` (the same grant with its new target) in place of `grant`."""
+        for index, kept in enumerate(self):
+            if kept is grant:
+                super().__setitem__(index, bound)
+                break
+        if grant.grant_id is None:
+            return
+        with contextlib.suppress(sqlite3.Error, ValueError):
+            self._db.execute(
+                "UPDATE session_approval_grants SET target = ? WHERE id = ? AND session_id = ?",
+                (bound.target, int(grant.grant_id), self._session_id),
             )
 
 

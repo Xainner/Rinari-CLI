@@ -2,6 +2,9 @@
 
 The document is a plain JSON file. It contains the session record, the full
 message history, and the event trace. Secrets never appear: only references.
+What the owner had forgotten never leaves either: the messages its memory
+privacy actions hid and the events of their turns stay out, and importing a
+document of this home drops what has been forgotten since it was written.
 """
 
 from __future__ import annotations
@@ -22,8 +25,12 @@ def export_session(s, ref: str | None) -> dict:
         record = records[0]
     else:
         record = s.sessions.show(ref)
-    messages = s.ctx.message_repo.list(record.id)
-    events = s.ctx.event_repo.list(record.id)
+    messages, hidden_turns = _without_forgotten(s, s.ctx.message_repo.list(record.id))
+    events = [
+        event
+        for event in s.ctx.event_repo.list(record.id)
+        if getattr(event, "turn_id", None) not in hidden_turns
+    ]
     return {
         "version": EXPORT_VERSION,
         "session": {
@@ -45,6 +52,10 @@ def export_session(s, ref: str | None) -> dict:
         },
         "messages": [
             {
+                # Who it was in this home: a re-import here leaves out what was
+                # forgotten after the export.
+                "id": getattr(m, "id", None),
+                "turn_id": getattr(m, "turn_id", None),
                 "role": m.role,
                 "content": m.content,
                 "tool_call_id": m.tool_call_id,
@@ -71,6 +82,41 @@ def export_session(s, ref: str | None) -> dict:
             for e in events
         ],
     }
+
+
+def _without_forgotten(s, messages: list) -> tuple[list, set[str]]:
+    """The messages without what the owner forgot, and the turns that held it."""
+    memory = getattr(s, "memory", None)
+    if memory is None or not messages:
+        return messages, set()
+    return memory.redact_for_export(messages)
+
+
+def _forgotten_since(s, source_id: object, messages: list) -> list:
+    """A document written in this home: what its conversation forgot stays out.
+
+    The suppression ledger outlives the conversation itself, so a document
+    exported before the owner forgot something does not bring it back.
+    """
+    memory = getattr(s, "memory", None)
+    if memory is None or not isinstance(source_id, str) or not source_id:
+        return messages
+    from types import SimpleNamespace
+
+    rows = [
+        SimpleNamespace(
+            id=str(m.get("id") or f"imported-{index}"),
+            session_id=source_id,
+            turn_id=m.get("turn_id") if isinstance(m.get("turn_id"), str) else None,
+            role=m.get("role", "user"),
+            origin=m.get("origin") if isinstance(m.get("origin"), dict) else None,
+            message=m,
+        )
+        for index, m in enumerate(messages)
+        if isinstance(m, dict)
+    ]
+    kept, _ = memory.redact_history(rows)
+    return [row.message for row in kept]
 
 
 def import_session(s, text: str):
@@ -114,9 +160,10 @@ def import_session(s, text: str):
         forked_from=data.get("forked_from"),
         active_skills=tuple(data.get("active_skills") or ()),
     )
+    incoming = _forgotten_since(s, data.get("id"), list(document.get("messages") or []))
     s.ctx.session_repo.insert(record)
     messages = []
-    for i, m in enumerate(document.get("messages") or [], start=1):
+    for i, m in enumerate(incoming, start=1):
         # The wire shape the message rows store: dicts, never ToolCall objects
         # (json.dumps could not write those, and the import failed).
         tool_calls = [

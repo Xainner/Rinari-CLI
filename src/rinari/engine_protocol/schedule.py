@@ -839,6 +839,8 @@ class ScheduleRunner:
                     scope=GrantScope.SESSION,
                     target=grant.get("target"),
                     session_id=session_id,
+                    # The rule that asked: it covers that rule, not the capability.
+                    rule_id=grant.get("rule_id"),
                 )
             )
         record = self._services.sessions.show(session_id)
@@ -1103,8 +1105,19 @@ class ScheduleRunner:
             raise EngineProtocolError(INVALID_PARAMS, "Param 'capability' must be a string.")
         if target is not None and not isinstance(target, str):
             raise EngineProtocolError(INVALID_PARAMS, "Param 'target' must be a string.")
+        approval_id = params.get("approval_id")
+        if approval_id is not None and not isinstance(approval_id, str):
+            raise EngineProtocolError(INVALID_PARAMS, "Param 'approval_id' must be a string.")
         task_id = params.get("task_id")
         session_id = params.get("session_id")
+        rule_id = None
+        if isinstance(session_id, str) and session_id:
+            # The card answered: keep its rule and what the grant binds to (one
+            # effect in one app, one folder), not the text the card showed.
+            pending = self._turns.pending_grant(session_id, capability, target, approval_id)
+            if pending is not None:
+                rule_id, binding = pending
+                target = binding if binding is not None else target
         if task_id is None and isinstance(session_id, str) and session_id:
             run = self._repo.run_for_session(session_id)
             if run is None:
@@ -1112,7 +1125,7 @@ class ScheduleRunner:
             task_id = run["task_id"]
         task = self._task(task_id)
         try:
-            updated = self.tasks.add_grant(task["id"], capability, target)
+            updated = self.tasks.add_grant(task["id"], capability, target, rule_id)
         except ScheduledTaskError as exc:
             raise EngineProtocolError(INVALID_PARAMS, str(exc)) from None
         self._changed(task["id"], "updated")

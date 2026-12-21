@@ -250,12 +250,23 @@ class Autonomy:
                 self._prune(now)
 
     def _recover(self) -> None:
-        """An action left running by the last process did not finish."""
+        """An action left running by the last process did not finish, and a
+        reply it was sending may or may not have gone: unconfirmed, for the
+        owner, never sent again on its own."""
         with contextlib.suppress(Exception):
             self._ctx.db.execute(
                 "UPDATE presence_actions SET status = 'interrupted', ended_at = ? "
                 "WHERE status = 'running'",
                 (now_iso(self._ctx.clock),),
+            )
+        with contextlib.suppress(Exception):
+            self._ctx.db.execute(
+                "UPDATE presence_messages SET status = 'unconfirmed', error = ?, updated_at = ? "
+                "WHERE status = 'sending'",
+                (
+                    "not known whether it went: Rinari stopped while it was being sent",
+                    now_iso(self._ctx.clock),
+                ),
             )
 
     # -- taking events ----------------------------------------------------------
@@ -449,6 +460,8 @@ class Autonomy:
         self, running: dict[str, Any], turn_id: str, name: str, payload: dict[str, Any], now: float
     ) -> None:
         self._running.pop(turn_id, None)
+        if running.get("reply_id"):
+            self.messages.reply_turn_ended(str(running["reply_id"]), name, now)
         note = running.get("note") or {}
         attention = note.get("attention") or "later"
         summary = note.get("summary") or running.get("answer") or ""
@@ -786,6 +799,7 @@ class Autonomy:
         rows: list[dict[str, Any]],
         now: float,
         tools: tuple[str, ...] = ("autonomy.note",),
+        meta: dict[str, Any] | None = None,
     ) -> bool:
         action_id = self._start_action(
             trigger=trigger,
@@ -818,7 +832,9 @@ class Autonomy:
             return False
         turn_id = str(started.get("turn_id") or "")
         # Her note may already be there: the turn runs on its own thread.
-        self._running.setdefault(turn_id, {}).update(action_id=action_id, since=iso_utc(now))
+        self._running.setdefault(turn_id, {}).update(
+            action_id=action_id, since=iso_utc(now), **(meta or {})
+        )
         self._wakes.append(now)
         stamp = iso_utc(now)
         self._ctx.db.execute(
@@ -1080,7 +1096,6 @@ class Autonomy:
     # -- her tools ----------------------------------------------------------------
 
     def call(self, turn: Any, tool: str, args: dict[str, Any], ctx: Any) -> dict[str, Any]:
-        _ = ctx
         from rinari.engine_protocol.turns import _origin_kind
 
         origin = getattr(turn, "origin", None) or {}
@@ -1090,7 +1105,7 @@ class Autonomy:
             "owner_channel",
         )
         if tool.startswith("messages."):
-            return self.messages.call(turn, tool, args, owner)
+            return self.messages.call(turn, tool, args, owner, ctx)
         if tool == "orders.create":
             if not owner:
                 raise InvalidUsageError(

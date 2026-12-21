@@ -63,12 +63,16 @@ class WebRequestError(Exception):
         *,
         retryable: bool = False,
         status: int | None = None,
+        uncertain: bool = False,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
         self.retryable = retryable
         self.status = status
+        # The request may have reached its target before the failure: its
+        # outcome is unknown (tools.outcome), and it is never retryable.
+        self.uncertain = uncertain
 
 
 @dataclass(frozen=True, slots=True)

@@ -122,6 +122,7 @@ def _classified(tool: ToolDefinition, permissions: Mapping[str, Any]) -> ToolDef
         side_effects=side_effects,
         idempotent=facts.read_only,
         classify=lambda _i, c=capability, s=server, f=facts: ClassifiedAction(c, s, mcp=f),
+        handler=_make_handler(server, str(manifest["raw_name"]), read_only=facts.read_only),
     )
 
 
@@ -139,11 +140,14 @@ _ERROR_CODES = {
 }
 
 
-def tool_error(exc: Exception) -> ToolErrorInfo:
+def tool_error(exc: Exception, *, read_only: bool = True) -> ToolErrorInfo:
     """A failed MCP call as a tool error; the server's hint goes in `details`.
 
     `reauth_required` (C1: renewing the sign-in failed) is said plainly, so
-    the model tells the owner to reconnect instead of trying another way.
+    the model tells the owner to reconnect instead of trying another way. A
+    tool that is not read-only whose request reached the server unanswered
+    may have done its work: never retryable, and the message says to check
+    first (tools.outcome).
     """
     from rinari.mcp.client import McpError
 
@@ -155,15 +159,21 @@ def tool_error(exc: Exception) -> ToolErrorInfo:
             f"{exc.message} The owner has to reconnect this MCP server in Settings.",
             details={"hint": exc.hint},
         )
-    return ToolErrorInfo(
-        _ERROR_CODES.get(exc.code, ToolErrorCode.UNKNOWN),
-        exc.message,
-        retryable=exc.retryable,
-        details={"hint": exc.hint} if exc.hint else None,
-    )
+    details = {"hint": exc.hint} if exc.hint else None
+    code = _ERROR_CODES.get(exc.code, ToolErrorCode.UNKNOWN)
+    if _may_have_happened(exc, read_only):
+        from rinari.tools.outcome import uncertain_message
+
+        message = exc.message if exc.code == "MCP_CANCELLED" else uncertain_message(exc.message)
+        return ToolErrorInfo(code, message, retryable=False, details=details)
+    return ToolErrorInfo(code, exc.message, retryable=exc.retryable, details=details)
 
 
-def _make_handler(server: str, raw_tool: str):
+def _may_have_happened(exc: Exception, read_only: bool) -> bool:
+    return not read_only and bool(getattr(exc, "uncertain", False))
+
+
+def _make_handler(server: str, raw_tool: str, *, read_only: bool = False):
     def handler(arguments: dict, ctx) -> object:
         service = getattr(ctx, "mcp", None)
         if service is None:
@@ -181,7 +191,14 @@ def _make_handler(server: str, raw_tool: str):
                 cancellation=getattr(ctx, "cancellation", None),
             )
         except Exception as exc:  # McpError + transport errors
-            return ToolResult(ok=False, error=tool_error(exc), origin="mcp")
+            data = None
+            if _may_have_happened(exc, read_only):
+                from rinari.tools.outcome import uncertain_data
+
+                data = uncertain_data()
+            return ToolResult(
+                ok=False, data=data, error=tool_error(exc, read_only=read_only), origin="mcp"
+            )
         return ToolResult(ok=True, data=payload, origin="mcp")
 
     return handler

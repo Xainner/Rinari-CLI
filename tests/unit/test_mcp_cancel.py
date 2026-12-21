@@ -160,6 +160,78 @@ def test_a_cancellable_stdio_wait_still_times_out(stdio_server) -> None:
         client.close()
 
 
+class _ClientService:
+    """The part of McpService a tool handler uses, over one client."""
+
+    def __init__(self, client: McpClient) -> None:
+        self.client = client
+
+    def invoke(self, server, tool, arguments, project=None, *, cancellation=None):
+        return self.client.call_tool(tool, arguments, cancellation=cancellation)
+
+
+def test_a_tool_whose_server_went_quiet_may_have_done_its_work(stdio_server, tmp_path) -> None:
+    from rinari.tools.outcome import MAY_HAVE_HAPPENED
+
+    client = McpClient(StdioTransport(stdio_server), timeout_s=0.4)
+    client.connect()
+    try:
+        hang = mcp_tool_definitions("slow", [McpToolInfo.from_raw({"name": "hang"})])[0]
+        result = hang.handler({}, make_ctx(tmp_path, _ClientService(client)))
+    finally:
+        client.close()
+
+    assert result.ok is False and result.error.code is ToolErrorCode.TIMEOUT
+    # The request reached the server: repeating it could do it twice.
+    assert result.error.retryable is False
+    assert MAY_HAVE_HAPPENED in result.error.message
+    assert result.data == {"outcome": "unknown"}
+
+
+def test_a_read_only_tool_whose_server_went_quiet_stays_retryable(stdio_server, tmp_path) -> None:
+    from rinari.tools.outcome import MAY_HAVE_HAPPENED
+
+    client = McpClient(StdioTransport(stdio_server), timeout_s=0.4)
+    client.connect()
+    try:
+        info = McpToolInfo.from_raw({"name": "hang", "annotations": {"readOnlyHint": True}})
+        hang = mcp_tool_definitions("slow", [info])[0]
+        result = hang.handler({}, make_ctx(tmp_path, _ClientService(client)))
+    finally:
+        client.close()
+
+    assert result.error.code is ToolErrorCode.TIMEOUT
+    assert result.error.retryable is True
+    assert MAY_HAVE_HAPPENED not in result.error.message
+    assert result.data is None
+
+
+def test_a_dropped_connection_after_the_request_is_unknown_not_retryable(tmp_path) -> None:
+    from rinari.mcp.transport import TransportError
+    from rinari.tools.outcome import MAY_HAVE_HAPPENED
+
+    def handler(frame: str) -> str | None:
+        message = json.loads(frame)
+        if "id" not in message:
+            return None
+        result: dict = {"protocolVersion": "2025-03-26", "capabilities": {}}
+        return json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result})
+
+    class Dropping(InProcessTransport):
+        def send(self, payload, timeout_s, cancellation=None):
+            if json.loads(payload).get("method") == "tools/call":
+                raise TransportError("TRANSPORT_IO", "the server closed the event stream")
+            return super().send(payload, timeout_s, cancellation)
+
+    client = McpClient(Dropping(handler))
+    client.connect()
+    with pytest.raises(McpError) as excinfo:
+        client.call_tool("charge")
+    assert excinfo.value.uncertain is True
+    error = tool_error(excinfo.value, read_only=False)
+    assert error.retryable is False and MAY_HAVE_HAPPENED in error.message
+
+
 def test_a_call_cancelled_before_it_is_sent_never_reaches_the_server() -> None:
     frames: list[dict] = []
 

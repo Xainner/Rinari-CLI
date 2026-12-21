@@ -8685,7 +8685,7 @@
     },
     "presenceReply": {
       "type": "object",
-      "description": "A reply she proposed or sent. kind proposal (status pending, then approved, sending, sent, discarded or failed) or sent (how auto by a rule, approved by the owner, asked in a chat).",
+      "description": "A reply she proposed or sent. kind proposal (status pending, then approved, sending, sent, discarded or failed; unconfirmed when it is not known whether a send went, presence_reply_check_v1) or sent (how auto by a rule, approved by the owner, asked in a chat).",
       "properties": {
         "id": {
           "type": "string"
@@ -8723,7 +8723,8 @@
             "sending",
             "sent",
             "discarded",
-            "failed"
+            "failed",
+            "unconfirmed"
           ]
         },
         "how": {
@@ -8776,6 +8777,38 @@
         },
         "updated_at": {
           "type": "string"
+        },
+        "destination": {
+          "description": "Where it goes (presence_reply_check_v1), for the owner to look at that conversation: url, origin and target_id of a page in her browser, environment of a page on another computer, server and tool of a connector. null once it is sent, discarded or failed.",
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "url": {
+                  "type": "string"
+                },
+                "origin": {
+                  "type": "string"
+                },
+                "target_id": {
+                  "type": "string"
+                },
+                "environment": {
+                  "type": "string"
+                },
+                "server": {
+                  "type": "string"
+                },
+                "tool": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [

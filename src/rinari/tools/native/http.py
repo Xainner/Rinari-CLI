@@ -44,7 +44,14 @@ MAX_SSE_DATA_CHARS = 16_000
 
 
 def _tool_err(exc: WebRequestError) -> ToolResult:
-    return _fail(ToolErrorCode(exc.code), exc.message, retryable=exc.retryable)
+    result = _fail(ToolErrorCode(exc.code), exc.message, retryable=exc.retryable)
+    if getattr(exc, "uncertain", False):
+        from dataclasses import replace
+
+        from rinari.tools.outcome import uncertain_data
+
+        result = replace(result, data=uncertain_data())
+    return result
 
 
 def _headers_input(value: Any) -> dict[str, str] | None:

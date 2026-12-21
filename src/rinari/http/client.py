@@ -159,7 +159,7 @@ def request(
                 headers.get("retry-after") or headers.get("Retry-After")
             )
         except httpx.HTTPError as exc:
-            transport_error = _map_transport_error(exc, timeout_s)
+            transport_error = _map_transport_error(exc, timeout_s, method)
             retry_after = None
         finally:
             client.close()
@@ -279,16 +279,31 @@ def _raise_if_cancelled(is_cancelled: Callable[[], bool] | None) -> None:
         raise WebRequestError("CANCELLED", "Request cancelled")
 
 
-def _map_transport_error(exc: Exception, timeout_s: float) -> WebRequestError:
+# Failures before the request left this machine: nothing reached the server.
+_NOT_SENT = (
+    httpx.ConnectError,
+    httpx.ConnectTimeout,
+    httpx.PoolTimeout,
+    httpx.ProxyError,
+    httpx.UnsupportedProtocol,
+)
+
+
+def _map_transport_error(exc: Exception, timeout_s: float, method: str = "GET") -> WebRequestError:
     if isinstance(exc, httpx.TimeoutException):
-        return WebRequestError(
+        code, message = (
             "TIMEOUT",
             f"Request timed out after {timeout_s:.0f}s: {exc.__class__.__name__}",
-            retryable=True,
         )
-    return WebRequestError(
-        "NETWORK_ERROR", f"Connection failed: {exc.__class__.__name__}", retryable=True
-    )
+    else:
+        code, message = "NETWORK_ERROR", f"Connection failed: {exc.__class__.__name__}"
+    if method in IDEMPOTENT_METHODS or isinstance(exc, _NOT_SENT):
+        return WebRequestError(code, message, retryable=True)
+    # A POST or PATCH whose answer was lost may have been carried out: sending
+    # it again could do it twice (tools.outcome).
+    from rinari.tools.outcome import uncertain_message
+
+    return WebRequestError(code, uncertain_message(message), retryable=False, uncertain=True)
 
 
 def _backoff_sleep(sleep: Callable[[float], None], attempt: int) -> None:

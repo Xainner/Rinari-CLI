@@ -121,3 +121,53 @@ def test_explicit_child_read_only_narrows_inherited_workspace(tmp_path) -> None:
     assert ctx.sandbox.write_roots == ()
     assert ctx.sandbox.unrestricted is False
     ctx.browser.close()
+
+
+def test_a_child_follows_the_sessions_permissions_but_never_above_its_own(tmp_path) -> None:
+    """The owner changes the session's permissions while subagents run (046)."""
+    session = {"profile": PermissionProfile.WORKSPACE}
+
+    def current(ctx):
+        now = session["profile"]
+        if now is ctx.profile:
+            return ctx
+        sandbox = (
+            FilesystemSandbox(None, unrestricted=True)
+            if now is PermissionProfile.FULL_ACCESS
+            else FilesystemSandbox(
+                tmp_path, () if now is PermissionProfile.READ_ONLY else (tmp_path,)
+            )
+        )
+        return replace(ctx, profile=now, sandbox=sandbox)
+
+    parent_ctx = replace(_parent_ctx(tmp_path, FakeClock()), current_permissions=current)
+    runner = make_subagent_runner(
+        SubagentRuntimeConfig(
+            None, ToolRegistry(), CancellationToken(), PolicyEngine(), None, parent_ctx
+        )
+    )
+
+    def child(profile: str):
+        spec = SubagentRunSpec(
+            agent_id=f"child-{profile}",
+            definition=AgentDefinition("custom", "", "", profile=profile),
+            objective="inspect",
+            project_root=tmp_path,
+            session_id="parent",
+        )
+        ctx = runner._build_tool_ctx(spec)
+        ctx.browser.close()
+        return ctx
+
+    inherit, writer, reader = child("inherit"), child("workspace"), child("read-only")
+    session["profile"] = PermissionProfile.FULL_ACCESS
+    assert inherit.current_permissions(inherit).profile is PermissionProfile.FULL_ACCESS
+    assert writer.current_permissions(writer).profile is PermissionProfile.WORKSPACE
+    raised_reader = reader.current_permissions(reader)
+    assert raised_reader.profile is PermissionProfile.READ_ONLY
+    assert raised_reader.sandbox.write_roots == () and not raised_reader.sandbox.unrestricted
+    session["profile"] = PermissionProfile.READ_ONLY
+    for ctx in (inherit, writer, reader):
+        lowered = ctx.current_permissions(ctx)
+        assert lowered.profile is PermissionProfile.READ_ONLY
+        assert lowered.sandbox.write_roots == ()

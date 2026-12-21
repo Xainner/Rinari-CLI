@@ -793,16 +793,32 @@ def _describe(host: Any, verb: str, args: dict, prefix: str = "") -> str:
         target = f"cell {args.get(f'{prefix}cell')}"
     elif args.get(f"{prefix}x") is not None:
         target = f"point {args.get(f'{prefix}x')},{args.get(f'{prefix}y')}"
-    where = ""
+    app = _app_of(host)
+    return " ".join(part for part in (verb, target) if part) + (f" — {app}" if app else "")
+
+
+def _app_of(host: Any, args: dict | None = None) -> str:
+    """The app an action goes to: the window named, else the one last looked at."""
+    named = str((args or {}).get("window") or "").strip()
+    if named:
+        return named
+    look = getattr(_hands(host), "look", None)
     if look is not None and look.window is not None:
-        where = f" — {look.window.app or look.window.title}"
-    return " ".join(part for part in (verb, target) if part) + where
+        return str(look.window.app or look.window.title or "")
+    return ""
 
 
-def _classified(host: Any, args: dict, description: str) -> ClassifiedAction:
+def _classified(
+    host: Any, args: dict, description: str, app: str | None = None
+) -> ClassifiedAction:
     effect = str(args.get("effect") or "none")
     if effect in IRREVERSIBLE and getattr(host, "confirm", True):
-        return ClassifiedAction("desktop.commit", f"{effect}|{description}")
+        target = f"{effect}|{description}"
+        app = _app_of(host) if app is None else app
+        # «For this chat» covers this effect in this app; without a known app,
+        # exactly what the card showed.
+        key = f"{effect}|{app.casefold()}" if app else target
+        return ClassifiedAction("desktop.commit", target, grant_key=key)
     return ClassifiedAction("desktop.act", description)
 
 
@@ -820,7 +836,7 @@ def _classify_key(host: Any, args: dict) -> ClassifiedAction:
     description = f"press {args.get('keys') or ''}"
     if args.get("window"):
         description += f" — {args.get('window')}"
-    return _classified(host, args, description)
+    return _classified(host, args, description, _app_of(host, args) if args.get("window") else "")
 
 
 _POINT = {

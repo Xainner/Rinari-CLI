@@ -504,6 +504,25 @@ CAPABILITIES: dict[str, bool] = {
     # her once she is on again. A scheduled run whose task was cancelled,
     # switched off or deleted while it waited in a queue never starts.
     "presence_off_v1": True,
+    # session.permission.set and session.mode.set reach a running turn: each
+    # tool call is judged, and runs, with the permissions the session has at
+    # that moment. An approval still waiting that they refuse is withdrawn:
+    # approval.resolved {decision: "deny", reason: "permission_changed"}.
+    "permission_live_v1": True,
+    # «Allow for this conversation» binds where the rule is: an irreversible
+    # action on this PC to its effect and app, a write outside the project to
+    # its folder; a different action, app or folder asks again. Such a card
+    # (approval.requested) carries grant_target (`effect|app`, or the folder),
+    # and a desktop action's card its target `effect|what — app`. A grant kept
+    # from before is bound to the first call it covers. schedule.grant keeps
+    # the card's rule_id and binding (optional approval_id picks the card).
+    "grant_binding_v1": True,
+    # Presencia's replies keep where they go: an approved one whose
+    # conversation changed goes back to pending (error says what changed), and
+    # one whose send is not known is `unconfirmed` (never resent on its own).
+    # presenceReply.destination; presence.proposal.resolve takes mark_sent, and
+    # send/discard on an unconfirmed reply.
+    "presence_reply_check_v1": True,
 }
 
 

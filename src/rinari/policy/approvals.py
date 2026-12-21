@@ -19,7 +19,7 @@ Project grants never leak into global chat or another project
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 
 
@@ -49,6 +49,14 @@ class ApprovalRequest:
     # one MCP tool, kept with its server (connectors plan, C5). Works in a
     # loose chat too, since the setting belongs to the server.
     on_always: Callable[[], None] | None = field(default=None, repr=False, compare=False)
+    # Runs the policy again with the session's permissions as they are now:
+    # why they refuse this call, or None while it still only asks. A pending
+    # approval the owner's new permissions refuse is withdrawn.
+    recheck: Callable[[], str | None] | None = field(default=None, repr=False, compare=False)
+    # What «allow for this conversation» binds to when narrower than the
+    # rule: `effect|app` for an irreversible action on this PC (see
+    # session_binding, which also binds a write outside the project to its folder).
+    grant_target: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -201,8 +209,29 @@ class ApprovalEngine:
                 if scope_filter is GrantScope.SESSION and grant.session_id != request.session_id:
                     continue
                 if self._matches(grant, request):
+                    if scope_filter is GrantScope.SESSION and grant.target is None:
+                        return self._claim(grant, request)
                     return grant
         return None
+
+    def _claim(self, grant: ApprovalGrant, request: ApprovalRequest) -> ApprovalGrant:
+        """A session grant kept from before grants were bound (any desktop
+        action, any folder outside the project) covers this first request and
+        is bound to it from now on: nothing is asked again for what it allowed,
+        and it no longer covers a different action, app or folder."""
+        binding = session_binding(request)
+        if binding is None:
+            return grant
+        bound = replace(grant, target=binding)
+        rebind = getattr(self._session_grants, "rebind", None)
+        if rebind is not None:
+            rebind(grant, bound)
+        else:
+            for index, kept in enumerate(self._session_grants):
+                if kept is grant:
+                    self._session_grants[index] = bound
+                    break
+        return bound
 
     @staticmethod
     def _matches(grant: ApprovalGrant, request: ApprovalRequest) -> bool:
@@ -214,7 +243,7 @@ class ApprovalEngine:
             # A wildcard grant never covers an exact request; the target must
             # match byte for byte.
             return grant.target is not None and grant.target == request.target
-        if grant.target is None or grant.target == request.target:
+        if grant.target is None or grant.target in (request.target, request.grant_target):
             return True
         # A folder granted for writes covers what is inside it.
         return (
@@ -239,14 +268,12 @@ class ApprovalEngine:
             capability=request.capability,
             scope=scope,
             rule_id=request.rule_id,
-            # A session grant intentionally covers subsequent targets of the
-            # same capability in this session (legacy binding). Exact-bound
-            # requests keep their target on every scope. Policy and sandbox
-            # boundaries still apply before approval is consulted.
+            # A session grant covers later calls of the same rule in this
+            # session, bound where the rule is (session_binding): one effect in
+            # one app, one folder. Exact-bound requests keep their target on
+            # every scope. Policy and sandbox still apply before approval.
             target=(
-                request.target
-                if request.binding_mode == "exact" or scope is not GrantScope.SESSION
-                else None
+                request.target if scope is not GrantScope.SESSION else session_binding(request)
             ),
             session_id=request.session_id,
             project_id=request.project_id,
@@ -269,6 +296,20 @@ class ApprovalEngine:
             *self._project_grants,
             *(self._store.values() if self._store else []),
         ]
+
+
+def session_binding(request: ApprovalRequest) -> str | None:
+    """What an «allow for this conversation» grant of `request` keeps as its
+    target: the exact target of an exact rule, `effect|app` of an irreversible
+    action on this PC, the folder of a write outside the project; None (the
+    whole rule) otherwise."""
+    if request.binding_mode == "exact":
+        return request.target
+    if request.grant_target:
+        return request.grant_target
+    if request.rule_id == "write_outside_root" and request.target:
+        return _lasting_target(request)
+    return None
 
 
 def _has_project(request: ApprovalRequest) -> bool:
