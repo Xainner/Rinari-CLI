@@ -166,7 +166,7 @@ class _ClientService:
     def __init__(self, client: McpClient) -> None:
         self.client = client
 
-    def invoke(self, server, tool, arguments, project=None, *, cancellation=None):
+    def invoke(self, server, tool, arguments, project=None, *, cancellation=None, keep=None):
         return self.client.call_tool(tool, arguments, cancellation=cancellation)
 
 
