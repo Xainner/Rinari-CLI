@@ -168,11 +168,15 @@ def test_dedicated_configuration_requires_model(visual):
 
 
 def test_image_hash_checked_before_cached_analysis(visual):
-    caller, request, _ = visual
+    caller, request, calls = visual
     caller.invoke(request)
     request.messages[0].images[0].path.write_bytes(b"changed")
-    with pytest.raises(ValueError):
-        caller.invoke(request)
+    caller.invoke(request)
+    # The analysis of the old bytes is never reused: the changed file goes as
+    # a line saying it could not be sent, and the call goes on (2026-12 review).
+    assert [m for m, _ in calls] == ["visual", "main", "main"]
+    sent = calls[-1][1].messages[-1].content
+    assert "could not be sent to you (image changed)" in sent and "Descripción" not in sent
 
 
 def test_automatic_false_without_auxiliary_does_not_send_pixels(visual):
@@ -603,6 +607,114 @@ def test_transport_pressure_retires_history_but_never_trims_current_batch(visual
     assert combined.messages[0].images == old.images
     with pytest.raises(VisualPayloadLimitError):
         prepare_visual_payload(combined, {"max_images": 1})
+
+
+def _image_file(path: Path, fmt: str, size=(8, 8)):
+    import hashlib
+
+    from rinari.models.images import ImageReference
+
+    Image.new("RGB", size, "red").save(path, fmt)
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    return ImageReference(f"artifact://ses/{path.name}", path, digest, f"image/{fmt.lower()}")
+
+
+def test_an_image_no_request_can_carry_goes_as_a_line_and_the_call_goes_on(tmp_path):
+    """An image already in the history that cannot be encoded (a connector's
+    GIF kept before it was checked, a file that went away) failed every later
+    model call of its conversation (2026-12 review)."""
+    from rinari.models.types import ToolCall
+    from rinari.models.visual_context import prepare_visual_payload
+
+    good = _image_file(tmp_path / "good.png", "PNG")
+    gif = _image_file(tmp_path / "shot.gif", "GIF")
+    gone = _image_file(tmp_path / "gone.png", "PNG", (9, 9))
+    gone.path.unlink()
+    messages = (
+        ChatMessage(role="user", content="mira", images=(gone,)),
+        ChatMessage.assistant("", (ToolCall("c1", "mcp__srv__shot", {}),)),
+        ChatMessage(role="tool", tool_call_id="c1", content="{}", images=(gif, good)),
+    )
+    request = ModelRequest(model="m", messages=messages)
+    sent = prepare_visual_payload(request, {})
+    assert sent.messages[2].images == (good,)
+    assert sent.messages[2].content == (
+        "{}\n[This image could not be sent to you (unsupported image format): "
+        "artifact://ses/shot.gif]"
+    )
+    assert sent.messages[0].images == ()
+    assert "could not be sent to you (its file is gone): artifact://ses/gone.png" in (
+        sent.messages[0].content
+    )
+    assert request.messages[2].images == (gif, good)  # canonical history is unchanged
+
+
+def test_an_image_no_request_can_carry_does_not_stop_the_dedicated_route(visual, tmp_path):
+    caller, request, calls = visual
+    gif = _image_file(tmp_path / "shot.gif", "GIF")
+    owner = request.messages[0]
+    caller.invoke(replace(request, messages=(replace(owner, images=(*owner.images, gif)),)))
+    assert [m for m, _ in calls] == ["visual", "main"]
+    assert calls[0][1].messages[-1].images == owner.images
+    assert "could not be sent to you (unsupported image format)" in (
+        calls[1][1].messages[-1].content
+    )
+
+
+def test_a_conversation_broken_by_a_kept_image_recovers(tmp_path, monkeypatch):
+    """The 2026-12 review's case: an oversized PNG a connector returned was
+    saved with the tool result, restored without validation, and sent again
+    on every later turn."""
+    from rinari.cli.agent_runtime import _persist_new_messages, _restore_history
+    from rinari.evals.fixtures import EvalFixture
+    from rinari.evals.scripted import answer
+    from rinari.evals.spec import EvalCase
+    from rinari.models.images import ImageReference
+    from rinari.models.types import ToolCall
+    from rinari.models.visual_context import prepare_visual_payload, select_visual_context
+    from rinari.shared.paths import ENV_HOME
+
+    monkeypatch.setenv(ENV_HOME, str(tmp_path / "rinari-home"))
+    case = EvalCase(
+        case_id="tmp.kept-image",
+        suite="tmp",
+        name="kept-image",
+        description="an image kept before it was checked",
+        prompt="x",
+        project=True,
+        script=lambda f: [answer("ok")],
+    )
+    fixture = EvalFixture(case=case, base_dir=tmp_path).build()
+    try:
+        source = tmp_path / "shot.png"
+        Image.new("RGB", (8, 8), "white").save(source)
+        record = import_file(fixture.services.artifacts, fixture.record.id, source)
+        kept = ImageReference(
+            record.uri(),
+            fixture.services.artifacts._storage_path(record.storage_path),
+            record.sha256,
+            "image/png",
+        )
+        call = ChatMessage.assistant("", tool_calls=(ToolCall("c1", "mcp__srv__shot", {}),))
+        tool = replace(ChatMessage.tool_result("c1", "mcp__srv__shot", "{}"), images=(kept,))
+        _persist_new_messages(
+            fixture.services, fixture.record, [ChatMessage.user("toma la captura"), call, tool]
+        )
+        # What the store holds is past what a request may carry (as a 49 MP
+        # capture is): the restored history still has it.
+        monkeypatch.setenv("RINARI_MEDIA_IMAGE_PIXELS", "10")
+        restored = _restore_history(fixture.services, fixture.record)
+        assert [m.images for m in restored if m.images] == [(kept,)]
+        request = select_visual_context(
+            ModelRequest(model="m", messages=(*restored, ChatMessage.user("¿y ahora?")))
+        )
+        sent = prepare_visual_payload(request, {})
+    finally:
+        fixture.close()
+    assert not any(m.images for m in sent.messages)
+    assert f"could not be sent to you (image exceeds pixel limit): {kept.uri}" in (
+        sent.messages[2].content
+    )
 
 
 def test_auxiliary_batch_concurrent_preserves_order_and_failures(visual):

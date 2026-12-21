@@ -602,7 +602,21 @@ def _answered(response: Any) -> bool:
         return True
     if getattr(response, "stop_reason", None) is StopReason.MAX_TOKENS:
         return True
-    return any(
-        item.type != "text" or str((item.data or {}).get("text") or "").strip()
-        for item in getattr(response, "items", ()) or ()
-    )
+    return any(_item_said_something(item) for item in getattr(response, "items", ()) or ())
+
+
+def _item_said_something(item: Any) -> bool:
+    """A reasoning block or a call is output; a text or a message counts only
+    with text in it: an empty message item passed as an answer (2026-12 review)."""
+    data = item.data or {}
+    if item.type == "text":
+        return bool(str(data.get("text") or "").strip())
+    if item.type == "message":
+        content = data.get("content")
+        if not isinstance(content, list):
+            return bool(str(content or "").strip())
+        return any(
+            isinstance(block, dict) and str(block.get("text") or block.get("refusal") or "").strip()
+            for block in content
+        )
+    return True

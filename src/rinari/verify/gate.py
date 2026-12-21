@@ -10,11 +10,14 @@ counts as a failure, and "fixed" claims without recorded evidence cannot
 become DONE when evidence is required.
 
 Only a pass is evidence (2026-12 review): a skipped check proves nothing, and
-neither does a manual check recorded before the turn looked at what it
-delivered (declared, not observed). A failure of any kind keeps the work from
+neither does a pass the model only declared with nothing the runtime saw after
+the turn's last write to back it (declared, not observed). A failure of any kind keeps the work from
 DONE until a later pass of the same check resolves it: the same command run
-in the same folder, or any later pass of the kind for a failure recorded
-without a command. A pass of another check does not.
+in the same folder or a broader run of it (`broader_run`), or any later pass
+of the kind for a failure recorded without a command. A pass of another check
+does not. A run that did not finish in its time proves nothing either way: it
+is never a failure, and it keeps the work from DONE until it, or a broader
+run of it, passes.
 
 The gate is pure: it reads records (dictionaries, as stored) and task
 done-when reports; it does not touch storage or the filesystem.
@@ -22,6 +25,8 @@ done-when reports; it does not touch storage or the filesystem.
 
 from __future__ import annotations
 
+import os
+import posixpath
 import re
 from dataclasses import dataclass, field
 
@@ -84,18 +89,50 @@ def is_false_success(record: dict) -> bool:
     return bool(detect_failure_markers(text) or detect_zero_run(text))
 
 
+#: What each reason is, for a client to say it in the owner's language: one
+#: `{code, items}` per reason, in the same order. `items` are only names and
+#: commands (a kind, a command line, a task title, the model's own words for
+#: what is left or blocked), never sentences of the Engine (2026-12 review).
+DETAIL_CODES = (
+    "blocked",
+    "failed",
+    "unresolved",
+    "left",
+    "failed_before",
+    "unfinished",
+    "stale",
+    "declared",
+    "no_evidence",
+    "missing",
+    "tasks",
+    "passed",
+)
+
+
 @dataclass(slots=True)
 class GateDecision:
     outcome: str
     reasons: list[str] = field(default_factory=list)
     evidence: list[dict] = field(default_factory=list)
+    details: list[dict] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {
             "outcome": self.outcome,
             "reasons": list(self.reasons),
+            "details": [{"code": d["code"], "items": list(d["items"])} for d in self.details],
             "evidence": [dict(e) for e in self.evidence],
         }
+
+
+def _decided(outcome: str, evidence: list[dict], *said: tuple[str, str, list[str]]):
+    """A decision from (reason, code, items) triples: `details` parallel to `reasons`."""
+    return GateDecision(
+        outcome=outcome,
+        reasons=[reason for reason, _, _ in said],
+        evidence=evidence,
+        details=[{"code": code, "items": [str(i) for i in items]} for _, code, items in said],
+    )
 
 
 def evaluate_gate(
@@ -118,6 +155,7 @@ def evaluate_gate(
     but proves nothing about the work as it is now.
     """
     latest: dict[tuple[str, str], dict] = {}
+    pending: dict[tuple[str, str], dict] = {}
     declared: list[dict] = []
     for rec in sorted(records, key=_record_sort_key):
         kind = str(rec.get("kind") or "")
@@ -127,21 +165,30 @@ def evaluate_gate(
         if _declared(rec):
             declared.append(rec)
             continue
-        latest[(kind, str(record_meta(rec).get("check") or ""))] = rec
+        key = (kind, str(record_meta(rec).get("check") or ""))
+        if _unfinished(rec):
+            pending[key] = rec  # proves nothing: the check's verdict stands
+        else:
+            latest[key] = rec
     passes = [rec for rec in latest.values() if _passes(rec)]
+
+    def resolved(kind: str, check: str, rec: dict) -> bool:
+        # Recorded without a command, a failure is resolved by any later
+        # pass of its kind; a command's by a later pass of the same run or
+        # of a broader run of it.
+        return any(
+            p["kind"] == kind
+            and _record_sort_key(p) > _record_sort_key(rec)
+            and (not check or check == record_meta(p).get("check") or broader_run(p, rec))
+            for p in passes
+        )
+
     failures = [
         rec
         for (kind, check), rec in latest.items()
-        if _fails(rec)
-        # Recorded without a command, a failure is resolved by any later
-        # pass of its kind; a command's only by a later pass of the same run.
-        and not (
-            not check
-            and any(
-                p["kind"] == kind and _record_sort_key(p) > _record_sort_key(rec) for p in passes
-            )
-        )
+        if _fails(rec) and not resolved(kind, check, rec)
     ]
+    unfinished = [rec for (kind, check), rec in pending.items() if not resolved(kind, check, rec)]
     fresh = [rec for rec in passes if not rec.get("stale")]
     evidence = [
         {
@@ -153,40 +200,59 @@ def evaluate_gate(
             "created_at": rec.get("created_at"),
         }
         for rec in sorted(
-            [*(r for r in latest.values() if not r.get("stale") or _fails(r)), *declared],
+            [
+                *(r for r in latest.values() if not r.get("stale") or _fails(r)),
+                *unfinished,
+                *declared,
+            ],
             key=_record_sort_key,
         )
     ]
 
     if blocked_reason:
-        return GateDecision(
-            outcome=OUTCOME_BLOCKED,
-            reasons=[f"blocked: {str(blocked_reason).strip()}"],
-            evidence=evidence,
-        )
+        blocker = str(blocked_reason).strip()
+        return _decided(OUTCOME_BLOCKED, evidence, (f"blocked: {blocker}", "blocked", [blocker]))
 
-    failed_now = [_failure_text(rec) for rec in failures if not rec.get("stale")]
-    if unresolved or failed_now:
-        rs = [f"failed or false-successful: {', '.join(failed_now)}"] if failed_now else []
+    now = [rec for rec in failures if not rec.get("stale")]
+    if unresolved or now:
+        said = []
+        if now:
+            text = ", ".join(_failure_text(rec) for rec in now)
+            said.append((f"failed or false-successful: {text}", "failed", _labels(now)))
         if unresolved:
-            rs.append(f"unresolved failures: {', '.join(str(u).strip() for u in unresolved)}")
-        return GateDecision(outcome=OUTCOME_FAILED, reasons=rs, evidence=evidence)
+            items = [str(u).strip() for u in unresolved]
+            said.append((f"unresolved failures: {', '.join(items)}", "unresolved", items))
+        return _decided(OUTCOME_FAILED, evidence, *said)
 
     if left:
-        return GateDecision(
-            outcome=OUTCOME_PARTIAL,
-            reasons=[f"left: {'; '.join(str(item).strip() for item in left[:6])}"],
-            evidence=evidence,
+        items = [str(item).strip() for item in left[:6]]
+        return _decided(OUTCOME_PARTIAL, evidence, (f"left: {'; '.join(items)}", "left", items))
+
+    before = [rec for rec in failures if rec.get("stale")]
+    if before:
+        text = ", ".join(_failure_text(rec) for rec in before)
+        return _decided(
+            OUTCOME_IMPLEMENTED_UNVERIFIED,
+            evidence,
+            (
+                f"failed before the last change and not run again: {text}",
+                "failed_before",
+                _labels(before),
+            ),
         )
 
-    failed_before = [_failure_text(rec) for rec in failures if rec.get("stale")]
-    if failed_before:
-        return GateDecision(
-            outcome=OUTCOME_IMPLEMENTED_UNVERIFIED,
-            reasons=[
-                "failed before the last change and not run again: " + ", ".join(failed_before)
-            ],
-            evidence=evidence,
+    if unfinished:
+        # Proves nothing either way: what passed stands, but not as DONE.
+        text = ", ".join(_failure_text(rec) for rec in unfinished)
+        return _decided(
+            OUTCOME_PARTIAL if fresh else OUTCOME_IMPLEMENTED_UNVERIFIED,
+            evidence,
+            (
+                "did not finish in its time, so it proves nothing until it or a broader run "
+                f"of it passes: {text}",
+                "unfinished",
+                _labels(unfinished),
+            ),
         )
 
     by_kind = {str(rec["kind"]): rec for rec in sorted(fresh, key=_record_sort_key)}
@@ -197,53 +263,72 @@ def evaluate_gate(
         required_kinds = tuple(sorted(by_kind))
     if require_evidence and not fresh:
         if passes:
-            reason = (
+            said = (
                 "stale evidence: the workspace changed after the checks recorded this turn; "
-                "run them again"
+                "run them again",
+                "stale",
+                _labels(passes),
             )
         elif declared:
-            reason = (
-                "declared, not observed: a manual check was recorded before anything the turn "
-                "delivered was looked at after its last write"
+            said = (
+                "declared, not observed: nothing the runtime saw after the turn's last write "
+                "backs the checks recorded by hand (a look at what it delivered, or the "
+                "command ending well)",
+                "declared",
+                list(dict.fromkeys(str(rec.get("kind")) for rec in declared)),
             )
         else:
-            reason = (
-                "no validation evidence recorded; implementation may exist but was not demonstrated"
+            said = (
+                "no validation evidence recorded; implementation may exist but was not "
+                "demonstrated",
+                "no_evidence",
+                [],
             )
-        return GateDecision(
-            outcome=OUTCOME_IMPLEMENTED_UNVERIFIED, reasons=[reason], evidence=evidence
-        )
+        return _decided(OUTCOME_IMPLEMENTED_UNVERIFIED, evidence, said)
 
     missing = [k for k in required_kinds if by_kind.get(k) is None]
     if missing:
-        return GateDecision(
-            outcome=OUTCOME_PARTIAL,
-            reasons=[f"missing required evidence: {', '.join(missing)}"],
-            evidence=evidence,
+        return _decided(
+            OUTCOME_PARTIAL,
+            evidence,
+            (f"missing required evidence: {', '.join(missing)}", "missing", missing),
         )
 
     task_blockers = _task_blockers(tasks or [])
     if task_blockers:
-        return GateDecision(
-            outcome=OUTCOME_PARTIAL,
-            reasons=[f"task done-when unsatisfied: {', '.join(task_blockers[:6])}"],
-            evidence=evidence,
+        titles = [str(t.get("title") or t.get("id") or "task") for t in _blocking(tasks or [])]
+        return _decided(
+            OUTCOME_PARTIAL,
+            evidence,
+            (f"task done-when unsatisfied: {', '.join(task_blockers[:6])}", "tasks", titles),
         )
 
-    return GateDecision(
-        outcome=OUTCOME_DONE,
-        reasons=[f"all required kinds passed: {', '.join(required_kinds)}"],
-        evidence=evidence,
+    return _decided(
+        OUTCOME_DONE,
+        evidence,
+        (
+            f"all required kinds passed: {', '.join(required_kinds)}",
+            "passed",
+            list(required_kinds),
+        ),
     )
 
 
 def _declared(rec: dict) -> bool:
-    """A manual pass recorded before the turn looked at what it delivered."""
-    return (
-        str(rec.get("kind") or "") == "manual"
-        and str(rec.get("result") or "").lower() == "passed"
-        and record_meta(rec).get("observed") is not True
-    )
+    """A pass only the model declared, with nothing the runtime saw after the
+    turn's last write to back it: any kind (2026-12 review), and a manual pass
+    from before the runtime said what backs one."""
+    if str(rec.get("result") or "").lower() != "passed":
+        return False
+    meta = record_meta(rec)
+    if meta.get("by") == "declared":
+        return meta.get("observed") is not True
+    return not meta and str(rec.get("kind") or "") == "manual"
+
+
+def _unfinished(rec: dict) -> bool:
+    """A check command stopped at its time: it neither passed nor failed."""
+    return record_meta(rec).get("unfinished") is True
 
 
 def _passes(rec: dict) -> bool:
@@ -251,7 +336,108 @@ def _passes(rec: dict) -> bool:
 
 
 def _fails(rec: dict) -> bool:
+    if _unfinished(rec):
+        return False
     return str(rec.get("result") or "").lower() in ("failed", "error") or is_false_success(rec)
+
+
+def broader_run(later: dict, earlier: dict) -> bool:
+    """Whether the command `later` ran is a broader run of `earlier`'s check.
+
+    Same kind and program, and every other word of `later` appears in
+    `earlier` or is a path that contains one of its paths, while every path
+    of `earlier` it leaves out lies inside one of its own. No path at all,
+    `.`, `./...` and a trailing wildcard contain everything; an option
+    without a value is ignored, and one with a value `earlier` did not have
+    may narrow the run, so it does not count. Purely textual (Windows
+    spellings included): no runner is known (2026-12 review).
+    """
+    if later.get("kind") != earlier.get("kind"):
+        return False
+    meta_later, meta_earlier = record_meta(later), record_meta(earlier)
+    if not meta_later.get("check") or not meta_earlier.get("check"):
+        return False  # only what a command run recorded
+    return broader_command(
+        str(later.get("command") or ""),
+        str(meta_later.get("cwd") or ""),
+        str(earlier.get("command") or ""),
+        str(meta_earlier.get("cwd") or ""),
+    )
+
+
+def broader_command(later: str, later_cwd: str, earlier: str, earlier_cwd: str) -> bool:
+    """`broader_run` on two command lines and the folders they ran in."""
+    words, before = _words(later), _words(earlier)
+    if not words or not before or _program(words[0]) != _program(before[0]):
+        return False
+    words, before = words[1:], before[1:]
+    known = set(before)
+    paths = [_path(word, earlier_cwd) for word in before if not word.startswith("-")]
+    scopes = []
+    for word in words:
+        if word.startswith("-"):
+            if "=" in word and word not in known:
+                return False  # a value the earlier run did not have may narrow it
+            continue  # an option without a value is ignored
+        scope = _scope(word, later_cwd)
+        scopes.append(scope)
+        if word in known or scope is None:
+            continue
+        if not any(_inside(path, scope) for path in paths or [_path(".", earlier_cwd)]):
+            return False
+    if not scopes or None in scopes:
+        return True  # it names no path, or one that contains everything
+    kept = set(words)
+    return all(
+        word in kept or any(_inside(_path(word, earlier_cwd), scope) for scope in scopes)
+        for word in before
+        if not word.startswith("-")
+    )
+
+
+_WORD = re.compile(r"""(?:"[^"]*"|'[^']*'|[^\s"']+)+""")
+
+
+def _words(command: str) -> list[str]:
+    return [re.sub(r"[\"']", "", word) for word in _WORD.findall(command or "")]
+
+
+def _program(word: str) -> str:
+    name = word.replace("\\", "/").rsplit("/", 1)[-1]
+    if os.name == "nt" or re.search(r"\.(exe|cmd|bat|com)$", name, re.IGNORECASE):
+        name = re.sub(r"\.(exe|cmd|bat|com)$", "", name.lower())
+    return name
+
+
+def _path(word: str, cwd: str) -> str:
+    """`word` as a normalized path, absolute when the folder is known."""
+    text = word.replace("\\", "/")
+    if text.startswith("//?/"):
+        text = text[4:]
+    if cwd and not (text.startswith("/") or re.match(r"[A-Za-z]:/", text)):
+        text = cwd.replace("\\", "/").rstrip("/") + "/" + text
+    text = posixpath.normpath(text)
+    if os.name == "nt" or re.match(r"[A-Za-z]:", text):
+        text = text.lower()  # Windows paths ignore case
+    return text
+
+
+def _scope(word: str, cwd: str) -> str | None:
+    """What a path word covers: its path, or None for everything (`.`,
+    `./...`, `*`); a trailing wildcard (`tests/*`, `pkg/...`) covers what
+    comes before it."""
+    text = word.replace("\\", "/").rstrip("/")
+    head, _, last = text.rpartition("/")
+    while last in ("*", "**", "..."):
+        text = head
+        head, _, last = text.rpartition("/")
+    if text in ("", "."):
+        return None
+    return _path(text, cwd)
+
+
+def _inside(path: str, scope: str) -> bool:
+    return path == scope or path.startswith(scope.rstrip("/") + "/")
 
 
 def _failure_text(rec: dict) -> str:
@@ -269,8 +455,20 @@ def _failure_text(rec: dict) -> str:
     return text
 
 
+def _labels(records: list[dict]) -> list[str]:
+    """Each check by name for `details`: its command, or its kind without one."""
+    return [
+        " ".join(str(rec.get("command") or "").split()) or str(rec.get("kind")) for rec in records
+    ]
+
+
 def _record_sort_key(rec: dict):
     return (str(rec.get("created_at") or ""), str(rec.get("id") or ""))
+
+
+def _blocking(tasks: list[dict]) -> list[dict]:
+    """The tasks whose done-when report has a blocker (`_task_blockers`)."""
+    return [task for task in tasks if _task_blockers([task])]
 
 
 def _task_blockers(tasks: list[dict]) -> list[str]:

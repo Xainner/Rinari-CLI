@@ -566,11 +566,12 @@ class VisionCaller:
             last_owner_message,
             retire_images,
             select_visual_context,
+            without_unsendable,
         )
         from rinari.runtime.vision import needs_sight
 
         self._check()
-        request = select_visual_context(request)
+        request = without_unsendable(select_visual_context(request))
         decision, primary, *_ = self._operation()
         last_user = last_owner_message(request.messages)
         calls = {c.id: c for m in request.messages for c in m.tool_calls}

@@ -619,6 +619,17 @@ class AgentLoop:
                 handed_in=handed_in,
             )
 
+        def round_left() -> bool:
+            """Whether the loop may make another model call after this one.
+
+            With none left, what delegated work brought back waits for the
+            next turn and the answer stands: refusing it only lost it to the
+            budget stop (2026-12 review).
+            """
+            if model_index + 1 >= max_iters:
+                return False
+            return circuit_breaker is None or circuit_breaker.before_model_call() is None
+
         for model_index in range(max_iters):
             cancel.throw_if_cancelled()
             if budget is not None:
@@ -804,7 +815,11 @@ class AgentLoop:
                 raise
             duration_ms = round((time.monotonic() - model_started) * 1000, 1)
             subagent_results = None
-            if not response.has_tool_calls and ctx.collect_subagent_results is not None:
+            if (
+                not response.has_tool_calls
+                and ctx.collect_subagent_results is not None
+                and round_left()
+            ):
                 subagent_results = ctx.collect_subagent_results(cancel)
             # A message that arrived while the model was answering keeps the
             # turn going: the answer is not final, the model replies to it.
@@ -1000,6 +1015,7 @@ class AgentLoop:
                     ctx.history.append(
                         ChatMessage.harness(_DELEGATED_RETURNED + subagent_results, "subagents")
                     )
+                    _delivered(subagent_results)
                 if steered and ctx.restore_steering is not None:
                     # Taken again right before the next model call: a turn cut
                     # before then leaves them pending, never applied unread.
@@ -1101,6 +1117,8 @@ class AgentLoop:
                 calls = others + finish_calls
             round_results: list = []
             round_nudges: list = []
+            # What delegated work brought back, read once the nudges are in.
+            round_returned: list = []
 
             def prepare_call(
                 call,
@@ -1111,6 +1129,7 @@ class AgentLoop:
                 via_door=via_door,
                 round_results=round_results,
                 round_nudges=round_nudges,
+                round_returned=round_returned,
                 early=early,
             ):
                 nonlocal tool_calls_requested, tool_calls_executed, tool_calls_rejected
@@ -1121,7 +1140,7 @@ class AgentLoop:
                     door_errors.setdefault(call.id, _left_for_later())
                 if _is_finish(call.name) and call.id not in door_errors:
                     failed = [done.name for done, outcome in round_results if not outcome.ok]
-                    if not failed and ctx.collect_subagent_results is not None:
+                    if not failed and ctx.collect_subagent_results is not None and round_left():
                         try:
                             returned = ctx.collect_subagent_results(cancel)
                         except TimeoutError:
@@ -1149,6 +1168,7 @@ class AgentLoop:
                         round_nudges.append(
                             ChatMessage.harness(_DELEGATED_RETURNED + returned, "subagents")
                         )
+                        round_returned.append(returned)
                     elif not language_asked and _foreign_script(
                         ctx.history, finish_answer(call.arguments)
                     ):
@@ -1493,6 +1513,8 @@ class AgentLoop:
                 )
                 if finished is None:
                     ctx.history.extend(round_nudges)
+                    for returned in round_returned:
+                        _delivered(returned)
                     if ask_opening:
                         ctx.history.append(ChatMessage.harness(_OPENING_REMINDER, "opening"))
                     if ctx.checklist_reminder is not None:
@@ -1518,6 +1540,7 @@ class AgentLoop:
                             ctx.history.append(
                                 ChatMessage.harness(_DELEGATED_RETURNED + returned, "subagents")
                             )
+                            _delivered(returned)
                 return self._stop(
                     ctx.session_id,
                     APPROVAL_STOP,
@@ -2587,6 +2610,15 @@ def _non_latin_share(text: str) -> tuple[int, float]:
         return 0, 0.0
     other = sum(1 for c in letters if any(lo <= ord(c) <= hi for lo, hi in _NON_LATIN))
     return len(letters), other / len(letters)
+
+
+def _delivered(returned) -> None:
+    """Mark what delegated work brought back as read, now that it is in the
+    conversation the model reads (a plain text from another collector has
+    nothing to mark)."""
+    mark = getattr(returned, "delivered", None)
+    if callable(mark):
+        mark()
 
 
 def _foreign_script(history: Any, answer: str | None) -> bool:

@@ -32,6 +32,13 @@ CHECK = (
     "print('purchase: 1 passed' if 'fixed' in text else 'purchase: 1 failed')\n"
     "sys.exit(0 if 'fixed' in text else 1)\n"
 )
+# The same check over the paths it is given (any runner takes paths so).
+SCOPED = (
+    "import pathlib, sys\n"
+    "ok = 'fixed' in pathlib.Path('app.js').read_text()\n"
+    "print(' '.join(sys.argv[1:]), ': 1 passed' if ok else ': 1 failed')\n"
+    "sys.exit(0 if ok else 1)\n"
+)
 
 
 @pytest.fixture
@@ -45,6 +52,7 @@ def workspace(tmp_path, monkeypatch):
 def _project(fixture) -> None:
     fixture.file("README.md", "A shop.\n")
     fixture.file("check_purchase.py", CHECK)
+    fixture.file("check.py", SCOPED)
     fixture.git("add", "-A")
     fixture.git("-c", "user.email=t@example.test", "-c", "user.name=t", "commit", "-qm", "base")
 
@@ -97,6 +105,13 @@ def _run(text: str, code: int = 0, kind: str = "test") -> tuple[str, dict]:
 _PURCHASE = ("shell.exec", {"argv": [sys.executable, "check_purchase.py"], "verifies": "test"})
 
 
+def _check(*args: str, **extra) -> tuple[str, dict]:
+    return (
+        "shell.exec",
+        {"argv": [sys.executable, "check.py", *args], "verifies": "test", **extra},
+    )
+
+
 def _finish(text: str, left: list[dict] | None = None):
     arguments = {"answer": text, **({"left": left} if left else {})}
     return calls(("turn.finish", arguments), id_prefix="fin-", say="")
@@ -141,6 +156,34 @@ def test_a_look_before_the_last_write_does_not_count(workspace, tmp_path):
     )
     assert verdict["outcome"] == OUTCOME_IMPLEMENTED_UNVERIFIED, verdict["reasons"]
     assert verdict["reasons"][0].startswith("declared, not observed")
+
+
+@pytest.mark.parametrize("kind", ["custom", "test"])
+def test_a_pass_recorded_by_hand_with_nothing_behind_it_is_declared(workspace, tmp_path, kind):
+    """Only a manual pass needed backing: a custom one, or a test pass
+    recorded by hand, closed the turn as DONE (2026-12 review)."""
+    verdict = _verdict(
+        tmp_path,
+        f"declared-{kind}",
+        [_write("docs/report.md", "# Report\n")],
+        [_record(kind, "passed", summary="checked")],
+        answer("Done."),
+    )
+    assert verdict["outcome"] == OUTCOME_IMPLEMENTED_UNVERIFIED, verdict["reasons"]
+    assert verdict["reasons"][0].startswith("declared, not observed")
+
+
+def test_a_test_pass_recorded_by_hand_counts_after_a_run_that_ended_well(workspace, tmp_path):
+    ran = ("shell.exec", {"argv": [sys.executable, "-c", "print('3 passed')"]})
+    verdict = _verdict(
+        tmp_path,
+        "backed",
+        [_write("app.js", "export const buy = () => 2; // fixed\n")],
+        [ran],
+        [_record("test", "passed", summary="3 passed")],
+        answer("Done."),
+    )
+    assert verdict["outcome"] == OUTCOME_DONE, verdict["reasons"]
 
 
 def test_a_page_with_no_record_is_unverified(workspace, tmp_path):
@@ -242,17 +285,74 @@ def test_a_failure_not_run_again_after_the_fix_is_unverified(workspace, tmp_path
     assert verdict["reasons"][0].startswith("failed before the last change")
 
 
-def test_a_check_past_its_time_is_an_error(workspace, tmp_path):
-    slow = [sys.executable, "-c", "import time; time.sleep(30)"]
+def test_the_failing_file_then_the_whole_suite_passing_is_done(workspace, tmp_path):
+    """The ordinary fix flow: the failing test file, the fix, then the whole
+    suite. The gate said the failure was never run again (2026-12 review)."""
     verdict = _verdict(
+        tmp_path,
+        "broader",
+        [_write("app.js", "export const buy = () => 1;\n")],
+        [_check("tests/test_app.py")],
+        [_write("app.js", "export const buy = () => 2; // fixed\n")],
+        [_check("-q", "tests")],
+        answer("Fixed; the whole suite passes."),
+    )
+    assert verdict["outcome"] == OUTCOME_DONE, verdict["reasons"]
+
+
+@pytest.mark.parametrize(
+    "later",
+    [("tests/test_other.py",), ("--only=fast", "tests")],
+    ids=["another-file", "a-value-it-did-not-have"],
+)
+def test_a_run_that_is_not_broader_resolves_nothing(workspace, tmp_path, later):
+    verdict = _verdict(
+        tmp_path,
+        "not-broader",
+        [_write("app.js", "export const buy = () => 1;\n")],
+        [_check("tests/test_app.py")],
+        [_write("app.js", "export const buy = () => 2; // fixed\n")],
+        [_check(*later)],
+        answer("Fixed."),
+    )
+    assert verdict["outcome"] == OUTCOME_IMPLEMENTED_UNVERIFIED, verdict["reasons"]
+    assert verdict["reasons"][0].startswith("failed before the last change")
+
+
+_SLOW = (
+    "shell.exec",
+    {
+        "argv": [sys.executable, "-c", "import time; time.sleep(30)"],
+        "verifies": "test",
+        "timeout_s": 1,
+    },
+)
+
+
+def test_a_check_past_its_time_proves_nothing_either_way(workspace, tmp_path):
+    """A run stopped at its time was a failure: FAILED, though nothing failed."""
+    with_other = _verdict(
         tmp_path,
         "timeout",
         [_write("app.js", "export const buy = () => 1;\n")],
-        [("shell.exec", {"argv": slow, "verifies": "test", "timeout_s": 1})],
+        [_SLOW],
         [_run("home: 1 passed")],
         answer("Done."),
     )
-    assert verdict["outcome"] == OUTCOME_FAILED, verdict["reasons"]
+    assert with_other["outcome"] == OUTCOME_PARTIAL, with_other["reasons"]
+    assert with_other["reasons"][0].startswith("did not finish in its time")
+    # The same, as a code and the command, for a client to say in Spanish.
+    [detail] = with_other["details"]
+    assert detail["code"] == "unfinished" and "time.sleep(30)" in detail["items"][0]
+    alone = _verdict(
+        tmp_path,
+        "timeout-alone",
+        [_write("app.js", "export const buy = () => 1;\n")],
+        [_SLOW],
+        answer("Done."),
+    )
+    assert alone["outcome"] == OUTCOME_IMPLEMENTED_UNVERIFIED, alone["reasons"]
+    assert "time.sleep(30)" in alone["reasons"][0]
 
 
 # -- the policies agree, and the answer's own words count ----------------------------
@@ -355,6 +455,24 @@ def test_the_runtime_logs_writes_and_looks_by_tool(tmp_path):
     _note_work("fs.read", {"path": "notes/elsewhere.txt"}, ctx)  # not delivered
     assert not state.looked_since_last_write(root)
     _note_work("fs.read", {"paths": ["README.md", "index.html"]}, ctx)
+    assert state.looked_since_last_write(root)
+
+
+def test_a_look_at_what_was_delivered_is_not_forgotten_after_many_reads(tmp_path):
+    """The log kept the last 64 looks: reading the delivered file back, then
+    70 other files, lost the look (2026-12 review)."""
+    from types import SimpleNamespace
+
+    from rinari.tools.definition import TurnState, work_path
+    from rinari.tools.runtime import _note_work
+
+    state = TurnState()
+    ctx = SimpleNamespace(turn_state=state, cwd=tmp_path)
+    root = work_path(str(tmp_path), None)
+    _note_work("fs.write", {"path": "docs/Report.md", "content": "# R"}, ctx)
+    _note_work("fs.read", {"path": "docs/Report.md"}, ctx)
+    for index in range(70):
+        _note_work("fs.read", {"path": f"src/module_{index}.py"}, ctx)
     assert state.looked_since_last_write(root)
 
 

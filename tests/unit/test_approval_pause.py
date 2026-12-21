@@ -12,6 +12,7 @@ from dataclasses import replace
 
 import pytest
 
+from rinari.agents.orchestrator import Returned
 from rinari.children import ChildStore
 from rinari.cli import agent_runtime
 from rinari.engine_protocol import turns as turns_module
@@ -288,7 +289,10 @@ def test_a_pause_keeps_what_subagents_brought_back(env) -> None:
     state.attended, state.owner_session = True, "s1"
     ctx = env["ctx"]
     ctx.tool_ctx = replace(ctx.tool_ctx, turn_state=state)
-    ctx.collect_subagent_results = lambda cancel: "explore: the port is 8123"
+    read = []
+    ctx.collect_subagent_results = lambda cancel: Returned(
+        "explore: the port is 8123", lambda: read.append(len(ctx.history))
+    )
     env["runtime"].approvals = ApprovalEngine(
         prompt=lambda request: "paused" if request.pauses() else "expired"
     )
@@ -298,6 +302,8 @@ def test_a_pause_keeps_what_subagents_brought_back(env) -> None:
     assert result.recoverable and "did not deny it" in result.content
     kept: list[ChatMessage] = [m for m in ctx.history if "the port is 8123" in (m.content or "")]
     assert len(kept) == 1
+    # In the conversation, so read: the next turn does not announce it again.
+    assert read == [ctx.history.index(kept[0]) + 1]
 
 
 def test_a_child_that_paused_waits_for_the_owner_and_its_mother_hears(

@@ -77,14 +77,26 @@ def verify_record(input: dict, ctx: ToolContext) -> ToolResult:
     if not isinstance(kind, str) or not isinstance(result, str):
         return _fail(ToolErrorCode.INVALID_ARGUMENT, "kind and result are required strings")
     meta: dict = {"by": "declared"}
-    manual_pass = (kind.strip().lower(), result.strip().lower()) == ("manual", "passed")
-    if manual_pass:
-        # A manual check proves something only when the turn looked at what
-        # it delivered after its last write (2026-12 review): a <button> the
-        # model never opened was «verified» by a record alone.
+    passed = result.strip().lower() == "passed"
+    command = str(input.get("command") or "").strip()
+    # What a command can back: the one the record names, or any for a kind a
+    # command proves.
+    by_command = bool(command) or kind.strip().lower() in COMMAND_PROVES
+    if passed:
+        # A pass the model only declares proves something only when the
+        # runtime saw, after the turn's last write, what backs it (2026-12
+        # review): a look at what the turn delivered, or that command ending
+        # well. A <button> never opened, or a test never run, was «verified»
+        # by a record alone.
         state = getattr(ctx, "turn_state", None)
-        meta["observed"] = state is not None and state.looked_since_last_write(
-            work_path(str(root), None)
+        meta["observed"] = state is not None and (
+            state.looked_since_last_write(work_path(str(root), None))
+            or (
+                by_command
+                and state.ran_since_last_write(
+                    command or None, work_path(str(ctx.cwd or root), None) or ""
+                )
+            )
         )
     try:
         record = service.record(
@@ -109,10 +121,13 @@ def verify_record(input: dict, ctx: ToolContext) -> ToolResult:
         "summary": record["summary"],
         "created_at": record["created_at"],
     }
-    if manual_pass and not meta["observed"]:
+    if passed and not meta["observed"]:
         data["counts_as"] = "declared"
         data["why"] = (
-            "nothing this turn delivered was looked at after its last write: open, read "
+            "no command ended well after the turn's last write to back it: run the check "
+            "with shell.exec verifies, which records it"
+            if by_command
+            else "nothing this turn delivered was looked at after its last write: open, read "
             "or capture the result, then record the check again"
         )
     return _ok(data)
@@ -120,6 +135,9 @@ def verify_record(input: dict, ctx: ToolContext) -> ToolResult:
 
 #: What a command can declare it checks (`shell.exec` `verifies`, review 2026-12 B2).
 COMMAND_KINDS = ("test", "lint", "build")
+#: The kinds a command proves: a pass of one recorded by hand needs a command
+#: that ended well after the turn's last write (or a look at what it delivered).
+COMMAND_PROVES = ("test", "lint", "typecheck", "build", "schema")
 # The end of a run is where test runners and builds print their summary.
 _STDOUT_TAIL = 3000
 _STDERR_TAIL = 1500
@@ -127,13 +145,25 @@ _STDERR_TAIL = 1500
 
 def check_identity(command: str, cwd: str | Path | None) -> str:
     """Which check a command run is: its text with spaces collapsed, and the
-    folder it ran in. Only a later pass of the same run resolves its failure."""
+    folder it ran in. A later pass of the same run, or of a broader run of it
+    (`gate.broader_run`), resolves its failure."""
     import hashlib
-    import os
 
-    folder = os.path.normcase(os.path.realpath(str(cwd))) if cwd else ""
+    folder = _folder(cwd)
     text = " ".join(str(command or "").split())
     return hashlib.sha256(f"{text}\0{folder}".encode()).hexdigest()[:16]
+
+
+def command_meta(command: str, cwd: str | Path | None, **more) -> dict:
+    """What the runtime knows of a check command run, for its record: the
+    check it is and the folder it ran in, so a broader run can be told."""
+    return {"by": "command", "check": check_identity(command, cwd), "cwd": _folder(cwd), **more}
+
+
+def _folder(cwd: str | Path | None) -> str:
+    import os
+
+    return os.path.normcase(os.path.realpath(str(cwd))) if cwd else ""
 
 
 def record_command_evidence(
@@ -149,10 +179,11 @@ def record_command_evidence(
     """Record what a check command showed, as verify.record would.
 
     The model declares what the command checks (`verifies`); the Engine never
-    guesses it from the command text. Exit 0 records `passed`, another exit
-    `failed` and a run past its time (`exit_code` None) `error`: a failed
-    check stays a failure for the gate until a later pass of the same command
-    in the same folder (2026-12 review). The completion gate reads a pass's
+    guesses it from the command text. Exit 0 records `passed` and another exit
+    `failed`: a failed check stays a failure for the gate until a later pass
+    of the same command in the same folder, or of a broader run of it (2026-12
+    review). A run past its time (`exit_code` None) is kept as `error` marked
+    `unfinished`: it proves nothing either way. The completion gate reads a pass's
     output with the same checks as any other record (`gate.is_false_success`):
     «0 passed» or a FAILED line still counts as a failure. A later change to
     the workspace makes it stale, as it does any evidence.
@@ -186,14 +217,23 @@ def record_command_evidence(
             summary=summary,
             detail=detail,
             session_ref=ctx.session_id,
-            meta={"by": "command", "check": check_identity(command, cwd or ctx.cwd)},
+            meta=command_meta(
+                command, cwd or ctx.cwd, **({"unfinished": True} if exit_code is None else {})
+            ),
         )
     except Exception as exc:
         return {"recorded": False, "why": getattr(exc, "message", str(exc))}
     evidence = {"recorded": True, "id": record["id"], "kind": kind, "result": result}
-    if result != "passed":
+    if exit_code is None:
+        evidence["counts_as"] = "unfinished"
         evidence["why"] = (
-            "a failed check counts until this same command passes again in the same folder"
+            "it did not finish, so it proves nothing either way: run it again with more "
+            "time or a narrower scope"
+        )
+    elif result != "passed":
+        evidence["why"] = (
+            "a failed check counts until this command, or a broader run of it, passes again "
+            "in the same folder"
         )
     elif is_false_success(record):
         text = f"{record.get('summary') or ''}\n{record.get('detail') or ''}"

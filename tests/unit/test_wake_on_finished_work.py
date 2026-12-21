@@ -274,7 +274,9 @@ def test_a_text_found_wakes_without_saying_the_job_is_done(answer) -> None:
     (watch,) = service._watches.values()
     service.tick(watch)
     (_session, message, origin, _display) = woken[0]
-    assert origin["source"] == "job_condition_met"
+    # The source a client knows, and what is new in its own field (a client
+    # that did not know `job_condition_met` showed the text as the owner's).
+    assert origin["source"] == "job_done" and origin["outcome"] == "condition_met"
     assert "is done" not in message and "does not say the job finished" in message
     assert answer in message
 
@@ -285,13 +287,13 @@ def test_a_terminal_failed_state_is_a_job_failure_and_a_done_state_is_done() -> 
     service.add("s", server="lab", tool="get_job", until=until)
     service.tick(next(iter(service._watches.values())))
     (_session, message, origin, _display) = woken[0]
-    assert origin["source"] == "job_reported_failure"
+    assert origin["source"] == "job_failed" and origin["outcome"] == "reported_failure"
     assert "reports that it failed (status = 'failed')" in message
 
     service, _client, _clock, woken = _service([_text('{"status": "completed"}')])
     service.add("s", server="lab", tool="get_job", until=until)
     service.tick(next(iter(service._watches.values())))
-    assert woken[0][2]["source"] == "job_done"
+    assert woken[0][2]["source"] == "job_done" and "outcome" not in woken[0][2]
     assert "reached a state you named as done (status = 'completed')" in woken[0][1]
 
 
@@ -306,6 +308,7 @@ def test_a_status_tool_that_keeps_failing_is_neither_the_job_nor_a_timeout() -> 
     clock.now += 61
     service.tick(watch)
     assert [w[2]["source"] for w in woken] == ["job_timeout"]
+    assert "outcome" not in woken[0][2]
     # Failing five times in a row: the status tool, never the job.
     service, _client, clock, woken = _service([RuntimeError("down")])
     service.add("s", server="lab", tool="get_job", until={"path": "status", "in": ["ok"]})
@@ -313,7 +316,7 @@ def test_a_status_tool_that_keeps_failing_is_neither_the_job_nor_a_timeout() -> 
     for _ in range(5):
         service.tick(watch)
         clock.now += 30
-    assert woken[0][2]["source"] == "job_failed"
+    assert woken[0][2]["source"] == "job_failed" and "outcome" not in woken[0][2]
     assert "says nothing about the job itself" in woken[0][1]
 
 

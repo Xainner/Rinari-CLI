@@ -38,6 +38,22 @@ _terminal_states = ("completed", "failed", "cancelled", "budget")
 _SUCCESS_STATES = ("completed",)
 
 
+class Returned(str):
+    """What delegated work brought back, as the model reads it.
+
+    `delivered()` marks it read: call it once it is in the conversation the
+    model reads, never before (2026-12 review).
+    """
+
+    def __new__(cls, text: str, delivered: Callable[[], None]) -> Returned:
+        value = super().__new__(cls, text)
+        value._delivered = delivered
+        return value
+
+    def delivered(self) -> None:
+        self._delivered()
+
+
 class OrchestratorError(Exception):
     def __init__(self, code: str, message: str) -> None:
         super().__init__(message)
@@ -208,6 +224,8 @@ class AgentOrchestrator:
         self._project_root_value: Path | None = None
         self._collected_results: set[str] = set()
         self._announced: set[tuple[str, int]] = set()
+        # Runs already named to the model as stopped at their deadline.
+        self._named_late: set[tuple[str, int]] = set()
 
     def seed_nicknames(self, names) -> None:
         """Nicknames given in earlier turns of this conversation: never repeated (#73)."""
@@ -307,33 +325,61 @@ class AgentOrchestrator:
         with self._lock:
             return [self._status_dict(s) for s in self._agents.values()]
 
-    def collect_for_final(self, cancel: CancellationToken) -> str | None:
-        """Join delegated work before finalizing; keep user cancellation responsive."""
+    def collect_for_final(self, cancel: CancellationToken) -> Returned | None:
+        """Join delegated work before finalizing; keep user cancellation responsive.
+
+        Every run the model has not heard from: each finished one with its
+        report, and each one stopped at its deadline named as such, once. A
+        stuck run used to raise and lose the reports of the others, already
+        marked delivered (2026-12 review). Nothing is marked here: the text
+        returned does it (`Returned.delivered`) once the model has it.
+        """
         import json
         from dataclasses import asdict
 
-        collected = []
+        collected: list[dict] = []
+        reports: list[str] = []
+        late: list[tuple[str, int]] = []
         for item in self.list():
             agent_id = item["id"]
             if agent_id in self._collected_results:
                 continue
-            while True:
+            state = self._state(agent_id)
+            run = (agent_id, state.get("follow_ups", 0))
+            result = None
+            while result is None:
                 cancel.throw_if_cancelled()
                 try:
                     result = self.wait(agent_id, timeout_s=0.1)
-                    break
                 except OrchestratorError as exc:
                     if exc.code != "AGENT_NOT_TERMINAL":
                         raise
-                    state = self._state(agent_id)
                     if time.monotonic() - state["started_at"] > state["timeout_s"]:
                         self.cancel(agent_id, reason="timeout")
-                        raise TimeoutError(
-                            "Subagent did not finish within its execution deadline"
-                        ) from exc
-            self._collected_results.add(agent_id)
-            collected.append({"agent_id": agent_id, **asdict(result)})
-        return json.dumps(collected, ensure_ascii=True) if collected else None
+                        break
+            if result is not None:
+                reports.append(agent_id)
+                collected.append({"agent_id": agent_id, **asdict(result)})
+            elif run not in self._named_late:
+                late.append(run)
+                collected.append(
+                    {
+                        "agent_id": agent_id,
+                        "agent": state["agent"],
+                        "objective": state["objective"],
+                        "status": "timeout",
+                        "summary": "It ran past its deadline and was stopped: its part is "
+                        "not done.",
+                    }
+                )
+        if not collected:
+            return None
+
+        def delivered() -> None:
+            self._collected_results.update(reports)
+            self._named_late.update(late)
+
+        return Returned(json.dumps(collected, ensure_ascii=True), delivered)
 
     def completion_notices(self) -> list[str]:
         """One line per agent run that ended since the last call.
@@ -708,6 +754,7 @@ __all__ = [
     "AgentOrchestrator",
     "AgentResult",
     "OrchestratorError",
+    "Returned",
     "SubagentRunSpec",
     "SubagentRunner",
     "extract_evidence",

@@ -2176,8 +2176,8 @@ rinari models test opus
 
 Use the smallest meaningful request to validate access and expected capabilities.
 An empty reply (no text, no reasoning, no output tokens) fails the test (0.4.6):
-a model that answers nothing does not pass. The Engine's `model.test` applies
-the same rule.
+a model that answers nothing does not pass, nor does one whose only output is
+an empty message item. The Engine's `model.test` applies the same rule.
 
 ---
 
@@ -5217,7 +5217,12 @@ call of the response failed, when subagents brought back results the model has
 not read (it waits for running ones, as a plain answer does, and the results
 follow as a runtime note; 0.4.6), or once when the answer is written in another
 alphabet than the user's (the refusal lets the model send the same answer again
-when the user asked for that language, a translation for one; 0.4.6). With
+when the user asked for that language, a translation for one; 0.4.6). A run
+past its deadline is stopped and named as such (`status: "timeout"`), once,
+next to the reports of the others, and a report is marked read only once it is
+in the conversation. With no model call, cost or time left for another round,
+nothing is collected: the answer handed in (or the plain one) ends the turn,
+and the reports stay unread for the next turn, which hears of them. With
 nothing `left`, the steps still `pending` or
 `in_progress` on the turn's own list are marked `completed`; a `blocked` step
 keeps its status and reason (0.4.6), so that list ends `open`.
@@ -5289,28 +5294,86 @@ Events on the turn: `followup.suggested {suggestion}` and `followup.resolved
 ## The turn's verdict (completion gate)
 
 A project turn that changed files ends with `verification.started {record_ids}`
-and `verification.completed {outcome, reasons, evidence, turn_kind}` (also kept
-as `CompletionGateEvaluated`). `outcome` is `DONE | IMPLEMENTED_UNVERIFIED |
-PARTIAL | BLOCKED | FAILED`; the shape is unchanged, and since 0.4.6 it is
-decided like this (2026-12 review), first match wins:
+and `verification.completed {outcome, reasons, details, evidence, turn_kind}`
+(also kept as `CompletionGateEvaluated`; `verify.evaluate` returns the same
+decision). `outcome` is `DONE | IMPLEMENTED_UNVERIFIED | PARTIAL | BLOCKED |
+FAILED`, and since 0.4.6 it is decided like this (2026-12 review), first match
+wins:
 
 - `BLOCKED`: a step of the turn's checklist is `blocked`, or the model gave
-  `verify.evaluate` a `blocked_reason` this turn (`reasons`: `blocked: …`);
+  `verify.evaluate` a `blocked_reason` this turn (`reasons`: `blocked: …`). A
+  subagent's blocker is its own: its `verify.evaluate` neither sets nor clears
+  the turn's, while what it writes, reads and runs counts for the turn;
 - `FAILED`: a check of this turn failed (any kind, not only the required one)
   and no later pass of the same check resolved it: the same command in the
-  same folder, or any later pass of the kind for a failure recorded without a
-  command. A `passed` whose output shows failures also fails; «0 failed» does
-  not;
+  same folder or a broader run of it (below), or any later pass of the kind
+  for a failure recorded without a command. A `passed` whose output shows
+  failures also fails; «0 failed» does not;
 - `PARTIAL`: the answer's `left` names something (`left: what (why); …`);
 - `IMPLEMENTED_UNVERIFIED`: a check failed before the last change and was not
-  run again (`failed before the last change and not run again: …`), the checks
-  are stale (`stale evidence: …`), the only manual check was recorded before
-  the turn looked at what it delivered (`declared, not observed: …`), or there
-  is no evidence. A `skipped` check is no evidence;
+  run again (`failed before the last change and not run again: …`);
+- `PARTIAL` when a check command did not finish in its time and others passed,
+  `IMPLEMENTED_UNVERIFIED` when none did (`did not finish in its time, so it
+  proves nothing until it or a broader run of it passes: …`). Such a run is
+  never `FAILED`, and a failure before it still stands;
+- `IMPLEMENTED_UNVERIFIED`: the checks are stale (`stale evidence: …`), the
+  only passes are ones the model declared with nothing behind them
+  (`declared, not observed: …`, below), or there is no evidence. A `skipped`
+  check is no evidence;
 - `PARTIAL` when a required kind is missing, `DONE` otherwise.
+
+A broader run of the same check is a later command of the same kind and
+program (its file name, `.exe` and case aside on Windows) where every other
+word appears in the failed command or is a path that contains one of its
+paths, and every path of the failed command it leaves out lies inside one of
+its own. No path at all, `.`, `./...` and a trailing wildcard (`tests/*`,
+`pkg/...`) contain everything; options without a value are ignored, and one
+with a value the failed command did not have (`--maxfail=1`, or `-k fast`,
+whose `fast` is no path of it) may narrow the run, so it does not count. It is
+purely textual, with Windows spellings (`\`, case, `\\?\`) and the folder each
+command ran in: `pytest tests/test_app.py` failing and, after the fix,
+`pytest tests` passing is `DONE`. Command evidence now keeps that folder in its
+record (`rinari-check: {"by": "command", "check", "cwd", "unfinished"?}`).
+A `shell.exec` check (`verifies`) stopped at its time says so and to run it
+again with more time or a narrower scope, with no «check its result before
+repeating it».
+
+A pass recorded with `verify.record` (`by: declared`), of any kind, counts
+only when the runtime saw something after the turn's last write that backs
+it: a look at what the turn delivered (a file it wrote read back, a local page
+shown), or, when the record names a command or is of a kind a command proves
+(`test`, `lint`, `typecheck`, `build`, `schema`), that command (or a broader
+run of it) ending well this turn, and any command that ended well when it
+names none. Until then its result says `counts_as: "declared"` and `why`.
+What `shell.exec` `verifies` and `rinari verify` record keeps counting as it
+does.
 
 A test is required only when the turn edited source code and the project has
 a test suite, the rule `verify.evaluate` applies with no `required_kinds`.
+
+`reasons` are English sentences, kept as they were. `details` (additive,
+0.4.6) says the same for a client to word in the owner's language: one
+`{code, items: [str]}` per reason, in the same order. `items` carry only names
+and commands (a check's command line, or its kind without one; a task title;
+the model's own words for what is left or blocked), never the Engine's
+sentences:
+
+| `code` | outcome | `items` |
+|---|---|---|
+| `blocked` | `BLOCKED` | the blocker as given |
+| `failed` | `FAILED` | the checks that failed (a `passed` whose output shows failures too) |
+| `unresolved` | `FAILED` | the failures the caller named (`verify.evaluate` `unresolved`) |
+| `left` | `PARTIAL` | what the answer's `left` names (`what (why)`, up to 6) |
+| `failed_before` | `IMPLEMENTED_UNVERIFIED` | checks that failed before the last change and were not run again |
+| `unfinished` | `PARTIAL` / `IMPLEMENTED_UNVERIFIED` | check commands that did not finish in their time |
+| `stale` | `IMPLEMENTED_UNVERIFIED` | passes from before the last change |
+| `declared` | `IMPLEMENTED_UNVERIFIED` | kinds of the passes only declared |
+| `no_evidence` | `IMPLEMENTED_UNVERIFIED` | none |
+| `missing` | `PARTIAL` | the required kinds with no pass |
+| `tasks` | `PARTIAL` | titles of the tasks whose done-when is unsatisfied |
+| `passed` | `DONE` | the kinds that passed |
+
+A client that does not know a code shows the reason as it is.
 
 ## Woken by a watched connector job (`job.watch`)
 
@@ -5320,21 +5383,23 @@ Engine polls the connector's read-only status tool and starts a new turn in
 the conversation with the last answer. `until` is `{path, in?, failed?}` (a
 field of the JSON answer and the values that mean done or failed; at least one
 list) or `{text}` (any of the strings appears). The woken turn's message has
-`origin {kind: automation, source, source_label}`, where `source` says what
-happened:
+`origin {kind: automation, source, source_label, outcome?}`, where `source` is
+one a client already knows and `outcome` (additive, 0.4.6) says what is new:
 
-- `job_done`: the field reached a value listed in `in`;
-- `job_reported_failure` (0.4.6): it reached a value listed in `failed`, so the
-  job itself failed;
-- `job_condition_met` (0.4.6): one of the `text` strings appeared. Only that:
-  «not completed» contains «completed», so this never says the job finished;
-- `job_timeout`: the watch ran out of time first (also when the status tool
-  was failing at that moment);
-- `job_failed`: the status tool could not be called five times in a row,
-  which says nothing about the job.
+- `source: job_done`: the field reached a value listed in `in`;
+- `source: job_done, outcome: condition_met`: one of the `text` strings
+  appeared. Only that: «not completed» contains «completed», so this never
+  says the job finished (a text watch woke as `job_done` before, too);
+- `source: job_failed, outcome: reported_failure`: the field reached a value
+  listed in `failed`, so the job itself failed;
+- `source: job_timeout`: the watch ran out of time first (also when the status
+  tool was failing at that moment);
+- `source: job_failed` with no `outcome`: the status tool could not be called
+  five times in a row, which says nothing about the job.
 
-A text watch used to wake as `job_done`. A client that does not know a
-`source` shows the wake without a label.
+`outcome` is absent otherwise. A client that does not know a `source` shows the
+wake without a label, and one that does not know `outcome` reads the `source`
+as before.
 
 ## Presencia's hands (`presence_hands_v1`, plan 0.4.6 §9.2)
 

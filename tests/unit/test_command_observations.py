@@ -265,11 +265,19 @@ def test_the_projection_keeps_what_the_operation_came_to():
     checked = shell_result(
         data={"stdout": big, "evidence": {"recorded": True, "kind": "test", "result": "passed"}}
     )
+    # A write past its time may already have happened: trimming its output
+    # must not drop that (2026-12 review).
+    uncertain = shell_result(
+        ok=False,
+        error=ToolErrorInfo(ToolErrorCode.TIMEOUT, "Command exceeded timeout_s=5s"),
+        data={"exit_code": -1, "outcome": "unknown", "stdout": big},
+    )
     for result, tool, keys in (
         (http, "http.request", {"status": 404, "success": False}),
         (document, "documents.finalize", {"finalized": False, "blocked_by": ["review"]}),
         (stopped, "shell.exec", {"stop_requested": True}),
         (checked, "shell.exec", {"evidence": checked.data["evidence"]}),
+        (uncertain, "shell.exec", {"outcome": "unknown"}),
     ):
         output = project_result(result, tool=tool, budget=2000, spill=spill)
         assert output.data["delivery_partial"], tool

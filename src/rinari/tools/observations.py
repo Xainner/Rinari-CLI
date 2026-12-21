@@ -275,6 +275,9 @@ STATUS_KEYS = (
     "state",
     "status",
     "success",
+    # `unknown`: a failure that may already have happened (a write past its
+    # time), so the model checks before it repeats it (2026-12 review).
+    "outcome",
     "reason",
     "next_action",
     "as_expected",

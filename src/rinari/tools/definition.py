@@ -333,7 +333,8 @@ class ClassifiedAction:
 
 
 class TurnState:
-    """Per-turn facts the policy needs. Subagents share their parent's.
+    """Per-turn facts the policy needs. Subagents share their parent's, through
+    a view of their own (`for_agent`) for what is only theirs.
 
     `external_content` turns on once the turn has read something from outside
     the machine (a web page, an internet API, an MCP result): from then on,
@@ -375,7 +376,11 @@ class TurnState:
         self.blocked: str | None = None
         self._step = 0
         self._last_write = 0
-        self._looks: list[tuple[int, str, str]] = []
+        # The last look at each (kind, target): a cap on the log forgot the
+        # look at what was delivered once enough other reads came after it.
+        self._looks: dict[tuple[str, str], int] = {}
+        # Commands that ended well (exit 0), by text and folder: their step.
+        self._runs: dict[tuple[str, str], int] = {}
 
     def owner_is_waiting(self, session_id: str | None) -> bool:
         return self.owner_wrote.is_set() and session_id == self.owner_session
@@ -386,6 +391,10 @@ class TurnState:
         while a message of the owner waits to be read: they are there."""
         return self.attended and session_id == self.owner_session and not self.owner_wrote.is_set()
 
+    def for_agent(self) -> AgentTurnState:
+        """The turn's state as a subagent sees it (`AgentTurnState`)."""
+        return AgentTurnState(self)
+
     def note_write(self, paths) -> None:
         self._step += 1
         self._last_write = self._step
@@ -394,8 +403,23 @@ class TurnState:
     def note_look(self, kind: str, target: str) -> None:
         """`kind` file (a file read back) or page (a local page the browser showed)."""
         self._step += 1
-        self._looks.append((self._step, kind, target))
-        del self._looks[:-64]
+        self._looks[(kind, target)] = self._step
+
+    def note_run(self, command: str, cwd: str) -> None:
+        """A command that ended well (exit 0) in `cwd`."""
+        self._step += 1
+        self._runs[(command, cwd)] = self._step
+
+    def ran_since_last_write(self, command: str | None = None, cwd: str = "") -> bool:
+        """Whether a command ended well after the turn's last write: `command`
+        (run in `cwd`) or a broader run of it, or any command when None."""
+        from rinari.verify.gate import broader_command
+
+        return any(
+            step > self._last_write
+            and (command is None or broader_command(text, folder, command, cwd))
+            for (text, folder), step in self._runs.items()
+        )
 
     def looked_since_last_write(self, root: str | None = None) -> bool:
         """Whether the turn looked at what it delivered after its last write:
@@ -405,7 +429,7 @@ class TurnState:
         import os
 
         prefix = root.rstrip(os.sep) + os.sep if root else None
-        for step, kind, target in self._looks:
+        for (kind, target), step in self._looks.items():
             if step <= self._last_write:
                 continue
             inside = prefix is not None and (target + os.sep).startswith(prefix)
@@ -422,6 +446,38 @@ class TurnState:
         self.origins.add(origin or source or "unknown")
         if source and source not in self.sources and len(self.sources) < 20:
             self.sources.append(source)
+
+
+class AgentTurnState:
+    """The turn's state as one subagent sees it (2026-12 review).
+
+    The turn's facts stay shared: what any agent wrote is the turn's writes,
+    and what it read, ran, presented or met from outside counts for the turn.
+    What is the agent's own is kept here: the blocker it reported to
+    verify.evaluate (a child neither sets nor clears its parent's) and the
+    page its own browser last loaded.
+    """
+
+    _OWN = frozenset({"blocked", "page"})
+
+    def __init__(self, turn: TurnState) -> None:
+        object.__setattr__(self, "_turn", getattr(turn, "_turn", turn))
+        object.__setattr__(self, "blocked", None)
+        object.__setattr__(self, "page", None)
+
+    def __getattr__(self, name: str):
+        if name == "_turn" or name.startswith("__"):
+            raise AttributeError(name)
+        return getattr(self._turn, name)
+
+    def __setattr__(self, name: str, value) -> None:
+        if name in self._OWN:
+            object.__setattr__(self, name, value)
+        else:
+            setattr(self._turn, name, value)
+
+    def for_agent(self) -> AgentTurnState:
+        return AgentTurnState(self._turn)
 
 
 # Live output sink: (stream_name, text_chunk) as bytes arrive from a process.

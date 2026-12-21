@@ -243,6 +243,27 @@ def test_model_test_fails_on_an_empty_reply(models) -> None:
     assert "empty reply" in result.detail
 
 
+def test_an_empty_message_item_is_no_answer() -> None:
+    """A Responses reply with only an empty `message` item passed as «works»
+    (2026-12 review): any item but a text counted."""
+    from rinari.application.model_service import _answered
+    from rinari.models.types import ModelItem, ModelResponse
+
+    def reply(*items):
+        return ModelResponse(content="", items=items)
+
+    empty_message = ModelItem("message", data={"role": "assistant", "content": []})
+    blank_text = ModelItem("message", data={"content": [{"type": "output_text", "text": " "}]})
+    assert not _answered(reply(empty_message))
+    assert not _answered(reply(blank_text))
+    assert not _answered(reply(ModelItem("text", data={"text": ""})))
+    said = ModelItem("message", data={"content": [{"type": "output_text", "text": "OK"}]})
+    refused = ModelItem("message", data={"content": [{"type": "refusal", "refusal": "No."}]})
+    assert _answered(reply(said)) and _answered(reply(refused))
+    # A reasoning block is a sign of output, as the docstring says.
+    assert _answered(reply(empty_message, ModelItem("reasoning", data={"summary": []})))
+
+
 def test_model_test_passes_a_reasoning_model_that_spent_its_tokens_thinking(models) -> None:
     """At 32 output tokens a reasoning model can return no text at all."""
     thinking = {
