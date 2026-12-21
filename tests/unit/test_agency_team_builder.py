@@ -318,6 +318,69 @@ def test_a_failure_undoes_everything_it_made(server, monkeypatch) -> None:
     assert server._services.teams.list(None, include_archived=True) == []
 
 
+# -- a reused read-only agent as the chief (G-4, 0.4.6) ---------------------------------------
+
+
+def _reader_elsewhere(server):
+    """A read-only agent the owner has, already working in another team."""
+    reader = _agent(server, "Revisora", permission_profile="read-only")
+    helper = _agent(server, "Ayudante")
+    other = _ok(
+        _call(
+            server,
+            "agency.team.create",
+            {"team": {"name": "Otro", "members": [helper["id"], reader["id"]]}},
+        )
+    )["team"]
+    raw = _plan()
+    raw["agents"][0]["reuse"] = "Revisora"
+    return reader, other, raw
+
+
+def _mode(server, session_id: str) -> str:
+    return server._services.sessions.show(session_id).permission_profile
+
+
+def _post_of(team, agent_id: str) -> str:
+    return next(p["session_id"] for p in team["posts"] if p["agent_id"] == agent_id)
+
+
+def test_a_reused_read_only_chief_keeps_its_card_and_works_in_its_post(server) -> None:
+    reader, other, raw = _reader_elsewhere(server)
+    team = _ok(_call(server, "agency.team.apply", {"plan": raw}))["team"]
+    assert team["chief_agent_id"] == reader["id"]
+    # Its card, its direct chat and its post in the other team stay read-only.
+    assert server._services.agency.get(reader["id"])["permission_profile"] == "read-only"
+    assert _mode(server, reader["session_id"]) == "read-only"
+    assert _mode(server, _post_of(other, reader["id"])) == "read-only"
+    # As this team's chief it works in the project (G-4).
+    assert _mode(server, _post_of(team, reader["id"])) == "workspace"
+
+
+def test_a_failed_build_leaves_a_reused_chief_as_it_was(server, monkeypatch) -> None:
+    reader, other, raw = _reader_elsewhere(server)
+
+    def boom(*args, **kwargs):
+        raise ValueError("schedule store is down")
+
+    monkeypatch.setattr(server._teams.work, "create_flow_routine", boom)
+    assert _call(server, "agency.team.apply", {"plan": raw})["ok"] is False
+    assert server._services.agency.get(reader["id"])["permission_profile"] == "read-only"
+    assert _mode(server, _post_of(other, reader["id"])) == "read-only"
+    assert [t["name"] for t in server._services.teams.list(None, include_archived=True)] == ["Otro"]
+
+
+def test_editing_a_read_only_chiefs_card_keeps_its_post_working(server) -> None:
+    reader, other, raw = _reader_elsewhere(server)
+    team = _ok(_call(server, "agency.team.apply", {"plan": raw}))["team"]
+    # The agent form always sends the permission mode with the card.
+    patch = {"role": "Revisa", "permission_profile": "read-only"}
+    _ok(_call(server, "agency.agent.update", {"agent_id": reader["id"], "patch": patch}))
+    assert _mode(server, _post_of(team, reader["id"])) == "workspace"
+    assert _mode(server, _post_of(other, reader["id"])) == "read-only"
+    assert _mode(server, reader["session_id"]) == "read-only"
+
+
 # -- «To get started» ----------------------------------------------------------------------
 
 

@@ -333,14 +333,10 @@ class AgencyPlanner:
                     if existing.get("archived_at") is not None:
                         raise AgencyError(f"{existing['name']} is archived.")
                     ids[agent["key"]] = existing["id"]
-                    if (
-                        agent["key"] == plan["team"]["chief"]
-                        and existing.get("permission_profile") == "read-only"
-                    ):
-                        # G-4: a chief is never read-only, chosen anew or reused.
-                        agency.update(existing["id"], {"permission_profile": "workspace"})
-                    # Their card is theirs (every team they are in reads it): what this
-                    # team needs on top goes to the team, which their post also sees.
+                    # Their card is theirs (every team they are in reads it), its
+                    # permission mode too: a read-only chief gets more in its post
+                    # alone (below). What this team needs on top goes to the team,
+                    # which their post also sees.
                     team_connectors += [c for c in connectors if c not in existing["connectors"]]
                     continue
                 card = {
@@ -376,6 +372,9 @@ class AgencyPlanner:
             )
             if project_id:
                 board._rehome_posts(team)
+            # G-4: a chief is never read-only, chosen anew or reused. A reused agent's
+            # card stays as it is: its post in this team works in the project.
+            board.chief_post_writes(team)
             flow = None
             if plan["flow"] is not None:
                 flow = board.work.save_flow(

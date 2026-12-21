@@ -387,7 +387,10 @@ CAPABILITIES: dict[str, bool] = {
     # (agents, reuse of the owner's own, team, chief, project, trusted work
     # folders, flow, routines) and undoes it on failure; agency.team.setup.get
     # / .resolve keep its «To get started» list. Routines of kind "flow" start
-    # a flow with no model.
+    # a flow with no model. Since 0.4.6 a reused read-only agent as the chief
+    # keeps its card: only its post in the new team works in the project
+    # (workspace), and agency.agent.update moves the posts' mode only when the
+    # card's mode changes.
     "agency_team_builder_v1": True,
     # Plan «Entornos» (E1). The hello's `environment` {id, name, name_set,
     # public_key}: the random id of <home>/home-id (home_id stays the digest of

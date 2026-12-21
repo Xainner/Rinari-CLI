@@ -392,6 +392,19 @@ class AgencyTeams:
             self._services.sessions.set_model(session_id, agent["model"], None)
         return session_id
 
+    def chief_post_writes(self, team: dict[str, Any]) -> None:
+        """G-4: a chief is never read-only (it keeps the team set up, routines and
+        flows). For a chief whose card is read-only, only its post in this team works
+        in the project: the card and the agent's other conversations keep theirs."""
+        chief = team.get("chief_agent_id")
+        post = self._repo.post(team["id"], chief) if chief else None
+        agent = self._services.ctx.agency_repo.get(chief) if chief else None
+        if post is None or agent is None or agent["permission_profile"] != "read-only":
+            return
+        self._server._session_permission_set(
+            {"ref": post["session_id"], "permission_profile": "workspace"}
+        )
+
     def _changed(self, team_id: str, change: str) -> None:
         self._turns.emit_external(
             event("agency.team.changed", {"team_id": team_id, "change": change})
