@@ -3265,6 +3265,13 @@ memory.propose
   `agent_sensitive`) can be answered while a turn runs; learned records can be
   edited or forgotten during a turn too. Undoing a learned fact leaves a
   suppression hash so it is not learned again.
+- Undo is not Forget. «Deshacer» on the card of a save sends `memory.forget
+  {id, expected_revision, undo: true}` and puts back the records that save
+  replaced (a correction's earlier value, or a record the same topic
+  superseded). Every other forget — the memory panel, the model's
+  `memory.forget`, `rinari memory forget`, deleting an agent or a team
+  (`forget_place`) — forgets the fact: what it had replaced stays retired,
+  including chains written before 0.4.6.
 - Candidate rows keep `scope` and `project_root` (migration 0044); project
   records gained `revision` and are listed/edited through `memory.list|search
   {scope: user|project|all, kind?, project_root?}`, `memory.update` and

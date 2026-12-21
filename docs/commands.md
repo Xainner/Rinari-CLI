@@ -6419,3 +6419,14 @@ another PC. Conversations live in one; devices and chats are only windows.
 - **Connectors that hold the owner's own content** (`mcp_content_trust_v1`):
   `mcp.content_trust.set {name, own_content}`; such a server's results do not
   raise the guard of external content. MCP views carry `own_content`.
+
+## Personal memory: Undo and Forget (lote 0.4.6)
+
+- `memory.forget {id, expected_revision, undo?}`: `undo: true` (additive,
+  boolean, default false) is the «Deshacer» of the card that announced a save
+  (`memory.remembered`): it forgets the record and puts back the records that
+  save replaced. Without it, forgetting never brings anything back: the
+  memory panel, the model's `memory.forget`, `rinari memory forget` and
+  deleting an agent or a team forget the fact, and what it had replaced stays
+  retired. Anything but a boolean is `INVALID_PARAMS`. See
+  [harness.md §73.1](harness.md#731-learned-facts-memorypropose-learned_memory_v1).

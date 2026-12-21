@@ -1778,7 +1778,7 @@ class EngineServer:
                 TURN_RUNNING,
                 "Finish active turns before forgetting durable personal memory.",
             )
-        self._memory_reject_unknown(params, {"id", "expected_revision"})
+        self._memory_reject_unknown(params, {"id", "expected_revision", "undo"})
         memory_id = self._memory_id(params)
         expected_revision = params.get("expected_revision")
         if (
@@ -1789,6 +1789,11 @@ class EngineServer:
             raise EngineProtocolError(
                 INVALID_PARAMS, "Param 'expected_revision' must be a positive integer."
             )
+        # «Deshacer» on the card of a save puts back what the save replaced;
+        # forgetting from anywhere else never does.
+        undo = params.get("undo", False)
+        if not isinstance(undo, bool):
+            raise EngineProtocolError(INVALID_PARAMS, "Param 'undo' must be a boolean.")
         from rinari.memory.service import MemoryConflictError
 
         if target is not None and target.get("scope") == "project":
@@ -1796,7 +1801,10 @@ class EngineServer:
 
             try:
                 forgotten = self._services.memory.forget_project(
-                    target["project_root"], memory_id, expected_revision=expected_revision
+                    target["project_root"],
+                    memory_id,
+                    expected_revision=expected_revision,
+                    undo=undo,
                 )
             except MemoryConflictError as exc:
                 raise EngineProtocolError("CONFLICT", exc.message) from exc
@@ -1812,7 +1820,7 @@ class EngineServer:
                         "Cancel the active conversation turn before forgetting its memory.",
                     )
             forgotten = self._services.memory.forget_user(
-                memory_id, expected_revision=expected_revision
+                memory_id, expected_revision=expected_revision, undo=undo
             )
         except MemoryConflictError as exc:
             raise EngineProtocolError("CONFLICT", exc.message) from exc

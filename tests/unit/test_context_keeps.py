@@ -18,6 +18,7 @@ from rinari.runtime.cancellation import CancellationToken
 from rinari.tools.native.memory import memory_propose
 from tests.unit.test_agent_loop import FakeModel
 from tests.unit.test_context_preparation import setup
+from tests.unit.test_learned_memory import server  # noqa: F401  (fixture)
 
 
 def _round(n: int, size: int = 900) -> list[ChatMessage]:
@@ -221,9 +222,100 @@ def test_a_small_correction_replaces_the_value_and_undo_brings_it_back(app_ctx, 
 
     # Undo (the card's «Deshacer» forgets the new record) brings 8080 back.
     row = memory.get_user(fix.data["id"])
-    assert memory.forget_user(row["id"], expected_revision=row["revision"])
+    assert memory.forget_user(row["id"], expected_revision=row["revision"], undo=True)
     assert [row["text"] for row in memory.list_user()] == ["The server port is 8080."]
     assert memory.get_user(first.data["id"]) is not None
+
+
+def test_forgetting_never_brings_back_what_it_replaced(app_ctx, tmp_path):
+    """Forget (the model, the panel, a deleted agent) forgets the fact; only the
+    card's Undo puts the earlier value back."""
+    from types import SimpleNamespace
+
+    from rinari.engine_protocol.agency import forget_place
+    from rinari.tools.native.memory import memory_forget
+    from tests.unit.test_learned_memory import _tool_ctx
+
+    memory, ctx, root = _tool_ctx(app_ctx, tmp_path, project=True)
+    memory.set_learned_facts_mode("auto")
+    memory.remember_user(
+        "The server port is 8080.", kind="environment", topic="server port", provenance="panel"
+    )
+    fix = memory_propose({"topic": "dev server", "text": "The server port is 8081."}, ctx)
+    assert fix.data["replaced"] == ["The server port is 8080."]
+    row = memory.get_user(fix.data["id"])
+    out = memory_forget({"scope": "user", "id": row["id"], "expected_revision": 1}, ctx)
+    assert out.data["forgotten"] is True
+    assert memory.list_user() == []
+
+    # A chain the same topic made before (the old rule) does not come back either.
+    learned = "learned:session/old"
+    memory.remember_user("Port is 9000", kind="environment", topic="port", provenance=learned)
+    newer = memory.remember_user(
+        "Port is 9001", kind="environment", topic="port", provenance=learned
+    )
+    assert newer["action"] == "superseded"
+    assert memory.forget_user(newer["id"])
+    assert memory.list_user() == []
+
+    # Deleting an agent leaves none of its memory behind.
+    for value in ("8080", "9000"):
+        memory.remember_user(
+            f"Its port is {value}",
+            kind="environment",
+            topic="port",
+            provenance=learned,
+            place="agent",
+            place_ref="agt1",
+        )
+    assert forget_place(SimpleNamespace(memory=memory), "agent", "agt1") == 1
+    assert [r for r in memory.repo.user_live() if r.get("place_ref") == "agt1"] == []
+
+    # Project memory: the same.
+    memory_propose({"topic": "dev", "text": "The dev port is 3000.", "scope": "project"}, ctx)
+    fix = memory_propose(
+        {"topic": "dev2", "text": "The dev port is 3001.", "scope": "project"}, ctx
+    )
+    assert fix.data["action"] == "superseded"
+    memory_forget({"scope": "project", "id": fix.data["id"]}, ctx)
+    assert memory.repo.project_live(str(root.resolve())) == []
+
+
+def test_only_the_cards_undo_puts_the_earlier_value_back(app_ctx, server):  # noqa: F811
+    from tests.unit.test_learned_memory import SESSION, _call, _session
+
+    services_server = server
+    memory = services_server._services.memory
+    memory.set_learned_facts_mode("auto")
+    _session(app_ctx)
+    memory.remember_user("The server port is 8080.", kind="environment", topic="port")
+
+    def correct(value: str) -> str:
+        saved = memory.propose_learned(
+            SESSION, text=f"The server port is {value}.", topic=f"dev {value}", kind="environment"
+        )
+        assert saved["action"] == "superseded"
+        return saved["memory"]["id"]
+
+    def live():
+        return [row["text"] for row in memory.list_user()]
+
+    undone = _call(
+        services_server,
+        "memory.forget",
+        {"id": correct("8081"), "expected_revision": 1, "undo": True},
+    )
+    assert undone["result"]["forgotten"] is True
+    assert live() == ["The server port is 8080."]
+
+    gone = _call(services_server, "memory.forget", {"id": correct("8082"), "expected_revision": 1})
+    assert gone["result"]["forgotten"] is True
+    assert live() == []
+
+    bad = _call(
+        services_server, "memory.forget", {"id": "mem-x", "expected_revision": 1, "undo": "yes"}
+    )
+    assert bad["error"]["code"] == "INVALID_PARAMS"
 
 
 def test_a_correction_needs_the_same_words_and_a_changed_value():

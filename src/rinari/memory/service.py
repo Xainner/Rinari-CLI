@@ -1025,7 +1025,16 @@ class MemoryService:
                 self.repo.user_update(memory_id, fields, self._now())
             return self.repo.user_get(memory_id)
 
-    def forget_user(self, memory_id: str, *, expected_revision: int | None = None) -> bool:
+    def forget_user(
+        self, memory_id: str, *, expected_revision: int | None = None, undo: bool = False
+    ) -> bool:
+        """Forget a personal record, and every live duplicate of its text.
+
+        What it had replaced stays retired with it: forgetting the current
+        value of a fact forgets the fact. Only `undo` (the «Deshacer» of the
+        card that announced the save) puts back the records it replaced, a
+        correction's earlier value or a record the same topic superseded.
+        """
         source_sessions: set[str] = set()
         with self.repo._db.transaction():
             existing = self.repo.user_get(memory_id)
@@ -1041,9 +1050,8 @@ class MemoryService:
                 topic_hash=topic_hash, text_hash=text_hash, created_at=self._now()
             )
             now = self._now()
-            # Undoing a learned fact puts back what it replaced (a correction
-            # supersedes, `_supersede_corrected`): the earlier value and its
-            # history stay; only the learned one is forgotten.
+            # Undoing a save puts back what it replaced (`_supersede_corrected`,
+            # `_remember`): the earlier value and its history stay.
             restored = (
                 [
                     row
@@ -1053,7 +1061,7 @@ class MemoryService:
                         _suppression_hashes(row["topic"], row["text"])[1]
                     )
                 ]
-                if str(existing.get("provenance") or "").startswith(LEARNED_PROVENANCE_PREFIX)
+                if undo
                 else []
             )
             kept: set[str] = set()
@@ -2492,8 +2500,15 @@ class MemoryService:
             return self._project_view(self.repo.project_get(project_root, memory_id))
 
     def forget_project(
-        self, project_root: str, memory_id: str, *, expected_revision: int | None = None
+        self,
+        project_root: str,
+        memory_id: str,
+        *,
+        expected_revision: int | None = None,
+        undo: bool = False,
     ) -> bool:
+        """Forget a project record. As `forget_user`: only `undo` puts back
+        what it had replaced."""
         with self.repo._db.transaction():
             existing = self.repo.project_get(project_root, memory_id)
             if existing is None:
@@ -2503,7 +2518,6 @@ class MemoryService:
                 and int(existing.get("revision", 1)) != expected_revision
             ):
                 raise MemoryConflictError("memory revision conflict; recall the current record")
-            restored: list[dict] = []
             if str(existing.get("provenance") or "").startswith(LEARNED_PROVENANCE_PREFIX):
                 # Undoing a learned fact must stick: the model would otherwise
                 # learn it again in the next session that runs into it.
@@ -2511,14 +2525,18 @@ class MemoryService:
                 self.repo.suppression_insert(
                     topic_hash=topic_hash, text_hash=text_hash, created_at=self._now()
                 )
-                # ...and puts back what it replaced (`_supersede_corrected`).
-                restored = [
+            # Undoing a save puts back what it replaced (`_supersede_corrected`).
+            restored = (
+                [
                     row
                     for row in self.repo.project_superseded_by(project_root, memory_id)
                     if not self.repo.suppression_exists(
                         _suppression_hashes(row["topic"], row["text"])[1]
                     )
                 ]
+                if undo
+                else []
+            )
             deleted = self.repo.project_delete(project_root, memory_id)
             now = self._now()
             for row in restored:
