@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import re
 import socket
 import struct
 import threading
@@ -501,6 +502,19 @@ class FakeCdpServer:
         raise _CdpRouteError(f"Unknown method: {method}")
 
     def _evaluate(self, expression: str) -> dict:
+        op = re.search(r'const op = "(\w+)";\nconst spec = .*;\nconst arg = (.*);\n', expression)
+        if op is not None:
+            # The manager's input helper (_JS_INPUT): a page where it all works.
+            arg = json.loads(op.group(2))
+            value = {
+                "point": {"x": 100.5, "y": 200.25},
+                "type": {"focused": True},
+                "focused": {"focused": True},
+                "fill": {"filled": True},
+                "select": {"selected": arg},
+                "check": arg,
+            }[op.group(1)]
+            return {"type": "object", "value": value}
         if "_cf_chl_opt" in expression:
             if self.human_check is None:
                 return {"type": "object", "value": None}

@@ -79,6 +79,14 @@ _CODE_MAP: dict[str, ToolErrorCode] = {
     # La identidad validada por el Engine ya no coincide cuando el host va a
     # entregar el fichero a la página. No se reintenta con una ruta mutable.
     "UPLOAD_CHANGED": ToolErrorCode.CONFLICT,
+    # The page is in the way: another element covers the one to click, it is
+    # out of sight, the field takes no text (disabled, read-only) or the focus
+    # left it while typing. Nothing was done but the characters `typed` before.
+    "TARGET_COVERED": ToolErrorCode.CONFLICT,
+    "TARGET_NOT_VISIBLE": ToolErrorCode.CONFLICT,
+    "NOT_EDITABLE": ToolErrorCode.CONFLICT,
+    "FOCUS_MOVED": ToolErrorCode.CONFLICT,
+    "OPTION_NOT_FOUND": ToolErrorCode.NOT_FOUND,
 }
 _RETRYABLE = {ToolErrorCode.TIMEOUT, ToolErrorCode.DEPENDENCY_ERROR}
 
@@ -140,6 +148,7 @@ def _browser_failure(exc: BrowserError, manager: BrowserManager | None) -> ToolR
             # modelo tienen que poder distinguir «no pasó» de «no se sabe».
             "outcome": OUTCOME_UNKNOWN if exc.uncertain else "failed",
             "diagnostics": diagnostics,
+            **(exc.details or {}),
         },
         error=ToolErrorInfo(code=code, message=exc.message, retryable=_retryable_for(exc, code)),
     )
