@@ -873,11 +873,22 @@ def build_assembler_context(
 
 
 def _skills_in_history(history) -> set[str]:
-    """Skills whose procedure an activation result already put in the conversation."""
+    """Skills whose procedure an activation result, or the note that sent it
+    again (context.keep.keep_skills), already put in the conversation.
+
+    Whether the request still carries it, and in its current version, is
+    checked on each request (AgentLoop._keep_skills).
+    """
     import json
+
+    from rinari.context.keep import SKILL_SOURCE
 
     names: set[str] = set()
     for message in history or ():
+        origin = getattr(message, "origin", None) or {}
+        if origin.get("source") == SKILL_SOURCE and isinstance(origin.get("skill"), str):
+            names.add(origin["skill"])
+            continue
         if getattr(message, "role", None) != "tool" or getattr(message, "name", None) != (
             "skills.activate"
         ):
@@ -1131,6 +1142,45 @@ def _skill_prompt_parts(
     return active, catalog
 
 
+class _ActiveSkills:
+    """The skills in force in a session as (name, version, procedure), read
+    for each request (AgentContext.active_skills).
+
+    The pins live on the session record, which the skills tools, the app and
+    the CLI change; the procedures are loaded again only when the pins change
+    or a turn starts (`reset`). None when they cannot be read.
+    """
+
+    def __init__(self, services: ServiceContainer, session: AgentSession) -> None:
+        self._services = services
+        self._session = session
+        self._pins: tuple | None = None
+        self._active: tuple[tuple[str, str, str], ...] | None = None
+
+    def reset(self) -> None:
+        self._pins = None
+
+    def __call__(self) -> tuple[tuple[str, str, str], ...] | None:
+        try:
+            record = self._services.ctx.session_repo.get(self._session.record.id)
+            pins = tuple(getattr(record, "active_skills", None) or ())
+            if self._pins != pins or self._active is None:
+                root = _root_of(self._session.record)
+                self._active = tuple(
+                    (
+                        row["name"],
+                        str(row.get("version") or ""),
+                        self._services.skills.load(row["name"], root),
+                    )
+                    for row in self._services.skills.summaries(root, session=record)
+                    if row["active"]
+                )
+                self._pins = pins
+            return self._active
+        except Exception:
+            return None
+
+
 def _auto_learn(services: ServiceContainer) -> str:
     try:
         return services.skills.auto_learn()
@@ -1166,6 +1216,23 @@ def _memory_text(
     except Exception:
         # Memory is optional prompt context; a storage hiccup must not break
         # session assembly (the tools still surface the real error).
+        return None
+
+
+def _memory_lines(services: ServiceContainer, record: SessionRecord) -> frozenset[str] | None:
+    """Every line this conversation's memory block can show now; None when unknown.
+
+    Same scope as `_memory_text`: a line no live record holds any more leaves
+    the state notes at the next request (AgentContext.live_memory).
+    """
+    root = _root_of(record)
+    try:
+        return services.memory.held_lines(
+            str(root) if root is not None else None,
+            profile_id=getattr(record, "rinari_profile_id", None),
+            session_id=record.id,
+        )
+    except Exception:
         return None
 
 
@@ -1938,6 +2005,9 @@ def build_agent_session(
     )
     session.orchestrator = orchestrator
     session.close = _end_session
+    # Read for every request, with the record the session has then.
+    context.live_memory = lambda: _memory_lines(services, session.record)
+    context.active_skills = _ActiveSkills(services, session)
     preparing("ready")
     return session
 
@@ -3423,6 +3493,10 @@ def _run_turn_unlocked(
     if (skills_tuple, catalog) != (base.skills, base.skill_catalog):
         base = replace(base, skills=skills_tuple, skill_catalog=catalog)
         session.context.assembler_base = base
+    # A skill edited on disk keeps its pins: its procedure is read again.
+    reset = getattr(session.context.active_skills, "reset", None)
+    if reset is not None:
+        reset()
     # Memory is refreshed for every turn so a new query can select a relevant
     # older record and panel edits/forgetting take effect without rebuilding
     # the session. The service bounds and scopes this segment.

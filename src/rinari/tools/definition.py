@@ -575,6 +575,10 @@ class ToolContext:
     # earlier result the model still sees. None reads normally (tests, hosts
     # without an AgentLoop).
     reads: Any = None
+    # The skills a sub-agent activated for its run, `name -> (version,
+    # procedure)`: it has no session record to pin them on. None in a
+    # conversation, whose record keeps them.
+    skill_pins: dict[str, tuple[str, str]] | None = None
     artifact_store: Any = None
     vision_allowed: bool = False
     image_slots: int | None = None  # Deprecated compatibility field; no session quota.

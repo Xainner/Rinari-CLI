@@ -1,6 +1,7 @@
 """Versioned, non-destructive provider projection of durable conversation history."""
 
 from rinari.context.compact_state import CompactState
+from rinari.context.keep import instruction_indexes, owner_written
 from rinari.context.tokens import estimate_message_tokens
 from rinari.shared.errors import RinariError
 
@@ -31,19 +32,26 @@ def project(history, state):
 
 
 def select_tail(history, budget):
-    """Keep the last owner message and complete call/result blocks, or fail."""
+    """Keep the latest instruction and complete call/result blocks, or fail.
+
+    The instruction is the owner's latest message (and a later one from a
+    scheduled task or another agent), never the runtime note after it: the
+    clock and state notes travel as user messages too, and taking the last
+    user message for the instruction let a mid-turn compaction summarize the
+    owner's request away while it kept a note. Everything after the
+    instruction stays whenever it fits; otherwise the oldest rounds of the
+    turn are summarized and the instruction goes first, word for word.
+    """
     if not history:
         return 0, []
-    last_user = max((i for i, m in enumerate(history) if m.role == "user"), default=0)
+    keep = instruction_indexes(history)
     costs = [estimate_message_tokens(message) for message in history]
     suffix_cost = sum(costs)
     for cut in range(len(history)):
-        cost = suffix_cost + (costs[last_user] if cut > last_user else 0)
+        kept = [index for index in keep if index < cut]
+        cost = suffix_cost + sum(costs[index] for index in kept)
         if history[cut].role != "tool" and cost <= budget:
-            tail = history[cut:]
-            if cut > last_user:
-                tail = [history[last_user], *tail]
-            return cut, tail
+            return cut, [*(history[index] for index in kept), *history[cut:]]
         suffix_cost -= costs[cut]
     raise ContextPreparationError(
         "The latest user message and its tool results do not fit the context budget.",
@@ -58,10 +66,6 @@ def latest_exchange(history):
     the exchange starts at the last message the owner wrote. A cut of 0 means
     there is nothing older to summarize.
     """
-    owner = [
-        i
-        for i, m in enumerate(history)
-        if m.role == "user" and (getattr(m, "origin", None) or {}).get("kind", "user") == "user"
-    ]
+    owner = [i for i, m in enumerate(history) if owner_written(m)]
     cut = owner[-1] if owner else 0
     return cut, history[cut:]

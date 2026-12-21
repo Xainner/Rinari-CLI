@@ -18,7 +18,7 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, fields
 from typing import Any
 
-from rinari.models.types import ROLE_ASSISTANT, ROLE_USER, ChatMessage
+from rinari.models.types import ROLE_ASSISTANT, ROLE_TOOL, ROLE_USER, ChatMessage
 
 GOAL_MAX_CHARS = 300
 CONSTRAINT_MAX_CHARS = 200
@@ -178,18 +178,56 @@ class CompactState:
         return "\n".join(lines)
 
 
+def _change_target(name: str, arguments: dict[str, Any]) -> str | None:
+    """The file a call changes, also when it went through the tool door."""
+    from rinari.tools.exposure import DOOR_TOOL
+
+    if name == DOOR_TOOL:
+        name, inner = arguments.get("name"), arguments.get("arguments")
+        if isinstance(inner, str):
+            try:
+                inner = json.loads(inner)
+            except ValueError:
+                inner = None
+        arguments = inner if isinstance(inner, dict) else {}
+    arg_name = _CHANGE_TOOLS.get(name) if isinstance(name, str) else None
+    path = arguments.get(arg_name) if arg_name else None
+    return path if isinstance(path, str) and path else None
+
+
+def _did_its_work(result: str | None) -> bool:
+    """A tool result that does not report the call failed.
+
+    Results are an envelope (`ToolResult.to_model_text`) whose `ok` says
+    whether the call did its work; a refused, failed or interrupted write
+    (`ok` false, or an unknown outcome) changed nothing that is known.
+    """
+    try:
+        envelope = json.loads(result or "")
+    except (TypeError, ValueError):
+        return True
+    return not (isinstance(envelope, dict) and envelope.get("ok") is False)
+
+
 def extract_from_history(
     history: tuple[ChatMessage, ...] | list[ChatMessage],
 ) -> CompactState:
     """Rule-based extraction of goal/constraints/changed files from messages.
 
     Only conversation-visible facts; store-based evidence (tasks, validation,
-    artifacts, approvals) is merged separately with `merge_evidence`.
+    artifacts, approvals) is merged separately with `merge_evidence`. A file
+    counts as changed only when the call that changes it has a result that
+    does not report a failure.
     """
     goal = ""
     constraints: list[str] = []
     changed: list[str] = []
     seen_files: set[str] = set()
+    results = {
+        message.tool_call_id: message.content
+        for message in history
+        if message.role == ROLE_TOOL and message.tool_call_id
+    }
 
     for message in history:
         text = (message.content or "").strip()
@@ -205,11 +243,10 @@ def extract_from_history(
                 constraints.append(text[:CONSTRAINT_MAX_CHARS])
         if message.role == ROLE_ASSISTANT:
             for call in message.tool_calls:
-                arg_name = _CHANGE_TOOLS.get(call.name)
-                if arg_name is None:
+                path = _change_target(call.name, call.arguments)
+                if path is None or call.id not in results or not _did_its_work(results[call.id]):
                     continue
-                path = call.arguments.get(arg_name)
-                if isinstance(path, str) and path and path not in seen_files:
+                if path not in seen_files:
                     seen_files.add(path)
                     if len(changed) < MAX_LIST_ITEMS:
                         changed.append(path)
