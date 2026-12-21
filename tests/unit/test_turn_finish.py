@@ -10,6 +10,8 @@ on, and only one text per turn ever goes out as `final`.
 
 from __future__ import annotations
 
+import pytest
+
 from rinari.models.types import ModelResponse, StopReason, ToolCall
 from rinari.runtime.agent import AgentLoop
 from rinari.tools.definition import (
@@ -497,6 +499,55 @@ def test_the_reports_of_the_others_reach_the_model_once_with_the_late_one_named(
     assert seen.count("report of A") == 1 and seen.count("report of C") == 1
     assert "ran past its deadline" in seen and "has finished" not in seen
     assert work.orch.result_delivered(work.ids["A"])
+
+
+def _budget_spent(env, kind):  # noqa: F811
+    """A budget with no model call (or time) left after the first one."""
+    from rinari.runtime.budget import BudgetMeter, TurnBudgetLimits
+
+    if kind == "model-calls":
+        return BudgetMeter(TurnBudgetLimits(max_model_calls=1), env["clock"]), None
+    budget = BudgetMeter(TurnBudgetLimits(max_wall_time_s=60), env["clock"])
+    return budget, lambda: env["clock"].advance(61)
+
+
+def _spending(env, scripted, spend):  # noqa: F811
+    model, loop, _, _ = _loop(env, scripted)
+    if spend is not None:
+        invoke = model.invoke
+
+        def spent(request):
+            spend()
+            return invoke(request)
+
+        model.invoke = spent
+    return model, loop
+
+
+@pytest.mark.parametrize("kind", ["model-calls", "wall-time"])
+@pytest.mark.parametrize("how", ["finish", "plain"])
+def test_an_answer_handed_in_stands_when_no_call_is_left_to_read_what_came_back(
+    env,  # noqa: F811
+    kind,
+    how,
+):
+    """The refusal to end on an answer while delegated work came back lost the
+    answer to the budget stop that followed (2026-12 review)."""
+    work = _Delegated("A")
+    work.wire(env["ctx"])
+    budget, spend = _budget_spent(env, kind)
+    answer = (
+        ModelResponse(content="", tool_calls=(_finish(call_id="f1"),))
+        if how == "finish"
+        else ModelResponse(content=SUMMARY)
+    )
+    model, loop = _spending(env, [answer], spend)
+    result = loop.turn(env["ctx"], "Termina", budget=budget)
+    assert (result.kind, result.content) == ("answer", SUMMARY)
+    assert len(model.requests) == 1
+    # Not read, so not marked: the next turn hears of it and gets it.
+    assert not work.orch.result_delivered(work.ids["A"])
+    assert any(work.ids["A"] in notice for notice in work.orch.completion_notices())
 
 
 # -- 2026-12 review: a translation the user asked for is not rewritten ------------------

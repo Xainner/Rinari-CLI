@@ -613,6 +613,17 @@ class AgentLoop:
                 handed_in=handed_in,
             )
 
+        def round_left() -> bool:
+            """Whether the loop may make another model call after this one.
+
+            With none left, what delegated work brought back waits for the
+            next turn and the answer stands: refusing it only lost it to the
+            budget stop (2026-12 review).
+            """
+            if model_index + 1 >= max_iters:
+                return False
+            return circuit_breaker is None or circuit_breaker.before_model_call() is None
+
         for model_index in range(max_iters):
             cancel.throw_if_cancelled()
             if budget is not None:
@@ -798,7 +809,11 @@ class AgentLoop:
                 raise
             duration_ms = round((time.monotonic() - model_started) * 1000, 1)
             subagent_results = None
-            if not response.has_tool_calls and ctx.collect_subagent_results is not None:
+            if (
+                not response.has_tool_calls
+                and ctx.collect_subagent_results is not None
+                and round_left()
+            ):
                 subagent_results = ctx.collect_subagent_results(cancel)
             # A message that arrived while the model was answering keeps the
             # turn going: the answer is not final, the model replies to it.
@@ -1111,7 +1126,7 @@ class AgentLoop:
                 returned = None
                 if _is_finish(call.name) and call.id not in door_errors:
                     failed = [done.name for done, outcome in round_results if not outcome.ok]
-                    if not failed and ctx.collect_subagent_results is not None:
+                    if not failed and ctx.collect_subagent_results is not None and round_left():
                         try:
                             returned = ctx.collect_subagent_results(cancel)
                         except TimeoutError:
