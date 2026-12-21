@@ -5211,7 +5211,12 @@ call of the response failed, when subagents brought back results the model has
 not read (it waits for running ones, as a plain answer does, and the results
 follow as a runtime note; 0.4.6), or once when the answer is written in another
 alphabet than the user's (the refusal lets the model send the same answer again
-when the user asked for that language, a translation for one; 0.4.6). With
+when the user asked for that language, a translation for one; 0.4.6). A run
+past its deadline is stopped and named as such (`status: "timeout"`), once,
+next to the reports of the others, and a report is marked read only once it is
+in the conversation. With no model call, cost or time left for another round,
+nothing is collected: the answer handed in (or the plain one) ends the turn,
+and the reports stay unread for the next turn, which hears of them. With
 nothing `left`, the steps still `pending` or
 `in_progress` on the turn's own list are marked `completed`; a `blocked` step
 keeps its status and reason (0.4.6), so that list ends `open`.
