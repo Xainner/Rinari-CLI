@@ -279,6 +279,16 @@ _TRAILING = ".,;:!?)]}>»'\""
 _JOINED = re.compile(r"\w[_.:@=$#]\w")
 _CAMEL = re.compile(r"[a-z][A-Z]")
 _SLOT = "\x00"
+# Scripts written without spaces between words (Han, kana, Thai, Lao, Khmer,
+# Myanmar, Tibetan): each character is a word, and each run of anything else
+# (digits, Latin text) one token, so their facts compare word by word too.
+_UNSPACED = (
+    "\u0e00-\u0eff\u0f00-\u0fff\u1000-\u109f\u1780-\u17ff\u3000-\u30ff\u31f0-\u31ff"
+    "\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff61-\uff9f\U00020000-\U0003134f"
+)
+_PIECE = re.compile(f"[{_UNSPACED}]|[^{_UNSPACED}]+")
+#: Punctuation that ends a value without being part of it stays (a path, a share).
+_KEPT_AT_END = "/\\%#"
 
 
 def _is_value(token: str) -> bool:
@@ -292,42 +302,97 @@ def _is_value(token: str) -> bool:
     )
 
 
+def _bare(piece: str) -> str:
+    """A token without the punctuation around it, in any script."""
+    start, end = 0, len(piece)
+    while start < end and (
+        piece[start] in _LEADING or unicodedata.category(piece[start]) in ("Ps", "Pi")
+    ):
+        start += 1
+    while end > start and (
+        piece[end - 1] in _TRAILING
+        or (unicodedata.category(piece[end - 1])[0] == "P" and piece[end - 1] not in _KEPT_AT_END)
+    ):
+        end -= 1
+    return piece[start:end]
+
+
 def _fact_shape(text: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """(the words of a fact with a slot for each value, its values)."""
     words: list[str] = []
     values: list[str] = []
     for token in _FACT_TOKEN.findall(text or ""):
-        if len(token) > 1 and token[-1] == _QUOTES.get(token[0]):
-            value = _fold(token[1:-1].strip())
-        else:
-            bare = token.lstrip(_LEADING).rstrip(_TRAILING)
-            if not bare:
-                continue
-            if not _is_value(bare):
-                words.append(_fold(bare))
-                continue
-            value = _fold(bare)
-        if value:
-            words.append(_SLOT)
-            values.append(value)
+        quoted = len(token) > 1 and token[-1] == _QUOTES.get(token[0])
+        for piece in (token,) if quoted else _PIECE.findall(token):
+            if quoted:
+                value = _fold(piece[1:-1].strip())
+            else:
+                bare = _bare(piece)
+                if not bare:
+                    continue
+                if not _is_value(bare):
+                    words.append(_fold(bare))
+                    continue
+                value = _fold(bare)
+            if value:
+                words.append(_SLOT)
+                values.append(value)
     return tuple(words), tuple(values)
 
 
 def _changed_value(old: str, new: str, old_topic: str = "", new_topic: str = "") -> bool:
-    """Whether `new` states the fact `old` states, with another value.
+    """Whether `new` corrects the value `old` states: «the server port is
+    8080» and «the server port is 8081».
 
-    The same words in the same order and at least one value changed: «the
-    server port is 8080» and «the server port is 8081». It is not a duplicate,
-    whatever their similarity: the newest value replaces the old one. A fact
-    of fewer than two words besides its values also needs the same topic, or
-    any bare value would replace any other.
+    The same words in the same order with exactly one value changed and every
+    other value the same; the changed value is the last thing the fact says
+    (punctuation aside), after at least two words. The same topic, not empty,
+    may stand for that last part, never for the rest: «CLI #119 merged as
+    0c821ca» and «CLI #120 merged as 2a00ddf», or «node1 has 64GB RAM» and
+    «node2 has 128GB RAM», are two facts, whatever their topics.
     """
     old_words, old_values = _fact_shape(old)
     new_words, new_values = _fact_shape(new)
-    if not new_values or old_words != new_words or old_values == new_values:
+    if old_words != new_words or len(old_values) != len(new_values):
         return False
-    named = sum(1 for word in new_words if word != _SLOT)
-    return named >= 2 or _normalize_topic(old_topic) == _normalize_topic(new_topic)
+    pairs = enumerate(zip(old_values, new_values, strict=True))
+    changed = [index for index, (before, after) in pairs if before != after]
+    if len(changed) != 1:
+        return False
+    topic = _normalize_topic(new_topic)
+    if topic and topic == _normalize_topic(old_topic):
+        return True
+    where = [index for index, word in enumerate(new_words) if word == _SLOT][changed[0]]
+    return where == len(new_words) - 1 and where >= 2
+
+
+def _restates(old: str, new: str) -> bool:
+    """Whether `new` says what `old` says: nearly the same words, the very same
+    values. A fact whose values differ is never a duplicate: it is a
+    correction (`_changed_value`) or a fact of its own."""
+    return _similar(old, new) and _fact_shape(old)[1] == _fact_shape(new)[1]
+
+
+#: Share of words two facts have in the same order to name one beside the other.
+_SIMILAR_WORDS = 0.8
+
+
+def _may_conflict(old: dict, text: str, topic: str, kind: str) -> bool:
+    """Whether a record may state what a new fact states, another way: the
+    same words, or nearly («the server port is now 8081»), with other values,
+    or another text under the same kind and topic. The model settles it;
+    nothing is retired for it."""
+    if _normalize_text(old["text"]) == _normalize_text(text):
+        return False
+    old_words, old_values = _fact_shape(old["text"])
+    new_words, new_values = _fact_shape(text)
+    if old_values != new_values and (
+        _similar(old["text"], text)
+        or difflib.SequenceMatcher(None, old_words, new_words).ratio() >= _SIMILAR_WORDS
+    ):
+        return True
+    same = _normalize_topic(topic)
+    return bool(same) and old.get("kind") == kind and _normalize_topic(old["topic"]) == same
 
 
 def _suppression_hashes(topic: str, text: str) -> tuple[str, str]:
@@ -448,11 +513,14 @@ class MemoryService:
         place: str = "general",
         place_ref: str | None = None,
         origin_session_id: str | None = None,
+        by_topic: bool = True,
     ) -> dict:
         """Shared remember path for user/project with conflict supersede.
 
         A personal record lives in one place (#75): the same topic in another
-        place (another chat, another profile) is a different record.
+        place (another chat, another profile) is a different record. A learned
+        fact (`by_topic=False`) does not replace a record for its topic alone:
+        only a correction of its value does (`_supersede_corrected`).
         """
         topic_n = self._bounded(topic, "topic", 128)
         text = self._bounded(text, "text", MEM_MAX_TEXT)
@@ -537,6 +605,8 @@ class MemoryService:
                         "action": action,
                         **_where(store, place),
                     }
+                if not by_topic:
+                    continue
                 if store == "user":
                     self.repo.user_supersede(row["id"], memory_id, now)
                 else:
@@ -609,6 +679,7 @@ class MemoryService:
         place: str = "general",
         place_ref: str | None = None,
         origin_session_id: str | None = None,
+        by_topic: bool = True,
     ) -> dict:
         if kind not in USER_KINDS:
             raise InvalidUsageError(f"user memory kind must be one of: {', '.join(USER_KINDS)}")
@@ -625,6 +696,7 @@ class MemoryService:
             place=place,
             place_ref=place_ref,
             origin_session_id=origin_session_id,
+            by_topic=by_topic,
         )
 
     # -- places (#75) --------------------------------------------------------------
@@ -1528,6 +1600,7 @@ class MemoryService:
         untrusted_reason: str = "",
         place: str = "general",
         place_ref: str | None = None,
+        context_root: str | None = None,
     ) -> dict:
         """Keep a fact learned while working, or propose it to the owner.
 
@@ -1535,7 +1608,10 @@ class MemoryService:
         agent's message) produce a pending candidate;
         `auto` mode saves the rest at once with `learned:` provenance, which
         the owner can undo. Duplicates, declined and forgotten facts are
-        reported, never stored again.
+        reported, never stored again. A saved fact names the records this
+        conversation sees that may say the same thing another way (`similar`,
+        also from the project `context_root` of a personal fact), so the model
+        settles them: only a correction in the same place retires a record.
         """
         if not self.extraction_allowed(session_id):
             raise InvalidUsageError("memory is excluded for this conversation")
@@ -1552,13 +1628,11 @@ class MemoryService:
         _, text_hash = _suppression_hashes(topic, text)
         if self.repo.suppression_exists(text_hash):
             return {"status": "forgotten"}
-        # A correction («port 8081» after «port 8080») is as similar as a
-        # restatement, but the newest value is not known yet: it replaces the
-        # old one instead of being dropped as a duplicate.
+        # A fact with another value («port 8081» after «port 8080») is as
+        # similar as a restatement, but it is never dropped as a duplicate:
+        # it corrects the old one or is a fact of its own.
         for row in self._learned_store_rows(scope, project_root, session_id):
-            if _similar(row["text"], text) and not _changed_value(
-                row["text"], text, row.get("topic") or "", topic
-            ):
+            if _restates(row["text"], text):
                 view = (
                     self._project_view(row)
                     if row.get("project_root") is not None
@@ -1575,9 +1649,7 @@ class MemoryService:
                 scope == "project" and row.get("project_root") != project_root
             ):
                 continue
-            if _similar(row["text"], text) and not _changed_value(
-                row["text"], text, row.get("topic") or "", topic
-            ):
+            if _restates(row["text"], text):
                 status = "already_proposed" if row["status"] == "pending" else "declined"
                 return {"status": status, "candidate": candidate_view(row)}
         sensitive = self.learned_needs_consent(topic, text)
@@ -1592,6 +1664,7 @@ class MemoryService:
                         topic=topic,
                         provenance=provenance,
                         confidence=0.9,
+                        by_topic=False,
                     )
                 else:
                     result = self.remember_user(
@@ -1602,6 +1675,7 @@ class MemoryService:
                         confidence=0.9,
                         place=place,
                         place_ref=place_ref,
+                        by_topic=False,
                     )
                 replaced = self._supersede_corrected(
                     result, text, topic, scope, project_root, session_id
@@ -1613,6 +1687,15 @@ class MemoryService:
             saved = {"status": "saved", "action": result["action"], "memory": record}
             if replaced:
                 saved["replaced"] = replaced
+            similar = self._similar_records(
+                record or {"id": result["id"], "kind": kind},
+                text,
+                topic,
+                session_id,
+                project_root or context_root,
+            )
+            if similar:
+                saved["similar"] = similar
             return saved
         if sensitive:
             reason = "sensitive personal data requires owner approval"
@@ -1660,10 +1743,12 @@ class MemoryService:
     ) -> list[str]:
         """Retire the records a just-saved learned fact corrects; their texts.
 
-        Same store, same fact, another value (`_changed_value`), and only what
-        the conversation may change: an agent never replaces the owner's
-        general memory. The old record is superseded, not deleted, so undoing
-        the new one brings it back (`forget_user`, `forget_project`).
+        Same store, same scope and place (a chat's or a profile's correction
+        never retires the owner's general record), the same fact with another
+        value (`_changed_value`), and only what the conversation may change:
+        an agent never replaces the owner's general memory. The old record is
+        superseded, not deleted, so undoing the new one from its card brings
+        it back (`forget_user(undo=True)`, `forget_project(undo=True)`).
         """
         if result.get("action") not in ("created", "superseded"):
             return []
@@ -1677,9 +1762,12 @@ class MemoryService:
                     self.repo.project_supersede(str(project_root), row["id"], new_id, now)
             replaced = self.repo.project_superseded_by(str(project_root), new_id)
         else:
+            saved = self.repo.user_get(new_id) or {}
+            place = (saved.get("place") or "general", saved.get("place_ref"))
             for row in self._user_rows_for(session_id):
                 if (
                     row["id"] != new_id
+                    and (row.get("place") or "general", row.get("place_ref")) == place
                     and _changed_value(row["text"], text, row.get("topic") or "", topic)
                     and self.may_change_user(row["id"], session_id)
                 ):
@@ -1688,6 +1776,35 @@ class MemoryService:
         if replaced:
             result["action"] = "superseded"
         return [row["text"] for row in replaced]
+
+    def _similar_records(
+        self,
+        saved: dict,
+        text: str,
+        topic: str,
+        session_id: str | None,
+        project_root: str | None,
+        *,
+        limit: int = 5,
+    ) -> list[dict]:
+        """Live records this conversation sees, in either store and any of its
+        places, that may state what a just-saved fact states another way
+        (`_may_conflict`): newest first, for the model to settle."""
+        rows = [(row, "user") for row in self._user_rows_for(session_id)]
+        if project_root:
+            rows += [(row, "project") for row in self.repo.project_live(str(project_root))]
+        kind = saved.get("kind") or ""
+        found = [
+            {
+                "id": row["id"],
+                "scope": scope,
+                "text": row["text"] if len(row["text"]) <= 400 else row["text"][:399] + "…",
+                "revision": int(row.get("revision") or 1),
+            }
+            for row, scope in rows
+            if row["id"] != saved.get("id") and _may_conflict(row, text, topic, kind)
+        ]
+        return found[:limit]
 
     def _accept_learned(self, candidate: dict, *, text: str | None, topic: str | None) -> dict:
         text = text if text is not None else candidate["text"]
@@ -1705,6 +1822,7 @@ class MemoryService:
                     provenance=provenance,
                     confidence=float(candidate["confidence"]),
                     origin_session_id=candidate.get("session_id"),
+                    by_topic=False,
                 )
             else:
                 result = self.remember_user(
@@ -1716,6 +1834,7 @@ class MemoryService:
                     place=candidate.get("place") or "general",
                     place_ref=candidate.get("place_ref"),
                     origin_session_id=candidate.get("session_id"),
+                    by_topic=False,
                 )
             self._supersede_corrected(
                 result,
@@ -2273,6 +2392,7 @@ class MemoryService:
         provenance: str = "agent",
         confidence: float = 1.0,
         origin_session_id: str | None = None,
+        by_topic: bool = True,
     ) -> dict:
         if kind not in PROJECT_KINDS:
             raise InvalidUsageError(
@@ -2288,6 +2408,7 @@ class MemoryService:
             provenance=provenance,
             confidence=confidence,
             origin_session_id=origin_session_id,
+            by_topic=by_topic,
         )
 
     def search_project(

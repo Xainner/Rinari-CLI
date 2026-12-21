@@ -184,13 +184,17 @@ Otras correcciones del mismo lote:
 - `memory.propose {text, topic, kind?: environment|workflow|preference|fact, scope?: user|project}`
   guarda un dato estable aprendido trabajando (hosts, puertos, rutas, cómo se arranca o
   prueba un proyecto, comandos que funcionan en esta máquina) sin citar al dueño. Según
-  el ajuste `learned_facts` (`ask` por defecto, `auto`) queda como propuesta en el chat
+  el ajuste `learned_facts` (`auto` por defecto desde 0.4.6, `ask`) queda como propuesta en el chat
   o se guarda con procedencia `learned:session/<id>`; lo sensible y lo aprendido tras
   leer contenido externo siempre es propuesta. `scope=project` sin proyecto pasa a
   `user` con una nota. Rechaza secretos (también las formas que oculta el redactor) y
   responde `already_known`, `already_proposed`, `declined` o `forgotten` en vez de
-  duplicar. Un subagente no propone: lo reporta en su resultado. Detalle en
-  `docs/harness.md` §73.1.
+  duplicar; un dato con otro valor nunca es duplicado. Solo reemplaza un registro si lo
+  corrige en el mismo almacén y lugar (mismas palabras, un solo valor cambiado, al
+  final); si no, se guarda aparte y `similar: [{id, scope, text, revision}]` nombra los
+  registros que quizá dicen lo mismo de otra forma, con una nota para olvidar ese
+  (`memory.forget`) si el dato nuevo lo corrige. Un subagente no propone: lo reporta en
+  su resultado. Detalle en `docs/harness.md` §73.1.
 - Skills: un `# Procedure` vacío seguido de encabezados de su mismo nivel
   (`## Procedure` + `## Paso 1`) los adopta como subsecciones; `##`/`###` bajo
   `# Procedure` ya eran contenido. Si aun así falta el procedimiento, el error

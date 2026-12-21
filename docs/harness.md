@@ -3210,17 +3210,41 @@ facts, never for one-off details, guesses or secrets.
 memory.propose
   → secret check (memory patterns + history redactor shapes) → refused
   → forgotten earlier (suppression hash)          → status "forgotten"
-  → same/similar live record (≥ 0.9 similarity)   → "already_known"
-  → same/similar pending | declined proposal      → "already_proposed" | "declined"
+  → same/similar live record (≥ 0.9 similarity)
+      with the very same values                   → "already_known"
+  → same/similar pending | declined proposal
+      with the very same values                   → "already_proposed" | "declined"
   → setting learned_facts = auto
       and not personal-sensitive (health, money, intimacy, identity; whole words)
       and not another agent's message (origin peer)
                                                  → saved, provenance learned:session/<id>,
-                                                   activity memory.remembered
+                                                   activity memory.remembered;
+                                                   retires what it corrects, names
+                                                   what may conflict (`similar`)
   → otherwise                                    → pending candidate (classification
                                                    learned | learned_sensitive),
                                                    activity memory.candidate.created
 ```
+
+- Corrections (lote 0.4.6 review). A fact whose values differ from a record's
+  is never dropped as a duplicate. It replaces (supersedes) a live record only
+  when it corrects it: the same store, scope and place (a chat's or a
+  profile's fact never retires the owner's general record), the same words in
+  the same order with exactly one value changed and every other value the
+  same, and that value the last thing the fact says (punctuation aside) after
+  at least two words. An equal topic may stand for the «last, after two words»
+  part, never for «one value changed». A script written without spaces (Han,
+  kana, Thai…) is compared character by character, each run of digits or
+  Latin text one token. A learned fact no longer replaces a record for its
+  topic alone (`remember_*(by_topic=False)`): «CLI #119 merged as 0c821ca» and
+  «CLI #120 merged as 2a00ddf» under one topic are two facts.
+- Anything else is saved as its own record, and the result names up to five
+  live records this conversation sees, in either store and any place, that
+  may say the same thing another way (nearly the same words with other
+  values, or another text under the same kind and topic): `similar: [{id,
+  scope, text, revision}]`, with one note telling the model to forget that
+  record if the new fact corrects it. Nothing else is retired, and a value
+  kept in personal memory and another in the project's both stay until then.
 
 - Setting: `memory.settings.get` / `memory.settings.set {learned_facts: "ask"|"auto"}`,
   default `auto` since 0.4.6 (it was `ask`), stored per installation in

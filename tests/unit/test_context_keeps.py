@@ -241,6 +241,126 @@ def test_a_correction_needs_the_same_words_and_a_changed_value():
     assert _changed_value("port 22", "port 2222", "ssh", "ssh")
 
 
+def test_a_correction_changes_one_value_and_it_ends_the_fact():
+    """Review of the lote: two facts that share their words are not a correction."""
+    from rinari.memory.service import _changed_value
+
+    two = [
+        ("CLI #119 merged as 0c821ca", "CLI #120 merged as 2a00ddf"),
+        ("node3090 is at 10.10.0.3", "office3090 is at 10.10.0.128"),
+        ("node1 has 64GB RAM", "node2 has 128GB RAM"),
+        ("Version 0.4.5 shipped on 2026-12-08", "Version 0.4.6 shipped on 2026-12-18"),
+        ("v1 API is at /api/v1", "v2 API is at /api/v2"),
+        ("GPU0 runs llama.cpp", "GPU1 runs vLLM"),
+    ]
+    for old, new in two:  # two values changed: two facts, whatever the topic
+        assert not _changed_value(old, new, "same", "same"), (old, new)
+    # Not at the end, or fewer than two words before it: only with the same topic.
+    assert not _changed_value("Version 0.4.5 shipped", "Version 0.4.6 shipped", "a", "b")
+    assert _changed_value("Version 0.4.5 shipped", "Version 0.4.6 shipped", "rel", "rel")
+    assert not _changed_value("The server port is 8080", "The server port is now 8081")
+    assert _changed_value("node3090 is 10.10.0.3", "node3090 is 10.10.0.4.")
+    # A script written without spaces is compared character by character.
+    assert not _changed_value("服务器端口是8080", "数据库端口是5432", "端口", "端口")
+    assert not _changed_value(
+        "サーバーのポートは8080", "データベースのポートは5432", "ポート", "ポート"
+    )
+    assert _changed_value("服务器端口是8080。", "服务器端口是8081")
+    assert _changed_value("サーバーのポートは8080", "サーバーのポートは8081")
+
+
+def test_distinct_facts_are_kept_and_named_beside_each_other(app_ctx, tmp_path):
+    """A same topic retired any fact, and a near duplicate with another value was
+    dropped. Now each is kept, and the result names the record it may correct."""
+    from tests.unit.test_learned_memory import _tool_ctx
+
+    memory, ctx, _root = _tool_ctx(app_ctx, tmp_path)
+    memory.set_learned_facts_mode("auto")
+
+    def live():
+        return sorted(row["text"] for row in memory.list_user())
+
+    first = memory_propose({"topic": "cli prs", "text": "CLI #119 merged as 0c821ca"}, ctx)
+    second = memory_propose({"topic": "cli prs", "text": "CLI #120 merged as 2a00ddf"}, ctx)
+    assert second.data["action"] == "created" and "replaced" not in second.data
+    assert live() == ["CLI #119 merged as 0c821ca", "CLI #120 merged as 2a00ddf"]
+    [named] = second.data["similar"]
+    assert named == {
+        "id": first.data["id"],
+        "scope": "user",
+        "text": "CLI #119 merged as 0c821ca",
+        "revision": 1,
+    }
+    envelope = json.loads(second.to_model_text("memory.propose"))
+    assert any("corrects one of them, forget that one" in note for note in envelope["notes"])
+
+    memory_propose({"topic": "端口", "text": "服务器端口是8080"}, ctx)
+    memory_propose({"topic": "端口", "text": "数据库端口是5432"}, ctx)
+    assert {"服务器端口是8080", "数据库端口是5432"} <= set(live())
+
+    # Nearly the same words with another value: never a duplicate.
+    memory_propose({"topic": "web", "text": "Port: 8080"}, ctx)
+    other = memory_propose({"topic": "api", "text": "Port: 8081"}, ctx)
+    assert other.data["status"] == "saved"
+    assert [item["text"] for item in other.data["similar"]] == ["Port: 8080"]
+    reworded = memory_propose({"topic": "dev", "text": "The server port is now 8081."}, ctx)
+    assert reworded.data["status"] == "saved" and "similar" not in reworded.data
+    memory_propose({"topic": "dev", "text": "The server port is 8080."}, ctx)
+    named = memory_propose({"topic": "devs", "text": "The server port is now 8082."}, ctx)
+    assert "The server port is 8080." in [item["text"] for item in named.data["similar"]]
+
+
+def test_a_correction_in_a_chat_leaves_the_general_record(app_ctx, tmp_path):
+    from tests.unit.test_learned_memory import SESSION, _tool_ctx
+
+    memory, ctx, _root = _tool_ctx(app_ctx, tmp_path)
+    memory.set_learned_facts_mode("auto")
+    general = memory.remember_user(
+        "The server port is 8080.", kind="environment", topic="server port", provenance="panel"
+    )
+    fix = memory_propose(
+        {"topic": "this chat", "text": "The server port is 8081.", "scope": "chat"}, ctx
+    )
+    assert fix.data["status"] == "saved" and fix.data["action"] == "created"
+    assert memory.get_user(general["id"]) is not None
+    assert [row["text"] for row in memory.visible_user_rows(session_id="another")] == [
+        "The server port is 8080."
+    ]
+    assert sorted(r["text"] for r in memory.visible_user_rows(session_id=SESSION)) == [
+        "The server port is 8080.",
+        "The server port is 8081.",
+    ]
+    assert [item["id"] for item in fix.data["similar"]] == [general["id"]]
+    # In the same place, the same correction replaces it.
+    again = memory_propose(
+        {"topic": "this chat", "text": "The server port is 8082.", "scope": "chat"}, ctx
+    )
+    assert again.data["replaced"] == ["The server port is 8081."]
+    assert memory.get_user(general["id"]) is not None
+
+
+def test_a_value_in_the_other_store_is_named(app_ctx, tmp_path):
+    from tests.unit.test_learned_memory import _tool_ctx
+
+    memory, ctx, root = _tool_ctx(app_ctx, tmp_path, project=True)
+    memory.set_learned_facts_mode("auto")
+    user = memory.remember_user(
+        "Neptune is at 10.0.0.7", kind="environment", topic="neptune", provenance="panel"
+    )
+    fix = memory_propose(
+        {"topic": "neptune", "text": "Neptune is at 10.0.0.8", "scope": "project"}, ctx
+    )
+    assert fix.data["status"] == "saved" and fix.data["scope"] == "project"
+    assert memory.get_user(user["id"]) is not None  # another store: both live
+    assert fix.data["similar"] == [
+        {"id": user["id"], "scope": "user", "text": "Neptune is at 10.0.0.7", "revision": 1}
+    ]
+    # And the other way: a personal fact names the project's record.
+    project = memory.remember_project(str(root.resolve()), "The NAS is at 10.0.0.20", topic="nas")
+    personal = memory_propose({"topic": "nas", "text": "The NAS is at 10.0.0.21"}, ctx)
+    assert {"id": project["id"], "scope": "project"}.items() <= personal.data["similar"][0].items()
+
+
 # -- 5. a forgotten memory leaves the chat it was shown in ---------------------------
 
 
