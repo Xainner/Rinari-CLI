@@ -1131,6 +1131,15 @@ blocked go back as they were (in progress → pending) and the rules it paused
 (`paused_by: "agency_stop"`) are switched on again; errands a cut turn left
 during the stop, and rules the owner switched off, stay. While halted, the
 owner's own message in an agent's chat runs; nothing else wakes.
+Flows (`agency_team_work_v1`): cancelling a run (`agency.flow.run.cancel`,
+deleting its flow, archiving its team) ends it `cancelled` first, then every
+errand of it and of its chain, in any team and a delivered one too, ends
+`cancelled`, the turns working in that chain are cut and what was queued for
+it is dropped. Reviewing an errand of a run that no longer runs is refused,
+and neither its errands nor a waiting review start. A cancelled errand
+settles its step like an accepted one: the run goes on, or ends `cancelled`
+when nothing of the step was accepted; a step nobody of the team can do any
+more ends it too.
 `agency.agent.archive` → `{agent, left_teams, paused_rules}`: it leaves every
 team (as `agency.team.leave`: turn cut, errands to the chief, next member as
 chief), its rules are paused (`paused_by: "agent_archived"`) and its running
