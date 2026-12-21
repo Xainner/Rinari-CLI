@@ -5289,7 +5289,9 @@ PARTIAL | BLOCKED | FAILED`; the shape is unchanged, and since 0.4.6 it is
 decided like this (2026-12 review), first match wins:
 
 - `BLOCKED`: a step of the turn's checklist is `blocked`, or the model gave
-  `verify.evaluate` a `blocked_reason` this turn (`reasons`: `blocked: …`);
+  `verify.evaluate` a `blocked_reason` this turn (`reasons`: `blocked: …`). A
+  subagent's blocker is its own: its `verify.evaluate` neither sets nor clears
+  the turn's, while what it writes, reads and runs counts for the turn;
 - `FAILED`: a check of this turn failed (any kind, not only the required one)
   and no later pass of the same check resolved it: the same command in the
   same folder or a broader run of it (below), or any later pass of the kind

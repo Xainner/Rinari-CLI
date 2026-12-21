@@ -650,6 +650,61 @@ def _ParentCtx(root: Path, clock):
     )
 
 
+def test_a_subagent_neither_sets_nor_clears_its_parents_blocker(tmp_path):
+    """A child's verify.evaluate set or withdrew the parent turn's blocker: a
+    verifier that previewed the gate without one turned BLOCKED into DONE
+    (2026-12 review). A child's writes are still the turn's writes."""
+    from dataclasses import replace
+
+    from rinari.agents.definition import BUILTIN_AGENTS
+    from rinari.agents.runtime import SubagentRuntimeConfig, make_subagent_runner
+    from rinari.policy.engine import PolicyEngine
+    from rinari.tools.definition import TurnState, work_path
+    from rinari.tools.native.verify import verify_evaluate
+    from rinari.tools.runtime import _note_work
+    from rinari.verify.gate import GateDecision
+
+    class Validation:
+        def has_test_suite(self, root):
+            return False
+
+        def evaluate(self, root, **kwargs):
+            return GateDecision(outcome="DONE")
+
+    state = TurnState()
+    parent = replace(_ParentCtx(tmp_path, FakeClock()), turn_state=state, validation=Validation())
+    runner = make_subagent_runner(
+        SubagentRuntimeConfig(None, None, CancellationToken(), PolicyEngine(), None, parent)
+    )
+    spec = SubagentRunSpec(
+        agent_id="agt_001",
+        definition=BUILTIN_AGENTS["verifier"],
+        objective="verify",
+        project_root=tmp_path,
+        session_id="parent",
+    )
+    child = runner._build_tool_ctx(spec)
+    try:
+        verify_evaluate({"blocked_reason": "the payment key is missing"}, parent)
+        verify_evaluate({}, child)  # the verifier previews the gate
+        assert state.blocked == "the payment key is missing"
+        verify_evaluate({"blocked_reason": "the child cannot reach the server"}, child)
+        assert state.blocked == "the payment key is missing"
+        assert child.turn_state.blocked == "the child cannot reach the server"
+        verify_evaluate({}, parent)  # the parent withdraws its own
+        assert state.blocked is None and child.turn_state.blocked is not None
+        # What a child writes is the turn's; the page its browser loads is its own.
+        _note_work("fs.write", {"path": "app.js", "content": "x"}, child)
+        assert work_path("app.js", child.cwd) in state.written
+        _note_work("browser.open", {"url": "http://localhost:5173/"}, child)
+        assert child.turn_state.page and state.page is None
+        assert child.turn_state.looked_since_last_write(work_path(str(tmp_path), None))
+        # A child of the child sees the same turn.
+        assert child.turn_state.for_agent().written is state.written
+    finally:
+        child.browser.close()
+
+
 class _NoopAssembler:
     def build(self, context):
         from rinari.prompts.assembler import PromptBundle

@@ -333,7 +333,8 @@ class ClassifiedAction:
 
 
 class TurnState:
-    """Per-turn facts the policy needs. Subagents share their parent's.
+    """Per-turn facts the policy needs. Subagents share their parent's, through
+    a view of their own (`for_agent`) for what is only theirs.
 
     `external_content` turns on once the turn has read something from outside
     the machine (a web page, an internet API, an MCP result): from then on,
@@ -377,6 +378,10 @@ class TurnState:
 
     def owner_is_waiting(self, session_id: str | None) -> bool:
         return self.owner_wrote.is_set() and session_id == self.owner_session
+
+    def for_agent(self) -> AgentTurnState:
+        """The turn's state as a subagent sees it (`AgentTurnState`)."""
+        return AgentTurnState(self)
 
     def note_write(self, paths) -> None:
         self._step += 1
@@ -429,6 +434,38 @@ class TurnState:
         self.origins.add(origin or source or "unknown")
         if source and source not in self.sources and len(self.sources) < 20:
             self.sources.append(source)
+
+
+class AgentTurnState:
+    """The turn's state as one subagent sees it (2026-12 review).
+
+    The turn's facts stay shared: what any agent wrote is the turn's writes,
+    and what it read, ran, presented or met from outside counts for the turn.
+    What is the agent's own is kept here: the blocker it reported to
+    verify.evaluate (a child neither sets nor clears its parent's) and the
+    page its own browser last loaded.
+    """
+
+    _OWN = frozenset({"blocked", "page"})
+
+    def __init__(self, turn: TurnState) -> None:
+        object.__setattr__(self, "_turn", getattr(turn, "_turn", turn))
+        object.__setattr__(self, "blocked", None)
+        object.__setattr__(self, "page", None)
+
+    def __getattr__(self, name: str):
+        if name == "_turn" or name.startswith("__"):
+            raise AttributeError(name)
+        return getattr(self._turn, name)
+
+    def __setattr__(self, name: str, value) -> None:
+        if name in self._OWN:
+            object.__setattr__(self, name, value)
+        else:
+            setattr(self._turn, name, value)
+
+    def for_agent(self) -> AgentTurnState:
+        return AgentTurnState(self._turn)
 
 
 # Live output sink: (stream_name, text_chunk) as bytes arrive from a process.

@@ -522,11 +522,17 @@ class _SubagentRunner:
             session_id=f"{spec.session_id}-{spec.agent_id}",
             home_root=(parent_ctx.user_home or parent_ctx.artifact_root) / ".rinari",
         )
+        parent_state = getattr(parent_ctx, "turn_state", None)
         return replace(
             parent_ctx,
             # Tool output spills use this ID as a directory component.
             # Keep it aligned with the browser's portable child namespace.
             session_id=f"{spec.session_id}-{spec.agent_id}",
+            # The turn's facts, with its own blocker and browser page (2026-12
+            # review: a child's verify.evaluate withdrew its parent's blocker).
+            turn_state=parent_state.for_agent()
+            if hasattr(parent_state, "for_agent")
+            else parent_state,
             cwd=cwd,
             project_root=spec.project_root,
             profile=profile,
