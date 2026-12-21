@@ -77,14 +77,26 @@ def verify_record(input: dict, ctx: ToolContext) -> ToolResult:
     if not isinstance(kind, str) or not isinstance(result, str):
         return _fail(ToolErrorCode.INVALID_ARGUMENT, "kind and result are required strings")
     meta: dict = {"by": "declared"}
-    manual_pass = (kind.strip().lower(), result.strip().lower()) == ("manual", "passed")
-    if manual_pass:
-        # A manual check proves something only when the turn looked at what
-        # it delivered after its last write (2026-12 review): a <button> the
-        # model never opened was «verified» by a record alone.
+    passed = result.strip().lower() == "passed"
+    command = str(input.get("command") or "").strip()
+    # What a command can back: the one the record names, or any for a kind a
+    # command proves.
+    by_command = bool(command) or kind.strip().lower() in COMMAND_PROVES
+    if passed:
+        # A pass the model only declares proves something only when the
+        # runtime saw, after the turn's last write, what backs it (2026-12
+        # review): a look at what the turn delivered, or that command ending
+        # well. A <button> never opened, or a test never run, was «verified»
+        # by a record alone.
         state = getattr(ctx, "turn_state", None)
-        meta["observed"] = state is not None and state.looked_since_last_write(
-            work_path(str(root), None)
+        meta["observed"] = state is not None and (
+            state.looked_since_last_write(work_path(str(root), None))
+            or (
+                by_command
+                and state.ran_since_last_write(
+                    command or None, work_path(str(ctx.cwd or root), None) or ""
+                )
+            )
         )
     try:
         record = service.record(
@@ -109,10 +121,13 @@ def verify_record(input: dict, ctx: ToolContext) -> ToolResult:
         "summary": record["summary"],
         "created_at": record["created_at"],
     }
-    if manual_pass and not meta["observed"]:
+    if passed and not meta["observed"]:
         data["counts_as"] = "declared"
         data["why"] = (
-            "nothing this turn delivered was looked at after its last write: open, read "
+            "no command ended well after the turn's last write to back it: run the check "
+            "with shell.exec verifies, which records it"
+            if by_command
+            else "nothing this turn delivered was looked at after its last write: open, read "
             "or capture the result, then record the check again"
         )
     return _ok(data)
@@ -120,6 +135,9 @@ def verify_record(input: dict, ctx: ToolContext) -> ToolResult:
 
 #: What a command can declare it checks (`shell.exec` `verifies`, review 2026-12 B2).
 COMMAND_KINDS = ("test", "lint", "build")
+#: The kinds a command proves: a pass of one recorded by hand needs a command
+#: that ended well after the turn's last write (or a look at what it delivered).
+COMMAND_PROVES = ("test", "lint", "typecheck", "build", "schema")
 # The end of a run is where test runners and builds print their summary.
 _STDOUT_TAIL = 3000
 _STDERR_TAIL = 1500

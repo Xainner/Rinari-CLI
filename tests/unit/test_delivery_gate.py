@@ -158,6 +158,34 @@ def test_a_look_before_the_last_write_does_not_count(workspace, tmp_path):
     assert verdict["reasons"][0].startswith("declared, not observed")
 
 
+@pytest.mark.parametrize("kind", ["custom", "test"])
+def test_a_pass_recorded_by_hand_with_nothing_behind_it_is_declared(workspace, tmp_path, kind):
+    """Only a manual pass needed backing: a custom one, or a test pass
+    recorded by hand, closed the turn as DONE (2026-12 review)."""
+    verdict = _verdict(
+        tmp_path,
+        f"declared-{kind}",
+        [_write("docs/report.md", "# Report\n")],
+        [_record(kind, "passed", summary="checked")],
+        answer("Done."),
+    )
+    assert verdict["outcome"] == OUTCOME_IMPLEMENTED_UNVERIFIED, verdict["reasons"]
+    assert verdict["reasons"][0].startswith("declared, not observed")
+
+
+def test_a_test_pass_recorded_by_hand_counts_after_a_run_that_ended_well(workspace, tmp_path):
+    ran = ("shell.exec", {"argv": [sys.executable, "-c", "print('3 passed')"]})
+    verdict = _verdict(
+        tmp_path,
+        "backed",
+        [_write("app.js", "export const buy = () => 2; // fixed\n")],
+        [ran],
+        [_record("test", "passed", summary="3 passed")],
+        answer("Done."),
+    )
+    assert verdict["outcome"] == OUTCOME_DONE, verdict["reasons"]
+
+
 def test_a_page_with_no_record_is_unverified(workspace, tmp_path):
     verdict = _verdict(tmp_path, "empty", [_write("index.html", PAGE)], answer("Done."))
     assert verdict["outcome"] == OUTCOME_IMPLEMENTED_UNVERIFIED

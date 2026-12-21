@@ -195,9 +195,16 @@ _PAGE_LOADS = frozenset({"browser.open", "browser.navigate"})
 _PAGE_LOOKS = frozenset({"browser.snapshot", "browser.screenshot"})
 
 
-def _note_work(tool_name: str, arguments: dict, ctx: ToolContext) -> None:
+def _note_work(tool_name: str, arguments: dict, ctx: ToolContext, result=None) -> None:
     state = ctx.turn_state
-    if tool_name in _WRITES:
+    data = getattr(result, "data", None)
+    if tool_name == "shell.exec" and isinstance(data, dict) and data.get("exit_code") == 0:
+        # A command that ended well backs a pass the model records by hand.
+        from rinari.tools.definition import command_text
+
+        folder = work_path(str(data.get("cwd") or ctx.cwd or ""), None) or ""
+        state.note_run(command_text(arguments), folder)
+    elif tool_name in _WRITES:
         rows = arguments.get("files") if isinstance(arguments.get("files"), list) else [arguments]
         paths = [
             path
@@ -819,7 +826,7 @@ class ToolRuntime:
                 cancellation.throw_if_cancelled()
         if result.ok and ctx.turn_state is not None:
             with contextlib.suppress(Exception):  # a courtesy to the gate, never a failed call
-                _note_work(tool_name, arguments, ctx)
+                _note_work(tool_name, arguments, ctx, result)
         return self._postprocess(result, ctx, tool_call_id, tool)
 
     def _check_output_schema(

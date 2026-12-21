@@ -10,8 +10,8 @@ counts as a failure, and "fixed" claims without recorded evidence cannot
 become DONE when evidence is required.
 
 Only a pass is evidence (2026-12 review): a skipped check proves nothing, and
-neither does a manual check recorded before the turn looked at what it
-delivered (declared, not observed). A failure of any kind keeps the work from
+neither does a pass the model only declared with nothing the runtime saw after
+the turn's last write to back it (declared, not observed). A failure of any kind keeps the work from
 DONE until a later pass of the same check resolves it: the same command run
 in the same folder or a broader run of it (`broader_run`), or any later pass
 of the kind for a failure recorded without a command. A pass of another check
@@ -233,8 +233,9 @@ def evaluate_gate(
             )
         elif declared:
             reason = (
-                "declared, not observed: a manual check was recorded before anything the turn "
-                "delivered was looked at after its last write"
+                "declared, not observed: nothing the runtime saw after the turn's last write "
+                "backs the checks recorded by hand (a look at what it delivered, or the "
+                "command ending well)"
             )
         else:
             reason = (
@@ -268,12 +269,15 @@ def evaluate_gate(
 
 
 def _declared(rec: dict) -> bool:
-    """A manual pass recorded before the turn looked at what it delivered."""
-    return (
-        str(rec.get("kind") or "") == "manual"
-        and str(rec.get("result") or "").lower() == "passed"
-        and record_meta(rec).get("observed") is not True
-    )
+    """A pass only the model declared, with nothing the runtime saw after the
+    turn's last write to back it: any kind (2026-12 review), and a manual pass
+    from before the runtime said what backs one."""
+    if str(rec.get("result") or "").lower() != "passed":
+        return False
+    meta = record_meta(rec)
+    if meta.get("by") == "declared":
+        return meta.get("observed") is not True
+    return not meta and str(rec.get("kind") or "") == "manual"
 
 
 def _unfinished(rec: dict) -> bool:

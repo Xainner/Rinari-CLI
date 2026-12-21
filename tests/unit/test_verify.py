@@ -259,8 +259,10 @@ def test_verify_plan_and_evaluate_tools(app_ctx, tmp_path):
     plan = _handler("verify.plan").handler({"changed_files": ["src/foo.py"]}, ctx)
     assert plan.ok
     assert plan.data["targeted"] == ["src/test_foo.py"]
+    # A test pass recorded by hand counts once that command ended well this turn.
     _handler("verify.record").handler(
-        {"kind": "test", "result": "passed", "command": "pytest", "detail": "2 passed"}, ctx
+        {"kind": "test", "result": "passed", "command": "pytest", "detail": "2 passed"},
+        _ran(ctx, "pytest"),
     )
     decision = _handler("verify.evaluate").handler({"required_kinds": ["test"]}, ctx)
     assert decision.ok
@@ -619,6 +621,70 @@ def test_a_manual_pass_counts_only_once_observed():
         detail=f"{PREFIX}r1\n{meta_line({'by': 'declared', 'observed': False})}\n{spoof}",
     )
     assert evaluate_gate(records=[written], required_kinds=()).outcome != OUTCOME_DONE
+
+
+@pytest.mark.parametrize("kind", ["custom", "test", "lint", "typecheck", "build", "schema"])
+def test_a_pass_of_any_kind_only_declared_is_not_evidence(kind):
+    """Only a manual pass needed backing: a custom one, or a test pass
+    recorded by hand, made the turn DONE (2026-12 review)."""
+    declared = _meta_record(kind, "passed", 1, observed=False)
+    decision = evaluate_gate(records=[declared], required_kinds=())
+    assert decision.outcome == OUTCOME_IMPLEMENTED_UNVERIFIED
+    assert decision.reasons[0].startswith("declared, not observed")
+    backed = _meta_record(kind, "passed", 2, observed=True)
+    assert evaluate_gate(records=[backed], required_kinds=()).outcome == OUTCOME_DONE
+    # What a command recorded keeps counting as it did.
+    run = _meta_record(kind, "passed", 3, check="aaa", command="make check")
+    assert evaluate_gate(records=[run], required_kinds=()).outcome == OUTCOME_DONE
+
+
+def _ran(ctx: ToolContext, *commands: str) -> ToolContext:
+    """The turn ran these commands and they ended well (what shell.exec leaves)."""
+    import dataclasses
+
+    from rinari.tools.definition import TurnState, work_path
+
+    state = ctx.turn_state or TurnState()
+    for command in commands:
+        state.note_run(command, work_path(str(ctx.cwd), None))
+    return dataclasses.replace(ctx, turn_state=state)
+
+
+def test_a_pass_recorded_by_hand_counts_once_something_backs_it(app_ctx, tmp_path):
+    ctx = _tool_ctx(app_ctx, tmp_path)
+    record = _handler("verify.record").handler
+    for kind in ("test", "custom"):
+        declared = record({"kind": kind, "result": "passed"}, ctx)
+        assert declared.data["counts_as"] == "declared", kind
+    assert "shell.exec verifies" in record({"kind": "test", "result": "passed"}, ctx).data["why"]
+    assert "looked at" in record({"kind": "custom", "result": "passed"}, ctx).data["why"]
+    assert _handler("verify.evaluate").handler({}, ctx).data["outcome"] == (
+        OUTCOME_IMPLEMENTED_UNVERIFIED
+    )
+    # A kind a command proves: any command that ended well after the last write.
+    ran = _ran(ctx, "make check")
+    assert "counts_as" not in record({"kind": "test", "result": "passed"}, ran).data
+    # A custom check without a command: only a look at what was delivered.
+    assert record({"kind": "custom", "result": "passed"}, ran).data["counts_as"] == "declared"
+    looked = _looked(_ran(ctx))
+    assert "counts_as" not in record({"kind": "custom", "result": "passed"}, looked).data
+    # Naming a command: that command, or a broader run of it.
+    named = {"kind": "test", "result": "passed", "command": "pytest tests"}
+    narrower = _ran(_tool_ctx_again(app_ctx, tmp_path, "b"), "pytest tests/test_app.py")
+    assert record(named, narrower).data["counts_as"] == "declared"
+    assert "counts_as" not in record(named, _ran(narrower, "pytest")).data
+    manual = {"kind": "manual", "result": "passed", "command": "pytest tests"}
+    assert "counts_as" not in record(manual, _ran(narrower, "pytest tests")).data
+    # A run before the turn's last write backs nothing.
+    late = _ran(_tool_ctx_again(app_ctx, tmp_path, "c"), "make check")
+    late.turn_state.note_write(["x"])
+    assert record({"kind": "test", "result": "passed"}, late).data["counts_as"] == "declared"
+
+
+def _tool_ctx_again(app_ctx, tmp_path, name):
+    """Another project folder, so its records start empty."""
+    (tmp_path / name).mkdir()
+    return _tool_ctx(app_ctx, tmp_path / name)
 
 
 def test_what_is_left_is_partial_and_never_failed():

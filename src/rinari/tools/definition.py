@@ -370,6 +370,8 @@ class TurnState:
         self._step = 0
         self._last_write = 0
         self._looks: list[tuple[int, str, str]] = []
+        # Commands that ended well (exit 0), by text and folder: their step.
+        self._runs: dict[tuple[str, str], int] = {}
 
     def owner_is_waiting(self, session_id: str | None) -> bool:
         return self.owner_wrote.is_set() and session_id == self.owner_session
@@ -384,6 +386,22 @@ class TurnState:
         self._step += 1
         self._looks.append((self._step, kind, target))
         del self._looks[:-64]
+
+    def note_run(self, command: str, cwd: str) -> None:
+        """A command that ended well (exit 0) in `cwd`."""
+        self._step += 1
+        self._runs[(command, cwd)] = self._step
+
+    def ran_since_last_write(self, command: str | None = None, cwd: str = "") -> bool:
+        """Whether a command ended well after the turn's last write: `command`
+        (run in `cwd`) or a broader run of it, or any command when None."""
+        from rinari.verify.gate import broader_command
+
+        return any(
+            step > self._last_write
+            and (command is None or broader_command(text, folder, command, cwd))
+            for (text, folder), step in self._runs.items()
+        )
 
     def looked_since_last_write(self, root: str | None = None) -> bool:
         """Whether the turn looked at what it delivered after its last write:

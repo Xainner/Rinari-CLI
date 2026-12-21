@@ -5303,9 +5303,9 @@ decided like this (2026-12 review), first match wins:
   proves nothing until it or a broader run of it passes: …`). Such a run is
   never `FAILED`, and a failure before it still stands;
 - `IMPLEMENTED_UNVERIFIED`: the checks are stale (`stale evidence: …`), the
-  only manual check was recorded before the turn looked at what it delivered
-  (`declared, not observed: …`), or there is no evidence. A `skipped` check is
-  no evidence;
+  only passes are ones the model declared with nothing behind them
+  (`declared, not observed: …`, below), or there is no evidence. A `skipped`
+  check is no evidence;
 - `PARTIAL` when a required kind is missing, `DONE` otherwise.
 
 A broader run of the same check is a later command of the same kind and
@@ -5323,6 +5323,16 @@ record (`rinari-check: {"by": "command", "check", "cwd", "unfinished"?}`).
 A `shell.exec` check (`verifies`) stopped at its time says so and to run it
 again with more time or a narrower scope, with no «check its result before
 repeating it».
+
+A pass recorded with `verify.record` (`by: declared`), of any kind, counts
+only when the runtime saw something after the turn's last write that backs
+it: a look at what the turn delivered (a file it wrote read back, a local page
+shown), or, when the record names a command or is of a kind a command proves
+(`test`, `lint`, `typecheck`, `build`, `schema`), that command (or a broader
+run of it) ending well this turn, and any command that ended well when it
+names none. Until then its result says `counts_as: "declared"` and `why`.
+What `shell.exec` `verifies` and `rinari verify` record keeps counting as it
+does.
 
 A test is required only when the turn edited source code and the project has
 a test suite, the rule `verify.evaluate` applies with no `required_kinds`.
