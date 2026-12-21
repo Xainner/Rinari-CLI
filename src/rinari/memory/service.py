@@ -270,6 +270,66 @@ def _similar(a: str, b: str) -> bool:
     return difflib.SequenceMatcher(None, left, right).ratio() >= _SIMILAR_RATIO
 
 
+# A correction keeps the words of a fact and changes a value: a number, a
+# path, an identifier, a quoted span. Told apart by shape, in any language.
+_FACT_TOKEN = re.compile(r"`[^`]*`|\"[^\"]*\"|“[^”]*”|\S+")
+_QUOTES = {"`": "`", '"': '"', "“": "”"}
+_LEADING = "([{<«¡¿'\""
+_TRAILING = ".,;:!?)]}>»'\""
+_JOINED = re.compile(r"\w[_.:@=$#]\w")
+_CAMEL = re.compile(r"[a-z][A-Z]")
+_SLOT = "\x00"
+
+
+def _is_value(token: str) -> bool:
+    return (
+        any(ch.isdigit() for ch in token)
+        or "/" in token
+        or "\\" in token
+        or bool(_JOINED.search(token))
+        or bool(_CAMEL.search(token))
+        or (len(token) > 1 and token[0] in "-.$%" and (token[1].isalnum() or token[1] == "-"))
+    )
+
+
+def _fact_shape(text: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """(the words of a fact with a slot for each value, its values)."""
+    words: list[str] = []
+    values: list[str] = []
+    for token in _FACT_TOKEN.findall(text or ""):
+        if len(token) > 1 and token[-1] == _QUOTES.get(token[0]):
+            value = _fold(token[1:-1].strip())
+        else:
+            bare = token.lstrip(_LEADING).rstrip(_TRAILING)
+            if not bare:
+                continue
+            if not _is_value(bare):
+                words.append(_fold(bare))
+                continue
+            value = _fold(bare)
+        if value:
+            words.append(_SLOT)
+            values.append(value)
+    return tuple(words), tuple(values)
+
+
+def _changed_value(old: str, new: str, old_topic: str = "", new_topic: str = "") -> bool:
+    """Whether `new` states the fact `old` states, with another value.
+
+    The same words in the same order and at least one value changed: «the
+    server port is 8080» and «the server port is 8081». It is not a duplicate,
+    whatever their similarity: the newest value replaces the old one. A fact
+    of fewer than two words besides its values also needs the same topic, or
+    any bare value would replace any other.
+    """
+    old_words, old_values = _fact_shape(old)
+    new_words, new_values = _fact_shape(new)
+    if not new_values or old_words != new_words or old_values == new_values:
+        return False
+    named = sum(1 for word in new_words if word != _SLOT)
+    return named >= 2 or _normalize_topic(old_topic) == _normalize_topic(new_topic)
+
+
 def _suppression_hashes(topic: str, text: str) -> tuple[str, str]:
     """Return minimal hashes used to keep an explicitly forgotten pair out."""
     return (
@@ -909,6 +969,24 @@ class MemoryService:
                 topic_hash=topic_hash, text_hash=text_hash, created_at=self._now()
             )
             now = self._now()
+            # Undoing a learned fact puts back what it replaced (a correction
+            # supersedes, `_supersede_corrected`): the earlier value and its
+            # history stay; only the learned one is forgotten.
+            restored = (
+                [
+                    row
+                    for row in self.repo.user_superseded_by(memory_id)
+                    if not self.repo.record_suppression_exists(row["id"])
+                    and not self.repo.suppression_exists(
+                        _suppression_hashes(row["topic"], row["text"])[1]
+                    )
+                ]
+                if str(existing.get("provenance") or "").startswith(LEARNED_PROVENANCE_PREFIX)
+                else []
+            )
+            kept: set[str] = set()
+            for row in restored:
+                kept.update(self.repo.user_lineage_ids(row["id"]))
             # A forgotten fact must not be extracted again from an owner
             # message, including when the wording is paraphrased later by a
             # deferred extractor. Keep only message ids and a hash; the quote
@@ -920,7 +998,7 @@ class MemoryService:
             lineage_ids: set[str] = set()
             for row in matching:
                 lineage_ids.update(self.repo.user_lineage_ids(row["id"]))
-            for lineage_id in lineage_ids:
+            for lineage_id in lineage_ids - kept:
                 self.repo.record_suppression_insert(lineage_id, now)
                 for source in self.repo.sources_for_memory(lineage_id, live_only=True):
                     source_sessions.add(source["session_id"])
@@ -934,6 +1012,8 @@ class MemoryService:
             # search and prompt retrieval cannot surface it through a label.
             for row in matching:
                 forgotten = self.repo.user_delete(row["id"]) or forgotten
+            for row in restored:
+                self.repo.user_restore(row["id"], now)
             self.repo.ledger_advance()
         for session_id in source_sessions:
             self.invalidate_compact_state(session_id)
@@ -1472,8 +1552,13 @@ class MemoryService:
         _, text_hash = _suppression_hashes(topic, text)
         if self.repo.suppression_exists(text_hash):
             return {"status": "forgotten"}
+        # A correction («port 8081» after «port 8080») is as similar as a
+        # restatement, but the newest value is not known yet: it replaces the
+        # old one instead of being dropped as a duplicate.
         for row in self._learned_store_rows(scope, project_root, session_id):
-            if _similar(row["text"], text):
+            if _similar(row["text"], text) and not _changed_value(
+                row["text"], text, row.get("topic") or "", topic
+            ):
                 view = (
                     self._project_view(row)
                     if row.get("project_root") is not None
@@ -1490,34 +1575,45 @@ class MemoryService:
                 scope == "project" and row.get("project_root") != project_root
             ):
                 continue
-            if _similar(row["text"], text):
+            if _similar(row["text"], text) and not _changed_value(
+                row["text"], text, row.get("topic") or "", topic
+            ):
                 status = "already_proposed" if row["status"] == "pending" else "declined"
                 return {"status": status, "candidate": candidate_view(row)}
         sensitive = self.learned_needs_consent(topic, text)
         provenance = f"{LEARNED_PROVENANCE_PREFIX}session/{session_id}"
         if self.learned_facts_mode() == "auto" and not sensitive and trusted:
-            if scope == "project":
-                result = self.remember_project(
-                    str(project_root),
-                    text,
-                    kind=kind if kind in PROJECT_KINDS else "fact",
-                    topic=topic,
-                    provenance=provenance,
-                    confidence=0.9,
+            with self.repo._db.transaction():
+                if scope == "project":
+                    result = self.remember_project(
+                        str(project_root),
+                        text,
+                        kind=kind if kind in PROJECT_KINDS else "fact",
+                        topic=topic,
+                        provenance=provenance,
+                        confidence=0.9,
+                    )
+                else:
+                    result = self.remember_user(
+                        text,
+                        kind=kind,
+                        topic=topic,
+                        provenance=provenance,
+                        confidence=0.9,
+                        place=place,
+                        place_ref=place_ref,
+                    )
+                replaced = self._supersede_corrected(
+                    result, text, topic, scope, project_root, session_id
                 )
+            if scope == "project":
                 record = self._project_view(self.repo.project_get(str(project_root), result["id"]))
             else:
-                result = self.remember_user(
-                    text,
-                    kind=kind,
-                    topic=topic,
-                    provenance=provenance,
-                    confidence=0.9,
-                    place=place,
-                    place_ref=place_ref,
-                )
                 record = self.get_user(result["id"])
-            return {"status": "saved", "action": result["action"], "memory": record}
+            saved = {"status": "saved", "action": result["action"], "memory": record}
+            if replaced:
+                saved["replaced"] = replaced
+            return saved
         if sensitive:
             reason = "sensitive personal data requires owner approval"
         elif not trusted:
@@ -1553,31 +1649,81 @@ class MemoryService:
             "candidate": candidate_view(self.repo.candidate_get(candidate_id)),
         }
 
+    def _supersede_corrected(
+        self,
+        result: dict,
+        text: str,
+        topic: str,
+        scope: str,
+        project_root: str | None,
+        session_id: str | None,
+    ) -> list[str]:
+        """Retire the records a just-saved learned fact corrects; their texts.
+
+        Same store, same fact, another value (`_changed_value`), and only what
+        the conversation may change: an agent never replaces the owner's
+        general memory. The old record is superseded, not deleted, so undoing
+        the new one brings it back (`forget_user`, `forget_project`).
+        """
+        if result.get("action") not in ("created", "superseded"):
+            return []
+        new_id = result["id"]
+        now = self._now()
+        if scope == "project" and project_root:
+            for row in self.repo.project_live(str(project_root)):
+                if row["id"] != new_id and _changed_value(
+                    row["text"], text, row.get("topic") or "", topic
+                ):
+                    self.repo.project_supersede(str(project_root), row["id"], new_id, now)
+            replaced = self.repo.project_superseded_by(str(project_root), new_id)
+        else:
+            for row in self._user_rows_for(session_id):
+                if (
+                    row["id"] != new_id
+                    and _changed_value(row["text"], text, row.get("topic") or "", topic)
+                    and self.may_change_user(row["id"], session_id)
+                ):
+                    self.repo.user_supersede(row["id"], new_id, now)
+            replaced = self.repo.user_superseded_by(new_id)
+        if replaced:
+            result["action"] = "superseded"
+        return [row["text"] for row in replaced]
+
     def _accept_learned(self, candidate: dict, *, text: str | None, topic: str | None) -> dict:
         text = text if text is not None else candidate["text"]
         topic = topic if topic is not None else candidate["topic"]
         provenance = f"{LEARNED_PROVENANCE_PREFIX}session/{candidate['session_id']}"
-        if candidate.get("scope") == "project" and candidate.get("project_root"):
-            kind = candidate["kind"] if candidate["kind"] in PROJECT_KINDS else "fact"
-            result = self.remember_project(
-                candidate["project_root"],
+        project = candidate.get("scope") == "project" and candidate.get("project_root")
+        with self.repo._db.transaction():
+            if project:
+                kind = candidate["kind"] if candidate["kind"] in PROJECT_KINDS else "fact"
+                result = self.remember_project(
+                    candidate["project_root"],
+                    text,
+                    kind=kind,
+                    topic=topic,
+                    provenance=provenance,
+                    confidence=float(candidate["confidence"]),
+                    origin_session_id=candidate.get("session_id"),
+                )
+            else:
+                result = self.remember_user(
+                    text,
+                    kind=candidate["kind"],
+                    topic=topic,
+                    provenance=provenance,
+                    confidence=float(candidate["confidence"]),
+                    place=candidate.get("place") or "general",
+                    place_ref=candidate.get("place_ref"),
+                    origin_session_id=candidate.get("session_id"),
+                )
+            self._supersede_corrected(
+                result,
                 text,
-                kind=kind,
-                topic=topic,
-                provenance=provenance,
-                confidence=float(candidate["confidence"]),
-                origin_session_id=candidate.get("session_id"),
-            )
-        else:
-            result = self.remember_user(
-                text,
-                kind=candidate["kind"],
-                topic=topic,
-                provenance=provenance,
-                confidence=float(candidate["confidence"]),
-                place=candidate.get("place") or "general",
-                place_ref=candidate.get("place_ref"),
-                origin_session_id=candidate.get("session_id"),
+                topic,
+                "project" if project else "user",
+                candidate.get("project_root"),
+                candidate.get("session_id"),
             )
         self.repo.candidate_resolve(
             candidate["id"], status="accepted", memory_id=result["id"], resolved_at=self._now()
@@ -2221,6 +2367,7 @@ class MemoryService:
                 and int(existing.get("revision", 1)) != expected_revision
             ):
                 raise MemoryConflictError("memory revision conflict; recall the current record")
+            restored: list[dict] = []
             if str(existing.get("provenance") or "").startswith(LEARNED_PROVENANCE_PREFIX):
                 # Undoing a learned fact must stick: the model would otherwise
                 # learn it again in the next session that runs into it.
@@ -2228,7 +2375,19 @@ class MemoryService:
                 self.repo.suppression_insert(
                     topic_hash=topic_hash, text_hash=text_hash, created_at=self._now()
                 )
-            return self.repo.project_delete(project_root, memory_id)
+                # ...and puts back what it replaced (`_supersede_corrected`).
+                restored = [
+                    row
+                    for row in self.repo.project_superseded_by(project_root, memory_id)
+                    if not self.repo.suppression_exists(
+                        _suppression_hashes(row["topic"], row["text"])[1]
+                    )
+                ]
+            deleted = self.repo.project_delete(project_root, memory_id)
+            now = self._now()
+            for row in restored:
+                self.repo.project_restore(project_root, row["id"], now)
+            return deleted
 
     # -- episodic memory -------------------------------------------------------------
 

@@ -11,6 +11,7 @@ from rinari.context.preparation import prepare
 from rinari.context.projection import select_tail
 from rinari.models.types import ChatMessage, ToolCall
 from rinari.runtime.cancellation import CancellationToken
+from rinari.tools.native.memory import memory_propose
 from tests.unit.test_context_preparation import setup
 
 
@@ -185,6 +186,54 @@ def test_changed_files_leave_out_writes_that_failed():
     # The last call never got a result: the restored history marks it unknown.
     history = complete_tool_pairs(history)
     assert extract_from_history(history).changed_files == ("src/kept.py", "build/out", "old.txt")
+
+
+# -- 4. a corrected value replaces the old one -------------------------------------
+
+
+def test_a_small_correction_replaces_the_value_and_undo_brings_it_back(app_ctx, tmp_path):
+    from tests.unit.test_learned_memory import _tool_ctx
+
+    events: list = []
+    memory, ctx, _root = _tool_ctx(app_ctx, tmp_path, events=events)
+    memory.set_learned_facts_mode("auto")  # Automático: nothing prompts
+    first = memory_propose({"topic": "server port", "text": "The server port is 8080."}, ctx)
+    assert first.data["action"] == "created"
+
+    fix = memory_propose({"topic": "dev server", "text": "The server port is 8081."}, ctx)
+    assert fix.data["status"] == "saved" and fix.data["action"] == "superseded"
+    assert fix.data["replaced"] == ["The server port is 8080."]
+    assert [row["text"] for row in memory.list_user()] == ["The server port is 8081."]
+    assert events[-1][0] == "memory.remembered"
+    old = memory.repo._db.query_one(
+        "SELECT superseded_by FROM user_memory WHERE id = ?", (first.data["id"],)
+    )
+    assert old["superseded_by"] == fix.data["id"]  # kept, revertible
+
+    # A restatement is still a duplicate.
+    again = memory_propose({"topic": "port", "text": "the server port is  8081"}, ctx)
+    assert again.data["status"] == "already_known"
+
+    # Undo (the card's «Deshacer» forgets the new record) brings 8080 back.
+    row = memory.get_user(fix.data["id"])
+    assert memory.forget_user(row["id"], expected_revision=row["revision"])
+    assert [row["text"] for row in memory.list_user()] == ["The server port is 8080."]
+    assert memory.get_user(first.data["id"]) is not None
+
+
+def test_a_correction_needs_the_same_words_and_a_changed_value():
+    from rinari.memory.service import _changed_value
+
+    assert _changed_value("Neptune is at 10.0.0.7", "Neptune is at 10.0.0.8.")
+    assert _changed_value("Tests run with `pytest -q`", "Tests run with `pytest -x`")
+    assert _changed_value("Logs go to /var/log/app", "Logs go to /srv/logs/app")
+    assert _changed_value("El puerto del servidor es 8080", "el puerto del servidor es 9090")
+    assert not _changed_value("Neptune is at 10.0.0.7", "Neptune is at 10.0.0.7.")
+    assert not _changed_value("The server port is 8080", "The admin port is 8081")
+    assert not _changed_value("Neptune runs ComfyUI", "Neptune runs Ollama")
+    # One word and a value: only with the same topic.
+    assert not _changed_value("port 22", "port 2222", "ssh", "web")
+    assert _changed_value("port 22", "port 2222", "ssh", "ssh")
 
 
 def test_a_scheduled_instruction_after_the_owner_is_kept_too():

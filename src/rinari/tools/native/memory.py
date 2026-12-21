@@ -439,6 +439,8 @@ def memory_propose(input: dict, ctx: ToolContext) -> ToolResult:
         data.update(_where("user", (record or candidate or {}).get("place") or place))
     if status == "saved":
         data["action"] = result.get("action")
+        if result.get("replaced"):
+            data["replaced"] = result["replaced"]  # the earlier values it corrected
         if result.get("action") in ("created", "superseded"):
             emit_remembered(ctx, record)
     elif status == "pending" and candidate is not None:
