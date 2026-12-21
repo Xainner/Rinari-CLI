@@ -400,6 +400,10 @@ class Autonomy:
 
     def _own_event(self, name: str, payload: dict[str, Any], now: float) -> None:
         turn_id = str(payload.get("turn_id") or "")
+        if name in TERMINAL and turn_id:
+            # Any turn of hers, also one the owner's own message started: a
+            # reply its check said ready, and nothing recorded, may have gone.
+            self.messages.turn_ended(turn_id, name, now)
         if name == "turn.started":
             origin = payload.get("origin") or {}
             if isinstance(origin, dict) and origin.get("kind") == "schedule":

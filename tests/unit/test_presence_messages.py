@@ -507,7 +507,8 @@ def test_a_proposal_waits_for_the_owner_who_sends_it_changed(server) -> None:
     assert "Sí, llego a las 7:15" in started[0]["message"]
     assert f"proposal_id {proposal['id']}" in started[0]["message"]
     assert started[0]["origin"]["trigger"] == "reply"
-    assert desk.message(proposal["id"])["status"] == "sending"
+    # Approved until a check says ready (`sending`) or she records it.
+    assert desk.message(proposal["id"])["status"] == "approved"
     done = desk.call(HERS, "messages.sent", {"proposal_id": proposal["id"]}, False)["reply"]
     assert done["status"] == "sent" and done["how"] == "approved" and done["kind"] == "sent"
 
@@ -778,13 +779,18 @@ def test_a_send_whose_outcome_is_not_known_is_never_sent_again(server) -> None:
         ("turn.completed", "not_recorded"),
         ("turn.cancelled", "turn_stopped"),
     ):
-        reply_id, _ = _approved(server, inbox_id, browser)
+        reply_id, hers = _approved(server, inbox_id, browser)
         autonomy.tick()
+        turn = SimpleNamespace(
+            origin=None, memory_origin="automation", turn_id=f"turn-{len(started)}"
+        )
+        where = {"inbox_id": inbox_id, "proposal_id": reply_id, "who": "Ana", "target_id": "t1"}
+        assert desk.call(turn, "messages.check", where, False, hers)["ready"] is True
         assert desk.message(reply_id)["status"] == "sending"
         autonomy.observe(
             {
                 "event": end,
-                "payload": {"session_id": presence_id, "turn_id": f"turn-{len(started)}"},
+                "payload": {"session_id": presence_id, "turn_id": turn.turn_id},
             }
         )
         autonomy.tick()
@@ -827,13 +833,89 @@ def test_a_send_whose_outcome_is_not_known_is_never_sent_again(server) -> None:
     assert not refused["ok"]
 
 
+@pytest.mark.parametrize("state", ["approved", "pending"])
+@pytest.mark.parametrize("ending", ["stop", "restart"])
+def test_a_reply_checked_ready_in_the_owners_turn_is_never_sent_twice(
+    server, state, ending
+) -> None:
+    """The owner tells her in their chat to send it; her check says ready; the
+    turn is stopped, or the Engine dies, before she records it."""
+    presence_id = _presence(server)
+    inbox_id = _page(server, {"who": "Ana", "mode": "propose"})
+    autonomy = server._turns.autonomy
+    desk = autonomy.messages
+    browser = _Tabs(t1="https://chat.example.com/c/ana")
+    hers = SimpleNamespace(browser=browser)
+    reply_id = desk.call(
+        HERS,
+        "messages.propose",
+        {"inbox_id": inbox_id, "who": "Ana", "text": "Sí, a las 7", "target_id": "t1"},
+        False,
+        hers,
+    )["proposal"]["id"]
+    if state == "approved":
+        _ok(_call(server, "presence.proposal.resolve", {"proposal_id": reply_id, "action": "send"}))
+    owners_turn = SimpleNamespace(origin=None, memory_origin="interactive", turn_id="t-chat")
+    where = {"inbox_id": inbox_id, "proposal_id": reply_id, "target_id": "t1"}
+    ready = desk.call(owners_turn, "messages.check", {**where, "who": "Ana"}, True, hers)
+    assert ready["ready"] is True and desk.message(reply_id)["status"] == "sending"
+    # A second check in the same turn still answers.
+    assert desk.call(owners_turn, "messages.check", {**where, "who": "Ana"}, True, hers)["ready"]
+    started = _record_starts(server)
+    autonomy.tick()
+    assert started == []
+    if ending == "stop":
+        autonomy.observe(
+            {"event": "turn.cancelled", "payload": {"session_id": presence_id, "turn_id": "t-chat"}}
+        )
+        autonomy.tick()
+    else:
+        autonomy._recover()
+    reply = desk.message(reply_id)
+    reason = "turn_stopped" if ending == "stop" else "restarted"
+    assert (reply["status"], reply["reason"]) == ("unconfirmed", reason)
+    autonomy.tick()
+    assert started == []
+
+
+def test_a_reply_she_never_got_to_check_goes_back_to_the_owner_after_two_tries(server) -> None:
+    """Her turn to send it ended without a check saying ready: nothing went,
+    so it is not unconfirmed; she tries once more, then it is the owner's."""
+    presence_id = _presence(server)
+    seen = _attention(server)
+    inbox_id = _page(server, {"who": "Ana", "mode": "propose"})
+    autonomy = server._turns.autonomy
+    desk = autonomy.messages
+    reply_id, _ = _approved(server, inbox_id, _Tabs(t1="https://chat.example.com/c/ana"))
+    started = _record_starts(server)
+    autonomy.tick()
+    assert len(started) == 1 and desk.message(reply_id)["status"] == "approved"
+    for turn_id in ("turn-1", "turn-2"):
+        autonomy.observe(
+            {"event": "turn.failed", "payload": {"session_id": presence_id, "turn_id": turn_id}}
+        )
+        autonomy.tick()
+    assert len(started) == 2
+    reply = desk.message(reply_id)
+    assert (reply["status"], reply["reason"]) == ("pending", "not_reached")
+    assert seen[-1] == {"kind": "proposal", "proposal": reply}
+    autonomy.tick()
+    assert len(started) == 2
+    # One tap: she tries again, from the start.
+    _ok(_call(server, "presence.proposal.resolve", {"proposal_id": reply_id, "action": "send"}))
+    autonomy.tick()
+    assert len(started) == 3 and desk.message(reply_id)["reason"] is None
+
+
 def test_a_restart_or_a_move_while_sending_leaves_it_unconfirmed(server) -> None:
     _presence(server)
     inbox_id = _page(server, {"who": "Ana", "mode": "propose"})
     autonomy = server._turns.autonomy
-    reply_id, _ = _approved(server, inbox_id, _Tabs(t1="https://chat.example.com/"))
+    reply_id, hers = _approved(server, inbox_id, _Tabs(t1="https://chat.example.com/"))
     _record_starts(server)
     autonomy.tick()
+    where = {"inbox_id": inbox_id, "proposal_id": reply_id, "who": "Ana", "target_id": "t1"}
+    assert autonomy.messages.call(HERS, "messages.check", where, False, hers)["ready"] is True
     row = dict(
         server._services.ctx.db.query_one(
             "SELECT * FROM presence_messages WHERE id = ?", (reply_id,)

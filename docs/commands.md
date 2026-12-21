@@ -5583,6 +5583,10 @@ when it looks important). A group is answered only by a rule that names it.
   `presence.attention {kind: proposal}`, except in quiet hours.
 - **Sending.** An approved reply wakes her again to send exactly that text,
   through the page or the connector's own tools. She records what she sent.
+  It stays `approved` until her check says ready, and is `sending` from then
+  on: it may have gone. A turn of hers that ends before a check said ready
+  sent nothing; she is woken once more, and after that it is back with the
+  owner as `pending` (reason `not_reached`).
 - **Where it goes** (`presence_reply_check_v1`). A reply keeps where it was
   proposed: the site (or the connector), its tab, and who it answers. Right
   before she sends an approved one, `messages.check` with its `proposal_id`
@@ -5595,11 +5599,14 @@ when it looks important). A group is answered only by a rule that names it.
   `target_id`, `environment`, `server`, `tool`; null once it is sent,
   discarded or failed) says where to look.
 - **Not confirmed.** A send whose outcome is not known is `unconfirmed`, with
-  `error` saying why and `presence.attention {kind: proposal}`. It is never
+  `error` saying why and `presence.attention {kind: proposal}`: one still
+  `sending` when any turn of hers ends (the desk's, or one the owner's own
+  message started), when the Engine restarts or when she moves. It is never
   sent again on its own and never pruned; the owner decides with
   `presence.proposal.resolve`.
 - **Why it waits again.** `presenceReply.reason` is a code to translate, null
-  when there is none: `conversation_changed` (it came back), or for an
+  when there is none: `conversation_changed` (it came back), `not_reached`
+  (her turns to send it ended before a check said ready), or for an
   `unconfirmed` one `not_recorded` (her turn ended without recording it),
   `turn_failed`, `turn_stopped`, `restarted` (the Engine closed meanwhile),
   `moved` (she moved to another computer), `elsewhere` (she says she sent it
