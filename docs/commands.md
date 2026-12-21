@@ -1130,7 +1130,16 @@ the agents waiting for an approval plus those two. `agency.resume` →
 blocked go back as they were (in progress → pending) and the rules it paused
 (`paused_by: "agency_stop"`) are switched on again; errands a cut turn left
 during the stop, and rules the owner switched off, stay. While halted, the
-owner's own message in an agent's chat runs; nothing else wakes.
+owner's own message in an agent's chat runs; nothing else wakes. The owner
+acting in one team while its profile is halted (`agency.office.post`,
+`agency.errand.create`, `agency.errand.retry`, `agency.flow.start`, once the
+request is accepted: a refused one resumes nothing) puts that team alone
+back to work (0.4.6): what the stop blocked or paused of it goes back as
+with `agency.resume`, the other teams stay stopped and `agency.status`
+still says `stopped` until `agency.resume`. A new `agency.stop_all` stops
+it again. `agency.team.list` entries add `halted` (nothing of the team
+starts now: stopped alone, archived, or its profile halted and the owner did
+not go back to work in it).
 Flows (`agency_team_work_v1`): cancelling a run (`agency.flow.run.cancel`,
 deleting its flow, archiving its team) ends it `cancelled` first, then every
 errand of it and of its chain, in any team and a delivered one too, ends

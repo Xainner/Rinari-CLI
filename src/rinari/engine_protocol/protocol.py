@@ -311,7 +311,9 @@ CAPABILITIES: dict[str, bool] = {
     # and pauses the rules that work for it (paused_rules), agency.team.unarchive
     # resumes them, agency.team.list {archived: true}, and agency.team.delete /
     # agency.agent.delete remove an archived team or agent with its
-    # conversations, rules and memory.
+    # conversations, rules and memory. Since 0.4.6 the owner acting in a team
+    # of a profile «Detener a todos» halted resumes that team alone, and
+    # agency.team.list adds `halted` (nothing of the team starts now).
     "agency_audit_v1": True,
     # How a team works on its own (replan 22-oct, phases 2 to 4): the team's
     # `manual` (agency.team.update patch, read by every post); routines

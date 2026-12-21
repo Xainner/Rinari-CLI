@@ -704,9 +704,10 @@ class TeamWork:
 
     def flow_start(self, params: dict[str, Any]) -> dict[str, Any]:
         team = self._team(params.get("team_id"))
-        self._board._owner_acts(team)
+        # Started first: a flow that cannot start resumes nothing.
         run = self._guard(lambda: self.start(team, params.get("flow_id"), params.get("input")))
-        return {"run": self._run_view(run)}
+        self._board._owner_acts(team)
+        return {"run": self._run_view(self._repo.flow_run(run["id"]) or run)}
 
     def flow_run_cancel(self, params: dict[str, Any]) -> dict[str, Any]:
         return {"run": self._run_view(self._guard(lambda: self.cancel_run(params.get("run_id"))))}

@@ -48,6 +48,11 @@ def checked_owner(services: Any, owner: Any) -> str | None:
 SETTINGS_KEY = "agency.settings"
 #: The profiles a «Detener a todos» with no profile halted: what «Reanudar» with none resumes.
 HALTED_BY_ALL_KEY = "agency.halted_by_all"
+#: Teams the owner went back to work in while their profile stays halted (he wrote
+#: in the office, left an errand, retried one or started a flow): they work, the
+#: other teams stay stopped until «Reanudar» (owner, 0.4.6). Its own key: saving
+#: the Agency settings rewrites only theirs.
+RESUMED_TEAMS_KEY = "agency.resumed_teams"
 ERRAND_MODES = ("turn", "subagents")
 #: The ways an errand can run that exist today (D-28: subagents come later).
 AVAILABLE_ERRAND_MODES = ("turn",)
