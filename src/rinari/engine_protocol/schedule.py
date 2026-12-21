@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from rinari.engine_protocol.errors import INVALID_PARAMS, TURN_RUNNING, EngineProtocolError
+from rinari.engine_protocol.errors import PRESENCE_OFF as PRESENCE_OFF_CODE
 from rinari.engine_protocol.messages import event
 from rinari.policy.approvals import ApprovalGrant, GrantScope
 from rinari.schedule.rules import CATCH_UP_WINDOW_S, SCHEDULER_TICK_S
@@ -61,6 +62,8 @@ _TERMINAL = {
     "turn.cancelled": "cancelled",
     "turn.stopped": "cancelled",
 }
+#: A run's row already says how it ended: a turn that starts for it must not run.
+_ENDED = ("completed", "failed", "cancelled", "blocked", "skipped")
 
 
 def _command_refused(command: str, cwd: str) -> str | None:
@@ -89,6 +92,9 @@ class ScheduleRunner:
         self._lock = threading.RLock()
         # session_id -> run_id of runs whose turn is live in this process.
         self._live: dict[str, str] = {}
+        # session_id -> the run its queue just admitted: if its row is gone when
+        # its turn starts (deleted with its task in between), the turn is cut.
+        self._admitted_runs: dict[str, str] = {}
         # run_id -> what an expired approval wanted (the run ends blocked).
         self._blocked: dict[str, str] = {}
         self._stop = threading.Event()
@@ -105,6 +111,7 @@ class ScheduleRunner:
         self._turns.add_observer(self._observe)
         self._turns.queue_cleared = self._queue_cleared
         self._turns.queue_admit = self._admit_queued
+        self._turns.owner_asked = self._owner_asked
         self.tasks.on_runs_cancelled = self._runs_cancelled
 
     @property
@@ -182,7 +189,9 @@ class ScheduleRunner:
         if now - (run["scheduled_for"] or now) > CATCH_UP_WINDOW_S:
             self._finish(task, run["id"], "skipped", reason="missed")
             return
-        self._start_or_queue(task, run["id"], session_id=run["session_id"])
+        self._start_or_queue(
+            task, run["id"], session_id=run["session_id"], trigger=run.get("trigger") or "schedule"
+        )
 
     def _settle_gone_conversation(self, task: dict[str, Any]) -> None:
         """Runs waiting for a conversation deleted since: failed."""
@@ -272,10 +281,19 @@ class ScheduleRunner:
                 run_id, status="cancelled", finished_at=self._clock.now(), reason="task_deleted"
             )
             return False
-        if self._turns.presence_asleep(session_id):
+        if self._turns.presence_asleep(session_id) and run.get("trigger") != "manual":
             self._finish(task, run_id, "blocked", reason=PRESENCE_OFF)
             return False
+        self._admitted_runs[session_id] = run_id
         return True
+
+    def _owner_asked(self, origin: dict[str, Any]) -> bool:
+        """Whether a turn is a run the owner asked for just now («Ejecutar ahora»):
+        his own action, like typing, so Presencia's being off does not stop it.
+        The database says so, not the origin a client could send."""
+        run_id = origin.get("run_id") if origin.get("kind") == "schedule" else None
+        run = self._repo.run(run_id) if run_id else None
+        return run is not None and run.get("trigger") == "manual"
 
     def _has_active_run(self, task_id: str) -> bool:
         return self._repo.has_active_run(task_id)
@@ -421,7 +439,7 @@ class ScheduleRunner:
             self._emit("schedule.run.started", task, run_id)
             return run_id
         if task.get("target") == "this_conversation":
-            self._start_or_queue(task, run_id)
+            self._start_or_queue(task, run_id, trigger=trigger)
             return run_id
         try:
             session_id, turn_id = self._start_agent_run(task, run_id, started)
@@ -434,7 +452,12 @@ class ScheduleRunner:
         return run_id
 
     def _start_or_queue(
-        self, task: dict[str, Any], run_id: str, *, session_id: str | None = None
+        self,
+        task: dict[str, Any],
+        run_id: str,
+        *,
+        session_id: str | None = None,
+        trigger: str = "schedule",
     ) -> None:
         """«Repetir aquí»: the task's prompt as one more message in its conversation.
 
@@ -449,10 +472,11 @@ class ScheduleRunner:
             self._repo.set_enabled(task["id"], False, self._clock.now())
             self._changed(task["id"], "updated")
             return
-        if self._turns.presence_asleep(session_id):
+        if trigger != "manual" and self._turns.presence_asleep(session_id):
             # Presencia is off: nothing calls the model in her conversation. The
             # run does not wait for her either: blocked, which the desktop
-            # announces as a problem (owner, 0.4.6).
+            # announces as a problem (owner, 0.4.6). «Ejecutar ahora» is the
+            # owner's own action, like typing: it runs.
             self._finish(task, run_id, "blocked", reason=PRESENCE_OFF)
             return
         origin = {
@@ -481,6 +505,10 @@ class ScheduleRunner:
             except EngineProtocolError as exc:
                 with self._lock:
                     self._live.pop(session_id, None)
+                if exc.code == PRESENCE_OFF_CODE:
+                    # Turned off as it was starting: as if she had been off already.
+                    self._finish(task, run_id, "blocked", reason=PRESENCE_OFF)
+                    return
                 if exc.code != TURN_RUNNING:
                     self._finish(task, run_id, "failed", reason=str(exc.message)[:500])
                     return
@@ -998,10 +1026,23 @@ class ScheduleRunner:
             )
 
     def _queued_run_started(self, session_id: str, payload: dict[str, Any]) -> None:
-        """A «Repetir aquí» run that waited in the queue: its turn began."""
+        """A «Repetir aquí» run that waited in the queue: its turn began.
+
+        A run whose row already ended (its task switched off, cancelled or
+        deleted between its admission and this start) must not run: its turn
+        is cut here, on the starting thread, before the turn's own thread
+        reaches the model.
+        """
         origin = payload.get("origin") or {}
         run_id = origin.get("run_id") if origin.get("kind") == "schedule" else None
-        run = self._repo.run(run_id) if run_id else None
+        if not run_id:
+            return
+        admitted = self._admitted_runs.pop(session_id, None) == run_id
+        run = self._repo.run(run_id)
+        if (run is None and admitted) or (run is not None and run["status"] in _ENDED):
+            with contextlib.suppress(EngineProtocolError):
+                self._turns.cancel_turn(session_id, turn_id=payload.get("turn_id"))
+            return
         if run is None or run["status"] != "queued":
             return
         task = self._repo.get(run["task_id"])

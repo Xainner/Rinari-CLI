@@ -997,7 +997,11 @@ history after the current step (a tool round, or an answer, which then stops
 being final) and the model continues with it. The model reads a short note
 that the owner sent it mid-task; the chat shows only the owner's text
 (`origin.steer_id`). Event `steer.applied {steer_id, content}` marks where it
-was read. With no turn running it is an ordinary message (`delivery:
+was read, emitted only as the next model call takes it: a turn cut before
+then (Stop, Presencia turned off, even at the instant its answer lands)
+never applies it, and a report steered in (a child's, an errand's, a
+watched chat's) stays unread for the next wake (0.4.6). With no turn
+running it is an ordinary message (`delivery:
 "queued"`, started at once); one that arrives while the turn is finishing
 becomes the next turn; one left unread by a turn that was stopped or failed
 comes back in `steer.returned {messages, reason}` instead of starting work
@@ -5385,16 +5389,26 @@ or a window of the server, voice included).
   `operation_id` can be sent again once she is on. A channel operation that
   was already waiting in her queue ends with `turn.failed` and that code.
 - A scheduled run there ends `blocked` (`presence_off`); a reminder still
-  notifies.
+  notifies. «Ejecutar ahora» (`schedule.run_now`) is the owner's own action,
+  like typing: it runs (behind a turn that is running, as usual), and
+  turning her off while it works lets it finish.
 - A watched chat's report, an environment errand's report, a child's report,
   an Agency errand's delivery, a process that ended with `notify=wake` and a
   connector job's watch wait for her (kept as when she is busy). Autonomy
   stays off as before.
 - Turning her off stops an automation turn in flight in her conversation
   (`turn.cancelled`; an autonomous one is kept as `cancelled`, as with the
-  brake). The owner's own turn, typed or from a channel, finishes.
-- Turning her on again (`enabled: true` after `false`) wakes her once with
-  what waited: the first report starts a turn and the others join it.
+  brake). The owner's own turn, typed or from a channel, finishes. One that
+  was starting at that moment never reaches the model: refused before it is
+  seen (what it was for waits for her, a scheduled run ends `blocked`), or
+  cut before its first model call.
+- Turning her on again (`enabled: true` after `false`) wakes her with what
+  waited, each thing as it would while she is on, and nothing twice: a
+  report (a watched chat's, an environment errand's, a child's) starts a
+  turn, and the other reports are steered into it; an ended process reaches
+  that turn through its process note (or starts one if nothing else
+  waited); an Agency delivery waits until she is free and starts a turn of
+  its own.
 - `autonomy.paused` is unchanged: paused, reports of the chats she watches
   still wake her.
 

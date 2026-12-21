@@ -358,6 +358,11 @@ class TurnManager:
         # it must not run any more (its scheduled task was cancelled meanwhile),
         # set by the schedule runner.
         self.queue_admit: Any = None
+        # Asked whether an automation turn is one the owner asked for at that
+        # moment (origin) -> bool: a scheduled task's «Ejecutar ahora». It runs in
+        # Presencia's conversation while she is off, like his own typing; set by
+        # the schedule runner.
+        self.owner_asked: Any = None
         # session_id -> the processes whose end could not wake Presencia while
         # she was off: turned on again, they wake her.
         self._asleep_exits: dict[str, Any] = {}
@@ -538,7 +543,9 @@ class TurnManager:
         except EngineProtocolError as exc:
             with self._lock, contextlib.suppress(ValueError):
                 self._wakes[session_id].remove(now)
-            return "busy" if exc.code == errors.TURN_RUNNING else "refused"
+            # Presencia turned off while it was starting: it waits for her too.
+            busy = exc.code in (errors.TURN_RUNNING, errors.PRESENCE_OFF)
+            return "busy" if busy else "refused"
         return "started"
 
     def _wake_after_exit(self, session_id: str, processes: Any) -> None:
@@ -563,12 +570,16 @@ class TurnManager:
             "Its output is in the process note. Continue with what you were waiting for, "
             "or tell the owner the result."
         )
-        self.wake(
+        woken = self.wake(
             session_id,
             message,
             {"kind": "automation", "source": "process_exit", "source_label": names[:200]},
             message,
         )
+        if woken == "busy" and self.presence_asleep(session_id):
+            # Turned off while it was starting: kept for when she is on again.
+            with self._lock:
+                self._asleep_exits[session_id] = processes
 
     # -- Presencia turned off (owner, 0.4.6) -----------------------------------
     # Off means no model call in her conversation by any path but the owner's
@@ -590,20 +601,39 @@ class TurnManager:
             return False
         return presence.is_presence(record) and not presence.enabled(self._services.ctx)
 
+    def _owner_asked_for(self, origin: dict[str, Any] | None) -> bool:
+        """Whether an automation turn is one the owner asked for just now
+        (`owner_asked`): it is treated as his own turn."""
+        hook = self.owner_asked
+        if hook is None or not origin:
+            return False
+        try:
+            return bool(hook(origin))
+        except Exception:
+            logger.exception("owner-asked check failed")
+            return False
+
     def _refuse_while_asleep(
-        self, session_id: str, channel: dict | None, memory_origin: str
+        self,
+        session_id: str,
+        channel: dict | None,
+        memory_origin: str,
+        origin: dict[str, Any] | None = None,
     ) -> None:
-        """Only the owner's own typing (in the app or a window of the server,
-        never a channel or an automation) starts a turn in her conversation
-        while she is off."""
-        if (channel is not None or memory_origin != "interactive") and self.presence_asleep(
-            session_id
-        ):
-            raise EngineProtocolError(
-                errors.PRESENCE_OFF,
-                "Presencia is turned off: turn her on to talk to her from here.",
-                details={"session_id": session_id},
-            )
+        """Only the owner's own action (his typing in the app or a window of the
+        server, or a run he asked for just now; never a channel or an
+        automation) starts a turn in her conversation while she is off."""
+        if channel is None and memory_origin == "interactive":
+            return
+        if not self.presence_asleep(session_id):
+            return
+        if channel is None and self._owner_asked_for(origin):
+            return
+        raise EngineProtocolError(
+            errors.PRESENCE_OFF,
+            "Presencia is turned off: turn her on to talk to her from here.",
+            details={"session_id": session_id},
+        )
 
     def presence_stopped(self, session_id: str | None) -> str | None:
         """She was turned off: an automation turn in flight in her conversation
@@ -620,7 +650,7 @@ class TurnManager:
                 ),
                 None,
             )
-        if turn is None or turn.memory_origin != "automation":
+        if turn is None or turn.memory_origin != "automation" or self._owner_asked_for(turn.origin):
             return None
         # Her autonomous turn stops as with the brake (kept as cancelled in
         # «Hice sola»); any other automation turn there stops too.
@@ -631,13 +661,18 @@ class TurnManager:
 
     def presence_resumed(self, session_id: str | None) -> None:
         """She was turned on again: what waited for her while she was off reaches
-        her now. The first report starts one turn; the rest join it."""
+        her now, each thing as it would while she is on, and nothing twice. A
+        report starts a turn and the other reports are steered into it; an ended
+        process joins through that turn's process note; an Agency delivery waits
+        for her to be free and starts its own (the board's tick)."""
         if not session_id or self._closing or self.presence_asleep(session_id):
             return
         wakes = (
             lambda: self.hands.wake(session_id),
             lambda: self.errands.wake(session_id),
-            lambda: self.children.wake(session_id),
+            # A child's turn the owner wrote too: its quiet wait may have ended
+            # while she was off, and nothing else would bring it to her.
+            lambda: self.children.wake(session_id, include_owner=True),
         )
         for wake in wakes:
             try:
@@ -1147,7 +1182,7 @@ class TurnManager:
                 f"Session {record.id} is closed; resume it before starting turns.",
                 details={"session_id": record.id},
             )
-        self._refuse_while_asleep(record.id, channel, memory_origin)
+        self._refuse_while_asleep(record.id, channel, memory_origin, origin)
         if record.agent_id and not compaction_only:
             self._check_agent(record)
             if reasoning_effort is None:
@@ -1205,6 +1240,16 @@ class TurnManager:
             self._turns[turn_id] = turn
             turn.mode = record.mode
             turn.reasoning_effort = reasoning_effort
+        try:
+            # Presencia turned off between the check above and this registration:
+            # refused now, before anything of the turn is seen. From here on,
+            # turning her off finds this turn and stops it before its first
+            # model call (`presence_stopped`).
+            self._refuse_while_asleep(record.id, channel, memory_origin, origin)
+        except EngineProtocolError:
+            with self._lock:
+                self._turns.pop(turn_id, None)
+            raise
         self._activity_cb(turn)(
             "turn.started",
             {
@@ -1259,7 +1304,7 @@ class TurnManager:
                 "Invalid memory origin",
             )
         # Before anything is claimed or queued: the client hears why at once.
-        self._refuse_while_asleep(session_id, channel, memory_origin)
+        self._refuse_while_asleep(session_id, channel, memory_origin, origin)
         with self._lock:
             turn_id = self._services.ctx.ids.new("turn")
             if when_busy == "queue" and self._busy(session_id):
@@ -1604,6 +1649,9 @@ class TurnManager:
             turn.session.context.pending_origin = dict(origin) if origin else None
             if not turn.compaction_only or turn.continue_after:
                 turn.session.context.collect_steering = lambda: self._drain_steering(turn)
+                turn.session.context.restore_steering = lambda messages: self._restore_steering(
+                    turn, messages
+                )
             if turn.compaction_only:
                 from rinari.cli.agent_runtime import compact_session
                 from rinari.runtime.agent import TurnResult
@@ -1733,6 +1781,7 @@ class TurnManager:
             turn.done.set()
             if turn.session is not None:
                 turn.session.context.collect_steering = None
+                turn.session.context.restore_steering = None
                 # Browser belongs to the desktop session, not this individual turn.
                 turn.session.context.tool_ctx = replace(turn.session.context.tool_ctx, browser=None)
                 turn.session.end()
@@ -2280,6 +2329,12 @@ class TurnManager:
 
     def _drain_steering(self, turn: _ActiveTurn) -> list[ChatMessage]:
         with self._lock:
+            session = turn.session
+            if turn.cancel_requested.is_set() or (session is not None and session.token.cancelled):
+                # A cut turn reads nothing more: what waits stays pending, and
+                # its end hands the owner's words back and leaves a report
+                # unread for the next wake.
+                return []
             taken, turn.steering = turn.steering, []
         # The turn's own thread drains them: a voice note sent meanwhile is heard here.
         return [
@@ -2288,6 +2343,11 @@ class TurnManager:
             else item
             for item in taken
         ]
+
+    def _restore_steering(self, turn: _ActiveTurn, messages: list[ChatMessage]) -> None:
+        """Messages taken but not read yet go back first in line."""
+        with self._lock:
+            turn.steering = list(messages) + turn.steering
 
     def _heard(self, session_id: str, message: str) -> str:
         """`message` with each voice note's mark replaced by what it says."""
@@ -2711,6 +2771,7 @@ class TurnManager:
                     return
             except Exception:
                 logger.exception("queue hold check failed")
+        asked_again: set[int] = set()
         while True:
             with self._lock:
                 if any(
@@ -2747,7 +2808,20 @@ class TurnManager:
                 )
             except EngineProtocolError as exc:
                 if exc.code == errors.PRESENCE_OFF:
-                    continue  # automation for Presencia while she is off: dropped
+                    # Automation for Presencia, turned off between its admission
+                    # and its start. Asked again, a scheduled run is settled as
+                    # its admission settles it (blocked, never left queued); one
+                    # she was turned on again for meanwhile goes first once more.
+                    # Anything else is dropped.
+                    if (
+                        (item.origin or {}).get("kind") == "schedule"
+                        and id(item) not in asked_again
+                        and self._admitted(session_id, item)
+                    ):
+                        asked_again.add(id(item))
+                        with self._lock:
+                            self._queue.setdefault(session_id, collections.deque()).appendleft(item)
+                    continue
                 with self._lock:
                     self._queue.setdefault(session_id, collections.deque()).appendleft(item)
             return
