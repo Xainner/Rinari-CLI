@@ -872,7 +872,12 @@ With `grant_binding_v1`, «allow for this conversation» binds where the rule
 is: an irreversible action on this PC (`desktop.commit`, rule
 `desktop_commit`) to its effect and app, and a write outside the project
 (`fs.write`, rule `write_outside_root`) to its folder. A different action, app
-or folder asks again. The card says what it binds to in `grant_target`
+or folder asks again. The app is that of the window that gets the input: the
+one looked at for a control by `ref`, the `window` named (an id or any piece
+of its title is its app), else the one in front. If another app is in front
+when the approved call runs, nothing is done and the call fails with
+`reason: focus`; made again, it asks for that app. When no app can be known,
+the grant covers exactly what the card showed. The card says what it binds to in `grant_target`
 (`send|outlook`, or the folder); a desktop action's card carries its `target`
 as `effect|what — app` (`send|click «Enviar» (button) — Outlook`), risk `high`,
 choices `deny`, `allow_once`, `allow_session`. A session grant kept from

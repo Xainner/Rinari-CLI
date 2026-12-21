@@ -730,8 +730,11 @@ class ToolRuntime:
         # cannot claim it needed no extra permission.
         approval_notes = tuple(f"approved_by_owner: {reason}" for reason in approved)
 
+        # What was judged goes with the call: a handler checks it still holds.
+        judged = dataclasses.replace(ctx, actions=tuple(actions))
+
         def run():
-            result = self._execute_authorized(tool, arguments, ctx, tool_call_id)
+            result = self._execute_authorized(tool, arguments, judged, tool_call_id)
             return self._with_notes(result, approval_notes) if approval_notes else result
 
         # A call the owner approved does not reuse a run started before (function 8).
