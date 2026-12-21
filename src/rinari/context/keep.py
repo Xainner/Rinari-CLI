@@ -111,6 +111,22 @@ def _scrub_note(content: str, held: frozenset[str]) -> tuple[str, str | None]:
     return "\n".join(out), ("\n".join(body) if body is not None else None)
 
 
+def without_retired(message, held: frozenset[str]):
+    """A state note without the memory lines no live record holds, or the
+    message itself. Works on a stored message record as on a ChatMessage."""
+    origin = message.origin or {}
+    if origin.get("source") != _TURN_STATE or _MEMORY_HEADER not in (message.content or ""):
+        return message
+    content, body = _scrub_note(message.content or "", held)
+    if content == message.content:
+        return message
+    segments = origin.get("segments")
+    if isinstance(segments, dict) and isinstance(segments.get("memory"), str):
+        block = f"{_MEMORY_HEADER}\n{held_memory(body or '', held)}"
+        origin = {**origin, "segments": {**segments, "memory": _digest(block)}}
+    return replace(message, content=content, origin=origin)
+
+
 def retire_memory(history: MutableSequence[ChatMessage], held: frozenset[str]) -> bool:
     """Take out of the state notes the memory lines no live record holds.
 
@@ -120,22 +136,15 @@ def retire_memory(history: MutableSequence[ChatMessage], held: frozenset[str]) -
     longer carries it; each records the digest of the memory it now carries,
     which the assembler compares with the current block. A record still live
     keeps its line whatever the ranking shows: a note changes once per edit
-    or forget, never per turn.
+    or forget, never per turn. Exports apply the same filter to the stored
+    notes (`MemoryService.redact_for_export`).
     """
     changed = False
     for index, message in enumerate(history):
-        origin = message.origin or {}
-        if origin.get("source") != _TURN_STATE or _MEMORY_HEADER not in (message.content or ""):
-            continue
-        content, body = _scrub_note(message.content or "", held)
-        if content == message.content:
-            continue
-        segments = origin.get("segments")
-        if isinstance(segments, dict) and isinstance(segments.get("memory"), str):
-            block = f"{_MEMORY_HEADER}\n{held_memory(body or '', held)}"
-            origin = {**origin, "segments": {**segments, "memory": _digest(block)}}
-        history[index] = replace(message, content=content, origin=origin)
-        changed = True
+        kept = without_retired(message, held)
+        if kept is not message:
+            history[index] = kept
+            changed = True
     return changed
 
 
@@ -249,4 +258,5 @@ __all__ = [
     "retire_memory",
     "skill_digest",
     "skill_note",
+    "without_retired",
 ]

@@ -79,6 +79,18 @@ request retry, and only before accepting output from that request. A timeout is 
 treated as context overflow. Manual compaction uses the session turn lock and never
 resumes the original task.
 
+## What every request keeps
+
+What must stay in force is checked on the request being built, never on the history
+behind it (`context/keep.py`):
+
+- Memory. The state notes a conversation keeps (F42) carry the memory its turns were
+  shown. A record forgotten, replaced or edited later leaves those notes at the next
+  request; a note is rewritten once per change and records the digest of what it now
+  carries. The exports (`session.review.export`, `rinari session export`) apply the
+  same filter to the stored notes, so a memory shown in one turn and forgotten later
+  does not leave the Engine either; the stored messages are not rewritten.
+
 ## Public interface
 
 - `context.settings.get/set`: shared preferences; existing threshold configuration remains effective.

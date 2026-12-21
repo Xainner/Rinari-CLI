@@ -1955,8 +1955,12 @@ class MemoryService:
     def redact_for_export(self, records: list) -> tuple[list, set[str]]:
         """What may leave the Engine: the history without what the owner had
         forgotten (`redact_history`), and the turns that hid it, whose events
-        carry the same words (the user message, the answer, tool arguments)."""
+        carry the same words (the user message, the answer, tool arguments).
+        The state notes lose the memory lines no live record holds any more,
+        as the conversation's own requests do (`context.keep.retire_memory`):
+        a memory shown in one turn and forgotten later is not exported."""
         kept, redacted = self.redact_history(records)
+        kept = self._without_retired_memory(kept)
         if not redacted:
             return kept, set()
         kept_ids = {record.id for record in kept}
@@ -1966,6 +1970,22 @@ class MemoryService:
             if record.id not in kept_ids and getattr(record, "turn_id", None)
         }
         return kept, hidden
+
+    def _without_retired_memory(self, records: list) -> list:
+        """Stored messages whose state notes carry only memory still held."""
+        if not records:
+            return records
+        from rinari.context.keep import without_retired
+
+        session = self._ctx.session_repo.get(records[0].session_id)
+        if session is None:
+            return records
+        held = self.held_lines(
+            session.project_root_snapshot or None,
+            profile_id=getattr(session, "rinari_profile_id", None),
+            session_id=session.id,
+        )
+        return [without_retired(record, held) for record in records]
 
     def invalidate_compact_state(self, session_id: str) -> None:
         record = self._ctx.session_repo.get(session_id)

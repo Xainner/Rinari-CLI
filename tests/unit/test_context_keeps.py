@@ -534,6 +534,41 @@ def test_a_forgotten_memory_is_not_sent_again_in_the_same_chat(app_ctx, tmp_path
         assert _chat(after)[1 : len(_chat(before))] == _chat(before)[1:]
 
 
+def test_an_export_leaves_out_a_memory_forgotten_after_it_was_shown(app_ctx, tmp_path):
+    import json as _json
+
+    from rinari.cli import agent_runtime
+    from rinari.cli.session_export import export_session
+    from rinari.engine_protocol.review_export import review_files
+    from tests.unit.test_cache_prefix_session import _chat_turn, _script
+    from tests.unit.test_tool_list_session import _session
+
+    services, record = _session(app_ctx, tmp_path)
+    services.sessions.name_from_first_message = lambda *a, **k: None
+    (tmp_path / "work" / "a.txt").write_text("uno\n", encoding="utf-8")
+    neptune = services.memory.remember_user(
+        "Neptune is at 10.0.0.7", kind="environment", topic="neptune", provenance="panel"
+    )
+    services.memory.remember_user(
+        "The owner prefers short answers", kind="preference", topic="answers"
+    )
+    session = agent_runtime.build_agent_session(services, record, interactive=False)
+    session.loop._provider = FakeModel(scripted=_script(_chat_turn))
+    agent_runtime.run_turn(session, "read a.txt twice")
+    session.end()
+    stored = "\n".join(m.content or "" for m in services.ctx.message_repo.list(record.id))
+    assert "10.0.0.7" in stored  # the turn's state note showed it
+
+    assert services.memory.forget_user(neptune["id"])
+    files = review_files(services, {"session_id": record.id, "include_messages": True})
+    document = _json.dumps(export_session(services, record.id), ensure_ascii=False)
+    for name, text in [*files.items(), ("session export", document)]:
+        assert "10.0.0.7" not in text, name
+    # What memory still holds stays in the notes it was shown in.
+    assert "The owner prefers short answers" in files["messages.jsonl"]
+    assert "The owner prefers short answers" in document
+
+
 # -- 6. the active procedure stays in the request ------------------------------------
 
 _SKILL = """---
