@@ -190,3 +190,72 @@ def test_pause_lets_the_running_turn_finish_and_starts_nothing(server, tmp_path,
     model.abort.set()
     goal, _ = _wait_goal(server, session_id, lambda g: g["state"] == "paused")
     assert goal["iteration"] == 1
+
+
+# -- 2026-12 review: a stall that was never seen ----------------------------------------
+
+
+def test_the_same_report_every_turn_stalls_whatever_the_checklist_revision(goals, session_id):
+    """Each goal.update replaced the progress signature, so the same report turn
+    after turn never looked quiet; a checklist revision bumped by a write that
+    changed nothing read as progress too."""
+    goals.set(session_id, "que pasen los tests")
+    same_list = '[["s1", "Revisar los tests", "in_progress"]]'
+    states = []
+    for revision in range(1, 6):
+        goals.begin_iteration(session_id)
+        goals.report(session_id, "progress", "sigo revisando los tests")
+        goal, go_on = goals.after_turn(
+            session_id,
+            TurnOutcome(
+                "completed", checklist_revision=revision * 3, checklist_signature=same_list
+            ),
+        )
+        states.append(goal.state)
+        if not go_on:
+            break
+    assert states == ["pursuing", "pursuing", "pursuing", "stalled"]
+    assert goals.get(session_id).reason == "3 iterations in a row without progress"
+
+
+def test_a_real_checklist_change_is_still_progress(goals, session_id):
+    goals.set(session_id, "que pasen los tests")
+    for step in range(5):
+        goals.begin_iteration(session_id)
+        goals.report(session_id, "progress", "sigo revisando los tests")
+        goal, go_on = goals.after_turn(
+            session_id,
+            TurnOutcome("completed", checklist_signature=f'[["s{step}", "Paso", "completed"]]'),
+        )
+    assert goal.state == "pursuing" and go_on
+
+
+def test_a_goal_whose_turns_rewrite_the_same_list_stalls(server, tmp_path, monkeypatch):
+    session_id = _call(server, "session.create", {"cwd": str(tmp_path), "chat": True})["result"][
+        "session"
+    ]["id"]
+    same = [{"id": "s1", "content": "Revisar los tests", "status": "completed"}]
+
+    def busy_turn(n: int) -> list[ModelResponse]:
+        return [
+            ModelResponse(
+                content="Reviso.",
+                tool_calls=(
+                    ToolCall(f"c{n}", "checklist.update", {"items": same}),
+                    ToolCall(
+                        f"g{n}",
+                        "goal.update",
+                        {"status": "progress", "summary": "sigo revisando los tests"},
+                    ),
+                ),
+                stop_reason=StopReason.TOOL_CALLS,
+            ),
+            _done("Sigo."),
+        ]
+
+    model = _Model([response for n in range(6) for response in busy_turn(n)])
+    monkeypatch.setattr(agent_runtime, "_caller_for", lambda services, rec: model)
+    _call(server, "session.goal.set", {"session_id": session_id, "objective": "que pasen"})
+    goal, _ = _wait_goal(server, session_id, lambda g: g["state"] != "pursuing")
+    assert goal["state"] == "stalled", goal
+    assert goal["iteration"] == 4

@@ -2457,12 +2457,13 @@ class TurnManager:
                 tokens = int(getattr(usage, "input_tokens", 0) or 0) + int(
                     getattr(usage, "output_tokens", 0) or 0
                 )
-                checklist = None
+                checklist = signature = None
                 checklist_service = self._checklist_service()
                 if checklist_service is not None:
                     with contextlib.suppress(Exception):
                         current = checklist_service.get(turn.session_id)
-                        checklist = current.revision if current is not None else None
+                        if current is not None:
+                            checklist, signature = current.revision, current.signature()
                 outcome = TurnOutcome(
                     terminal=terminal,
                     error_code=turn.goal_error[0],
@@ -2473,6 +2474,7 @@ class TurnManager:
                     seconds=max(0.0, time.time() - turn.started_at),
                     files_changed=turn.files_changed,
                     checklist_revision=checklist,
+                    checklist_signature=signature,
                 )
                 goal, go_on = service.after_turn(turn.session_id, outcome)
                 self.emit_goal(goal, turn.session_id)

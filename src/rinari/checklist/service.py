@@ -45,6 +45,14 @@ class Checklist:
     explanation: str = ""
     updated_at: str = ""
 
+    def signature(self) -> str:
+        """What the list says, its steps and their statuses, without its
+        revision or state: a write that changes neither is no progress."""
+        return json.dumps(
+            [[item.get("id"), item.get("content"), item.get("status")] for item in self.items],
+            ensure_ascii=False,
+        )
+
     def counts(self) -> dict[str, int]:
         counts = {status: 0 for status in ITEM_STATUSES}
         for item in self.items:
