@@ -31,6 +31,25 @@ from rinari.models.types import ChatMessage, ModelRequest, StopReason
 from rinari.shared.errors import CancelledError
 
 
+def _keep_whole(service, ctx, message):
+    """Where a message cut to fit the window is kept whole: an artifact of
+    the conversation, which `artifact.read` reads. None when it cannot be."""
+    artifacts = getattr(service, "_artifacts", None)
+    if artifacts is None:
+        return None
+    text = message.content or ""
+    name = f"message-{hashlib.sha256(text.encode('utf-8')).hexdigest()[:16]}.txt"
+    record = artifacts.create_text(
+        ctx.session_id,
+        "context",
+        name,
+        text,
+        summary="A message of the conversation, whole: the request carries it cut",
+        provenance="compaction",
+    )
+    return record.uri()
+
+
 def history_revision(service, ctx):
     records = service._ctx.message_repo.list(ctx.session_id)
     memory = getattr(ctx.tool_ctx, "memory", None)
@@ -205,8 +224,14 @@ def prepare(service, ctx, request, caller, rebuild, emit, cancel):
         overhead = request_size(rebuild(_trial(ctx, history=[], compact_state_text=None)))
         # Reserve part of the target for the cumulative summary, then verify the
         # fully assembled replacement; never silently clip a generated summary.
-        cut, tail = select_tail(history, target - overhead - target // 4)
-        if not cut and ctx.compaction_reason == "manual":
+        cut, tail = select_tail(
+            history, target - overhead - target // 4, lambda m: _keep_whole(service, ctx, m)
+        )
+        # An instruction too large for the window goes cut to its beginning
+        # and end (select_tail): that alone can be the reduction.
+        originals = {m.message_id: m for m in history}
+        shortened = any(originals.get(m.message_id) is not m for m in tail)
+        if not cut and not shortened and ctx.compaction_reason == "manual":
             # The owner asked to compact: everything before the latest
             # exchange is summarized even when it would still fit. Only an
             # empty history, or one that is just that exchange, is a no-op,
@@ -220,7 +245,7 @@ def prepare(service, ctx, request, caller, rebuild, emit, cancel):
                     history_tokens=sum(estimate_message_tokens(m) for m in history),
                 )
                 return request
-        if not cut:
+        if not cut and not shortened:
             raise ContextPreparationError(
                 "Compaction cannot reduce this request without discarding required context."
             )
@@ -429,7 +454,7 @@ def prepare(service, ctx, request, caller, rebuild, emit, cancel):
         )
         projected = _trial(ctx, history=tail, compact_state_text=render(state))
         replacement = rebuild(projected)
-        if missing_instructions(history, replacement.messages):
+        if missing_instructions(tail, replacement.messages):
             # Checked on the request itself (keep.py): the instruction the
             # tail protects must reach it, whatever shaped it on the way.
             raise ContextPreparationError(

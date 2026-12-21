@@ -164,6 +164,70 @@ def test_a_compaction_after_a_steer_keeps_the_request_and_the_steer(app_ctx):
     assert sent[steer.message_id] == steer.content
 
 
+def _log_request(lines: int) -> ChatMessage:
+    log = "".join(f"2026-12-20 ERROR worker {n} failed\n" for n in range(lines))
+    return ChatMessage.user(f"Find the bug in this log:\n{log}Which worker failed first?")
+
+
+def test_an_instruction_too_large_for_the_budget_goes_as_its_beginning_and_end():
+    from rinari.context.tokens import estimate_message_tokens
+
+    owner = _log_request(1500)
+    history = [owner, _clock(), *_round(1, 4000), *_round(2, 4000), *_round(3, 4000)]
+    assert estimate_message_tokens(owner) > 12_000
+    _cut, tail = select_tail(history, 12_000)  # it raised «do not fit»
+    assert tail[0].message_id == owner.message_id
+    assert tail[0].content.count("left out here to fit the context window.]") == 1
+    kept = {}
+
+    def keep_whole(message):
+        kept[message.message_id] = message.content
+        return "artifact://ses/context/message-1.txt"
+
+    _cut, tail = select_tail(history, 12_000, keep_whole)
+    first = tail[0]
+    assert first.message_id == owner.message_id
+    assert first.content.startswith("Find the bug in this log:\n2026-12-20 ERROR worker 0 failed")
+    assert first.content.endswith("2026-12-20 ERROR worker 1499 failed\nWhich worker failed first?")
+    assert (
+        "characters of this message are left out here to fit the context window." in first.content
+    )
+    assert "Read it whole: artifact.read artifact://ses/context/message-1.txt" in first.content
+    assert kept == {owner.message_id: owner.content}
+    assert tail[1:] == history[1:]
+    assert sum(estimate_message_tokens(m) for m in tail) <= 12_000
+
+    # When even its beginning and end do not fit, the tail is chosen as before 0.4.6.
+    budget = sum(estimate_message_tokens(m) for m in history[1:4]) + 10
+    assert select_tail(history[:4], budget) == (1, history[1:4])
+
+
+def test_a_compaction_with_a_huge_request_keeps_it_cut_and_readable_whole(app_ctx):
+    service, ctx, caller, _calls, rebuild = setup(app_ctx)
+    ctx.history.pop()
+    owner = _log_request(250)
+    ctx.history.append(owner)
+    events = []
+    result = prepare(
+        service,
+        ctx,
+        rebuild(ctx),
+        caller,
+        rebuild,
+        lambda _e, payload: events.append(payload),
+        CancellationToken(),
+    )
+    assert [e["status"] for e in events] == ["started", "completed"]
+    [sent] = [m for m in result.messages if m.message_id == owner.message_id]
+    assert sent.content.startswith("Find the bug in this log:")
+    assert sent.content.endswith("Which worker failed first?")
+    uri = sent.content.split("Read it whole: artifact.read ")[1].split("]")[0]
+    text, truncated = service._artifacts.read_text(uri)
+    assert text == owner.content and not truncated
+    assert uri.startswith(f"artifact://{ctx.session_id}/context/")
+    assert [m.content for m in ctx.history if m.message_id == owner.message_id] == [sent.content]
+
+
 def _loop(caller):
     from rinari.policy.approvals import ApprovalEngine
     from rinari.policy.engine import PolicyEngine

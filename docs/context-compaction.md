@@ -90,6 +90,13 @@ behind it (`context/keep.py`):
   request and never takes its place; nor does the automatic «Continue where you left
   off» after a provider limit (`origin.source: auto_resume`), nor a clock or state note.
   A manual compaction keeps the exchange from that request on.
+- An instruction too large for the budget never makes the compaction fail. It goes as
+  its beginning and its end with a line in between saying how many characters were
+  left out and where to read it whole: the whole text is saved as an artifact of the
+  conversation (`artifact://<session>/context/message-<digest>.txt`, read with
+  `artifact.read`). The stored message is not changed. Cutting it can be the whole
+  reduction, with nothing summarized. Only when even its beginning and end do not fit
+  is the tail chosen as before 0.4.6, keeping the last user message alone.
 - Memory. The state notes a conversation keeps (F42) carry the memory its turns were
   shown. A record forgotten, replaced or edited later leaves those notes at the next
   request; a note is rewritten once per change and records the digest of what it now
