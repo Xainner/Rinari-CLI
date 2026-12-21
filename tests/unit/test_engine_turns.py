@@ -2607,6 +2607,59 @@ def test_a_permission_lowered_mid_turn_blocks_the_next_write(
     assert "POLICY_DENIED" in _tool_texts(fake.requests[2], "w2")
 
 
+def test_a_permission_lowered_before_the_card_shows_refuses_the_approved_call(
+    server, services, tmp_path, monkeypatch
+) -> None:
+    """Read-only lands after the call was judged but before its card is
+    registered, so nothing withdraws the card: approving it must not write."""
+    from rinari.models.types import ToolCall
+
+    sid, _work = _work_chat(server, tmp_path, "race")
+    services.sessions.set_permission(sid, "workspace")
+    outside = tmp_path / "elsewhere" / "note.txt"
+    outside.parent.mkdir()
+    fake = FakeModel(
+        [
+            ModelResponse(
+                content="",
+                tool_calls=(ToolCall("w", "fs.write", {"path": str(outside), "content": "x"}),),
+            ),
+            _answer(),
+        ]
+    )
+    monkeypatch.setattr(agent_runtime, "_caller_for", lambda *args: fake)
+    original = server._turns._answer_approval
+
+    def lowered_first(request, token=None):
+        changed = server.handle_line(
+            _req(
+                "race-p", "session.permission.set", {"ref": sid, "permission_profile": "read-only"}
+            )
+        )
+        assert changed["ok"], changed
+        return original(request, token)
+
+    monkeypatch.setattr(server._turns, "_answer_approval", lowered_first)
+    started = server.handle_line(
+        _req("race-t", "session.turn.start", {"session_id": sid, "message": "anota"})
+    )
+    assert started["ok"], started
+    asked = _wait_event(server, sid, "approval.requested")["payload"]
+    resolved = server.handle_line(
+        _req(
+            "race-y",
+            "approval.resolve",
+            {"approval_id": asked["approval_id"], "decision": "allow_once"},
+        )
+    )
+    assert resolved["ok"], resolved
+    events = _collect_until(server, sid)
+    assert events[-1]["event"] == "turn.completed"
+    assert not outside.exists()
+    said = _tool_texts(fake.requests[1], "w")
+    assert "POLICY_DENIED" in said and "permissions changed while this waited" in said
+
+
 def test_a_permission_raised_mid_turn_lifts_the_next_question(
     server, services, tmp_path, monkeypatch
 ) -> None:

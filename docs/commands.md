@@ -868,6 +868,9 @@ waiting that the new permissions refuse is withdrawn with
 `approval.resolved {approval_id, decision: "deny", reason: "permission_changed"}`
 (`reason` is new and only present then), and the model reads that the
 permissions changed. One they would allow, or still ask for, keeps waiting.
+An approved call is judged again with the permissions as they are when the
+answer comes: if they changed after it was judged (even before its card was
+shown) and now refuse it, it does not run and the model reads the same text.
 With `grant_binding_v1`, «allow for this conversation» binds where the rule
 is: an irreversible action on this PC (`desktop.commit`, rule
 `desktop_commit`) to its effect and app, a write outside the project

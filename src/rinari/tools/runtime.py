@@ -713,16 +713,20 @@ class ToolRuntime:
                         ToolErrorCode.APPROVAL_EXPIRED,
                         APPROVAL_PAUSED_TEXT if paused else APPROVAL_EXPIRED_TEXT,
                     )
+                # Judged again with the permissions the owner has now: they may
+                # have changed after the call was judged, even before its card
+                # was shown (nothing withdrew it then). Still «ask» is what
+                # was just answered: never asked twice.
+                refused = recheck() if recheck is not None else None
+                if refused:
+                    # Withdrawn, or refused, under the owner's new permissions.
+                    return self._error(
+                        ctx,
+                        ToolErrorCode.POLICY_DENIED,
+                        "The conversation's permissions changed while this waited for "
+                        f"approval: {refused}",
+                    )
                 if not granted:
-                    refused = recheck() if recheck is not None else None
-                    if refused:
-                        # Withdrawn, or refused, under the owner's new permissions.
-                        return self._error(
-                            ctx,
-                            ToolErrorCode.POLICY_DENIED,
-                            "The conversation's permissions changed while this waited for "
-                            f"approval: {refused}",
-                        )
                     return self._error(ctx, ToolErrorCode.APPROVAL_DENIED, decision.reason)
                 approved.append(decision.reason)
 
