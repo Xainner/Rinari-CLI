@@ -2491,6 +2491,80 @@ def test_what_the_owner_sets_while_a_turn_runs_survives_its_stop_or_failure(
     assert after.state == "interrupted"
 
 
+@pytest.mark.parametrize("how", ["queued", "refused"])
+@pytest.mark.parametrize("command", ["build", "research"])
+def test_a_command_sent_while_a_turn_runs_applies_when_its_own_turn_starts(
+    server, services, tmp_path, monkeypatch, how, command
+) -> None:
+    """A `/build` queued while a PLAN turn runs must not let that turn write, a
+    skill a command pins is pinned for its own turn, and a send refused
+    because a turn runs changes nothing."""
+    from rinari.models.types import ToolCall
+
+    sid, work = _work_chat(server, tmp_path, f"cmd-{how}-{command}")
+    services.sessions.set_permission(sid, "workspace")
+    services.sessions.set_mode(sid, "plan")
+    fake = _SecondCallGate(
+        [
+            ModelResponse(content="", tool_calls=(ToolCall("l", "fs.list", {"path": str(work)}),)),
+            ModelResponse(
+                content="",
+                tool_calls=(ToolCall("w", "fs.write", {"path": "two.txt", "content": "2"}),),
+            ),
+            _answer(),
+            _answer(),
+        ]
+    )
+    monkeypatch.setattr(agent_runtime, "_caller_for", lambda *args: fake)
+    first = server.handle_line(
+        _req("cmd-t", "session.turn.start", {"session_id": sid, "message": "trabaja"})
+    )
+    assert first["ok"], first
+    assert fake.second.wait(10)
+    body = {
+        "session_id": sid,
+        "message": f"/{command} algo más",
+        "command": {"name": command, "text": "algo más"},
+    }
+    if how == "queued":
+        params = {**body, "operation_id": f"op-{command}", "when_busy": "queue"}
+        reply = server.handle_line(_req("cmd-o", "operation.start", params))
+        assert reply["ok"] and reply["result"]["state"] == "queued", reply
+    else:
+        reply = server.handle_line(_req("cmd-o", "session.turn.start", body))
+        assert reply["error"]["code"] == "TURN_RUNNING", reply
+    meanwhile = services.sessions.show(sid)
+    assert meanwhile.mode == "plan"
+    assert "research" not in dict(meanwhile.active_skills or ())
+    fake.gate.set()
+    terminal = {"turn.completed", "turn.cancelled", "turn.failed"}
+    seen: list = []
+    deadline = time.time() + 30
+    while sum(evt["event"] in terminal for evt in seen) < (2 if how == "queued" else 1):
+        assert time.time() < deadline, seen
+        seen += [
+            evt for evt in server.drain_events() if evt.get("payload", {}).get("session_id") == sid
+        ]
+        time.sleep(0.02)
+    ended = next(i for i, evt in enumerate(seen) if evt["event"] in terminal)
+    running, own = seen[: ended + 1], seen[ended + 1 :]
+    assert running[-1]["event"] == "turn.completed"
+    assert not any(evt["event"] == "session.mode.changed" for evt in running)
+    assert not (work / "two.txt").exists()
+    if how == "queued":
+        assert own[-1]["event"] == "turn.completed"
+        after = services.sessions.show(sid)
+        if command == "build":
+            assert after.mode == "build"
+            changed = [evt for evt in own if evt["event"] == "session.mode.changed"]
+            assert changed and changed[0]["payload"]["mode"] == "build"
+        else:
+            assert "research" in dict(after.active_skills or ())
+    else:
+        after = services.sessions.show(sid)
+        assert after.mode == "plan" and "research" not in dict(after.active_skills or ())
+
+
 def test_a_permission_lowered_mid_turn_blocks_the_next_write(
     server, services, tmp_path, monkeypatch
 ) -> None:

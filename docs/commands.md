@@ -3621,7 +3621,14 @@ composer (`command.list`); `/help` prints it. Kinds:
 
 The Engine expands `mode`, `turn` and `skill` commands itself
 (`session.turn.start` with `command: {name, text}`), so the terminal and the
-desktop behave the same.
+desktop behave the same. The mode a command switches to and the skill it pins
+apply when its own turn starts (`session.mode.changed` comes right before
+that turn's `turn.started`): one queued while another turn runs
+(`operation.start` with `when_busy: "queue"`) changes nothing in the turn that
+runs, and one refused with `TURN_RUNNING` changes nothing at all. A skill that
+cannot run here refuses the send. Implementing or adjusting a plan works the
+same way. `session.mode.set` and `session.permission.set` still reach a turn
+that is running (`permission_live_v1`).
 
 ---
 
