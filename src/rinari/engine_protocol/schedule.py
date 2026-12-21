@@ -53,6 +53,8 @@ MAX_CHANGE_FAILURES = 3
 DAILY_LIMIT = "daily limit reached"
 #: Why a «Repetir aquí» run could not reach its conversation.
 CONVERSATION_DELETED = "conversation_deleted"
+#: Why a run in Presencia's conversation did not run: the owner turned her off.
+PRESENCE_OFF = "presence_off"
 _TERMINAL = {
     "turn.completed": "completed",
     "turn.failed": "failed",
@@ -240,8 +242,8 @@ class ScheduleRunner:
         waited, from this Engine, the terminal or another process: the
         database says so, not the queue. Its row must still be `queued` and its
         task must still exist (not be switched on: a one-time task switches off
-        as it fires, while its run waits). Anything else in the queue is not a
-        run.
+        as it fires, while its run waits). A run Presencia's being off stops
+        is settled as blocked. Anything else in the queue is not a run.
         """
         run_id = origin.get("run_id") if origin.get("kind") == "schedule" else None
         if not run_id:
@@ -269,6 +271,9 @@ class ScheduleRunner:
             self._repo.save_run(
                 run_id, status="cancelled", finished_at=self._clock.now(), reason="task_deleted"
             )
+            return False
+        if self._turns.presence_asleep(session_id):
+            self._finish(task, run_id, "blocked", reason=PRESENCE_OFF)
             return False
         return True
 
@@ -443,6 +448,12 @@ class ScheduleRunner:
             # Every next run would fail the same way.
             self._repo.set_enabled(task["id"], False, self._clock.now())
             self._changed(task["id"], "updated")
+            return
+        if self._turns.presence_asleep(session_id):
+            # Presencia is off: nothing calls the model in her conversation. The
+            # run does not wait for her either: blocked, which the desktop
+            # announces as a problem (owner, 0.4.6).
+            self._finish(task, run_id, "blocked", reason=PRESENCE_OFF)
             return
         origin = {
             "kind": "schedule",

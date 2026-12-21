@@ -611,6 +611,8 @@ class ChildSessions:
 
     def wake(self, parent_session_id: str, *, include_owner: bool = False) -> dict[str, Any] | None:
         """A free mother goes on once with the reports of children Rinari opened (A-8)."""
+        if self._turns.presence_asleep(parent_session_id):
+            return None  # Presencia turned off: they wait for her (`presence_resumed`)
         store = self.store
         pending = [
             c

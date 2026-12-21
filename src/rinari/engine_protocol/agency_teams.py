@@ -1958,6 +1958,10 @@ class AgencyTeams:
         """Start a turn. None when it started, `_BUSY` if one is running, else why it could not."""
         if self._team_halted(live.get("team_id")):
             return _HALTED
+        if self._turns.presence_asleep(session_id):
+            # Presencia turned off: what was delivered to her waits, like a busy
+            # turn, until she is on again (owner, 0.4.6).
+            return _BUSY
         with self._lock:
             if session_id in self._live:
                 return _BUSY

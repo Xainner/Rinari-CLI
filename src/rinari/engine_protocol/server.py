@@ -3887,9 +3887,20 @@ class EngineServer:
                 self._turns.autonomy.paused()
             self._turns.emit_external(event("presence.autonomy.changed", {"what": "settings"}))
         if value is not None:
+            was_on = presence.enabled(self._services.ctx)
             presence.set_enabled(self._services.ctx, value)
+            if not value:
+                # Off is off: her automation turn in flight stops (the owner's
+                # own turn finishes) and nothing starts another (owner, 0.4.6).
+                self._turns.presence_stopped(presence.session_id(self._services.ctx))
             # The host watches her inboxes only while she is on (plan 0.4.6 §11.2).
             self._turns.emit_external(event("presence.autonomy.changed", {"what": "settings"}))
+            if value and not was_on:
+                view = self._presence_view()
+                # What came for her while she was off reaches her now, once.
+                self._turns.presence_resumed((view.get("session") or {}).get("id"))
+                self._teams.tick()
+                return {"presence": view}
         return {"presence": self._presence_view()}
 
     def _presence_moved(self, handler: Any) -> Any:

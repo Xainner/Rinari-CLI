@@ -592,6 +592,8 @@ class Errands:
 
     def wake(self, session_id: str) -> dict[str, Any] | None:
         """The reports that came in go to their conversation: its turn, or a new one."""
+        if self._turns.presence_asleep(session_id):
+            return None  # Presencia turned off: they wait for her (`presence_resumed`)
         with self._lock:
             flying = self._in_flight.get(session_id, set())
             pending = [

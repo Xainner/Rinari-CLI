@@ -419,6 +419,8 @@ class ChatHands:
 
     def wake(self, watcher: str) -> dict[str, Any] | None:
         """Presencia goes on once with the reports of the chats she watched."""
+        if self._turns.presence_asleep(watcher):
+            return None  # turned off: the reports wait for her (`presence_resumed`)
         pending = self._rows(
             "SELECT * FROM chat_watches WHERE watcher_session_id = ? AND state = 'reported' "
             "ORDER BY updated_at",

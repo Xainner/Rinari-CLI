@@ -488,6 +488,14 @@ CAPABILITIES: dict[str, bool] = {
     # opens no listener here and answers its redirect_uri; the host listens on
     # its own computer and passes the query with provider.auth.callback.
     "provider_auth_relay_v1": True,
+    # Stop means stop (0.4.6): Presencia turned off (presence.set enabled false)
+    # starts no turn in her conversation but the owner's own typing. A channel
+    # message (operation.start with a channel, or memory_origin other than
+    # interactive) is refused with PRESENCE_OFF; a scheduled run there ends
+    # blocked with reason "presence_off"; reports and deliveries wait and reach
+    # her once she is on again. A scheduled run whose task was cancelled,
+    # switched off or deleted while it waited in a queue never starts.
+    "presence_off_v1": True,
 }
 
 
