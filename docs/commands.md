@@ -5595,9 +5595,14 @@ when it looks important). A group is answered only by a rule that names it.
   {kind: proposal}`: one tap approves it again. The page reloaded, opened in a
   new tab or on another computer is still that conversation. Another tab while
   the one it was proposed in is open only sends her to that one: two tabs of
-  a site can be two accounts. `presenceReply.destination` (`url`, `origin`,
-  `target_id`, `environment`, `server`, `tool`; null once it is sent,
-  discarded or failed) says where to look.
+  a site can be two accounts. Its tab at another address than the one it was
+  approved at (another conversation, where the site gives each its own
+  address; a trailing slash or an empty fragment is not) sends her to that
+  address to check again, once; another address at the next check of that
+  reply sends it back to the owner (`conversation_changed`). Approved again,
+  the address it is at is where it goes. `presenceReply.destination` (`url`,
+  `origin`, `target_id`, `environment`, `server`, `tool`; null once it is
+  sent, discarded or failed) says where to look.
 - **Not confirmed.** A send whose outcome is not known is `unconfirmed`, with
   `error` saying why and `presence.attention {kind: proposal}`: one still
   `sending` when any turn of hers ends (the desk's, or one the owner's own
@@ -5629,7 +5634,7 @@ desk starts):
   tab) in `messages.propose` keeps where a reply goes, and `messages.check`
   with `proposal_id` and `target_id` returns `ready` (send now) or `ready:
   false`, with `changed` (it went back to the owner) or only `do` (look in the
-  tab it names and check again).
+  tab, or open the address, it names and check again).
 
 ## Conversation by voice (`voice_conversation_v1`, idea-conversacion.md)
 

@@ -662,8 +662,8 @@ def test_a_page_reloaded_or_opened_again_is_the_same_conversation(server) -> Non
         base = {"inbox_id": inbox_id, "proposal_id": reply_id, "who": "Ana"}
         return desk.call(HERS, "messages.check", {**base, **args}, False, hers)
 
-    # The same tab, whatever chat its address names now.
-    browser.tabs["t1"] = "https://chat.example.com/c/98213"
+    # The same tab reloaded, at the address it was approved at.
+    browser.tabs["t1"] = "https://chat.example.com/c/ana/"
     assert check(target_id="t1")["ready"] is True
     # Its tab closed and the site open again in another one.
     browser.tabs = {"t9": "https://chat.example.com/"}
@@ -689,6 +689,64 @@ def test_a_page_reloaded_or_opened_again_is_the_same_conversation(server) -> Non
     assert check()["ready"] is True
     done = desk.call(HERS, "messages.sent", {"proposal_id": reply_id}, False, hers)["reply"]
     assert done["status"] == "sent"
+
+
+@pytest.mark.parametrize(
+    "elsewhere", ["https://chat.example.com/#222", "https://chat.example.com/c/other"]
+)
+def test_another_address_in_its_tab_is_looked_at_again_then_goes_back(server, elsewhere) -> None:
+    """Approved at one address, its tab now at another in the same page: she is
+    sent back to that address once; still another at the next check, it is the
+    owner's again. Approved again, the address it is at is where it goes."""
+    _presence(server)
+    seen = _attention(server)
+    inbox_id = _page(server, {"who": "Ana", "mode": "propose"})
+    desk = server._turns.autonomy.messages
+    browser = _Tabs(t1="https://chat.example.com/#111")
+    reply_id, hers = _approved(server, inbox_id, browser)
+    _record_starts(server)
+    server._turns.autonomy.tick()
+    asked = len(seen)
+
+    def check() -> dict:
+        where = {"inbox_id": inbox_id, "proposal_id": reply_id, "who": "Ana", "target_id": "t1"}
+        return desk.call(HERS, "messages.check", where, False, hers)
+
+    browser.tabs["t1"] = elsewhere
+    first = check()
+    assert first["ready"] is False and first["may_send"] is False and "changed" not in first
+    assert "https://chat.example.com/#111" in first["do"]
+    assert desk.message(reply_id)["status"] == "approved" and len(seen) == asked
+    second = check()
+    assert second["ready"] is False
+    assert second["changed"] == [f"the tab shows {elsewhere}, not https://chat.example.com/#111"]
+    reply = desk.message(reply_id)
+    assert (reply["status"], reply["reason"]) == ("pending", "conversation_changed")
+    _ok(_call(server, "presence.proposal.resolve", {"proposal_id": reply_id, "action": "send"}))
+    server._turns.autonomy.tick()
+    assert check()["ready"] is True
+
+
+def test_she_opens_the_address_it_was_approved_at_and_it_is_ready(server) -> None:
+    _presence(server)
+    inbox_id = _page(server, {"who": "Ana", "mode": "propose"})
+    desk = server._turns.autonomy.messages
+    browser = _Tabs(t1="https://chat.example.com/c/ana")
+    reply_id, hers = _approved(server, inbox_id, browser)
+    _record_starts(server)
+    server._turns.autonomy.tick()
+    where = {"inbox_id": inbox_id, "proposal_id": reply_id, "who": "Ana", "target_id": "t1"}
+    # A trailing slash or an empty fragment is the same conversation.
+    for same in ("https://chat.example.com/c/ana/", "https://chat.example.com/c/ana#"):
+        browser.tabs["t1"] = same
+        assert desk.call(HERS, "messages.check", where, False, hers)["ready"] is True
+    reply_id, hers = _approved(server, inbox_id, browser)
+    server._turns.autonomy.tick()
+    where = {**where, "proposal_id": reply_id}
+    browser.tabs["t1"] = "https://chat.example.com/c/leo"
+    assert desk.call(HERS, "messages.check", where, False, hers)["ready"] is False
+    browser.tabs["t1"] = "https://chat.example.com/c/ana"
+    assert desk.call(HERS, "messages.check", where, False, hers)["ready"] is True
 
 
 def test_a_reply_sent_where_it_was_not_approved_is_not_confirmed(server) -> None:

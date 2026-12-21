@@ -42,7 +42,7 @@ import json
 import logging
 import threading
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit, urlunsplit
 
 from rinari import presence, presence_messages
 from rinari.shared.clock import iso_utc
@@ -123,6 +123,35 @@ def _clip(text: Any, limit: int) -> str:
 def _origin(url: Any) -> str | None:
     parsed = urlparse(str(url or ""))
     return f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else None
+
+
+def _address(url: Any) -> str:
+    """An address as far as which conversation it names goes: a trailing slash
+    or an empty fragment are not another one."""
+    parts = urlsplit(str(url or "").strip())
+    return urlunsplit(
+        (
+            parts.scheme.lower(),
+            parts.netloc.lower(),
+            parts.path.rstrip("/"),
+            parts.query,
+            parts.fragment,
+        )
+    )
+
+
+def _other_address(then: dict[str, Any], seen: dict[str, Any]) -> bool:
+    """The tab a reply was approved in, on its site, now at another address:
+    another conversation where the site gives each its own address. A site
+    whose address does not change with the conversation never differs."""
+    return bool(
+        then.get("url")
+        and seen.get("url")
+        and then.get("target_id")
+        and seen.get("target_id") == then["target_id"]
+        and seen.get("origin") == then.get("origin")
+        and _address(seen["url"]) != _address(then["url"])
+    )
 
 
 def _changes(then: dict[str, Any], now: dict[str, Any]) -> list[str]:
@@ -998,7 +1027,22 @@ class MessageDesk:
                 look = None
             if look:
                 return {**result, "may_send": False, "ready": False, "do": look}
+        moved = _other_address(then, seen)
+        if moved and not then.get("address_asked"):
+            # Once: she opens that address and checks again. Still another at
+            # the next check of this reply (a site that rewrites its own
+            # addresses, a conversation that is gone), it is the owner's again.
+            self._keep(proposal_id, {**then, "address_asked": True}, now)
+            return {
+                **result,
+                "may_send": False,
+                "ready": False,
+                "do": f"Do not send it yet: it was approved at {then['url']} and that tab is at "
+                f"{seen['url']}. Open {then['url']} in it and check again.",
+            }
         changed = _changes(then, seen)
+        if moved:
+            changed.append(f"the tab shows {seen['url']}, not {then['url']}")
         if changed:
             self._keep(proposal_id, {**then, "seen": seen}, now)
             self._ctx.db.execute(
@@ -1058,6 +1102,8 @@ class MessageDesk:
         own = self._own_tab(then, browser)
         if own and seen.get("target_id") and seen["target_id"] != own:
             changed.append("it is not the tab it was proposed in, which is still open")
+        if _other_address(then, seen):
+            changed.append(f"the tab shows {seen['url']}, not {then['url']}")
         if changed:
             self._keep(row["id"], {**then, "seen": seen}, now)
         return changed
