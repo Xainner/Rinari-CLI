@@ -326,6 +326,9 @@ CAPABILITIES: dict[str, bool] = {
     # {kind: flow, state: started | step | done, flow, step?, run_id}); and
     # agency.team.overview {team_id}: members, routines, flows and runs, the
     # board's counts, recent activity and spend today and over 7 days.
+    # Since 0.4.6 a run keeps the flow as it was when it started (its name,
+    # steps, doers and approvals: editing or re-saving the flow reaches only
+    # later runs), and a step saved with no approval is the chief's to approve.
     "agency_team_work_v1": True,
     # A scheduled task's `notify` (all | problems | none, default all): how much
     # its runs notify the owner; every schedule.run.* event and the run's turn

@@ -312,7 +312,9 @@ class TeamWork:
                 agents = [agents]
             if not isinstance(agents, list) or not agents:
                 raise AgencyError(f"Step {index} needs who does it (agents).")
-            approval = step.get("approval") or "auto"
+            # Left out, the chief approves the step, as both of the app's editors
+            # propose (0.4.6). Saved flows keep the approval they stored.
+            approval = step.get("approval") or "chief"
             if approval not in FLOW_APPROVALS:
                 raise AgencyError(f"Step {index}: approval is one of {', '.join(FLOW_APPROVALS)}.")
             steps.append(
@@ -404,6 +406,13 @@ class TeamWork:
             run_id,
             {
                 "flow_id": flow["id"],
+                # The flow as it is now: editing it later changes no step, doer or
+                # approval of this run (0.4.6).
+                "definition": {
+                    "name": flow["name"],
+                    "description": flow.get("description") or "",
+                    "steps": flow["steps"],
+                },
                 "team_id": team["id"],
                 "status": "running",
                 "step": 0,
@@ -421,8 +430,17 @@ class TeamWork:
             {"kind": "flow", "state": "started", "flow": flow["name"], "run_id": run_id},
             run["chain_id"],
         )
-        self._launch(team, flow, run)
+        self._launch(team, self._run_flow(run) or flow, run)
         return self._repo.flow_run(run_id) or run
+
+    def _run_flow(self, run: dict[str, Any]) -> dict[str, Any] | None:
+        """The flow as the run started it: its steps, who does them and who approves
+        them never follow a later edit of the flow, by the owner or by the chief. A
+        run from before 0083 that had finished reads the flow as it is."""
+        definition = run.get("definition")
+        if isinstance(definition, dict) and isinstance(definition.get("steps"), list):
+            return {**definition, "id": run["flow_id"]}
+        return self._repo.flow(run["flow_id"])
 
     def _outputs(self, flow: dict[str, Any], run: dict[str, Any]) -> str:
         """What the run's steps delivered so far, one block per delivery."""
@@ -469,7 +487,7 @@ class TeamWork:
         started with and what the earlier steps delivered. Empty for any other."""
         run_id = errand.get("production_run_id")
         run = self._repo.flow_run(run_id) if run_id else None
-        flow = self._repo.flow(run["flow_id"]) if run else None
+        flow = self._run_flow(run) if run else None
         step = errand.get("flow_step")
         if run is None or flow is None or step is None or step >= len(flow["steps"]):
             return ""
@@ -511,7 +529,7 @@ class TeamWork:
         run = self._repo.flow_run(run_id) if run_id else None
         if run is None or run["status"] != "running":
             return None
-        flow = self._repo.flow(run["flow_id"])
+        flow = self._run_flow(run)
         step = errand.get("flow_step")
         if flow is None or step is None or step >= len(flow["steps"]):
             return None
@@ -536,7 +554,7 @@ class TeamWork:
         run = self._repo.flow_run(run_id) if run_id else None
         if run is None or run["status"] != "running" or errand.get("flow_step") != run["step"]:
             return
-        flow = self._repo.flow(run["flow_id"])
+        flow = self._run_flow(run)
         team = self._repo.get(run["team_id"])
         if flow is None or team is None:
             return
@@ -658,9 +676,9 @@ class TeamWork:
         }
 
     def _run_view(self, run: dict[str, Any]) -> dict[str, Any]:
-        flow = self._repo.flow(run["flow_id"])
+        flow = self._run_flow(run)
         return {
-            **run,
+            **{key: value for key, value in run.items() if key != "definition"},
             "flow": flow["name"] if flow else None,
             "steps": len(flow["steps"]) if flow else 0,
             "step_name": (

@@ -1148,7 +1148,13 @@ it is dropped. Reviewing an errand of a run that no longer runs is refused,
 and neither its errands nor a waiting review start. A cancelled errand
 settles its step like an accepted one: the run goes on, or ends `cancelled`
 when nothing of the step was accepted; a step nobody of the team can do any
-more ends it too.
+more ends it too. A run keeps the flow as it was when it started (0.4.6):
+editing the flow (`agency.flow.save`, or the chief's `flow.save` with the
+same name) changes no step, doer or approval of a run in progress, and the
+run's `flow`, `steps` and `step_name` stay those it started with; runs in
+progress when the Engine updates keep the flow they had then. A step saved
+with no `approval` is the chief's to approve (`chief`); a saved flow keeps
+the approvals it stored.
 `agency.agent.archive` → `{agent, left_teams, paused_rules}`: it leaves every
 team (as `agency.team.leave`: turn cut, errands to the chief, next member as
 chief), its rules are paused (`paused_by: "agent_archived"`) and its running

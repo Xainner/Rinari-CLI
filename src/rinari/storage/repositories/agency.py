@@ -179,6 +179,9 @@ def _flow(row: Any) -> dict[str, Any]:
 def _flow_run(row: Any) -> dict[str, Any]:
     item = dict(row)
     item["outputs"] = json.loads(item.pop("outputs_json") or "[]")
+    # The flow as the run started it: {name, description, steps} (0083).
+    raw = item.pop("flow_json", None)
+    item["definition"] = json.loads(raw) if raw else None
     return item
 
 
@@ -522,8 +525,8 @@ class TeamRepository:
         self._db.execute(
             """
             INSERT INTO agency_flow_runs (id, flow_id, team_id, status, step, input, outputs_json,
-                started_by, chain_id, created_at, updated_at, finished_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                started_by, chain_id, created_at, updated_at, finished_at, flow_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 status = excluded.status, step = excluded.step,
                 outputs_json = excluded.outputs_json, updated_at = excluded.updated_at,
@@ -542,6 +545,8 @@ class TeamRepository:
                 run["created_at"],
                 run["updated_at"],
                 run.get("finished_at"),
+                # Written once, when the run starts: never updated afterwards.
+                json.dumps(run["definition"]) if run.get("definition") else None,
             ),
         )
         return self.flow_run(run_id) or {}
