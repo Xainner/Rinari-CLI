@@ -5148,10 +5148,18 @@ it once, in its call.
 The call is refused (retryable `CONFLICT`, «Not finished: …») when its
 response also ran work other than bookkeeping (`ToolDefinition.bookkeeping`:
 checklist, notes, presented files, verification, goal, memory), when another
-call of the response failed, or once when the answer is written in another
+call of the response failed, when subagents brought back results the model has
+not read (it waits for running ones, as a plain answer does, and the results
+follow as a runtime note; 0.4.6), or once when the answer is written in another
 alphabet than the user's. With nothing `left`, the steps still `pending` or
 `in_progress` on the turn's own list are marked `completed`; a `blocked` step
 keeps its status and reason (0.4.6), so that list ends `open`.
+
+`file.present` says `presented: N` only for items whose `file.presented` card
+went out (0.4.6). With no place to show one (a subagent, a terminal session)
+or a card that failed, the result has `presented: 0`, `not_shown` and a `note`
+that tells the model to name the files in its answer, and nothing counts as
+shown, so the turn's end can still show a made image.
 
 A plain answer that the checklist note makes go on is kept: the next text is
 added under it and the final event names the earlier text in `absorbed`

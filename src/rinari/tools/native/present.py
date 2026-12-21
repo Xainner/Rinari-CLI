@@ -232,24 +232,44 @@ def _delivery_keys(item: dict[str, Any]) -> set[str]:
     return keys
 
 
+def unshown_items(ctx: ToolContext, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The items not shown yet this turn (nor twice in `items`)."""
+    seen = getattr(getattr(ctx, "turn_state", None), "presented", None)
+    if seen is None:
+        return list(items)
+    fresh: list[dict[str, Any]] = []
+    taken: set[str] = set()
+    for item in items:
+        keys = _delivery_keys(item)
+        if keys and keys & (seen | taken):
+            continue
+        taken.update(keys)
+        fresh.append(item)
+    return fresh
+
+
 def present_items(
     ctx: ToolContext, items: list[dict[str, Any]], present_id: str
 ) -> list[dict[str, Any]]:
-    """Emit one card for the items not shown yet this turn; return those shown."""
-    turn_state = getattr(ctx, "turn_state", None)
-    seen = getattr(turn_state, "presented", None)
-    fresh: list[dict[str, Any]] = []
-    for item in items:
-        keys = _delivery_keys(item)
-        if seen is not None and keys:
-            if keys & seen:
-                continue
-            seen.update(keys)
-        fresh.append(item)
+    """Emit one card for the items not shown yet this turn; return those shown.
+
+    An item counts as shown only once its card went out (2026-12 review): with
+    no place to show it (a subagent, a terminal session) or a card that
+    failed, nothing is marked and nothing is returned, so the call does not
+    say «presented» and the turn's end can still show it.
+    """
+    fresh = unshown_items(ctx, items)
     sink = getattr(ctx, "activity_sink", None)
-    if fresh and callable(sink):
-        with contextlib.suppress(Exception):
-            sink("file.presented", {"present_id": present_id, "items": fresh})
+    if not fresh or not callable(sink):
+        return []
+    try:
+        sink("file.presented", {"present_id": present_id, "items": fresh})
+    except Exception:
+        return []
+    seen = getattr(getattr(ctx, "turn_state", None), "presented", None)
+    if seen is not None:
+        for item in fresh:
+            seen.update(_delivery_keys(item))
     return fresh
 
 
@@ -277,14 +297,23 @@ def _present(arguments: dict, ctx: ToolContext) -> ToolResult:
             if item is None:
                 return error or _fail(ToolErrorCode.NOT_FOUND, f"cannot present {path}")
         items.append(item)
-    shown = present_items(ctx, items, getattr(ctx, "tool_call_id", "") or "present")
+    fresh = unshown_items(ctx, items)
+    shown = present_items(ctx, fresh, getattr(ctx, "tool_call_id", "") or "present")
     data: dict[str, Any] = {
         "presented": len(shown),
         "items": [{"name": i["name"], "kind": i["kind"]} for i in shown],
     }
-    if len(shown) < len(items):
-        data["already_shown"] = len(items) - len(shown)
+    if len(fresh) < len(items):
+        data["already_shown"] = len(items) - len(fresh)
         data["note"] = "Some items were already shown to the user this turn; not shown again."
+    if fresh and not shown:
+        # A card nobody saw is no delivery: a subagent and a terminal session
+        # have no place to show one.
+        data["not_shown"] = len(fresh)
+        data["note"] = (
+            "Nothing was shown: there is no place to show files here (a subagent or a "
+            "terminal session). Name them, with their paths, in your answer or report."
+        )
     return ToolResult(ok=True, data=data)
 
 

@@ -366,3 +366,51 @@ def test_the_answer_streams_while_the_model_writes_the_call():
     other: list = []
     FinishStream(lambda *a: other.append(a), "model_3")("fs.write", '{"answer": "no"}')
     assert other == []
+
+
+# -- 2026-12 review: what subagents brought back is read before the answer ---------------
+
+
+def test_results_of_delegated_work_are_read_before_the_answer(env):  # noqa: F811
+    """A turn ended on turn.finish while a subagent's result was unread: the
+    result was lost (the text path waited for it, the finish path did not)."""
+    pending = ['[{"agent_id": "agt_1", "status": "completed", "summary": "3 bugs found"}]']
+    waited: list[object] = []
+
+    def collect(cancel):
+        waited.append(cancel)
+        return pending.pop() if pending else None
+
+    env["ctx"].collect_subagent_results = collect
+    model, loop, activity, _ = _loop(
+        env,
+        [
+            ModelResponse(content="", tool_calls=(_finish(call_id="f1"),)),
+            ModelResponse(content="", tool_calls=(_finish(call_id="f2"),)),
+        ],
+    )
+    result = loop.turn(env["ctx"], "Revisa el módulo con un subagente")
+    assert result.content == SUMMARY
+    assert len(model.requests) == 2 and len(waited) == 2
+    refused = [p for name, p in activity if name == "tool.failed" and p["tool_call_id"] == "f1"]
+    assert refused and "delegated work came back" in refused[0]["observation"]
+    seen = " ".join(m.content or "" for m in model.requests[1].messages)
+    assert "delegated work has returned" in seen and "3 bugs found" in seen
+
+
+def test_a_subagent_past_its_deadline_is_said_once_and_the_answer_goes(env):  # noqa: F811
+    def collect(cancel):
+        raise TimeoutError("Subagent did not finish within its execution deadline")
+
+    env["ctx"].collect_subagent_results = collect
+    model, loop, _, _ = _loop(
+        env,
+        [
+            ModelResponse(content="", tool_calls=(_finish(call_id="f1"),)),
+            ModelResponse(content="", tool_calls=(_finish(call_id="f2"),)),
+        ],
+    )
+    result = loop.turn(env["ctx"], "Revisa el módulo con un subagente")
+    assert result.content == SUMMARY and len(model.requests) == 2
+    seen = " ".join(m.content or "" for m in model.requests[1].messages)
+    assert "ran past its deadline and was stopped" in seen
