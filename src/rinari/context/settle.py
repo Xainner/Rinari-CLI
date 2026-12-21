@@ -4,7 +4,7 @@ Every model call used to resend every earlier tool result in full: in real
 sessions one file read was sent again 94 times in a turn, and resent
 observations were the single largest share of input tokens. The model rarely
 needs the raw text of a read it acted on many steps ago, and it can always
-run the tool again.
+read it again.
 
 This only shapes the request. The persisted history keeps every result, and
 compaction still decides what the conversation remembers.
@@ -50,6 +50,8 @@ SETTLE_TO = 0.35
 REARM = 0.10
 
 _REFERENCE = re.compile(r"artifact://[^\s\"'`)\]}]+")
+#: A result that never said whether it took effect (tools.outcome).
+_UNKNOWN_OUTCOME = re.compile(r'"outcome"\s*:\s*"unknown"')
 
 #: Source of the harness state notes kept in the conversation (F42).
 _TURN_STATE = "turn-state"
@@ -259,9 +261,11 @@ def _note(message: ChatMessage) -> str:
     references = list(dict.fromkeys(_REFERENCE.findall(text)))[:3]
     note = (
         f"[Earlier result of {message.name or 'a tool'} ({len(text)} characters) left out "
-        "of this request to save context; you already acted on it. Run the tool again "
-        "if you need its exact content."
+        "of this request to save context; you already acted on it. Read it again if you need "
+        "its exact content; never repeat an action to see its result."
     )
+    if _UNKNOWN_OUTCOME.search(text):
+        note += " It never said whether it took effect: check that before repeating it."
     if references:
         note += " Full output: " + ", ".join(references) + " (artifact.read)."
     return note + "]"

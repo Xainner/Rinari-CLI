@@ -46,6 +46,7 @@ from typing import Any
 from rinari.application.session_service import SESSION_STATE_ARCHIVED, SESSION_STATE_CLOSED
 from rinari.engine_protocol.errors import INVALID_PARAMS, EngineProtocolError
 from rinari.engine_protocol.messages import event
+from rinari.tools.outcome import uncertain_data
 
 logger = logging.getLogger(__name__)
 
@@ -559,7 +560,7 @@ class Errands:
             # The host may still have started it: its report would wake us.
             return ToolResult(
                 ok=False,
-                data={"errand_id": errand_id, "state": "uncertain"},
+                data=uncertain_data({"errand_id": errand_id, "state": "uncertain"}),
                 error=ToolErrorInfo(
                     ToolErrorCode.TIMEOUT,
                     "The host did not confirm the errand; it may still run, and its report "

@@ -323,6 +323,78 @@ def test_a_post_that_never_connected_stays_retryable() -> None:
     assert excinfo.value.uncertain is False
 
 
+def _redirects_then_cannot_connect(status: int, seen: list[str]):
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(f"{req.method} {req.url.path}")
+        if req.url.path == "/orders":
+            return httpx.Response(status, headers={"location": "https://ex.com/after"})
+        raise httpx.ConnectError("refused")
+
+    return handler
+
+
+@pytest.mark.parametrize("status", [301, 302, 303])
+def test_a_post_carried_out_before_its_redirect_is_not_retryable(status) -> None:
+    """The POST was answered: only the page it sends to could not be reached."""
+    seen: list[str] = []
+    with pytest.raises(WebRequestError) as excinfo:
+        request(
+            "https://ex.com/orders",
+            method="POST",
+            content="x",
+            client_factory=_factory(_redirects_then_cannot_connect(status, seen)),
+        )
+    assert seen == ["POST /orders", "GET /after"]
+    assert excinfo.value.retryable is False
+    assert excinfo.value.uncertain is True
+
+
+def test_a_post_sent_on_to_an_address_that_never_answers_stays_retryable() -> None:
+    """A 307 is still the same POST: nobody took it."""
+    seen: list[str] = []
+    with pytest.raises(WebRequestError) as excinfo:
+        request(
+            "https://ex.com/orders",
+            method="POST",
+            content="x",
+            client_factory=_factory(_redirects_then_cannot_connect(307, seen)),
+        )
+    assert seen == ["POST /orders", "POST /after"]
+    assert excinfo.value.retryable is True
+    assert excinfo.value.uncertain is False
+
+
+@pytest.mark.parametrize("library", ["httpx", "h11"])
+def test_a_request_http_does_not_allow_is_not_repeated_nor_quoted(library) -> None:
+    import h11
+
+    refused = {
+        "httpx": httpx.LocalProtocolError("Illegal header value b'Bearer sekrit\\n'"),
+        "h11": h11.LocalProtocolError("Too little data for declared Content-Length: sekrit"),
+    }[library]
+    seen: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(req.method)
+        raise refused
+
+    for method in ("GET", "POST"):
+        seen.clear()
+        with pytest.raises(WebRequestError) as excinfo:
+            request(
+                "https://ex.com/api",
+                method=method,
+                max_retries=3,
+                client_factory=_factory(handler),
+                sleep=lambda _s: None,
+            )
+        assert seen == [method]  # as it is written it never works
+        assert excinfo.value.code == "INVALID_ARGUMENT"
+        assert excinfo.value.retryable is False and excinfo.value.uncertain is False
+        assert "was not sent" in excinfo.value.message
+        assert "sekrit" not in excinfo.value.message
+
+
 def test_a_get_timeout_stays_retryable() -> None:
     def boom(req: httpx.Request) -> httpx.Response:
         raise httpx.ReadTimeout("slow")

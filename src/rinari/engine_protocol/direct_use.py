@@ -220,9 +220,12 @@ class DirectUse:
                 )
             else:
                 message = f"On «{name}»: {error.message if error else 'it could not run'}"
+            data = {"environment": name, "tool": tool}
+            if isinstance(result.data, dict) and result.data.get("outcome"):
+                data["outcome"] = result.data["outcome"]
             return ToolResult(
                 ok=False,
-                data={"environment": name, "tool": tool},
+                data=data,
                 error=ToolErrorInfo(
                     error.code if error else ToolErrorCode.DEPENDENCY_ERROR, message
                 ),
