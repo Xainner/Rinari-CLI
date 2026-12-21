@@ -114,8 +114,6 @@ class ChecklistService:
         self._lock = threading.Lock()
         # The turn each session is running now (set by the turn manager).
         self._current_turn: dict[str, str] = {}
-        # What a list was before this turn made it active again (#66b).
-        self._resumed_from: dict[str, str] = {}
 
     # -- reads -----------------------------------------------------------------
 
@@ -140,11 +138,7 @@ class ChecklistService:
         marks = {"pending": " ", "in_progress": "~", "completed": "x", "blocked": "!"}
         lines = [
             "Checklist left from an earlier turn "
-            + (
-                "(interrupted)"
-                if "interrupted" in (current.state, self._resumed_from.get(session_id))
-                else "(unfinished)"
-            )
+            + ("(interrupted)" if current.state == "interrupted" else "(unfinished)")
             + ": reconcile it with checklist.update before continuing (mark what is "
             "really done, update the rest), or clear it with items: [] if the user "
             "moved on."
@@ -162,9 +156,11 @@ class ChecklistService:
         """A turn starts; returns the list if it changed.
 
         A completed list is cleared. One left open or interrupted by an
-        earlier turn is active again for this one (plan 0.4.0 #66b): it
-        stayed «open» while the model kept working on it, so the dock drew no
-        progress and the reminder never ran.
+        earlier turn stays as it is, and the model gets it to reconcile
+        (`render_for_prompt`): it becomes this turn's list when the model
+        updates it with checklist.update. Made active here, any turn that
+        came next (a question, another task) got its reminders and closed it
+        with its own turn.finish (2026-12 review).
         """
         with self._lock:
             self._current_turn[session_id] = turn_id
@@ -173,15 +169,11 @@ class ChecklistService:
                 return None
             if current.state == "completed":
                 return self._write(session_id, current.turn_id, current, state="cleared")
-            if current.state in ("open", "interrupted") and current.items:
-                self._resumed_from[session_id] = current.state
-                return self._write(session_id, turn_id, current, state="active")
             return None
 
     def end_turn(self, session_id: str) -> None:
         with self._lock:
             self._current_turn.pop(session_id, None)
-            self._resumed_from.pop(session_id, None)
 
     def replace(
         self, session_id: str, items: Any, explanation: Any = ""
@@ -239,6 +231,37 @@ class ChecklistService:
                 if result is not None:
                     settled.append(result)
         return settled
+
+    def finish_open(self, session_id: str) -> Checklist | None:
+        """The turn's answer says nothing is left: its open steps are done.
+
+        Pending and in-progress steps become completed; a blocked step keeps
+        its status and its reason, because an answer is no proof the blocker
+        went away. Only the list this turn works on: one an earlier turn left
+        is not this answer's to close. Returns the list when it changed.
+        """
+        with self._lock:
+            current = self.get(session_id)
+            if current is None or current.state != "active":
+                return None
+            if current.turn_id != self._current_turn.get(session_id):
+                return None
+            if not any(item["status"] in ("pending", "in_progress") for item in current.items):
+                return None
+            items = [
+                {**item, "status": "completed"}
+                if item["status"] in ("pending", "in_progress")
+                else dict(item)
+                for item in current.items
+            ]
+            blocked = any(item["status"] == "blocked" for item in items)
+            return self._write(
+                session_id,
+                current.turn_id,
+                current,
+                state="active" if blocked else "completed",
+                items=items,
+            )
 
     def complete_all(self, session_id: str) -> Checklist | None:
         """The owner marks a list left open as done (plan 0.4.0 #59)."""

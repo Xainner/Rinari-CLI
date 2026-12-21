@@ -5122,7 +5122,10 @@ card per turn (`checklist:{turn_id}`). The engine keeps it true:
 - turns a dead engine left behind settle as `interrupted` on restart
   (`reason` `engine_restart`);
 - the next turn clears a `completed` list (`reason` `rollover`) and hands an
-  `open` or `interrupted` one to the model in its task state, to reconcile;
+  `open` or `interrupted` one to the model in its task state, to reconcile; it
+  stays as it is (0.4.6: no longer made active again) until the model updates
+  it with `checklist.update`, which makes it that turn's list, so a turn about
+  something else neither takes it nor closes it;
 - compaction keeps the items in the compact state's task lists.
 
 `session.checklist.get {session_id}` → `{checklist|null}` (null once cleared).
@@ -5146,7 +5149,9 @@ The call is refused (retryable `CONFLICT`, «Not finished: …») when its
 response also ran work other than bookkeeping (`ToolDefinition.bookkeeping`:
 checklist, notes, presented files, verification, goal, memory), when another
 call of the response failed, or once when the answer is written in another
-alphabet than the user's. With nothing `left`, an open checklist is closed.
+alphabet than the user's. With nothing `left`, the steps still `pending` or
+`in_progress` on the turn's own list are marked `completed`; a `blocked` step
+keeps its status and reason (0.4.6), so that list ends `open`.
 
 A plain answer that the checklist note makes go on is kept: the next text is
 added under it and the final event names the earlier text in `absorbed`
