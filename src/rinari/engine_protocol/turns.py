@@ -661,7 +661,9 @@ class TurnManager:
         wakes = (
             lambda: self.hands.wake(session_id),
             lambda: self.errands.wake(session_id),
-            lambda: self.children.wake(session_id),
+            # A child's turn the owner wrote too: its quiet wait may have ended
+            # while she was off, and nothing else would bring it to her.
+            lambda: self.children.wake(session_id, include_owner=True),
         )
         for wake in wakes:
             try:

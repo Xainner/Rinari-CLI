@@ -240,6 +240,30 @@ def test_a_childs_report_waits_for_her_and_reaches_her_once_on(
     assert "«Análisis»" in _said(model)
 
 
+def test_a_childs_report_the_owner_wrote_reaches_her_once_on(
+    server, services, model, tmp_path
+) -> None:
+    me = _presence(server)
+    child = services.sessions.new(tmp_path, forced_chat=True, title="Análisis")
+    store = server._turns.children.store
+    store.insert(ChildRecord(child_session_id=child.id, parent_session_id=me, origin="start"))
+    _switch(server, False)
+    report = {"text": "LO HIZO EL DUEÑO", "by_owner": True, "turn_id": "t1"}
+    store.set_state(child.id, "completed", report)
+    # The child stayed quiet after the owner's turn there: that wake finds her off.
+    assert server._turns.children.wake(me, include_owner=True) is None
+    _nothing_started(server, model, me)
+    model.answers.append("Vi el análisis.")
+    _switch(server, True)
+    _idle(server, me)
+    assert len(model.requests) == 1
+    assert "«Análisis»" in _said(model)
+    # Once: a later wake finds it read.
+    assert server._turns.children.wake(me, include_owner=True) is None
+    time.sleep(0.2)
+    assert len(model.requests) == 1
+
+
 def test_an_ended_process_or_a_job_does_not_wake_her_and_autonomy_cannot(server, model) -> None:
     me = _presence(server)
     _switch(server, False)
