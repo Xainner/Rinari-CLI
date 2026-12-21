@@ -189,16 +189,31 @@ SKILL_SOURCE = "skill"
 
 
 def _as_sent(procedure: str) -> str:
-    """A procedure as the provider receives it: tool output is redacted."""
+    """A procedure as a note sends it: with credentials hidden."""
     from rinari.shared.redaction import redact_text
 
     return redact_text(procedure)
 
 
+def _as_delivered(procedure: str) -> str:
+    """A procedure as an activation result delivers it. The result is redacted
+    over its JSON text (`runtime.agent.tool_message`), where a newline is two
+    characters a secret's value can run into: the procedure is redacted the
+    same way, as a JSON string, and read back."""
+    from rinari.shared.redaction import redact_text
+
+    try:
+        value = json.loads(redact_text(json.dumps(procedure, ensure_ascii=False)))
+    except ValueError:
+        value = None
+    return value if isinstance(value, str) else _as_sent(procedure)
+
+
 def skill_digest(procedure: str) -> str:
-    """Which procedure a delivery carries. Its version is not enough: a skill
-    can be edited without a new one."""
-    return _digest(_as_sent(procedure))
+    """Which procedure a delivery carries, from the text an activation result
+    delivers: `delivery` reads the same text back from one. Its version is
+    not enough: a skill can be edited without a new one."""
+    return _digest(_as_delivered(procedure))
 
 
 def delivery(message: ChatMessage) -> tuple[str, str] | None:
@@ -221,7 +236,8 @@ def delivery(message: ChatMessage) -> tuple[str, str] | None:
         return None
     name, procedure = data.get("name"), data.get("procedure")
     if isinstance(name, str) and isinstance(procedure, str) and procedure:
-        return name, skill_digest(procedure)
+        # Already as delivered: the result was redacted as it entered the chat.
+        return name, _digest(procedure)
     return None
 
 

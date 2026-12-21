@@ -785,6 +785,26 @@ def test_an_active_skill_is_sent_again_once_its_result_is_settled_or_replaced(ap
     assert second in notes[-1].content and "version 1.1.0" in notes[-1].content
 
 
+def test_a_procedure_with_a_credential_is_not_sent_twice():
+    """The activation result is redacted over its JSON text, the digest was taken
+    of the raw procedure: they differed and a second full copy went out."""
+    from rinari.context.keep import delivery, keep_skills, skill_digest
+    from rinari.runtime.agent import tool_message
+    from rinari.tools.definition import ToolResult
+
+    procedure = "# Procedure\n1. Call the API with Authorization: abcdef123456\n2. Check the log.\n"
+    call = ToolCall("a1", "skills.activate", {"name": "s"})
+    data = {"name": "s", "version": "1.0", "procedure": procedure}
+    result = tool_message(call, "skills.activate", ToolResult(True, data=data))
+    assert "abcdef123456" not in result.content
+    assert delivery(result) == ("s", skill_digest(procedure))
+    assert keep_skills([result], [("s", "1.0", procedure)]) == []
+    # A procedure sent again by a note is recognized the same way.
+    [note] = keep_skills([], [("s", "1.0", procedure)])
+    assert "abcdef123456" not in note.content
+    assert keep_skills([note], [("s", "1.0", procedure)]) == []
+
+
 def test_a_compaction_keeps_the_active_procedure_in_the_request(app_ctx):
     service, ctx, caller, _calls, _rebuild = setup(app_ctx)
     procedure = "# Procedure\n" + "\n".join(f"{n}. Keep entry {n} short." for n in range(1, 25))
