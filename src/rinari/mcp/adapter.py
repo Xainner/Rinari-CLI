@@ -172,6 +172,7 @@ def _make_handler(server: str, raw_tool: str):
                 error=ToolErrorInfo(ToolErrorCode.DEPENDENCY_ERROR, "MCP runtime is not available"),
                 origin="mcp",
             )
+        kept = _Keeper(ctx, server)
         try:
             payload = service.invoke(
                 server,
@@ -179,12 +180,79 @@ def _make_handler(server: str, raw_tool: str):
                 arguments or {},
                 project=ctx.project_root,
                 cancellation=getattr(ctx, "cancellation", None),
+                keep=kept,
             )
         except Exception as exc:  # McpError + transport errors
             return ToolResult(ok=False, error=tool_error(exc), origin="mcp")
-        return ToolResult(ok=True, data=payload, origin="mcp")
+        return ToolResult(
+            ok=True,
+            data=payload,
+            origin="mcp",
+            artifacts=tuple(kept.artifacts),
+            images=tuple(kept.images[:MAX_IMAGES_TO_MODEL]),
+        )
 
     return handler
+
+
+#: The images of one result the model looks at in the same step, as it does a
+#: browser capture; the rest are kept as artifacts it can read or present.
+MAX_IMAGES_TO_MODEL = 4
+
+
+class _Keeper:
+    """Keeps what a connector's result carries as bytes (an image, audio, a
+    file) as an artifact of the conversation (2026-12 review): only text was
+    kept before. Images also go to the model, which looks at them as it does
+    a browser capture (a model without vision gets them retired with a note)."""
+
+    def __init__(self, ctx, server: str) -> None:
+        self._ctx = ctx
+        self._server = re.sub(r"[^A-Za-z0-9_-]", "_", server)[:40] or "mcp"
+        self.artifacts: list = []
+        self.images: list = []
+
+    def __call__(self, data: bytes, mime: str, label: str) -> str:
+        import hashlib
+        import mimetypes
+        import tempfile
+        from pathlib import Path
+
+        from rinari.tools.definition import ArtifactRef
+
+        digest = hashlib.sha256(data).hexdigest()
+        extension = mimetypes.guess_extension(mime.split(";", 1)[0].strip()) if mime else None
+        name = f"{self._server}-{label}{extension or '.bin'}"
+        store = getattr(self._ctx, "artifact_store", None)
+        if store is None:
+            folder = Path(self._ctx.artifact_root) / "mcp"
+            folder.mkdir(parents=True, exist_ok=True)
+            path = folder / f"{digest[:16]}-{name}"
+            path.write_bytes(data)
+            uri = f"file://{path}"
+        else:
+            from rinari.artifacts.transfer import import_file
+
+            with tempfile.TemporaryDirectory(prefix="rinari-mcp-") as scratch:
+                draft = Path(scratch) / name
+                draft.write_bytes(data)
+                record = import_file(
+                    store,
+                    self._ctx.session_id,
+                    draft,
+                    expected_hash=digest,
+                    cancellation=getattr(self._ctx, "cancellation", None),
+                    provenance=f"mcp:{self._server}",
+                )
+            path = store._storage_path(record.storage_path)
+            uri = record.uri()
+        kind = "image" if label.startswith("image") else "file"
+        self.artifacts.append(ArtifactRef(uri, path.name, kind))
+        if kind == "image" and mime.startswith("image/"):
+            from rinari.models.images import ImageReference
+
+            self.images.append(ImageReference(uri, path, digest, mime))
+        return uri
 
 
 __all__ = ["facts_of", "mcp_tool_definitions", "tool_error", "tool_name", "with_permissions"]

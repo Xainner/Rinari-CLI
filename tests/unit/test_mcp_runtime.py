@@ -239,7 +239,7 @@ class _FakeInvokeService:
     def __init__(self, payload):
         self.payload = payload
 
-    def invoke(self, server, tool, arguments, project=None, *, cancellation=None):
+    def invoke(self, server, tool, arguments, project=None, *, cancellation=None, keep=None):
         self.cancellation = cancellation
         return self.payload
 
@@ -371,3 +371,149 @@ def test_tool_calls_carry_a_progress_token() -> None:
     call = next(m for m in seen if m.get("method") == "tools/call")
     assert call["params"]["arguments"] == {"x": 1}
     assert str(call["params"]["_meta"]["progressToken"]).startswith("rinari-")
+
+
+# ---------------------------------------------------------------------------
+# 2026-12 review: a result's images, audio and files are not dropped
+# ---------------------------------------------------------------------------
+
+
+class _ContentServer(FakeMcpServer):
+    """Answers every tools/call with the given content items."""
+
+    def __init__(self, content: list[dict]):
+        super().__init__([RO_TOOL])
+        self.content = content
+
+    def handle(self, frame: str) -> str | None:
+        msg = json.loads(frame)
+        if msg.get("method") != "tools/call":
+            return super().handle(frame)
+        result = {"content": self.content}
+        return json.dumps({"jsonrpc": "2.0", "id": msg.get("id"), "result": result})
+
+
+def _b64(data: bytes) -> str:
+    import base64
+
+    return base64.b64encode(data).decode("ascii")
+
+
+def _png() -> bytes:
+    import io
+
+    from PIL import Image
+
+    out = io.BytesIO()
+    Image.new("RGB", (4, 4), "red").save(out, "PNG")
+    return out.getvalue()
+
+
+def _mixed(png: bytes) -> list[dict]:
+    return [
+        {"type": "text", "text": "here it is"},
+        {"type": "image", "data": _b64(png), "mimeType": "image/png"},
+        {"type": "audio", "data": _b64(b"RIFF0000WAVEfmt "), "mimeType": "audio/wav"},
+        {
+            "type": "resource",
+            "resource": {"uri": "file:///report.md", "mimeType": "text/markdown", "text": "# R"},
+        },
+        {
+            "type": "resource",
+            "resource": {
+                "uri": "file:///data.bin",
+                "mimeType": "application/octet-stream",
+                "blob": _b64(b"\x00\x01\x02"),
+            },
+        },
+        {
+            "type": "resource_link",
+            "uri": "file:///big.csv",
+            "name": "big.csv",
+            "mimeType": "text/csv",
+        },
+    ]
+
+
+def _serve(mcp_service, content: list[dict]) -> None:
+    mcp_service.mcp.add("srv1", ["e"])
+    server = _ContentServer(content)
+    mcp_service.mcp._transport_for = lambda row: InProcessTransport(server.handle)
+
+
+def test_a_result_keeps_its_images_audio_and_files(mcp_service, tmp_path):
+    png = _png()
+    _serve(mcp_service, _mixed(png))
+    tool = mcp_tool_definitions("srv1", [McpToolInfo.from_raw(RO_TOOL)])[0]
+    result = tool.handler({}, make_ctx(tmp_path, mcp_service.mcp))
+    assert result.ok, result.error
+    items = result.data["content"]
+    assert [item["type"] for item in items] == [
+        "text",
+        "image",
+        "audio",
+        "resource",
+        "resource",
+        "resource_link",
+    ]
+    image = items[1]
+    assert image["mime_type"] == "image/png" and image["bytes"] == len(png)
+    assert Path(image["artifact"].removeprefix("file://")).read_bytes() == png
+    assert items[2]["artifact"] and items[2]["mime_type"] == "audio/wav"
+    assert items[3] == {
+        "type": "resource",
+        "uri": "file:///report.md",
+        "mime_type": "text/markdown",
+        "text": "# R",
+    }
+    assert items[4]["uri"] == "file:///data.bin" and items[4]["bytes"] == 3
+    assert Path(items[4]["artifact"].removeprefix("file://")).read_bytes() == b"\x00\x01\x02"
+    assert items[5] == {
+        "type": "resource_link",
+        "uri": "file:///big.csv",
+        "name": "big.csv",
+        "mime_type": "text/csv",
+    }
+    # Kept as artifacts; the image also goes to the model, never as base64 text.
+    assert [ref.kind for ref in result.artifacts] == ["image", "file", "file"]
+    assert [ref.mime for ref in result.images] == ["image/png"]
+    assert _b64(png) not in json.dumps(result.data)
+
+
+def test_a_result_keeps_its_media_in_the_conversation_store(mcp_service, app_ctx, tmp_path):
+    import dataclasses
+
+    from rinari.artifacts.store import ArtifactStore
+
+    png = _png()
+    _serve(mcp_service, _mixed(png)[:2])
+    tool = mcp_tool_definitions("srv1", [McpToolInfo.from_raw(RO_TOOL)])[0]
+    ctx = dataclasses.replace(
+        make_ctx(tmp_path, mcp_service.mcp), artifact_store=ArtifactStore(app_ctx)
+    )
+    result = tool.handler({}, ctx)
+    assert result.ok, result.error
+    uri = result.data["content"][1]["artifact"]
+    assert uri.startswith("artifact://") and result.images[0].uri == uri
+    assert result.images[0].path.read_bytes() == png
+
+
+def test_a_caller_that_keeps_no_files_still_hears_what_came(mcp_service):
+    png = _png()
+    _serve(mcp_service, _mixed(png))
+    payload = mcp_service.mcp.invoke("srv1", "read_thing", {})
+    image = payload["content"][1]
+    assert image["type"] == "image" and image["note"].startswith("not kept")
+    assert image["bytes"] > 0 and "artifact" not in image
+    assert payload["content"][3]["uri"] == "file:///report.md"
+
+
+def test_a_result_with_too_many_files_names_the_rest(mcp_service, tmp_path):
+    png = _png()
+    _serve(mcp_service, [{"type": "image", "data": _b64(png), "mimeType": "image/png"}] * 10)
+    tool = mcp_tool_definitions("srv1", [McpToolInfo.from_raw(RO_TOOL)])[0]
+    result = tool.handler({}, make_ctx(tmp_path, mcp_service.mcp))
+    items = result.data["content"]
+    assert sum("artifact" in item for item in items) == 8
+    assert all(item["note"].startswith("not kept") for item in items[8:])
+    assert len(result.images) == 4

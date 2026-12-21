@@ -1711,6 +1711,16 @@ Every important result should be traceable to:
 - `mcp.read_resource`
 - `mcp.subscribe`
 
+El resultado de una herramienta de un conector conserva cada elemento
+(revisión 2026-12): el texto queda como texto; una imagen, un audio o un
+archivo incrustado (`resource` con `blob`) se guarda como artefacto de la
+conversación (`artifact` con su dirección, `mime_type`, `bytes`) y nunca va
+como base64; las imágenes (hasta 4 por resultado) llegan además al modelo,
+como una captura del navegador. Un `resource` con texto conserva `uri` y
+`text`, y un `resource_link` su `uri` y `name`. Más allá de 8 elementos o de
+16 MiB por elemento, o en un llamador que no guarda archivos (bandejas,
+tareas programadas), el elemento se nombra con su tipo, su tamaño y `note`.
+
 ---
 
 ## 44. Plugins & Connectors
