@@ -35,6 +35,7 @@ from rinari.context.tokens import (
     estimate_tokens,
     pressure,
 )
+from rinari.memory.forgotten import PREVIEW_CHARS
 from rinari.models.types import ChatMessage, ModelRequest, StopReason, ToolCall, Usage
 from rinari.prompts.assembler import AssemblerContext, PromptAssembler
 from rinari.runtime.budget import NETWORK_CALLS as NETWORK_CALLS_DIM
@@ -494,7 +495,7 @@ class AgentLoop:
                 ctx.model_ref = primary
         loop = loop if loop is not None else LoopDetector()
         governor = governor if governor is not None else TurnGovernor()
-        started_payload: dict = {"preview": user_message[:200]}
+        started_payload: dict = {"preview": user_message[:PREVIEW_CHARS]}
         if turn_index is not None:
             started_payload["turn_index"] = turn_index
         self._emit(ctx.session_id, EVENT_TURN_STARTED, started_payload)

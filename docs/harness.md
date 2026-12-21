@@ -3274,6 +3274,20 @@ memory.propose
   (`forget_place`) — forgets the fact: what it had replaced stays retired,
   including chains written before 0.4.6. Forgetting a record that was itself
   replaced (B of A→B→C) removes it and nothing else, even as an Undo.
+- What was forgotten is in nothing that reads the conversation later
+  (`memory/forgotten.py`). Forgetting a fact marks the owner's message it came
+  from, and its whole turn leaves with it: the reply, the tool calls and every
+  event, also the runtime's own (`AgentTurnStarted`, `ToolRequested`…), which
+  carry no turn id and are told by the message their turn starts with (what
+  cannot be told is left out). It holds for the next requests, `session.history`,
+  the exports (`session.review.export`, `rinari session export`, `rinari logs
+  export`), what `rinari.sessions` and `rinari.session` show another
+  conversation, and the diary, whose days already kept are written again. An
+  automatic title made from it is left out of the exports; one the owner wrote
+  is not.
+- Deleting a conversation is not forgetting what it said: importing a document
+  exported before brings it back, without the messages forgotten one by one
+  since then, and the import says how many it left out.
 - Candidate rows keep `scope` and `project_root` (migration 0044); project
   records gained `revision` and are listed/edited through `memory.list|search
   {scope: user|project|all, kind?, project_root?}`, `memory.update` and

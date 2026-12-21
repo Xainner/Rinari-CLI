@@ -22,9 +22,11 @@ import hashlib
 import json
 import re
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from typing import Any
 
 from rinari.application.context import AppContext
+from rinari.memory.forgotten import Readable, readable, visible_messages
 from rinari.shared.clock import now_iso
 from rinari.shared.errors import ConflictError, InvalidUsageError, NotFoundError
 from rinari.shared.redaction import REDACTED, redact_text
@@ -1098,7 +1100,16 @@ class MemoryService:
             self.repo.ledger_advance()
         for session_id in source_sessions:
             self.invalidate_compact_state(session_id)
+        self._drop_from_diary()
         return forgotten
+
+    def _drop_from_diary(self) -> None:
+        """The diary keeps each past day as it was told: those that told
+        something forgotten now are written again without it."""
+        from rinari.application import diary
+
+        with contextlib.suppress(Exception):
+            diary.drop_forgotten(self._ctx)
 
     # -- selective extraction and conversation privacy -------------------------
 
@@ -1910,6 +1921,8 @@ class MemoryService:
         with self.repo._db.transaction():
             # Only the owner's messages are memory sources: a tombstone per
             # assistant/tool message only grew the ledger (thousands of rows).
+            # Its time is the deletion's: these were not forgotten one by one,
+            # so a document written before brings them back (`forgotten_before_deletion`).
             for message in self._ctx.message_repo.list(session_id):
                 if message.role == "user":
                     self.repo.source_suppression_insert(session_id, message.id, now)
@@ -1935,45 +1948,25 @@ class MemoryService:
         suppressed = self.repo.suppressed_message_ids(records[0].session_id) if records else set()
         if not suppressed:
             return records, 0
-        kept = []
-        redacted = 0
-        hidden_turns: set[str] = set()
-        for record in records:
-            if record.id in suppressed:
-                redacted += 1
-                if record.turn_id:
-                    hidden_turns.add(record.turn_id)
-                continue
-            # A harness note travels as a user message (the turn's clock, the
-            # tools it needs) but is not the owner's: it belongs to the hidden
-            # turn and must not reopen it for the reply that follows.
-            harness = (getattr(record, "origin", None) or {}).get("kind") == "harness"
-            if record.turn_id in hidden_turns and (record.role != "user" or harness):
-                redacted += 1
-                continue
-            if record.role == "user":
-                hidden_turns.discard(record.turn_id)
-            kept.append(record)
-        return kept, redacted
+        kept = visible_messages(records, suppressed)
+        return kept, len(records) - len(kept)
 
-    def redact_for_export(self, records: list) -> tuple[list, set[str]]:
-        """What may leave the Engine: the history without what the owner had
-        forgotten (`redact_history`), and the turns that hid it, whose events
-        carry the same words (the user message, the answer, tool arguments).
-        The state notes lose the memory lines no live record holds any more,
-        as the conversation's own requests do (`context.keep.retire_memory`):
-        a memory shown in one turn and forgotten later is not exported."""
-        kept, redacted = self.redact_history(records)
-        kept = self._without_retired_memory(kept)
-        if not redacted:
-            return kept, set()
-        kept_ids = {record.id for record in kept}
-        hidden = {
-            record.turn_id
-            for record in records
-            if record.id not in kept_ids and getattr(record, "turn_id", None)
-        }
-        return kept, hidden
+    def without_forgotten(
+        self, session_id: str, records: list, events: list = (), title: str | None = None
+    ) -> Readable:
+        """The history without what the owner had forgotten: `redact_history`'s
+        messages, without the events of those turns, which carry the same words
+        (the message, the answer, tool arguments), and whether the conversation's
+        automatic title may be one of them (memory/forgotten.py)."""
+        return readable(records, events, self.repo.suppressed_message_ids(session_id), title)
+
+    def redact_for_export(self, session: Any, records: list, events: list) -> Readable:
+        """What may leave the Engine (`without_forgotten`). The state notes also
+        lose the memory lines no live record holds any more, as the
+        conversation's own requests do (`context.keep.retire_memory`): a memory
+        shown in one turn and forgotten later is not exported."""
+        view = self.without_forgotten(session.id, records, events, session.title)
+        return replace(view, messages=self._without_retired_memory(view.messages))
 
     def _without_retired_memory(self, records: list) -> list:
         """Stored messages whose state notes carry only memory still held."""
@@ -2116,10 +2109,13 @@ class MemoryService:
                 current = self.repo.control(session_id)
                 rank = {"auto": 0, "excluded": 1, "deleted": 2}
                 if current is None or rank[mode] >= rank.get(current.get("mode", "auto"), 0):
+                    # A deletion keeps its own time: its messages carry the same
+                    # one, which tells them from those forgotten before it.
+                    at = row.get("deleted_at") if mode == "deleted" else None
                     self.repo.set_control(
                         session_id,
                         mode,
-                        row.get("excluded_at") or row.get("deleted_at") or self._now(),
+                        at or row.get("excluded_at") or row.get("deleted_at") or self._now(),
                     )
                 if mode in ("excluded", "deleted"):
                     messages = self._ctx.message_repo.list(session_id)
@@ -2179,6 +2175,7 @@ class MemoryService:
             applied = self.repo.ledger_set_max(watermark)
         for session_id in source_sessions_to_refresh:
             self.invalidate_compact_state(session_id)
+        self._drop_from_diary()
         return {
             "ledger_digest": input_digest,
             "state_digest": self.privacy_ledger_digest(self.export_privacy_ledger()),

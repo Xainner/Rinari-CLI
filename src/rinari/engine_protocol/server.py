@@ -58,6 +58,7 @@ from rinari.engine_protocol.snapshots import (
 )
 from rinari.engine_protocol.turns import TurnManager
 from rinari.engine_protocol.workspace import InvalidGitError, git_diff, git_files
+from rinari.memory.forgotten import starts_turn
 from rinari.models.router import ModelRouter
 from rinari.projects.detector import is_home_root
 from rinari.projects.git_head import HEADS
@@ -1495,12 +1496,15 @@ class EngineServer:
         # The page may start inside a turn whose user message was forgotten:
         # that turn's first rows come along so the redaction sees them.
         lead = []
-        if window and window[0].turn_id and window[0].role != "user":
-            lead = [
-                row
-                for row in repo.list_for_turns(record.id, [window[0].turn_id])
-                if row.seq < window[0].seq
-            ]
+        if window and not starts_turn(window[0]):
+            if window[0].turn_id:
+                lead = [
+                    row
+                    for row in repo.list_for_turns(record.id, [window[0].turn_id])
+                    if row.seq < window[0].seq
+                ]
+            elif opener := repo.last_sent_before(record.id, window[0].seq):
+                lead = [opener]
         kept, redacted = self._services.memory.redact_history([*lead, *window])
         first = window[0].seq if window else None
         kept = [row for row in kept if first is None or row.seq >= first]

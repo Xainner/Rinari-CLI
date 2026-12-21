@@ -28,6 +28,7 @@ import json
 from typing import Any
 
 from rinari import presence
+from rinari.application import diary
 from rinari.engine_protocol.message_desk import NOT_CONFIRMED
 from rinari.shared.clock import now_iso
 
@@ -61,6 +62,8 @@ def _rows(ctx: Any, table: str, order: str, limit: int | None) -> list[dict[str,
 
 def collect(ctx: Any, memory: Any) -> dict[str, Any]:
     """Everything that is her outside her conversation, to put in the package."""
+    with contextlib.suppress(Exception):
+        diary.drop_forgotten(ctx)
     state: dict[str, Any] = {"version": STATE_VERSION}
     for name, (table, order, limit) in _TABLES.items():
         state[name] = _rows(ctx, table, order, limit)

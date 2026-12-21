@@ -5,7 +5,8 @@ built from what the conversations recorded (each turn: what was asked and how
 it ended) and from what Presencia did on her own. Nothing is invented and no
 model is called: the model tells it in its own words. A past day is kept once
 it is read, or when Presencia starts her first turn of a new day, so the entry
-outlives the chats it names. Today is always read live.
+outlives the chats it names. Today is always read live. What the owner had
+forgotten is not told: neither live nor in the days kept before (`drop_forgotten`).
 """
 
 from __future__ import annotations
@@ -77,11 +78,21 @@ def _who(payload: dict[str, Any]) -> str:
     return source
 
 
+_FORGOTTEN = (
+    "FROM memory_source_suppressions f JOIN session_messages m "
+    "ON m.session_id = f.session_id AND m.id = f.message_id"
+)
+
+
 def build(ctx: Any, day: date) -> dict[str, Any]:
     """What the day's conversations recorded, from the events."""
     start, end = _bounds(day)
+    forgotten = {
+        (row["session_id"], row["turn_id"])
+        for row in ctx.db.query(f"SELECT DISTINCT m.session_id, m.turn_id {_FORGOTTEN}", [])
+    }
     rows = ctx.db.query(
-        "SELECT e.session_id, e.type, e.payload_json, e.created_at, s.title, s.kind, "
+        "SELECT e.session_id, e.turn_id, e.type, e.payload_json, e.created_at, s.title, s.kind, "
         "s.lineage_kind, p.canonical_root FROM session_events e "
         "JOIN sessions s ON s.id = e.session_id "
         "LEFT JOIN projects p ON p.id = s.project_id "
@@ -92,6 +103,8 @@ def build(ctx: Any, day: date) -> dict[str, Any]:
     )
     chats: dict[str, dict[str, Any]] = {}
     for row in rows:
+        if row["turn_id"] and (row["session_id"], row["turn_id"]) in forgotten:
+            continue
         try:
             payload = json.loads(row["payload_json"] or "{}")
         except ValueError:
@@ -160,11 +173,45 @@ def entry(ctx: Any, day: date) -> dict[str, Any]:
             pass
     value = build(ctx, day)
     if value["chats"] or value["alone"]:
-        ctx.db.execute(
-            "INSERT OR REPLACE INTO presence_diary(day, entry_json, created_at) VALUES (?, ?, ?)",
-            [day.isoformat(), json.dumps(value, ensure_ascii=False), iso_utc(ctx.clock.now())],
-        )
+        _keep(ctx, day, value)
     return {**value, "kept": True}
+
+
+def _keep(ctx: Any, day: date, value: dict[str, Any]) -> None:
+    ctx.db.execute(
+        "INSERT OR REPLACE INTO presence_diary(day, entry_json, created_at) VALUES (?, ?, ?)",
+        [day.isoformat(), json.dumps(value, ensure_ascii=False), iso_utc(ctx.clock.now())],
+    )
+
+
+def drop_forgotten(ctx: Any) -> None:
+    """Write again, without it, the kept days that told something forgotten since."""
+    late: dict[str, str] = {}
+    for row in ctx.db.query(f"SELECT m.created_at AS sent, f.created_at AS at {_FORGOTTEN}", []):
+        try:
+            sent = datetime.fromisoformat(str(row["sent"]).replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        day = sent.astimezone().date().isoformat()
+        late[day] = max(late.get(day, ""), str(row["at"]))
+    for day, at in late.items():
+        row = ctx.db.query_one(
+            "SELECT entry_json FROM presence_diary WHERE day = ? AND created_at <= ?", [day, at]
+        )
+        if row is None:
+            continue
+        try:
+            before = json.loads(row["entry_json"])
+        except ValueError:
+            before = {}
+        value = build(ctx, date.fromisoformat(day))
+        # Chats deleted since are only told here: they stay as they were kept.
+        value["chats"] += [
+            chat
+            for chat in before.get("chats") or []
+            if ctx.session_repo.get(chat["session_id"]) is None
+        ]
+        _keep(ctx, date.fromisoformat(day), {**value, "alone": before.get("alone") or []})
 
 
 def keep_yesterday(ctx: Any) -> None:
@@ -199,6 +246,7 @@ def read(
     query: Any = None,
 ) -> dict[str, Any]:
     """One day, a span of days (`day` to `until`), or the days where `query` appears."""
+    drop_forgotten(ctx)
     needle = " ".join(str(query or "").split()).lower()
     if needle:
         last = parse_day(until or day or "today", ctx)

@@ -95,7 +95,10 @@ def export(
     """Export a session's events as JSON lines."""
     with services(ctx) as s:
         record = _pick_session(s, session_id, None)
-        events = s.ctx.event_repo.list(record.id)
+        # A file leaves this home: without what the owner had forgotten.
+        events = s.memory.redact_for_export(
+            record, s.ctx.message_repo.list(record.id), s.ctx.event_repo.list(record.id)
+        ).events
         lines = [json.dumps(_event_row(e), sort_keys=True, default=str) for e in events]
         payload = "\n".join(lines) + "\n"
         if out:

@@ -18,7 +18,7 @@ from rinari.application.config import writer
 from rinari.cli.deps import app_context, is_json, services, with_error_handling
 from rinari.cli.output import emit_json, success_envelope
 from rinari.cli.serializers import session_dict
-from rinari.cli.session_export import export_session, import_session
+from rinari.cli.session_export import export_session, forgotten_note, import_document
 from rinari.shared.errors import ConfigurationError, InvalidUsageError
 
 export_app = typer.Typer(help="Export state as portable documents.", no_args_is_help=True)
@@ -152,11 +152,14 @@ def import_session_cmd(
     if not Path(path).is_file():
         raise InvalidUsageError(f"File not found: {path}")
     with services(ctx) as s:
-        record = import_session(s, Path(path).read_text(encoding="utf-8"))
+        result = import_document(s, Path(path).read_text(encoding="utf-8"))
+        record, left_out = result.record, forgotten_note(result.forgotten)
         if is_json(ctx):
-            emit_json(success_envelope("import.session", session_dict(record)))
+            emit_json(success_envelope("import.session", session_dict(record), left_out))
             return
         typer.echo(f"imported {record.id} ({record.kind})")
+        for line in left_out:
+            typer.echo(line)
 
 
 @import_app.command("config")

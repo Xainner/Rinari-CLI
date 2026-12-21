@@ -3,7 +3,8 @@
 Model tools cannot read the engine home, so questions such as "what happened in
 session X" had no direct path: the model had to improvise shell and SQL over
 several calls. These views answer in one call each, with bounded, redacted,
-presentation-safe data built from what the engine already persists.
+presentation-safe data built from what the engine already persists. What the
+owner had forgotten in a conversation is not in them (memory/forgotten.py).
 
 Turns are rebuilt from both event layers: the desktop activity events
 (`turn.*`, `model.*`, `tool.*`, `usage.updated`) carry a turn id; the harness
@@ -20,6 +21,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
+from rinari.memory.forgotten import readable, starts_turn
 from rinari.shared.redaction import redact_text
 
 PREVIEW = 240
@@ -321,8 +323,12 @@ class Introspection:
     def _sessions_with_text(self, needle: str) -> set[str]:
         escaped = needle.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         rows = self._ctx.db.query(
-            "SELECT DISTINCT session_id FROM session_messages "
-            "WHERE lower(content) LIKE ? ESCAPE '\\' LIMIT 500",
+            "SELECT DISTINCT m.session_id FROM session_messages m "
+            "WHERE lower(m.content) LIKE ? ESCAPE '\\' AND NOT EXISTS ("
+            "SELECT 1 FROM memory_source_suppressions f JOIN session_messages o "
+            "ON o.session_id = f.session_id AND o.id = f.message_id "
+            "WHERE f.session_id = m.session_id AND (o.id = m.id OR o.turn_id = m.turn_id)"
+            ") LIMIT 500",
             [f"%{escaped}%"],
         )
         return {row["session_id"] for row in rows}
@@ -430,6 +436,11 @@ class Introspection:
 
     def _turns(self, session_id: str) -> list[_Turn]:
         events = self._ctx.event_repo.list(session_id, types=TURN_EVENTS)
+        messages = None
+        forgotten = self._ctx.memory_repo.suppressed_message_ids(session_id)
+        if forgotten:
+            view = readable(self._ctx.message_repo.list(session_id), events, forgotten)
+            messages, events = view.messages, view.events
         turns: list[_Turn] = []
         by_id: dict[str, _Turn] = {}
         current: _Turn | None = None
@@ -465,25 +476,31 @@ class Introspection:
                 continue
             target.events.append(event)
             _apply(target, event.type, payload, event.created_at)
-        self._answers_from_messages(session_id, turns)
+        self._answers_from_messages(session_id, turns, messages)
         return turns
 
-    def _answers_from_messages(self, session_id: str, turns: list[_Turn]) -> None:
+    def _answers_from_messages(
+        self, session_id: str, turns: list[_Turn], messages: list[Any] | None = None
+    ) -> None:
         """The answer of turns whose events carry no content (the terminal never emits it).
 
-        Desktop messages name their turn; terminal ones are grouped from each
-        user message and paired with the terminal turns from the latest back.
+        Desktop messages name a turn the events know; the terminal's are grouped
+        from each message someone sent (not the harness's notes) and paired with
+        the terminal turns from the latest back.
         """
         if all(turn.answer for turn in turns):
             return
+        known = {turn.id for turn in turns}
         by_turn: dict[str, str] = {}
         groups: list[dict[str, str | None]] = []
-        for message in self._ctx.message_repo.list(session_id):
+        if messages is None:
+            messages = self._ctx.message_repo.list(session_id)
+        for message in messages:
             text = (message.content or "").strip()
-            if message.turn_id:
+            if message.turn_id in known:
                 if message.role == "assistant" and text:
                     by_turn[message.turn_id] = message.content
-            elif message.role == "user":
+            elif starts_turn(message):
                 groups.append({"answer": None})
             elif message.role == "assistant" and text and groups:
                 groups[-1]["answer"] = message.content

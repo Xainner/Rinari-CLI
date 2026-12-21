@@ -295,6 +295,17 @@ class MemoryRepository:
         )
         return {str(row["message_id"]) for row in rows}
 
+    def forgotten_before_deletion(self, session_id: str) -> set[str]:
+        """`suppressed_message_ids` without the marks deleting the conversation
+        left on every owner message, whose time is the deletion's."""
+        rows = self._db.query(
+            "SELECT s.message_id FROM memory_source_suppressions s "
+            "LEFT JOIN memory_conversation_controls c ON c.session_id = s.session_id "
+            "WHERE s.session_id = ? AND (c.deleted_at IS NULL OR s.created_at < c.deleted_at)",
+            (session_id,),
+        )
+        return {str(row["message_id"]) for row in rows}
+
     def control(self, session_id: str) -> dict | None:
         row = self._db.query_one(
             "SELECT * FROM memory_conversation_controls WHERE session_id = ?", (session_id,)

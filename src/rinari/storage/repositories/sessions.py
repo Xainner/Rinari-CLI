@@ -551,6 +551,17 @@ class SessionMessageRepository:
         rows = self._db.query(sql, params)
         return [_message_to_record(r) for r in reversed(rows)]
 
+    def last_sent_before(self, session_id: str, seq: int) -> SessionMessageRecord | None:
+        """The latest message someone sent before `seq` (not a harness note): what
+        opened the turn of a row that has no turn id (an imported one)."""
+        row = self._db.query_one(
+            "SELECT * FROM session_messages WHERE session_id = ? AND seq < ? AND role = 'user' "
+            "AND COALESCE(json_extract(origin_json, '$.kind'), '') != 'harness' "
+            "ORDER BY seq DESC LIMIT 1",
+            (session_id, seq),
+        )
+        return _message_to_record(row) if row else None
+
     def list_for_turns(
         self, session_id: str, turn_ids: Sequence[str]
     ) -> list[SessionMessageRecord]:
