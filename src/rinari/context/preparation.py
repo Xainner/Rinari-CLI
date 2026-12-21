@@ -17,6 +17,7 @@ from rinari.context.compact_state import (
     merge_evidence,
 )
 from rinari.context.continuity import contradictions, repair_request
+from rinari.context.keep import missing_instructions
 from rinari.context.projection import (
     ContextPreparationError,
     latest_exchange,
@@ -410,6 +411,12 @@ def prepare(service, ctx, request, caller, rebuild, emit, cancel):
         )
         projected = dataclasses.replace(ctx, history=tail, compact_state_text=render(state))
         replacement = rebuild(projected)
+        if missing_instructions(history, replacement.messages):
+            # Checked on the request itself (keep.py): the instruction the
+            # tail protects must reach it, whatever shaped it on the way.
+            raise ContextPreparationError(
+                "Compaction would leave the latest instruction out of the request."
+            )
         after = request_size(replacement)
         if ctx.compaction_reason == "manual" and after >= used:
             # A short history can summarize into as much text as it had:
