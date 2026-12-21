@@ -992,6 +992,7 @@ class AgentLoop:
                     ctx.history.append(
                         ChatMessage.harness(_DELEGATED_RETURNED + subagent_results, "subagents")
                     )
+                    _delivered(subagent_results)
                 if steered:
                     self._append_steering(ctx, steered)
                 if subagent_results or steered:
@@ -1089,6 +1090,8 @@ class AgentLoop:
                 calls = others + finish_calls
             round_results: list = []
             round_nudges: list = []
+            # What delegated work brought back, read once the nudges are in.
+            round_returned: list = []
 
             def prepare_call(
                 call,
@@ -1099,6 +1102,7 @@ class AgentLoop:
                 via_door=via_door,
                 round_results=round_results,
                 round_nudges=round_nudges,
+                round_returned=round_returned,
                 early=early,
             ):
                 nonlocal tool_calls_requested, tool_calls_executed, tool_calls_rejected
@@ -1135,6 +1139,7 @@ class AgentLoop:
                         round_nudges.append(
                             ChatMessage.harness(_DELEGATED_RETURNED + returned, "subagents")
                         )
+                        round_returned.append(returned)
                     elif not language_asked and _foreign_script(
                         ctx.history, finish_answer(call.arguments)
                     ):
@@ -1479,6 +1484,8 @@ class AgentLoop:
                 )
                 if finished is None:
                     ctx.history.extend(round_nudges)
+                    for returned in round_returned:
+                        _delivered(returned)
                     if ask_opening:
                         ctx.history.append(ChatMessage.harness(_OPENING_REMINDER, "opening"))
                     if ctx.checklist_reminder is not None:
@@ -2527,6 +2534,15 @@ def _non_latin_share(text: str) -> tuple[int, float]:
         return 0, 0.0
     other = sum(1 for c in letters if any(lo <= ord(c) <= hi for lo, hi in _NON_LATIN))
     return len(letters), other / len(letters)
+
+
+def _delivered(returned) -> None:
+    """Mark what delegated work brought back as read, now that it is in the
+    conversation the model reads (a plain text from another collector has
+    nothing to mark)."""
+    mark = getattr(returned, "delivered", None)
+    if callable(mark):
+        mark()
 
 
 def _foreign_script(history: Any, answer: str | None) -> bool:

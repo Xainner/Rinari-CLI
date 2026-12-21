@@ -416,6 +416,89 @@ def test_a_subagent_past_its_deadline_is_said_once_and_the_answer_goes(env):  # 
     assert "ran past its deadline and was stopped" in seen
 
 
+class _Delegated:
+    """An orchestrator with runs that report (`A`, `C`) and one stuck past its
+    deadline (`stuck`), which ignores its cancellation until released."""
+
+    def __init__(self, *objectives, deadline=0.2):
+        import threading
+
+        from rinari.agents.orchestrator import AgentOrchestrator, AgentResult
+
+        self.release = threading.Event()
+
+        class Runner:
+            def run(runner, spec):
+                if spec.objective == "stuck":
+                    self.release.wait(timeout=5)
+                return AgentResult(
+                    agent="explore",
+                    objective=spec.objective,
+                    status="completed",
+                    summary=f"report of {spec.objective}",
+                )
+
+        self.orch = AgentOrchestrator(Runner())
+        self.ids = {
+            objective: self.orch.spawn(
+                "explore", objective, timeout_s=deadline if objective == "stuck" else 600.0
+            )
+            for objective in objectives
+        }
+
+    def wire(self, ctx):
+        ctx.collect_subagent_results = self.orch.collect_for_final
+        ctx.collect_agent_notices = self.orch.completion_notices
+
+
+def test_a_run_past_its_deadline_does_not_lose_the_reports_of_the_others():
+    """With A done, B stuck and C done, the stuck run raised and A, already
+    marked delivered, was lost with C (2026-12 review)."""
+    import json
+
+    from rinari.runtime.cancellation import CancellationToken
+
+    work = _Delegated("A", "stuck", "C")
+    try:
+        returned = work.orch.collect_for_final(CancellationToken())
+        items = {item["agent_id"]: item for item in json.loads(returned)}
+        assert items[work.ids["A"]]["summary"] == "report of A"
+        assert items[work.ids["C"]]["summary"] == "report of C"
+        assert items[work.ids["stuck"]]["status"] == "timeout"
+        assert "ran past its deadline" in items[work.ids["stuck"]]["summary"]
+        # Nothing is marked before the model has it: the same comes back.
+        assert not work.orch.result_delivered(work.ids["A"])
+        assert work.orch.collect_for_final(CancellationToken()) == returned
+        returned.delivered()
+        assert work.orch.result_delivered(work.ids["A"])
+        assert work.orch.result_delivered(work.ids["C"])
+        # Each report once, and the stuck run named once.
+        assert work.orch.collect_for_final(CancellationToken()) is None
+    finally:
+        work.release.set()
+
+
+def test_the_reports_of_the_others_reach_the_model_once_with_the_late_one_named(env):  # noqa: F811
+    work = _Delegated("A", "stuck", "C")
+    work.wire(env["ctx"])
+    try:
+        model, loop, _, _ = _loop(
+            env,
+            [
+                ModelResponse(content="", tool_calls=(_finish(call_id="f1"),)),
+                ModelResponse(content="", tool_calls=(_finish(call_id="f2"),)),
+            ],
+        )
+        result = loop.turn(env["ctx"], "Revisa el proyecto con tus agentes")
+    finally:
+        work.release.set()
+    assert result.content == SUMMARY and len(model.requests) == 2
+    seen = " ".join(m.content or "" for m in model.requests[1].messages)
+    assert seen.count("report of A") == 1 and seen.count("report of C") == 1
+    assert "ran past its deadline" in seen and "has finished" not in seen
+    assert work.orch.result_delivered(work.ids["A"])
+
+
 # -- 2026-12 review: a translation the user asked for is not rewritten ------------------
 
 TRANSLATE = "Traduce al chino el párrafo sobre los módulos y el modo multijugador"
