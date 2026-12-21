@@ -153,6 +153,11 @@ def _arrived(
         row["undo_json"] = "[]"
         if row.get("status") == "running":
             row["status"] = "interrupted"
+    if name == "replies" and row.get("status") == "sending":
+        # It may or may not have gone before she moved: never sent again on
+        # its own, the owner decides (presence_reply_check_v1).
+        row["status"] = "unconfirmed"
+        row["error"] = "not known whether it went: she moved while it was being sent"
     return row
 
 

@@ -501,6 +501,12 @@ CAPABILITIES: dict[str, bool] = {
     # from before is bound to the first call it covers. schedule.grant keeps
     # the card's rule_id and binding (optional approval_id picks the card).
     "grant_binding_v1": True,
+    # Presencia's replies keep where they go: an approved one whose
+    # conversation changed goes back to pending (error says what changed), and
+    # one whose send is not known is `unconfirmed` (never resent on its own).
+    # presenceReply.destination; presence.proposal.resolve takes mark_sent, and
+    # send/discard on an unconfirmed reply.
+    "presence_reply_check_v1": True,
 }
 
 

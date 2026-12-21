@@ -5432,8 +5432,11 @@ when it looks important). A group is answered only by a rule that names it.
   host). Only a rise in a page's unread count is news; a fall only lowers the
   mark. `baseline: true`, for when the host starts watching a page, sets the
   mark without news.
-- `presence.proposal.resolve {proposal_id, action: send|discard, text?}` →
-  `{proposal}`. `text` replaces her reply before it goes out.
+- `presence.proposal.resolve {proposal_id, action: send|discard|mark_sent,
+  text?}` → `{proposal}`. `text` replaces her reply before it goes out. On an
+  `unconfirmed` reply (`presence_reply_check_v1`): `mark_sent` (the owner saw
+  it went), `send` (again, now) or `discard`. Sending again what came back
+  accepts the conversation as it is now.
 
 **How it runs:**
 - **News.** News becomes a `message.received` event, kept as one row per
@@ -5444,8 +5447,24 @@ when it looks important). A group is answered only by a rule that names it.
   `presence.attention {kind: proposal}`, except in quiet hours.
 - **Sending.** An approved reply wakes her again to send exactly that text,
   through the page or the connector's own tools. She records what she sent.
+- **Where it goes** (`presence_reply_check_v1`). A reply keeps where it was
+  proposed: the tab, its page and origin (or the other computer, or the
+  connector) and who it answers. Right before she sends an approved one,
+  `messages.check` with its `proposal_id` compares them with what is open now.
+  If anything changed it goes back to `pending`, with `error` saying what
+  changed and `presence.attention {kind: proposal}`: one tap approves it
+  again. `presenceReply.destination` (`url`, `origin`, `target_id`,
+  `environment`, `server`, `tool`; null once it is sent, discarded or failed)
+  says where to look.
+- **Not confirmed.** A send whose outcome is not known is `unconfirmed`, with
+  `error` saying why and `presence.attention {kind: proposal}`: her turn
+  ended, failed or was stopped before she recorded it, the Engine restarted
+  while it was being sent, she moved meanwhile, or she says she sent it
+  somewhere that did not look like the approved conversation. It is never sent
+  again on its own and never pruned; the owner decides with
+  `presence.proposal.resolve`.
 - **The brake.** Per person, she sends at most `max_in_row` replies of her own
-  in an hour.
+  in an hour. Names are compared without case or accents, as in the rules.
 
 **Her tools** (on demand, only in her conversation, loaded in the turns the
 desk starts):
@@ -5454,7 +5473,10 @@ desk starts):
   another computer: open there, read with `environment.use` (or not usable
   from here now). Her runtime facts name the enabled inboxes (`inboxes`), so
   asked to check one by its name she reads it there, not in a desktop app.
-- `messages.check`, `messages.propose` and `messages.sent`.
+- `messages.check`, `messages.propose` and `messages.sent`. `target_id` (her
+  tab) in `messages.propose` keeps where a reply goes, and `messages.check`
+  with `proposal_id` and `target_id` returns `ready` (send now) or `ready:
+  false` with `changed` (it went back to the owner).
 
 ## Conversation by voice (`voice_conversation_v1`, idea-conversacion.md)
 

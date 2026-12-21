@@ -18,6 +18,7 @@ import pytest
 from rinari import presence_messages
 from rinari.application.provider_service import AddProviderInput
 from rinari.application.services import build_services
+from rinari.engine_protocol import presence_travel
 from rinari.engine_protocol.server import EngineServer
 from rinari.shared.errors import InvalidUsageError
 
@@ -463,6 +464,17 @@ def test_check_gives_the_rule_and_the_brake(server) -> None:
     assert [r["how"] for r in replies] == ["auto", "auto"]
 
 
+def test_the_brake_counts_a_person_however_the_name_is_written(server) -> None:
+    _presence(server)
+    inbox_id = _page(server, {"who": "Ana", "mode": "auto"})
+    _setup(server, max_in_row=2)
+    desk = server._turns.autonomy.messages
+    for who in ("Ána", "ANA"):
+        desk.call(HERS, "messages.sent", {"inbox_id": inbox_id, "who": who, "text": "ok"}, False)
+    check = desk.call(HERS, "messages.check", {"inbox_id": inbox_id, "who": "ana"}, False)
+    assert check["replies_on_your_own_last_hour"] == 2 and check["may_send"] is False
+
+
 def test_a_proposal_waits_for_the_owner_who_sends_it_changed(server) -> None:
     _presence(server)
     seen = _attention(server)
@@ -517,6 +529,208 @@ def test_a_discarded_proposal_never_wakes_her(server) -> None:
     )
     server._turns.autonomy.tick()
     assert started == [] and desk.message(proposal["id"])["status"] == "discarded"
+
+
+# -- where an approved reply goes ------------------------------------------------------
+
+
+class _Tabs:
+    """Her browser as the desk sees it: the tabs, and the document in each
+    (a reload or another page is another one)."""
+
+    def __init__(self, **tabs: tuple[str, float]) -> None:
+        self.tabs = dict(tabs)
+
+    def targets(self) -> list[dict]:
+        return [{"target_id": k, "title": "", "url": url} for k, (url, _) in self.tabs.items()]
+
+    def evaluate(self, target_id: str, expression: str, **_kwargs) -> dict:
+        assert expression == "performance.timeOrigin"
+        return {"value": self.tabs[target_id][1]}
+
+
+def _approved(server, inbox_id: str, browser: _Tabs, *, tab: str = "t1", who: str = "Ana"):
+    desk = server._turns.autonomy.messages
+    hers = SimpleNamespace(browser=browser)
+    proposal = desk.call(
+        HERS,
+        "messages.propose",
+        {"inbox_id": inbox_id, "who": who, "text": "Sí, a las 7", "target_id": tab},
+        False,
+        hers,
+    )["proposal"]
+    _ok(
+        _call(
+            server, "presence.proposal.resolve", {"proposal_id": proposal["id"], "action": "send"}
+        )
+    )
+    return proposal["id"], hers
+
+
+def test_an_approved_reply_goes_back_to_the_owner_when_its_conversation_changed(server) -> None:
+    _presence(server)
+    seen = _attention(server)
+    inbox_id = _page(server, {"who": "Ana", "mode": "propose"})
+    desk = server._turns.autonomy.messages
+    browser = _Tabs(t1=("https://chat.example.com/c/ana", 1000.5))
+    reply_id, hers = _approved(server, inbox_id, browser)
+    assert desk.message(reply_id)["destination"] == {
+        "url": "https://chat.example.com/c/ana",
+        "origin": "https://chat.example.com",
+        "target_id": "t1",
+    }
+    started = _record_starts(server)
+    server._turns.autonomy.tick()
+    assert "messages.check with proposal_id" in started[0]["message"]
+
+    def check(**args) -> dict:
+        return desk.call(
+            HERS,
+            "messages.check",
+            {
+                "inbox_id": inbox_id,
+                "proposal_id": reply_id,
+                "who": "Ana",
+                "target_id": "t1",
+                **args,
+            },
+            False,
+            hers,
+        )
+
+    # The page in her tab was reloaded since: the reply goes back to the owner.
+    browser.tabs["t1"] = ("https://chat.example.com/c/ana", 2000.25)
+    result = check()
+    assert result["ready"] is False and result["may_send"] is False
+    reply = desk.message(reply_id)
+    assert reply["status"] == "pending" and "reloaded" in reply["error"]
+    assert seen[-1] == {"kind": "proposal", "proposal": reply}
+    # Not sent, and nothing to send until the owner approves it again.
+    with pytest.raises(InvalidUsageError):
+        check()
+    assert (
+        desk.call(HERS, "messages.sent", {"proposal_id": reply_id, "failed": True}, False)["reply"][
+            "status"
+        ]
+        == "pending"
+    )
+
+    # One tap: approved again for the conversation as it was when it came back.
+    _ok(_call(server, "presence.proposal.resolve", {"proposal_id": reply_id, "action": "send"}))
+    assert desk.message(reply_id)["error"] is None
+    server._turns.autonomy.tick()
+    assert len(started) == 2
+    # Another person's conversation, or another tab, is not where it goes.
+    assert check(who="Leo")["changed"] == ["the conversation open is with «Leo», not «Ana»"]
+    _ok(_call(server, "presence.proposal.resolve", {"proposal_id": reply_id, "action": "send"}))
+    browser.tabs["t2"] = ("https://chat.example.com/c/leo", 3000.0)
+    assert check(target_id="t2")["changed"] == ["it is not the tab it was proposed in"]
+    _ok(_call(server, "presence.proposal.resolve", {"proposal_id": reply_id, "action": "send"}))
+    server._turns.autonomy.tick()
+    # Approved again in t2, the tab it was in when it came back: t1 is not it now.
+    assert check()["changed"] == ["it is not the tab it was proposed in"]
+    _ok(_call(server, "presence.proposal.resolve", {"proposal_id": reply_id, "action": "send"}))
+    server._turns.autonomy.tick()
+    # «Leo» was approved again when it came back (a renamed contact, say), and
+    # «Ana» is who it answers: both are where it goes, however written.
+    assert check(who="Leo")["ready"] is True
+    ready = check(who="ANA")
+    assert ready["ready"] is True and ready["may_send"] is True
+    done = desk.call(HERS, "messages.sent", {"proposal_id": reply_id}, False, hers)["reply"]
+    assert done["status"] == "sent" and done["destination"] is None
+
+
+def test_a_reply_sent_where_it_was_not_approved_is_not_confirmed(server) -> None:
+    _presence(server)
+    inbox_id = _page(server, {"who": "Ana", "mode": "propose"})
+    desk = server._turns.autonomy.messages
+    browser = _Tabs(t1=("https://chat.example.com/c/ana", 1000.0))
+    reply_id, hers = _approved(server, inbox_id, browser)
+    _record_starts(server)
+    server._turns.autonomy.tick()
+    # She skipped the check and sent it from another tab.
+    browser.tabs["t2"] = ("https://chat.example.com/c/leo", 1500.0)
+    reply = desk.call(
+        HERS, "messages.sent", {"proposal_id": reply_id, "target_id": "t2"}, False, hers
+    )["reply"]
+    assert reply["status"] == "unconfirmed" and "not the tab" in reply["error"]
+
+
+def test_a_send_whose_outcome_is_not_known_is_never_sent_again(server) -> None:
+    presence_id = _presence(server)
+    seen = _attention(server)
+    inbox_id = _page(server, {"who": "Ana", "mode": "propose"})
+    autonomy = server._turns.autonomy
+    desk = autonomy.messages
+    browser = _Tabs(t1=("https://chat.example.com/c/ana", 1000.0))
+    started = _record_starts(server)
+    replies = []
+    for end in ("turn.failed", "turn.completed", "turn.cancelled"):
+        reply_id, _ = _approved(server, inbox_id, browser)
+        autonomy.tick()
+        assert desk.message(reply_id)["status"] == "sending"
+        autonomy.observe(
+            {
+                "event": end,
+                "payload": {"session_id": presence_id, "turn_id": f"turn-{len(started)}"},
+            }
+        )
+        autonomy.tick()
+        reply = desk.message(reply_id)
+        assert reply["status"] == "unconfirmed" and "not known whether it went" in reply["error"]
+        assert seen[-1] == {"kind": "proposal", "proposal": reply}
+        replies.append(reply_id)
+    # Never sent again on its own, never pruned.
+    autonomy.tick()
+    assert len(started) == 3
+    desk.prune(server._services.ctx.clock.now() + 400 * 86400)
+    assert all(desk.message(r)["status"] == "unconfirmed" for r in replies)
+    # Only the owner settles it: it went, send it again, or drop it.
+    with pytest.raises(InvalidUsageError):
+        desk.call(HERS, "messages.sent", {"proposal_id": replies[0]}, False)
+    marked = _ok(
+        _call(
+            server, "presence.proposal.resolve", {"proposal_id": replies[0], "action": "mark_sent"}
+        )
+    )["proposal"]
+    assert marked["status"] == "sent" and marked["kind"] == "sent"
+    again = _ok(
+        _call(server, "presence.proposal.resolve", {"proposal_id": replies[1], "action": "send"})
+    )["proposal"]
+    assert again["status"] == "approved" and again["error"] is None
+    autonomy.tick()
+    assert len(started) == 4 and started[-1]["message"].count(replies[1]) == 2
+    dropped = _ok(
+        _call(server, "presence.proposal.resolve", {"proposal_id": replies[2], "action": "discard"})
+    )["proposal"]
+    assert dropped["status"] == "discarded"
+    pending = desk.call(
+        HERS, "messages.propose", {"inbox_id": inbox_id, "who": "Ana", "text": "Hola"}, False
+    )["proposal"]
+    refused = _call(
+        server, "presence.proposal.resolve", {"proposal_id": pending["id"], "action": "mark_sent"}
+    )
+    assert not refused["ok"]
+
+
+def test_a_restart_or_a_move_while_sending_leaves_it_unconfirmed(server) -> None:
+    _presence(server)
+    inbox_id = _page(server, {"who": "Ana", "mode": "propose"})
+    autonomy = server._turns.autonomy
+    reply_id, _ = _approved(server, inbox_id, _Tabs(t1=("https://chat.example.com/", 1.0)))
+    _record_starts(server)
+    autonomy.tick()
+    row = dict(
+        server._services.ctx.db.query_one(
+            "SELECT * FROM presence_messages WHERE id = ?", (reply_id,)
+        )
+    )
+    assert row["status"] == "sending"
+    moved = presence_travel._arrived("replies", dict(row), "new-session", None)
+    assert moved["status"] == "unconfirmed" and "moved" in moved["error"]
+    autonomy._recover()
+    reply = autonomy.messages.message(reply_id)
+    assert reply["status"] == "unconfirmed" and "stopped" in reply["error"]
 
 
 def test_only_the_owner_sets_what_she_watches(server) -> None:
