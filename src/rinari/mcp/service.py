@@ -1764,11 +1764,12 @@ def _content_summary(content, keep=None) -> list[dict]:
 
     Text stays text. An image, audio or embedded file (base64) is never inlined:
     `keep(data, mime, label)` stores it and returns its address (an artifact
-    the model can look at or present), and without a keeper (or past the
-    limits) the item is named with its type and size. An embedded resource
-    keeps its uri and its text; a resource link its uri and name. Only text
-    was kept before, and a resource's uri was read from the wrong place, so
-    a screenshot or a file a connector returned vanished.
+    the model can look at or present), or the address and a note when the
+    model is not shown it (an image no request can carry), and without a
+    keeper (or past the limits) the item is named with its type and size. An
+    embedded resource keeps its uri and its text; a resource link its uri and
+    name. Only text was kept before, and a resource's uri was read from the
+    wrong place, so a screenshot or a file a connector returned vanished.
     """
     import base64
 
@@ -1829,7 +1830,10 @@ def _content_summary(content, keep=None) -> list[dict]:
             try:
                 data = base64.b64decode(encoded, validate=False)
                 entry["bytes"] = len(data)
-                entry["artifact"] = keep(data, str(mime or ""), f"{kind}-{index + 1}")
+                kept_as = keep(data, str(mime or ""), f"{kind}-{index + 1}")
+                if isinstance(kept_as, tuple):  # kept, with what the model should know
+                    kept_as, entry["note"] = kept_as
+                entry["artifact"] = kept_as
                 kept += 1
             except Exception as exc:  # unreadable or unstorable: say so, keep going
                 entry["note"] = f"not kept: {type(exc).__name__}"

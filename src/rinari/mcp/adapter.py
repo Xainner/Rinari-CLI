@@ -206,7 +206,7 @@ def _make_handler(server: str, raw_tool: str, *, read_only: bool = False):
             data=payload,
             origin="mcp",
             artifacts=tuple(kept.artifacts),
-            images=tuple(kept.images[:MAX_IMAGES_TO_MODEL]),
+            images=tuple(kept.images),
         )
 
     return handler
@@ -229,7 +229,7 @@ class _Keeper:
         self.artifacts: list = []
         self.images: list = []
 
-    def __call__(self, data: bytes, mime: str, label: str) -> str:
+    def __call__(self, data: bytes, mime: str, label: str) -> str | tuple[str, str]:
         import hashlib
         import mimetypes
         import tempfile
@@ -266,9 +266,20 @@ class _Keeper:
         kind = "image" if label.startswith("image") else "file"
         self.artifacts.append(ArtifactRef(uri, path.name, kind))
         if kind == "image" and mime.startswith("image/"):
-            from rinari.models.images import ImageReference
+            from rinari.models.images import ImageReference, unsendable
 
-            self.images.append(ImageReference(uri, path, digest, mime))
+            image = ImageReference(uri, path, digest, mime)
+            # The check fs.read_image makes: an image no request can carry
+            # stays a file, or every later call of the conversation fails.
+            why = unsendable(image)
+            if why is not None:
+                return uri, f"kept as a file, not shown to you: {why}"
+            if len(self.images) >= MAX_IMAGES_TO_MODEL:
+                return uri, (
+                    f"kept as a file, not shown to you: past {MAX_IMAGES_TO_MODEL} images "
+                    "in one result; read it with fs.read_image"
+                )
+            self.images.append(image)
         return uri
 
 

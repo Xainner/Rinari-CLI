@@ -517,3 +517,52 @@ def test_a_result_with_too_many_files_names_the_rest(mcp_service, tmp_path):
     assert sum("artifact" in item for item in items) == 8
     assert all(item["note"].startswith("not kept") for item in items[8:])
     assert len(result.images) == 4
+    # Kept but not looked at in this step: the result says so.
+    assert "note" not in items[3]
+    assert all(
+        item["artifact"] and item["note"].startswith("kept as a file, not shown to you: past 4")
+        for item in items[4:8]
+    )
+
+
+def _gif() -> bytes:
+    import io
+
+    from PIL import Image
+
+    out = io.BytesIO()
+    Image.new("RGB", (4, 4), "red").save(out, "GIF")
+    return out.getvalue()
+
+
+SVG = b'<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><rect/></svg>'
+
+
+@pytest.mark.parametrize(
+    ("mime", "make", "env", "why"),
+    [
+        ("image/gif", _gif, {}, "unsupported image format"),
+        ("image/svg+xml", lambda: SVG, {}, "unsupported image format"),
+        ("image/png", _png, {"RINARI_MEDIA_IMAGE_PIXELS": "10"}, "image exceeds pixel limit"),
+        ("image/png", _png, {"RINARI_MEDIA_IMAGE_BYTES": "20"}, "image exceeds byte limit"),
+    ],
+    ids=["gif", "svg", "pixels", "bytes"],
+)
+def test_an_image_no_request_can_carry_stays_a_file_and_says_why(
+    mcp_service, tmp_path, monkeypatch, mime, make, env, why
+):
+    """A connector's GIF, SVG or oversized image went to the model as it came:
+    the next model call raised, and an oversized PNG, restored with the
+    history, failed every later turn too (2026-12 review)."""
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    data = make()
+    _serve(mcp_service, [{"type": "image", "data": _b64(data), "mimeType": mime}])
+    tool = mcp_tool_definitions("srv1", [McpToolInfo.from_raw(RO_TOOL)])[0]
+    result = tool.handler({}, make_ctx(tmp_path, mcp_service.mcp))
+    assert result.ok, result.error
+    item = result.data["content"][0]
+    assert Path(item["artifact"].removeprefix("file://")).read_bytes() == data
+    assert item["note"] == f"kept as a file, not shown to you: {why}"
+    assert result.images == ()
+    assert [ref.kind for ref in result.artifacts] == ["image"]

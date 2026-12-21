@@ -91,14 +91,47 @@ def last_owner_message(messages):
     )
 
 
+def without_unsendable(request: ModelRequest) -> ModelRequest:
+    """The request with each image no request can carry replaced by a line saying so.
+
+    An image already in the history that cannot be encoded (a connector's
+    capture kept before it was checked, a file that changed or is gone) failed
+    every later call, so the conversation could not go on (2026-12 review).
+    """
+    from rinari.models.images import unsendable
+
+    messages = []
+    changed = False
+    for message in request.messages:
+        kept, lines = [], []
+        for image in message.images:
+            why = unsendable(image)
+            if why is None:
+                kept.append(image)
+            else:
+                lines.append(f"[This image could not be sent to you ({why}): {image.uri}]")
+        if lines:
+            changed = True
+            message = replace(
+                message,
+                images=tuple(kept),
+                content=(message.content or "") + "\n" + "\n".join(lines),
+            )
+        messages.append(message)
+    return replace(request, messages=tuple(messages)) if changed else request
+
+
 def prepare_visual_payload(request, constraints):
     """Enforce declared bounds, compacting historical media before network I/O.
 
     Current attachments and the latest tool batch are protected. If those alone
     exceed the bound the same explicit limit error is returned; nothing is sent.
+    An image that cannot be encoded at all never fails the call: it goes as a
+    line saying so (`without_unsendable`).
     """
     from rinari.models.images import VisualPayloadLimitError, validate_visual_payload
 
+    request = without_unsendable(request)
     try:
         validate_visual_payload(request, constraints)
         return request
