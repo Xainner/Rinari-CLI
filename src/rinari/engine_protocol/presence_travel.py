@@ -28,6 +28,7 @@ import json
 from typing import Any
 
 from rinari import presence
+from rinari.engine_protocol.message_desk import NOT_CONFIRMED
 from rinari.shared.clock import now_iso
 
 STATE_FILE = "presence.json"
@@ -157,7 +158,7 @@ def _arrived(
         # It may or may not have gone before she moved: never sent again on
         # its own, the owner decides (presence_reply_check_v1).
         row["status"] = "unconfirmed"
-        row["error"] = "not known whether it went: she moved while it was being sent"
+        row["error"] = NOT_CONFIRMED["moved"]
     return row
 
 

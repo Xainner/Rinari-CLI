@@ -55,6 +55,10 @@ logger = logging.getLogger(__name__)
 #: How long an approval waits for an answer, from any window: an hour, like a
 #: question (owner, 2026-11-29). Then the Engine answers «no».
 APPROVAL_TIMEOUT_S = 3600.0
+#: Automatic turns that go on with what the owner asked in that conversation: a
+#: process it left running ended, or the sessions it opened, the chats it watched
+#: or the errands it sent to other environments reported.
+GOES_ON = ("process_exit", "child_report", "chat_report", "errand_report")
 APPROVAL_POLL_S = 0.05
 PREPARATION_TIMEOUT_S = 20.0
 PREPARATION_POLL_S = 0.05
@@ -255,6 +259,16 @@ class _PendingApproval:
 
 # Events whose text is the owner's, not the model's or a tool's.
 _OWNER_TEXT_EVENTS = ("steer.", "question.")
+
+
+def _attended(origin: dict[str, Any] | None) -> bool:
+    """Whether the owner's conversation waits for the turn (audit A7).
+
+    An approval nobody answers pauses such a turn. What runs with nobody
+    waiting (a scheduled run, a team's work, an errand of another
+    environment, Presencia on her own) goes on without that step and says so."""
+    kind = (origin or {}).get("kind") or "user"
+    return kind == "user" or (kind == "automation" and origin.get("source") in GOES_ON)
 
 
 def _safe_detail(value: Any) -> Any:
@@ -1991,6 +2005,7 @@ class TurnManager:
                 session.next_turn_external_source = str(
                     (turn.origin or {}).get("external_source") or ""
                 )
+                session.next_turn_attended = _attended(turn.origin)
                 if abandoned.is_set():
                     session.end()
                     return
@@ -2615,6 +2630,7 @@ class TurnManager:
         if service is None:
             return
         from rinari.goals.service import TurnOutcome
+        from rinari.runtime.agent import APPROVAL_STOP
 
         try:
             origin = turn.origin or {}
@@ -2637,6 +2653,7 @@ class TurnManager:
                     error_code=turn.goal_error[0],
                     error_message=turn.goal_error[1],
                     recoverable=bool(getattr(result, "recoverable", False)),
+                    stop_reason=str(getattr(result, "stop_reason", None) or ""),
                     gate=getattr(result, "completion", None),
                     tokens=tokens,
                     seconds=max(0.0, time.time() - turn.started_at),
@@ -2648,9 +2665,13 @@ class TurnManager:
                 self.emit_goal(goal, turn.session_id)
             else:
                 goal = service.pursuing(turn.session_id)
-                if goal is not None and terminal == "cancelled":
-                    # The owner pressed Stop: nothing starts behind their back.
-                    self.emit_goal(service.pause(turn.session_id, "stopped"), turn.session_id)
+                paused = {"cancelled": "stopped"}.get(terminal)
+                if getattr(turn.goal_result, "stop_reason", None) == APPROVAL_STOP:
+                    paused = APPROVAL_STOP
+                if goal is not None and paused:
+                    # The owner pressed Stop, or did not answer an approval:
+                    # nothing starts behind their back.
+                    self.emit_goal(service.pause(turn.session_id, paused), turn.session_id)
                     return
                 go_on = goal is not None
             if go_on:
@@ -3471,25 +3492,29 @@ class TurnManager:
                     raise CancelledError("Approval abandoned: turn was cancelled.")
                 if time.time() >= deadline:
                     expired = True
+                    # approval_pause_v1: the turn stops there, to go on when
+                    # the owner continues.
+                    paused = bool(request.pauses is not None and request.pauses())
+                    lapsed = {
+                        "approval_id": approval_id,
+                        "reason": "timeout",
+                        **({"paused": True} if paused else {}),
+                    }
                     if turn is not None:
-                        self._activity_cb(turn)(
-                            "approval.expired",
-                            {"approval_id": approval_id, "reason": "timeout"},
-                        )
+                        self._activity_cb(turn)("approval.expired", lapsed)
                     else:
                         self._emit(
                             event(
                                 "approval.expired",
                                 {
-                                    "approval_id": approval_id,
+                                    **lapsed,
                                     "session_id": request.session_id,
                                     "turn_id": turn_id,
-                                    "reason": "timeout",
                                 },
                             )
                         )
                     # M-11: nobody answered; the runtime tells the model so, not «denied».
-                    return "expired"
+                    return "paused" if paused else "expired"
         except CancelledError:
             expired = True
             if turn is not None:

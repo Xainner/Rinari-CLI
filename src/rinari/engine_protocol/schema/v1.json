@@ -8778,6 +8778,28 @@
         "updated_at": {
           "type": "string"
         },
+        "reason": {
+          "description": "Why it waits for the owner again, as a code to translate (presence_reply_check_v1): conversation_changed (it came back), or for an unconfirmed one not_recorded, turn_failed, turn_stopped, restarted, moved, elsewhere or after_return. null when there is none.",
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "seen_who": {
+          "description": "Who the other conversation was with, when it was someone else than who it answers.",
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "destination": {
           "description": "Where it goes (presence_reply_check_v1), for the owner to look at that conversation: url, origin and target_id of a page in her browser, environment of a page on another computer, server and tool of a connector. null once it is sent, discarded or failed.",
           "anyOf": [

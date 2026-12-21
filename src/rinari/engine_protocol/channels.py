@@ -9,11 +9,24 @@ import threading
 import time
 
 from rinari.engine_protocol.errors import INVALID_PARAMS, EngineProtocolError
+from rinari.shared.errors import CancelledError
 from rinari.tools.definition import ToolErrorCode, ToolErrorInfo, ToolResult
 from rinari.tools.outcome import uncertain_data, uncertain_message
 
 # Channel calls that only read: cancelling one changes nothing outside.
 _READ_ONLY_TOOLS = frozenset({"channel.info", "channel.delivery_get"})
+
+
+def _stopped(turn, ctx) -> bool:
+    if turn.cancel_requested.is_set() or turn.done.is_set():
+        return True
+    if not ctx.cancellation:
+        return False
+    try:
+        ctx.cancellation.throw_if_cancelled()
+    except CancelledError:
+        return True
+    return False
 
 
 def validate_channel(value):
@@ -97,40 +110,44 @@ class ChannelBroker:
                     },
                 )
 
+        def unanswered(code: ToolErrorCode, message: str) -> ToolResult:
+            # The host had the request already: what it asks for may be out.
+            # Returned, not raised: a cancelled call kept no word of it.
+            return ToolResult(
+                ok=False,
+                data=uncertain_data({"delivery_id": identity, "state": "uncertain"}),
+                error=ToolErrorInfo(code, message),
+            )
+
+        reads = tool in _READ_ONLY_TOOLS
         try:
             emit("channel.requested", payload)
             deadline = min(ctx.deadline_at or float("inf"), time.time() + wait_s)
             while not wait.wait(0.05):
-                if ctx.cancellation:
-                    try:
-                        ctx.cancellation.throw_if_cancelled()
-                    except BaseException:
-                        abandoned("cancelled")
-                        raise
-                if turn.cancel_requested.is_set() or turn.done.is_set():
+                if _stopped(turn, ctx):
                     abandoned("cancelled")
-                    if tool in _READ_ONLY_TOOLS:
+                    if reads:
                         return ToolResult(
                             ok=False,
                             error=ToolErrorInfo(ToolErrorCode.CANCELLED, "Channel call cancelled"),
                         )
-                    # The host had the request already: the message may be out.
-                    return ToolResult(
-                        ok=False,
-                        data=uncertain_data({"delivery_id": identity, "state": "uncertain"}),
-                        error=ToolErrorInfo(
-                            ToolErrorCode.CANCELLED, uncertain_message("Channel call cancelled")
-                        ),
+                    return unanswered(
+                        ToolErrorCode.CANCELLED, uncertain_message("Channel call cancelled")
                     )
                 if time.time() >= deadline:
                     abandoned("timeout")
-                    return ToolResult(
-                        ok=False,
-                        data={"delivery_id": identity, "state": "uncertain"},
-                        error=ToolErrorInfo(
-                            ToolErrorCode.TIMEOUT,
-                            "Delivery not confirmed; query status before retrying",
-                        ),
+                    if reads:
+                        return ToolResult(
+                            ok=False,
+                            error=ToolErrorInfo(
+                                ToolErrorCode.TIMEOUT,
+                                "The chat did not answer in time",
+                                retryable=True,
+                            ),
+                        )
+                    return unanswered(
+                        ToolErrorCode.TIMEOUT,
+                        "Delivery not confirmed; query status before retrying",
                     )
             result = entry["result"]
             if result.get("ok") is True:

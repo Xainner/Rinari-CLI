@@ -57,6 +57,9 @@ class ApprovalRequest:
     # rule: `effect|app` for an irreversible action on this PC (see
     # session_binding, which also binds a write outside the project to its folder).
     grant_target: str | None = None
+    # Whether the turn pauses if nobody answers in time (asked at that
+    # moment); without it, or False, the turn goes on without the step.
+    pauses: Callable[[], bool] | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,6 +82,8 @@ class ApprovalOutcome:
     reason: str = ""
     #: Nobody answered in time (M-11): not a refusal.
     expired: bool = False
+    #: And the turn pauses there until the owner is back (audit A7).
+    paused: bool = False
 
 
 AnswerPrompt = Callable[[ApprovalRequest], str]
@@ -123,9 +128,12 @@ class ApprovalEngine:
             self._record(outcome)
             return outcome
         answer = (self._prompt(request) if self._prompt is not None else "n").strip().lower()
-        if answer == "expired":
+        if answer in ("expired", "paused"):
             outcome = ApprovalOutcome(
-                granted=False, reason="expired: nobody answered in time", expired=True
+                granted=False,
+                reason="expired: nobody answered in time",
+                expired=True,
+                paused=answer == "paused",
             )
             self._record(outcome)
             return outcome

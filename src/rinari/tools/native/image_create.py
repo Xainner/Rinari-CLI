@@ -15,6 +15,7 @@ from __future__ import annotations
 import io
 import re
 import time
+from dataclasses import replace
 from typing import Any
 
 from rinari.images.connectors import (
@@ -39,6 +40,7 @@ from rinari.tools.definition import (
 )
 from rinari.tools.native.fs import _resolve_read
 from rinari.tools.normalize import unset_paths
+from rinari.tools.outcome import uncertain_data
 
 #: The capability policy decides on: asks with the cost, except in full access.
 CAPABILITY = "media.generate"
@@ -53,6 +55,10 @@ REVIEW_NOTE = (
     "what was asked (wrong subject, text, hands, missing parts), say so and edit or "
     "regenerate it, at most twice. Then show only the one you keep, once, with "
     "file.present (path: its uri)."
+)
+MAY_BE_CHARGED = (
+    "The image may have been made, and charged, although its answer was lost: tell the owner "
+    "before asking for it again."
 )
 _CODES = {code.value for code in ToolErrorCode}
 
@@ -175,12 +181,14 @@ class ImageHost:
             return error
         try:
             batch = connector.run(job)
-        except ImageConnectorError as exc:
-            return _fail(exc.code, str(exc), retryable=exc.retryable)
         except Exception as exc:  # network and the like: never crash the turn
-            return _fail(
-                ToolErrorCode.NETWORK_ERROR.value, f"{connector.label}: {exc}", retryable=True
-            )
+            failed = connector.failure(job, exc)
+            if not failed.uncertain:
+                return _fail(failed.code, str(failed), retryable=failed.retryable)
+            message = str(failed).rstrip(".")
+            if not connector.free(job):
+                message += f". {MAY_BE_CHARGED}"
+            return replace(_fail(failed.code, message), data=uncertain_data())
         store = ctx.artifact_store
         stamp = time.strftime("%Y%m%d-%H%M%S")
         base = _slug(args.get("name")) or operation.replace("_", "-")
@@ -243,6 +251,9 @@ class ImageHost:
                 "cost_basis": estimate.basis,
             },
         )
+        if not saved:
+            # Made, and recorded as spent, but left where Rinari could not get it.
+            return _fail(ToolErrorCode.NETWORK_ERROR.value, batch.missing)
         # The model looks before the owner sees it (P1): the card comes from
         # file.present. One the model never presents is shown when the turn
         # ends, so a made image is never lost.
@@ -262,6 +273,8 @@ class ImageHost:
             "images": saved,
             "note": REVIEW_NOTE,
         }
+        if batch.missing:
+            data["missing"] = batch.missing
         return ToolResult(ok=True, data=data, images=tuple(refs), artifacts=tuple(artifacts))
 
     def _record(self, ctx: ToolContext, payload: dict[str, Any]) -> None:

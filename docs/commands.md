@@ -901,7 +901,9 @@ the pixels both reach the model (capability `reading_coverage_v1`). Every
 attachment, images included, is listed for the model with its artifact URI and
 sha256, so tools can reuse the original.
 `turn.stopped.details.stop` names a loop stop (`loop`: the detector kind,
-`subject`: what repeated), so clients word it in their language.
+`subject`: what repeated), or the approval a turn paused on (`approval`:
+`{tool, capability, description}`, with `reason: "approval_expired"`), so
+clients word it in their language.
 A stream that ends without its terminal event fails with
 `STREAM_INTERRUPTED` and `close` (`eof` or `done_marker`), `transport`,
 `endpoint` (no query or credentials), `http_status`, `request_id`,
@@ -5591,21 +5593,29 @@ when it looks important). A group is answered only by a rule that names it.
 - **Sending.** An approved reply wakes her again to send exactly that text,
   through the page or the connector's own tools. She records what she sent.
 - **Where it goes** (`presence_reply_check_v1`). A reply keeps where it was
-  proposed: the tab, its page and origin (or the other computer, or the
-  connector) and who it answers. Right before she sends an approved one,
-  `messages.check` with its `proposal_id` compares them with what is open now.
-  If anything changed it goes back to `pending`, with `error` saying what
-  changed and `presence.attention {kind: proposal}`: one tap approves it
-  again. `presenceReply.destination` (`url`, `origin`, `target_id`,
-  `environment`, `server`, `tool`; null once it is sent, discarded or failed)
-  says where to look.
+  proposed: the site (or the connector), its tab, and who it answers. Right
+  before she sends an approved one, `messages.check` with its `proposal_id`
+  looks at what is open now. Another person, site or connector sends it back
+  to `pending`, with `error` saying what changed and `presence.attention
+  {kind: proposal}`: one tap approves it again. The page reloaded, opened in a
+  new tab or on another computer is still that conversation. Another tab while
+  the one it was proposed in is open only sends her to that one: two tabs of
+  a site can be two accounts. `presenceReply.destination` (`url`, `origin`,
+  `target_id`, `environment`, `server`, `tool`; null once it is sent,
+  discarded or failed) says where to look.
 - **Not confirmed.** A send whose outcome is not known is `unconfirmed`, with
-  `error` saying why and `presence.attention {kind: proposal}`: her turn
-  ended, failed or was stopped before she recorded it, the Engine restarted
-  while it was being sent, she moved meanwhile, or she says she sent it
-  somewhere that did not look like the approved conversation. It is never sent
-  again on its own and never pruned; the owner decides with
+  `error` saying why and `presence.attention {kind: proposal}`. It is never
+  sent again on its own and never pruned; the owner decides with
   `presence.proposal.resolve`.
+- **Why it waits again.** `presenceReply.reason` is a code to translate, null
+  when there is none: `conversation_changed` (it came back), or for an
+  `unconfirmed` one `not_recorded` (her turn ended without recording it),
+  `turn_failed`, `turn_stopped`, `restarted` (the Engine closed meanwhile),
+  `moved` (she moved to another computer), `elsewhere` (she says she sent it
+  somewhere that did not look like the approved conversation) or
+  `after_return` (she says she sent it after it came back). `seen_who` is who
+  that other conversation was with, when it was someone else. A client that
+  does not know a code shows its own general text, never `error` alone.
 - **The brake.** Per person, she sends at most `max_in_row` replies of her own
   in an hour. Names are compared without case or accents, as in the rules.
 
@@ -5619,7 +5629,8 @@ desk starts):
 - `messages.check`, `messages.propose` and `messages.sent`. `target_id` (her
   tab) in `messages.propose` keeps where a reply goes, and `messages.check`
   with `proposal_id` and `target_id` returns `ready` (send now) or `ready:
-  false` with `changed` (it went back to the owner).
+  false`, with `changed` (it went back to the owner) or only `do` (look in the
+  tab it names and check again).
 
 ## Conversation by voice (`voice_conversation_v1`, idea-conversacion.md)
 
@@ -6087,6 +6098,20 @@ another PC. Conversations live in one; devices and chats are only windows.
   `approval.list {session_id?}` returns the ones waiting now with the same
   card. The first answer wins: an `approval.resolve` that arrives after the
   approval closed returns the decision that was taken (`deny` when it expired).
+- **An approval nobody answered** (`approval_pause_v1`) is not a «no». A turn
+  the owner's conversation waits for (their message, a goal, a conversation
+  that goes on after a process it left running or a report it waited for)
+  pauses on it:
+  `approval.expired {approval_id, reason: "timeout", paused: true}`, then
+  `turn.stopped {reason: "approval_expired", recoverable: true}`. Nothing else
+  of that round runs, and the next message goes on from there: the model asks
+  again. A goal pauses with that reason (`session.goal.resume` goes on), also
+  when the turn that paused was the owner's own message, and a conversation
+  another one opened is in state `waiting`. With a message of the
+  owner still to read, the turn goes on and reads it. What runs with nobody
+  waiting (a scheduled run, a team's work, an errand of another environment,
+  Presencia on her own, a subagent) goes on without that step and says so: no
+  `paused` there, and a scheduled run ends `blocked` with what it wanted.
 - **Channels**: a binding may grant the chat's native tools
   (`channel_native_tools_v1`): `channel.info`, `channel.send` (buttons),
   `channel.edit`, `channel.react` and `channel.poll`, on demand: out of the

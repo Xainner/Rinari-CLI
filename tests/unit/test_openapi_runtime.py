@@ -306,6 +306,46 @@ def test_handler_returns_toolresult_with_error(tmp_path, services):
     assert result.ok is False
 
 
+def _failing(services, tmp_path, name: str, exc: Exception, arguments: dict):
+    services.api.add("pets", write_spec(tmp_path, PETSTORE))
+    tool = next(d for d in services.api.tool_definitions("pets") if d.name.endswith(name))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise exc
+
+    return tool.handler(arguments, make_ctx(tmp_path, client=_mock_client(handler)))
+
+
+@pytest.mark.parametrize(
+    "lost", [httpx.ReadTimeout("no answer"), httpx.RemoteProtocolError("cut")], ids=["slow", "cut"]
+)
+def test_an_operation_whose_answer_was_lost_may_have_been_carried_out(services, tmp_path, lost):
+    from rinari.tools.outcome import MAY_HAVE_HAPPENED
+
+    result = _failing(services, tmp_path, "createPet", lost, {"body": {"name": "Luna"}})
+    assert result.ok is False
+    assert result.error.retryable is False
+    assert MAY_HAVE_HAPPENED in result.error.message
+    assert result.data == {"outcome": "unknown"}
+
+
+def test_an_operation_that_only_reads_or_never_left_can_be_repeated(services, tmp_path):
+    read = _failing(services, tmp_path, "getPet", httpx.ReadTimeout("slow"), {"petId": "1"})
+    assert read.error.retryable is True and read.data is None
+    services.api.remove("pets")
+    unsent = _failing(
+        services, tmp_path, "createPet", httpx.ConnectError("refused"), {"body": {"name": "Luna"}}
+    )
+    assert unsent.error.retryable is True and unsent.data is None
+
+
+def test_a_header_http_refuses_is_not_repeated_in_the_error(services, tmp_path):
+    refused = httpx.LocalProtocolError("Illegal header value b'Bearer sekrit\\n'")
+    result = _failing(services, tmp_path, "getPet", refused, {"petId": "1"})
+    assert result.error.code.value == "INVALID_ARGUMENT"
+    assert "sekrit" not in result.error.message
+
+
 def _env(client, network=None):
     from rinari.openapi.service import _InvocationEnv
 

@@ -100,6 +100,9 @@ class AgentSession:
     next_turn_external: bool = False
     # Where that content came from, as the guard names it (an agent's office).
     next_turn_external_source: str = ""
+    # The owner's conversation waits for the next turn: an approval nobody
+    # answers pauses it there (TurnState.attended).
+    next_turn_attended: bool = False
     activity_sink: object = field(default=None, repr=False)
     # The title asked beside the current turn (V2-4); hosts that exit right
     # after a turn (a one-shot CLI run) may join it.
@@ -3442,6 +3445,7 @@ def _run_turn_unlocked(
     # A fresh TurnState per turn: the untrusted-content guard starts clean.
     turn_state = TurnState()
     turn_state.owner_session = session.record.id
+    turn_state.attended = session.next_turn_attended
     if session.next_turn_external:
         turn_state.mark_external(session.next_turn_external_source or "mother conversation")
     session.context.tool_ctx = replace(
@@ -3452,6 +3456,7 @@ def _run_turn_unlocked(
     session.next_turn_command = ""
     session.next_turn_external = False
     session.next_turn_external_source = ""
+    session.next_turn_attended = False
     wanted_tools = (
         *session.next_turn_tools,
         *_pinned_skill_tools(services, session.record),

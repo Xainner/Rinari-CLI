@@ -357,6 +357,12 @@ class TurnState:
         # subagents share this state and keep waiting.
         self.owner_wrote = threading.Event()
         self.owner_session: str | None = None
+        # The owner's conversation waits for this turn (set by the host):
+        # an approval nobody answers pauses it there, where going on
+        # without that step would decide for them. `unanswered` is the
+        # step it paused on, and the turn ends after that round.
+        self.attended = False
+        self.unanswered: dict[str, Any] | None = None
         # What the turn wrote and looked at, in order (2026-12 review): a
         # manual check counts as observed only when what the turn delivered
         # was looked at after its last write (`looked_since_last_write`).
@@ -373,6 +379,12 @@ class TurnState:
 
     def owner_is_waiting(self, session_id: str | None) -> bool:
         return self.owner_wrote.is_set() and session_id == self.owner_session
+
+    def pauses_unanswered(self, session_id: str | None) -> bool:
+        """Whether an approval nobody answered pauses the turn. Only for the
+        conversation's own calls (a subagent goes on and reports), and not
+        while a message of the owner waits to be read: they are there."""
+        return self.attended and session_id == self.owner_session and not self.owner_wrote.is_set()
 
     def note_write(self, paths) -> None:
         self._step += 1

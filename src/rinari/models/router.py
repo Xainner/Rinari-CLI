@@ -254,7 +254,9 @@ def rejects_reasoning_control(exc: Exception) -> bool:
     refusal that names reasoning qualifies: any other 400 is a real error.
     """
     text = str(exc).lower()
-    if not re.search(r"http (400|422)\b", text) or "reasoning" not in text:
+    status = (getattr(exc, "details", None) or {}).get("http_status")
+    refused = status in (400, 422) or re.search(r"http (400|422)\b", text)
+    if not refused or "reasoning" not in text:
         return False
     return any(marker in text for marker in _REASONING_REJECTIONS)
 

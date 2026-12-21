@@ -523,6 +523,12 @@ CAPABILITIES: dict[str, bool] = {
     # presenceReply.destination; presence.proposal.resolve takes mark_sent, and
     # send/discard on an unconfirmed reply.
     "presence_reply_check_v1": True,
+    # An approval nobody answered within the hour pauses a turn the owner's
+    # conversation waits for: approval.expired carries paused: true and the
+    # turn ends turn.stopped {reason: "approval_expired", recoverable: true,
+    # details.stop.approval}. A goal pauses with that reason; a conversation
+    # another one opened is `waiting`. Other work goes on without the step.
+    "approval_pause_v1": True,
 }
 
 

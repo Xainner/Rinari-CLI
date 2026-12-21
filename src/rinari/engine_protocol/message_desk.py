@@ -17,11 +17,13 @@ owner's inboxes and Presencia.
 - What she sends is recorded (`messages.sent`); a person gets at most
   `max_in_row` replies of hers on her own per hour, a brake against two bots
   answering each other (names compared without case or accents).
-- A reply keeps where it was proposed: the tab, the page and its origin (or
-  the other computer, or the connector) and who it answers. Right before she
-  sends an approved one, `messages.check` with its `proposal_id` compares
-  them with what is open now; anything changed sends it back to the owner
-  (pending, one tap to approve again) instead of out.
+- A reply keeps where it was proposed: the site (or the connector), its tab,
+  and who it answers. Right before she sends an approved one, `messages.check`
+  with its `proposal_id` looks at what is open now. Another person, site or
+  connector sends it back to the owner (pending, one tap to approve again)
+  instead of out; a page reloaded, opened in a new tab or on another computer
+  is the same conversation, and another tab while its own is still open only
+  sends her to that one (two tabs of a site can be two accounts).
 - A send whose outcome is not known (her turn ended, failed or was stopped
   before she recorded it, the Engine restarted, she moved meanwhile) is
   `unconfirmed`: never sent again on its own. The owner marks it sent, sends it
@@ -65,12 +67,23 @@ logger = logging.getLogger(__name__)
 _DESTINATION = "presence.reply.destination."
 #: The statuses after which a reply's destination is no longer needed.
 _FINAL = ("sent", "discarded", "failed")
-#: Why a send's outcome is not known, by how her turn ended.
+#: Why a send is not confirmed: the code clients put in their own words
+#: (`reason`) and the text kept in `error`.
+NOT_CONFIRMED = {
+    "not_recorded": "not known whether it went: her turn ended without recording it",
+    "turn_failed": "not known whether it went: her turn failed while sending it",
+    "turn_stopped": "not known whether it went: her turn was stopped while sending it",
+    "restarted": "not known whether it went: Rinari stopped while it was being sent",
+    "moved": "not known whether it went: she moved while it was being sent",
+    "after_return": "reported sent after it went back to the owner to approve again",
+    "elsewhere": "sent where it did not look like the approved conversation",
+}
+#: That reason, by how her turn ended.
 _ENDED_SENDING = {
-    "turn.completed": "her turn ended without recording whether it was sent",
-    "turn.failed": "her turn failed while sending it",
-    "turn.cancelled": "her turn was stopped while sending it",
-    "turn.stopped": "her turn was stopped while sending it",
+    "turn.completed": "not_recorded",
+    "turn.failed": "turn_failed",
+    "turn.cancelled": "turn_stopped",
+    "turn.stopped": "turn_stopped",
 }
 
 #: Presencia's way to run one of her tools on another computer (direct_use.py).
@@ -103,40 +116,17 @@ def _origin(url: Any) -> str | None:
 
 
 def _changes(then: dict[str, Any], now: dict[str, Any]) -> list[str]:
-    """What differs between where a reply was proposed (or last accepted) and
-    where it would go now: the connector, the computer with the page, the
-    site, the tab, the document in it (a reload or another page is another
-    one) and who the conversation is with."""
+    """What makes where a reply would go now another conversation than the one
+    it was proposed (or last accepted) for: the connector, the site, or who it
+    is with. Not a reload, a new tab or the computer the page is open on."""
     changed = []
     for key, what in (("server", "the connector"), ("tool", "the connector tool")):
         if then.get(key) and then[key] != now.get(key):
             changed.append(f"{what} is {now.get(key) or 'unknown'}, not {then[key]}")
-    if (then.get("origin") or then.get("environment")) and then.get("environment") != now.get(
-        "environment"
-    ):
-        changed.append(
-            "the page is open on another computer"
-            if now.get("environment")
-            else "the page is not open on the computer it was proposed on"
-        )
     if then.get("origin") and then["origin"] != now.get("origin"):
         changed.append(f"the site is {now.get('origin') or 'unknown'}, not {then['origin']}")
-    if then.get("target_id") and then["target_id"] != now.get("target_id"):
-        changed.append(
-            "it is not the tab it was proposed in"
-            if now.get("target_id")
-            else "the tab it was proposed in is not open, or was not named"
-        )
-    elif then.get("document") and then["document"] != now.get("document"):
-        changed.append(
-            "the page in that tab was reloaded or replaced"
-            if now.get("document")
-            else "the page could not be read to confirm it is the same one"
-        )
-    names = _names(then.get("who"))
-    fold = presence_messages._fold
-    if names and now.get("who") and fold(now["who"]) not in {fold(name) for name in names}:
-        changed.append(f"the conversation open is with «{now['who']}», not «{names[0]}»")
+    if other := _someone_else(then.get("who"), now.get("who")):
+        changed.append(f"the conversation open is with «{other}», not «{_names(then['who'])[0]}»")
     return changed
 
 
@@ -144,6 +134,24 @@ def _names(who: Any) -> list[str]:
     """Who a reply may go to: the person it answers, and a name the owner
     approved it for again when it came back (a renamed contact)."""
     return [who] if isinstance(who, str) else [str(name) for name in who or ()]
+
+
+def _someone_else(who: Any, now: Any) -> str | None:
+    """`now` when it is none of the people a reply may go to, however written."""
+    names, fold = _names(who), presence_messages._fold
+    if not names or not now or fold(str(now)) in {fold(name) for name in names}:
+        return None
+    return str(now)
+
+
+def _reason(status: str, error: Any) -> str | None:
+    """Why a reply waits for the owner again, as a code clients translate."""
+    text = str(error or "")
+    if status == "pending":
+        return "conversation_changed" if text else None
+    if status != "unconfirmed":
+        return None
+    return next((code for code, why in NOT_CONFIRMED.items() if text.startswith(why)), None)
 
 
 class MessageDesk:
@@ -536,8 +544,8 @@ class MessageDesk:
             + f":\n<<<\n{row['text']}\n>>>\n"
             "Open that conversation and write it as it is. Right before you send it, "
             f"messages.check with proposal_id {row['id']}, inbox_id, who (the person of the "
-            "conversation open) and target_id (its tab): send only if it says ready. If it "
-            "says not ready, do not send: it went back to the owner. After sending, check "
+            "conversation open) and target_id (its tab): send only if it says ready; if not, "
+            "do what it says instead. After sending, check "
             f"that it shows as sent, then messages.sent with proposal_id {row['id']}. If you "
             "cannot send it, messages.sent with failed: true and why, and tell the owner in "
             "your note. End with autonomy.note."
@@ -757,18 +765,16 @@ class MessageDesk:
                 # It went back to the owner (the conversation had changed) and
                 # she says it went out anyway: kept, for the owner to check.
                 status = "unconfirmed"
-                error = "reported sent after it went back to the owner to approve again"
+                error = NOT_CONFIRMED["after_return"]
             elif row["status"] not in allowed:
                 raise InvalidUsageError(
                     f"That reply is {row['status']}: only an approved one is sent."
                 )
             elif status == "sent" and not owner:
-                changed = self._changed_since(row, args, browser)
+                changed = self._changed_since(row, args, now, browser)
                 if changed:
                     status = "unconfirmed"
-                    error = "sent where it did not look like the approved conversation: " + (
-                        "; ".join(changed)
-                    )
+                    error = f"{NOT_CONFIRMED['elsewhere']}: {'; '.join(changed)}"
             self._ctx.db.execute(
                 "UPDATE presence_messages SET kind = 'sent', status = ?, how = 'approved', "
                 "error = ?, updated_at = ? WHERE id = ?",
@@ -885,17 +891,14 @@ class MessageDesk:
         """Where a reply to `inbox` would go now, as far as the Engine sees it:
         the connector; the other computer with the page; or, in her own
         browser, the tab named (else the only one on the inbox's site) with
-        its page, origin and document."""
+        its page and origin."""
         if inbox["kind"] == "connector":
             return {"server": inbox.get("server"), "tool": inbox.get("tool")}
         place: dict[str, Any] = {"origin": _origin(inbox.get("url"))}
         computer = self._pages.get(inbox["id"])
         if computer is not None:
             return {**place, "environment": computer["id"]}
-        try:
-            tabs = list(browser.targets()) if browser is not None else []
-        except Exception:
-            tabs = []
+        tabs = _tabs(browser)
         if target_id:
             chosen = [tab for tab in tabs if tab.get("target_id") == target_id]
         else:
@@ -903,27 +906,33 @@ class MessageDesk:
         if len(chosen) != 1:
             return place
         tab = chosen[0]
-        place = {
+        return {
             "origin": _origin(tab.get("url")),
             "target_id": str(tab.get("target_id") or ""),
             "url": str(tab.get("url") or ""),
         }
-        # The document, not the address: a chat opened inside the same page
-        # keeps it, a reload or another page does not.
-        try:
-            value = browser.evaluate(place["target_id"], "performance.timeOrigin")["value"]
-        except Exception:
-            value = None
-        if isinstance(value, int | float) and not isinstance(value, bool):
-            place["document"] = f"{value:.3f}"
-        return place
+
+    @staticmethod
+    def _own_tab(then: dict[str, Any], browser: Any) -> str | None:
+        """The tab a reply was proposed in, while it is still open on its site."""
+        return next(
+            (
+                str(tab["target_id"])
+                for tab in _tabs(browser)
+                if then.get("target_id")
+                and tab.get("target_id") == then["target_id"]
+                and _origin(tab.get("url")) == then.get("origin")
+            ),
+            None,
+        )
 
     def _check_reply(
         self, args: dict[str, Any], now: float, browser: Any, owner: bool = False
     ) -> dict[str, Any]:
         """Right before she sends an approved reply: is the conversation open
-        the one it was proposed and approved for? If not, it goes back to the
-        owner instead of out."""
+        the one it was proposed and approved for? If it is another one, it goes
+        back to the owner instead of out; if she only looked in the wrong tab,
+        or named none, she looks again."""
         proposal_id = str(args.get("proposal_id") or "")
         row = self._row(proposal_id)
         if row["status"] == "pending" and not owner:
@@ -948,6 +957,22 @@ class MessageDesk:
             # the owner's own message: what is open is the reference, for the
             # person it answers.
             then = {"who": row["who"]}
+        if then.get("target_id") and not seen.get("environment"):
+            own = self._own_tab(then, browser)
+            if own and seen.get("target_id") != own:
+                look = (
+                    f"Do not send it yet: it goes in tab {own}, where it was proposed. Open that "
+                    "conversation there and check again with that target_id."
+                )
+            elif not seen.get("target_id"):
+                look = (
+                    "Do not send it yet: open that conversation in your browser and check again "
+                    "with the target_id of its tab."
+                )
+            else:
+                look = None
+            if look:
+                return {**result, "may_send": False, "ready": False, "do": look}
         changed = _changes(then, seen)
         if changed:
             self._keep(proposal_id, {**then, "seen": seen}, now)
@@ -979,8 +1004,11 @@ class MessageDesk:
             "do": "Send it now, exactly as approved.",
         }
 
-    def _changed_since(self, row: dict[str, Any], args: dict[str, Any], browser: Any) -> list[str]:
-        """After a send she did not check first: did it go where it was approved?"""
+    def _changed_since(
+        self, row: dict[str, Any], args: dict[str, Any], now: float, browser: Any
+    ) -> list[str]:
+        """After a send she did not check first: what says it went somewhere
+        else than where it was approved, if anything does."""
         then = self._destination(row["id"])
         inbox = presence_messages.inbox(self.settings(), row["inbox_id"])
         if then is None or then.get("checked") or inbox is None:
@@ -989,7 +1017,13 @@ class MessageDesk:
             **self._here(inbox, args.get("target_id"), browser),
             "who": _clip(args.get("who"), WHO_CHARS) or row["who"],
         }
-        return _changes(then, seen)
+        changed = _changes(then, seen)
+        own = self._own_tab(then, browser)
+        if own and seen.get("target_id") and seen["target_id"] != own:
+            changed.append("it is not the tab it was proposed in, which is still open")
+        if changed:
+            self._keep(row["id"], {**then, "seen": seen}, now)
+        return changed
 
     def reply_turn_ended(self, reply_id: str, ended: str, now: float) -> None:
         """Her turn to send `reply_id` ended: one still sending is unconfirmed."""
@@ -998,10 +1032,8 @@ class MessageDesk:
         )
         if row is None or row["status"] != "sending":
             return
-        self._unconfirmed(reply_id, _ENDED_SENDING.get(ended, "her turn ended"), now)
-
-    def _unconfirmed(self, reply_id: str, why: str, now: float) -> None:
-        self._set_status(reply_id, "unconfirmed", now, error=f"not known whether it went: {why}")
+        why = NOT_CONFIRMED[_ENDED_SENDING.get(ended, "not_recorded")]
+        self._set_status(reply_id, "unconfirmed", now, error=why)
         self._attention(reply_id, now)
 
     def _attention(self, reply_id: str, now: float) -> None:
@@ -1081,10 +1113,19 @@ class MessageDesk:
             "error": row.get("error"),
             "created_at": row["created_at"],
             "updated_at": row.get("updated_at") or row["created_at"],
-            # presence_reply_check_v1: where it goes, so the owner can look at
-            # that conversation («Comprobar envío») before deciding.
+            # presence_reply_check_v1: why it waits for the owner again, who
+            # that other conversation was with, and where it goes, so they can
+            # look at it («Comprobar envío») before deciding.
+            "reason": _reason(row["status"], row.get("error")),
+            "seen_who": self._seen_who(row),
             "destination": self._public_destination(row),
         }
+
+    def _seen_who(self, row: dict[str, Any]) -> str | None:
+        if row["status"] not in ("pending", "unconfirmed"):
+            return None
+        kept = self._destination(row["id"]) or {}
+        return _someone_else(kept.get("who") or row["who"], (kept.get("seen") or {}).get("who"))
 
     def _public_destination(self, row: dict[str, Any]) -> dict[str, Any] | None:
         if row["status"] in _FINAL:
@@ -1120,6 +1161,13 @@ WORK = (
     "owner, later otherwise, log when there was nothing to do, and one line in the owner's "
     "language."
 )
+
+
+def _tabs(browser: Any) -> list[dict[str, Any]]:
+    try:
+        return list(browser.targets()) if browser is not None else []
+    except Exception:
+        return []
 
 
 def _loads(text: Any) -> dict[str, Any]:

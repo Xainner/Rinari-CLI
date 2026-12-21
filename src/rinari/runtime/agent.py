@@ -85,6 +85,9 @@ _EMPTY_REMINDER = (
     "where it stands and what is left."
 )
 EMPTY_RESPONSE_STOP = "empty_response"
+# Nobody answered an approval in time in a turn the owner's conversation
+# waits for (audit A7): the turn pauses there and goes on when they continue.
+APPROVAL_STOP = "approval_expired"
 # Sent when an answer was cut by the output limit: the model goes on from
 # where it stopped, up to MAX_CUT_CONTINUATIONS times, and the parts are
 # joined into one answer (audit 2026-11 A4).
@@ -1114,6 +1117,8 @@ class AgentLoop:
                 nonlocal language_asked, delegation_late
                 cancel.throw_if_cancelled()
                 returned = None
+                if _unanswered(ctx) is not None:
+                    door_errors.setdefault(call.id, _left_for_later())
                 if _is_finish(call.name) and call.id not in door_errors:
                     failed = [done.name for done, outcome in round_results if not outcome.ok]
                     if not failed and ctx.collect_subagent_results is not None:
@@ -1502,6 +1507,32 @@ class AgentLoop:
                                 for notice in ctx.collect_agent_notices()
                             )
 
+            unanswered = _unanswered(ctx)
+            if unanswered is not None:
+                if ctx.collect_subagent_results is not None:
+                    # What the turn delegated ends with it: kept for when the
+                    # owner continues.
+                    with contextlib.suppress(TimeoutError):
+                        returned = ctx.collect_subagent_results(cancel)
+                        if returned:
+                            ctx.history.append(
+                                ChatMessage.harness(_DELEGATED_RETURNED + returned, "subagents")
+                            )
+                return self._stop(
+                    ctx.session_id,
+                    APPROVAL_STOP,
+                    "Paused: nobody answered in time the approval for "
+                    f"«{unanswered['description']}». The owner did not deny it; the "
+                    "turn goes on when they continue in this conversation.",
+                    tool_calls_executed,
+                    total_usage,
+                    budget,
+                    turn_index,
+                    requested=tool_calls_requested,
+                    rejected=tool_calls_rejected,
+                    governor=governor,
+                    stop_detail={"approval": dict(unanswered)},
+                )
             if finished is not None:
                 answer = finish_answer(finished.arguments)
                 left = finish_left(finished.arguments)
@@ -2084,7 +2115,8 @@ class AgentLoop:
             budget=budget.snapshot() if budget is not None else None,
             governor=governor.snapshot() if governor is not None else None,
             stop_reason=("emergency_limit" if kind == "budget" else kind),
-            recoverable=kind in ("budget", "loop", "stagnation", EMPTY_RESPONSE_STOP),
+            recoverable=kind
+            in ("budget", "loop", "stagnation", EMPTY_RESPONSE_STOP, APPROVAL_STOP),
             stop_detail=stop_detail,
         )
 
@@ -2394,6 +2426,25 @@ def _not_finished(reason: str) -> ToolResult:
         ok=False,
         error=ToolErrorInfo(
             code=ToolErrorCode.CONFLICT, message=f"Not finished: {reason}.", retryable=True
+        ),
+    )
+
+
+def _unanswered(ctx: AgentContext) -> dict | None:
+    """The approval this turn paused on (TurnState.unanswered), if any."""
+    return getattr(getattr(ctx.tool_ctx, "turn_state", None), "unanswered", None)
+
+
+def _left_for_later() -> ToolResult:
+    """A call of the round after the one the turn paused on."""
+    return ToolResult(
+        ok=False,
+        error=ToolErrorInfo(
+            code=ToolErrorCode.CANCELLED,
+            message=(
+                "Not run: the turn paused before it, on the approval nobody answered. "
+                "Call it again when the owner continues, if it is still needed."
+            ),
         ),
     )
 

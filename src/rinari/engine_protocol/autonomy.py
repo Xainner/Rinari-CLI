@@ -47,6 +47,7 @@ from typing import Any
 from rinari import presence
 from rinari.engine_protocol import errors
 from rinari.engine_protocol.errors import EngineProtocolError
+from rinari.engine_protocol.message_desk import NOT_CONFIRMED
 from rinari.engine_protocol.messages import event
 from rinari.shared.clock import iso_utc, now_iso
 from rinari.shared.errors import InvalidUsageError, NotFoundError
@@ -263,10 +264,7 @@ class Autonomy:
             self._ctx.db.execute(
                 "UPDATE presence_messages SET status = 'unconfirmed', error = ?, updated_at = ? "
                 "WHERE status = 'sending'",
-                (
-                    "not known whether it went: Rinari stopped while it was being sent",
-                    now_iso(self._ctx.clock),
-                ),
+                (NOT_CONFIRMED["restarted"], now_iso(self._ctx.clock)),
             )
 
     # -- taking events ----------------------------------------------------------
