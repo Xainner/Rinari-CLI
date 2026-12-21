@@ -48,6 +48,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from rinari.policy.approvals import grant_folder
 from rinari.policy.mcp_tools import (
     DECISION_ALLOW,
     DECISION_ASK,
@@ -172,6 +173,10 @@ class PolicyDecision:
     # `capability`: a session grant covers later targets of the same
     # capability (legacy). `exact`: every grant is bound to this target only.
     binding_mode: str = "capability"
+    # What a grant of a path-bound rule covers (approvals.PATH_BOUND): the
+    # folders the call writes to or runs in, one per line; for an exact one,
+    # what makes it that exact call.
+    grant_target: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1225,6 +1230,7 @@ class PolicyEngine:
         rule_id="default",
         choices=CHOICES_LASTING,
         binding_mode="capability",
+        grant_target=None,
     ) -> PolicyDecision:
         return PolicyDecision(
             action=PolicyAction.ASK,
@@ -1237,6 +1243,7 @@ class PolicyEngine:
             reusable=choices is not CHOICES_HARD,
             choices=choices,
             binding_mode=binding_mode,
+            grant_target=grant_target,
         )
 
     def _hard(
@@ -1620,6 +1627,8 @@ class PolicyEngine:
             risk=risk,
             risk_class=risk_class,
             rule_id="write_outside_root",
+            # Its folder, or the file itself in a folder as wide as home.
+            grant_target=str(grant_folder(resolved, False, self._home(scope))),
         )
 
     # -- shell ---------------------------------------------------------------
@@ -1879,6 +1888,10 @@ class PolicyEngine:
         base = scope.root if scope.root is not None and scope.kind == "PROJECT" else scope.cwd
         candidate = Path(path)
         return (base / candidate if not candidate.is_absolute() else candidate).resolve()
+
+    @staticmethod
+    def _home(scope: SessionScope) -> Path:
+        return scope.user_home if scope.user_home is not None else Path.home()
 
     def _command_cwd_outside(self, scope: SessionScope) -> str | None:
         """The command's own cwd when it lies outside the workspace, else None.

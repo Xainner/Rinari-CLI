@@ -704,7 +704,7 @@ class ToolRuntime:
                     tool_call_id,
                     mcp=getattr(action, "mcp", None),
                     recheck=recheck,
-                    grant_target=getattr(action, "grant_key", None),
+                    grant_target=getattr(action, "grant_key", None) or decision.grant_target,
                 )
                 if granted is None:
                     paused = getattr(ctx.turn_state, "unanswered", None) is not None
@@ -1060,6 +1060,7 @@ class ToolRuntime:
             on_always=on_always,
             recheck=recheck,
             grant_target=grant_target,
+            user_home=str(ctx.user_home) if ctx.user_home is not None else None,
             pauses=(lambda: pauses(ctx.session_id)) if callable(pauses) else None,
         )
         outcome = self.approvals.check(request)

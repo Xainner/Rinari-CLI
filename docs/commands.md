@@ -872,16 +872,24 @@ With `grant_binding_v1`, «allow for this conversation» binds where the rule
 is: an irreversible action on this PC (`desktop.commit`, rule
 `desktop_commit`) to its effect and app, and a write outside the project
 (`fs.write`, rule `write_outside_root`) to its folder. A different action, app
-or folder asks again. The app is that of the window that gets the input: the
-one looked at for a control by `ref`, the `window` named (an id or any piece
-of its title is its app), else the one in front. If another app is in front
-when the approved call runs, nothing is done and the call fails with
-`reason: focus`; made again, it asks for that app. When no app can be known,
-the grant covers exactly what the card showed. The card says what it binds to in `grant_target`
-(`send|outlook`, or the folder); a desktop action's card carries its `target`
-as `effect|what — app` (`send|click «Enviar» (button) — Outlook`), risk `high`,
-choices `deny`, `allow_once`, `allow_session`. A session grant kept from
-before (no target) is bound, without asking, to the first call it covers.
+or folder asks again.
+
+- The app is that of the window that gets the input: the one looked at for a
+  control by `ref`, the `window` named (an id or any piece of its title is its
+  app), else the one in front. If another app is in front when the approved
+  call runs, nothing is done and the call fails with `reason: focus`; made
+  again, it asks for that app. When no app can be known, the grant covers
+  exactly what the card showed.
+- A file whose folder is the home folder, one that holds it or a drive root is
+  bound to that file, never to the folder.
+- The card says what it binds to in `grant_target` (`send|outlook`, the folder
+  or that file). A desktop action's card carries its `target` as
+  `effect|what — app` (`send|click «Enviar» (button) — Outlook`), risk `high`,
+  choices `deny`, `allow_once`, `allow_session`.
+- A session grant kept from before (no target) is bound, without asking, to
+  the first call it covers. A grant kept «always» from before that names a
+  folder as wide as the home folder asks once again.
+
 `workspace.file.resolve` (`session_id`, `path`, `turn_id`) authorizes a file
 exactly like `workspace.file.read` (session root, turn provenance, private
 paths) but never reads it as text: it returns `path`, `name`, `size`, `kind`

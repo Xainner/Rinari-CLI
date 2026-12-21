@@ -757,3 +757,95 @@ def test_patch_precondition_preserves_newer_content(project):
     )
     assert not result.ok
     assert p.read_bytes() == b"hello\r\nnewer\r\n"
+
+
+# -- what «allow for this conversation» covers for writes outside (grant_binding_v1) --
+
+
+def _bound(tmp_path, answers, name, store=None):
+    """The real policy and approvals in front of `name`, whose handler only
+    records the call: nothing is written or run. Each answer answers one card."""
+    import dataclasses
+
+    tool = next(item for item in all_native_tools() if item.name == name)
+    ran: list = []
+    registry = ToolRegistry()
+    registry.register(
+        dataclasses.replace(
+            tool,
+            handler=lambda args, ctx: (ran.append(args), ToolResult(ok=True, data={}))[1],
+            precheck=None,
+        )
+    )
+    asked: list = []
+
+    def prompt(request):
+        asked.append(request)
+        return answers.pop(0) if answers else "n"
+
+    runtime = ToolRuntime(
+        registry, PolicyEngine(), ApprovalEngine(prompt=prompt, project_store=store)
+    )
+    home, root = tmp_path / "home", tmp_path / "proj"
+    for folder in (home / "Documents", root):
+        folder.mkdir(parents=True, exist_ok=True)
+    ctx = ToolContext(
+        session_id="s1",
+        kind="PROJECT",
+        cwd=root,
+        project_root=root,
+        user_home=home,
+        profile=normalize_profile("workspace"),
+        sandbox=FilesystemSandbox(root, write_roots=(root,)),
+        limits=ProcessLimits(timeout_s=5.0, max_output_bytes=1024 * 1024),
+        artifact_root=tmp_path / "artifacts",
+        clock=FakeClock(start=1_700_000_000.0, step=0.1),
+        cancellation=CancellationToken(),
+    )
+    return runtime, ctx, asked, ran
+
+
+def _write(runtime, ctx, path) -> bool:
+    return runtime.execute("fs.write", {"path": str(path), "content": "x"}, ctx).ok
+
+
+def test_a_write_allowed_for_this_chat_in_the_home_folder_covers_that_file_only(tmp_path):
+    runtime, ctx, asked, _ran = _bound(tmp_path, ["s"], "fs.write")
+    home = tmp_path / "home"
+    assert _write(runtime, ctx, home / "notes.txt")
+    assert asked[0].grant_target == str((home / "notes.txt").resolve())
+    assert _write(runtime, ctx, home / "notes.txt")
+    assert len(asked) == 1
+    assert not _write(runtime, ctx, home / "Documents" / "thesis.txt")
+    assert not _write(runtime, ctx, home / "Startup" / "run.bat")
+    assert len(asked) == 3
+    # A folder that holds the home folder, or the top of a drive: the file too.
+    runtime, ctx, asked, _ran = _bound(tmp_path, ["s", "n", "s", "n"], "fs.write")
+    assert _write(runtime, ctx, tmp_path / "top.txt")
+    assert not _write(runtime, ctx, tmp_path / "other.txt")
+    top = Path(tmp_path.anchor)
+    assert _write(runtime, ctx, top / "rinari-grant-check.txt")
+    assert asked[2].grant_target == str((top / "rinari-grant-check.txt").resolve())
+    assert not _write(runtime, ctx, top / "rinari-grant-other.txt")
+    assert len(asked) == 4
+
+
+def test_an_always_grant_kept_for_a_folder_as_wide_as_home_asks_once_again(tmp_path):
+    from rinari.policy.approval_store import ProjectGrantStore
+    from rinari.tools.runtime import grant_scope_key
+
+    store = ProjectGrantStore(tmp_path / "project_grants.json")
+    runtime, ctx, asked, _ran = _bound(tmp_path, ["p"], "fs.write", store=store)
+    home = tmp_path / "home"
+    # Kept before a file in the home folder was bound to that file.
+    store.add(
+        scope_key=grant_scope_key(ctx),
+        capability="fs.write",
+        rule_id="write_outside_root",
+        target=str(home.resolve()),
+    )
+    assert _write(runtime, ctx, home / "Documents" / "thesis.txt")
+    assert len(asked) == 1
+    assert str((home / "Documents").resolve()) in {row["target"] for row in store.list()}
+    assert _write(runtime, ctx, home / "Documents" / "other.txt")
+    assert len(asked) == 1
