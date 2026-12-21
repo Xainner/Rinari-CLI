@@ -85,6 +85,85 @@ def test_a_mid_turn_compaction_keeps_the_owner_message_word_for_word(app_ctx):
     assert [m.content for m in sent] == [owner.content]
 
 
+def _steer(text: str, n: int = 1) -> ChatMessage:
+    return ChatMessage(role="user", content=text, origin={"kind": "user", "steer_id": f"t:s{n}"})
+
+
+def _resume() -> ChatMessage:
+    return ChatMessage(
+        role="user",
+        content="Continue where you left off: the provider limit that stopped the last turn "
+        "has reset.",
+        origin={"kind": "user", "source": "auto_resume"},
+    )
+
+
+def test_a_steer_or_an_automatic_resume_never_takes_the_place_of_the_request():
+    from rinari.context.keep import instruction_indexes
+    from rinari.context.projection import latest_exchange
+    from rinari.context.tokens import estimate_message_tokens
+
+    owner = ChatMessage.user("Refactor the parser and keep the public API stable. " * 6)
+    early = _steer("an aside in the turn before", 0)
+    steer, later = _steer("also add tests", 1), _steer("and update the changelog", 2)
+    history = [
+        ChatMessage.user("earlier"),
+        early,
+        ChatMessage.assistant("done"),
+        owner,
+        _clock(),
+        *_round(1),
+        steer,
+        *_round(2),
+        later,
+        *_round(3),
+        *_round(4),
+    ]
+    assert instruction_indexes(history) == [3, 7, 10]  # the request and every steer since
+    budget = sum(estimate_message_tokens(m) for m in history[13:]) + sum(
+        estimate_message_tokens(m) for m in (owner, steer, later)
+    )
+    _cut, tail = select_tail(history, budget)
+    assert tail[:3] == [owner, steer, later]
+
+    history = [owner, _clock(), *_round(1), ChatMessage.assistant("(limit)"), _resume(), _clock()]
+    history += [*_round(2), *_round(3)]
+    assert instruction_indexes(history) == [0]
+    budget = sum(estimate_message_tokens(m) for m in history[-4:]) + estimate_message_tokens(owner)
+    _cut, tail = select_tail(history, budget)
+    assert tail[0] is owner
+    # A manual compaction keeps the exchange from the request on.
+    assert latest_exchange(history) == (0, history)
+
+
+def test_a_compaction_after_a_steer_keeps_the_request_and_the_steer(app_ctx):
+    service, ctx, caller, _calls, rebuild = setup(app_ctx)
+    ctx.history.pop()
+    owner = ChatMessage.user("Rename the module and keep every import working. " * 12)
+    steer = _steer("Also keep the old name as an alias.")
+    ctx.history.extend([owner, _clock()])
+    for n in range(4):
+        ctx.history.extend(_round(n, 700))
+    ctx.history.append(steer)
+    for n in range(4, 8):
+        ctx.history.extend(_round(n, 700))
+    events = []
+    result = prepare(
+        service,
+        ctx,
+        rebuild(ctx),
+        caller,
+        rebuild,
+        lambda _e, payload: events.append(payload),
+        CancellationToken(),
+    )
+    assert [e["status"] for e in events] == ["started", "completed"]
+    assert "FILE0 " not in "".join(m.content or "" for m in ctx.history)
+    sent = {m.message_id: m.content for m in result.messages}
+    assert sent[owner.message_id] == owner.content
+    assert sent[steer.message_id] == steer.content
+
+
 def _loop(caller):
     from rinari.policy.approvals import ApprovalEngine
     from rinari.policy.engine import PolicyEngine

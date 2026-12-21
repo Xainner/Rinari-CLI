@@ -84,6 +84,12 @@ resumes the original task.
 What must stay in force is checked on the request being built, never on the history
 behind it (`context/keep.py`):
 
+- The instruction. A compaction keeps word for word, wherever it cuts, the request
+  still being worked on — the owner's latest request, and a later one a scheduled task
+  or another agent sent — and every steer sent into the turn since. A steer adds to the
+  request and never takes its place; nor does the automatic «Continue where you left
+  off» after a provider limit (`origin.source: auto_resume`), nor a clock or state note.
+  A manual compaction keeps the exchange from that request on.
 - Memory. The state notes a conversation keeps (F42) carry the memory its turns were
   shown. A record forgotten, replaced or edited later leaves those notes at the next
   request; a note is rewritten once per change and records the digest of what it now

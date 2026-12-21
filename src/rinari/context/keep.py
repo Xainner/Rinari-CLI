@@ -38,22 +38,54 @@ def owner_written(message: ChatMessage) -> bool:
     return message.role == "user" and _kind(message) == "user"
 
 
+#: The automatic «continue» after a provider limit (engine_protocol.resume):
+#: it travels as the owner's message and asks for nothing new.
+_AUTO_RESUME = "auto_resume"
+
+
+def _steer(message: ChatMessage) -> bool:
+    """A message sent into a running turn: it adds to the request."""
+    return bool((message.origin or {}).get("steer_id"))
+
+
+def _requests(message: ChatMessage) -> bool:
+    """A message that asks for the work: not a note, a steer or a «continue»."""
+    return (
+        message.role == "user"
+        and _kind(message) != "harness"
+        and not _steer(message)
+        and (message.origin or {}).get("source") != _AUTO_RESUME
+    )
+
+
 def instruction_indexes(history: Sequence[ChatMessage]) -> list[int]:
     """The messages a compaction keeps word for word wherever it cuts.
 
-    The owner's latest message, and the latest one anyone but the harness
-    sent: a scheduled task or another agent can start a turn after the owner
-    last spoke. A clock or state note that follows them is never the
-    instruction, even though it is the last user message.
+    The request still being worked on: the owner's latest request, and a
+    later one a scheduled task or another agent sent, since either can start
+    a turn after the owner last spoke; and every steer sent into the work
+    since. A steer adds to the request and never takes its place, nor does
+    the automatic «continue» after a provider limit; a clock or state note is
+    never the instruction, even though it is the last user message.
     """
-    owner = instruction = None
+    owner = request = None
     for index, message in enumerate(history):
-        if message.role != "user" or _kind(message) == "harness":
+        if not _requests(message):
             continue
-        instruction = index
+        request = index
         if _kind(message) == "user":
             owner = index
-    return sorted({index for index in (owner, instruction) if index is not None})
+    asked = [index for index in (owner, request) if index is not None]
+    start = min(asked, default=-1)
+    steers = [
+        index
+        for index, message in enumerate(history)
+        if index > start
+        and message.role == "user"
+        and _kind(message) != "harness"
+        and _steer(message)
+    ]
+    return sorted({*asked, *steers})
 
 
 def missing_instructions(history: Sequence[ChatMessage], messages: Iterable[ChatMessage]):

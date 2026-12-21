@@ -1,7 +1,7 @@
 """Versioned, non-destructive provider projection of durable conversation history."""
 
 from rinari.context.compact_state import CompactState
-from rinari.context.keep import instruction_indexes, owner_written
+from rinari.context.keep import instruction_indexes
 from rinari.context.tokens import estimate_message_tokens
 from rinari.shared.errors import RinariError
 
@@ -34,10 +34,11 @@ def project(history, state):
 def select_tail(history, budget):
     """Keep the latest instruction and complete call/result blocks, or fail.
 
-    The instruction is the owner's latest message (and a later one from a
-    scheduled task or another agent), never the runtime note after it: the
-    clock and state notes travel as user messages too, and taking the last
-    user message for the instruction let a mid-turn compaction summarize the
+    The instruction is the request still being worked on (the owner's, and a
+    later one from a scheduled task or another agent) with every steer sent
+    since (`instruction_indexes`), never the runtime note or the automatic
+    «continue» after it: those travel as user messages too, and taking the
+    last one for the instruction let a mid-turn compaction summarize the
     owner's request away while it kept a note. Everything after the
     instruction stays whenever it fits; otherwise the oldest rounds of the
     turn are summarized and the instruction goes first, word for word.
@@ -60,12 +61,13 @@ def select_tail(history, budget):
 
 
 def latest_exchange(history):
-    """Cut before the owner's latest message: what a manual compaction keeps.
+    """Cut before the request still being worked on: what a manual compaction keeps.
 
-    Runtime notes travel as user messages too (`origin.kind` harness, peer…);
-    the exchange starts at the last message the owner wrote. A cut of 0 means
-    there is nothing older to summarize.
+    Runtime notes, steers and the automatic «continue» travel as user messages
+    too (`origin.kind` harness, `steer_id`, `source`); the exchange starts at
+    the first message the tail protects (`instruction_indexes`), the owner's
+    latest request. A cut of 0 means there is nothing older to summarize.
     """
-    owner = [i for i, m in enumerate(history) if owner_written(m)]
-    cut = owner[-1] if owner else 0
+    keep = instruction_indexes(history)
+    cut = keep[0] if keep else 0
     return cut, history[cut:]
