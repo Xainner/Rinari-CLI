@@ -26,7 +26,6 @@ import json
 import re
 import shutil
 import tempfile
-from dataclasses import replace
 from pathlib import Path
 
 from rinari.application.context import AppContext
@@ -343,8 +342,11 @@ class SkillService:
         if (manifest.name, manifest.version) in current:
             return manifest
         current = tuple(pair for pair in current if pair[0] != name)
-        updated = replace(rec, active_skills=(*current, (manifest.name, manifest.version)))
-        self._ctx.session_repo.update(updated)
+        # Only the skills: a skill pinned mid-turn must not undo what the
+        # owner changed in the session meanwhile.
+        self._ctx.session_repo.update_fields(
+            session_id, active_skills=(*current, (manifest.name, manifest.version))
+        )
         self._trace(
             session_id,
             "SkillActivated",
@@ -361,11 +363,9 @@ class SkillService:
         current = tuple(rec.active_skills or ())
         if name not in tuple(n for n, _ in current):
             return False
-        updated = replace(
-            rec,
-            active_skills=tuple(pair for pair in current if pair[0] != name),
+        self._ctx.session_repo.update_fields(
+            session_id, active_skills=tuple(pair for pair in current if pair[0] != name)
         )
-        self._ctx.session_repo.update(updated)
         self._trace(session_id, "SkillDeactivated", {"skill": name})
         return True
 

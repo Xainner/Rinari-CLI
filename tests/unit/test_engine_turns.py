@@ -2422,6 +2422,75 @@ def _tool_texts(request: ModelRequest, call_id: str) -> str:
     return "\n".join(m.content or "" for m in request.messages if m.tool_call_id == call_id)
 
 
+class _FailsAfterGate(FakeModel):
+    """A provider that fails once the test has changed the session meanwhile."""
+
+    def __init__(self, gate: threading.Event) -> None:
+        super().__init__([])
+        self._gate = gate
+
+    def invoke(self, request: ModelRequest) -> ModelResponse:
+        self.requests.append(request)
+        assert self._gate.wait(10)
+        raise RuntimeError("synthetic provider failure")
+
+
+@pytest.mark.parametrize("ending", ["stop", "failure"])
+def test_what_the_owner_sets_while_a_turn_runs_survives_its_stop_or_failure(
+    server, services, tmp_path, monkeypatch, ending
+) -> None:
+    session_id = _create_chat(server, tmp_path, tag=f"keep-{ending}")
+    services.sessions.set_permission(session_id, "full-access")
+    services.models.add("fake", "fake-model-2", "fake-two")
+    second = services.models.resolve("fake-two").id
+    gate, abort = threading.Event(), threading.Event()
+    fake = (
+        _FailsAfterGate(gate)
+        if ending == "failure"
+        else FakeBlockingModel([_answer()], gate, abort)
+    )
+    monkeypatch.setattr(agent_runtime, "_caller_for", lambda *_args: fake)
+    started = server.handle_line(
+        _req("k-t", "session.turn.start", {"session_id": session_id, "message": "hola"})
+    )
+    assert started["ok"], started
+    deadline = time.time() + 10
+    while not fake.requests and time.time() < deadline:
+        time.sleep(0.02)
+    assert fake.requests
+    elsewhere = tmp_path / "moved"
+    elsewhere.mkdir()
+    for line in (
+        _req(
+            "k-p", "session.permission.set", {"ref": session_id, "permission_profile": "read-only"}
+        ),
+        _req("k-m", "session.mode.set", {"ref": session_id, "mode": "plan"}),
+        _req("k-r", "session.rename", {"ref": session_id, "title": "Lo que el dueño puso"}),
+        _req("k-o", "session.model.set", {"ref": session_id, "model": second}),
+    ):
+        answer = server.handle_line(line)
+        assert answer["ok"], answer
+    services.ctx.db.execute(
+        "UPDATE sessions SET current_cwd = ? WHERE id = ?", (str(elsewhere), session_id)
+    )
+    if ending == "stop":
+        assert server.handle_line(_req("k-x", "session.turn.cancel", {"session_id": session_id}))[
+            "ok"
+        ]
+        abort.set()
+    else:
+        gate.set()
+    events = _collect_until(server, session_id)
+    assert events[-1]["event"] in ("turn.cancelled", "turn.failed")
+    after = services.sessions.show(session_id)
+    assert after.permission_profile == "read-only"
+    assert after.mode == "plan"
+    assert after.title == "Lo que el dueño puso"
+    assert after.model_id == second
+    assert after.current_cwd == str(elsewhere)
+    assert after.state == "interrupted"
+
+
 def test_a_permission_lowered_mid_turn_blocks_the_next_write(
     server, services, tmp_path, monkeypatch
 ) -> None:

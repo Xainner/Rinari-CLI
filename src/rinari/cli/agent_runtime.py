@@ -13,6 +13,7 @@ so switching here can never delete or reorder saved providers/models.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import logging
 import os
 import sys
@@ -2594,9 +2595,9 @@ def switch_model(session: AgentSession, ref: str) -> ProviderSwitchResult:
 def _update_selection(
     services: ServiceContainer, record: SessionRecord, provider_id: str, model_id: str
 ) -> SessionRecord:
-    updated = replace(record, provider_id=provider_id, model_id=model_id)
-    services.ctx.session_repo.update(updated)
-    return updated
+    # Only the model: the session record held here may be older than the row.
+    services.ctx.session_repo.update_fields(record.id, provider_id=provider_id, model_id=model_id)
+    return replace(record, provider_id=provider_id, model_id=model_id)
 
 
 def _apply_session(
@@ -2971,7 +2972,9 @@ def _ensure_worktree_baseline(
         if branch is not None:
             record.git_branch = branch
             record.updated_at = now_iso(services.ctx.clock)
-            services.ctx.session_repo.update(record)
+            services.ctx.session_repo.update_fields(
+                record.id, git_branch=branch, updated_at=record.updated_at
+            )
     if not services.ctx.worktree_repo.exists(record.id):
         ts = now_iso(services.ctx.clock)
         recs = [
@@ -3087,16 +3090,22 @@ STATE_ARCHIVED = "archived"
 
 
 def _set_session_state(services: ServiceContainer, record: SessionRecord, state: str) -> None:
+    """Only the state and its timestamps are written, and the live record takes
+    the rest from the row: the copy a turn holds is from its start, and writing
+    all of it back on Stop or a failure undid the permissions, mode, title,
+    model or folder the owner set meanwhile."""
     if record.state == state:
         return
-    record.state = state
-    latest = services.ctx.session_repo.get(record.id)
-    if latest is not None:
-        record.compact_state = latest.compact_state
     ts = now_iso(services.ctx.clock)
-    record.last_active_at = ts
-    record.updated_at = ts
-    services.ctx.session_repo.update(record)
+    services.ctx.session_repo.update_fields(
+        record.id, state=state, last_active_at=ts, updated_at=ts
+    )
+    latest = services.ctx.session_repo.get(record.id)
+    if latest is None:
+        record.state, record.last_active_at, record.updated_at = state, ts, ts
+        return
+    for item in dataclasses.fields(record):
+        setattr(record, item.name, getattr(latest, item.name))
 
 
 def _sync_live_compact_state(session: AgentSession, previous_compact_state: dict | None) -> None:

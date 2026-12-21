@@ -233,13 +233,12 @@ class ContextService:
     def _persist_state(self, record, state: compact_state.CompactState) -> None:
         if record is None:
             return
-        updated = dataclasses.replace(
-            record,
-            compact_state=state.to_dict(),
-            updated_at=self._now(),
-        )
+        # Only the compact state: the record was read before the compaction,
+        # and the owner may have changed the session meanwhile.
         with contextlib.suppress(Exception):
-            self._ctx.session_repo.update(updated)
+            self._ctx.session_repo.update_fields(
+                record.id, compact_state=state.to_dict(), updated_at=self._now()
+            )
 
     def _persist_event(self, session_id: str, event_type: str, payload: dict) -> None:
         with contextlib.suppress(Exception):

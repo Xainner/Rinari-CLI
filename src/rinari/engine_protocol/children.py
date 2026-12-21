@@ -819,9 +819,10 @@ class ChildSessions:
     ) -> None:
         with contextlib.suppress(Exception):
             manager.remove(info, force=force)
-        # The conversation stays; it works in the project again.
+        # The conversation stays; it works in the project again. Only that
+        # folder: the record was read before the worktree was removed.
         record.current_cwd = str(root)
-        self._services.ctx.session_repo.update(record)
+        self._services.ctx.session_repo.update_fields(record.id, current_cwd=str(root))
         updated = self.store.resolve(child.child_session_id, resolution)
         if updated is not None:
             self._emit(updated, record.title)
