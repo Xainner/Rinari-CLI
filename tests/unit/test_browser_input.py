@@ -1,8 +1,9 @@
 """Clicking and typing reach the element named, and nothing else (fix 046).
 
 The desktop host is faked with a small page model: it answers the manager's
-input helper (`_JS_INPUT`) the way a page does, and the snippets before it
-the way Chromium did, so each test shows the reported case.
+input helper (`page_input`) the way a page does, and the snippets before it
+the way Chromium did, so each test shows the reported case. What the helper
+itself does in a page is in `tests/e2e/test_browser_elements.py`.
 """
 
 from __future__ import annotations
@@ -22,9 +23,15 @@ _OP = re.compile(r'const op = "(\w+)";\nconst spec = (.*);\nconst arg = (.*);\n'
 class FakePage:
     """One page: a field, a button, a list and what covers or takes the focus."""
 
+    runs_on_nodes = True  # an app from 0.4.6 on
+
     def __init__(self) -> None:
+        self.gone = False  # the node of the snapshot is no longer in the page
+        self.nodes: list[int] = []
         self.calls: list[tuple[str, dict]] = []
         self.cover: str | None = None  # what sits over the button
+        self.link: str | None = None  # the card's link, laid over its title
+        self.shows: str | None = None  # what the field shows once filled
         self.center = (60.0, 400.0)  # the element's centre once scrolled in
         self.box = [10.0, 1500.0, 110.0, 1530.0]  # border box, below the fold
         self.refuse: dict[str, str] = {}  # selector -> why it takes no text
@@ -45,9 +52,15 @@ class FakePage:
         typing = method == "Input.dispatchKeyEvent" and params.get("type") == "keyDown"
         if typing and self.cancel_after is not None and len(self.keys) > self.cancel_after:
             raise BrowserError("CANCELLED", "browser operation cancelled")
-        if method != "Runtime.evaluate":
+        if method not in ("Runtime.evaluate", "Runtime.callFunctionOn"):
             return {}
-        expression = params["expression"]
+        on_node = method == "Runtime.callFunctionOn"
+        expression = params["functionDeclaration" if on_node else "expression"]
+        if on_node:
+            assert "objectId" not in params and params["returnByValue"]
+            self.nodes.append(params["backendNodeId"])
+            if self.gone:
+                raise BrowserError("TARGET_NOT_FOUND", "the element is no longer on the page")
         match = _OP.search(expression)
         if match is None:
             return self._before_the_fix(expression)
@@ -72,7 +85,7 @@ class FakePage:
             if m == "Input.dispatchMouseEvent" and p.get("type") == "mousePressed"
         ]
 
-    # -- the page, as `_JS_INPUT` sees it -----------------------------------------
+    # -- the page, as `page_input` sees it ----------------------------------------
 
     def _input(self, op, spec, arg):
         name = spec.get("selector", "node") if spec else None
@@ -82,7 +95,8 @@ class FakePage:
                     "refused": "TARGET_COVERED",
                     "reason": f"Not clicked: {self.cover} covers it",
                 }
-            return {"x": self.center[0], "y": self.center[1]}
+            on = {"on": self.link} if self.link else {}
+            return {"x": self.center[0], "y": self.center[1], **on}
         if op in ("type", "fill") and name in self.refuse:
             return {"refused": "NOT_EDITABLE", "reason": f"Nothing typed: {self.refuse[name]}."}
         if op == "type":
@@ -92,7 +106,7 @@ class FakePage:
             return {"focused": False, "now": "input#search"} if moved else {"focused": True}
         if op == "fill":
             self.values[name] = arg
-            return {"filled": True}
+            return {"filled": True, **({"shows": self.shows} if self.shows else {})}
         if op == "select":
             if arg not in self.options:
                 return {"refused": "OPTION_NOT_FOUND", "reason": "no option has that value"}
@@ -158,11 +172,87 @@ def test_a_covered_element_is_not_clicked_and_the_cover_is_named(page) -> None:
 def test_an_element_id_below_the_visible_area_is_scrolled_in_before_the_click(page) -> None:
     fake, manager = page
     out = manager.click("t1", selector="node:0:7")
-    # The helper got the element's box and clicked where it is once scrolled in,
-    # not at the box measured below the fold (y = 1515).
-    assert fake.specs == [{"box": [10.0, 1500.0, 110.0, 1530.0]}]
+    # It ran on that very node, whatever else lies in its place, and clicked
+    # where it is once scrolled in, not at the box below the fold (y = 1515).
+    assert fake.nodes == [7] and fake.specs == [{"node": True}]
     assert fake.clicks == [(60.0, 400.0)]
     assert out == {"clicked": {"x": 60.0, "y": 400.0}}
+
+
+def test_an_app_that_cannot_name_a_node_is_given_its_box(page) -> None:
+    fake, manager = page
+    fake.runs_on_nodes = False  # before 0.4.6
+    manager.click("t1", selector="node:0:7")
+    manager.fill("t1", "node:0:7", "Ada")
+    assert fake.specs == [{"box": [10.0, 1500.0, 110.0, 1530.0]}] * 2 and fake.nodes == []
+    assert fake.clicks == [(60.0, 400.0)]
+
+
+def test_an_element_id_whose_element_left_the_page_is_not_found(page) -> None:
+    fake, manager = page
+    fake.gone = True
+    for act in (
+        lambda: manager.click("t1", selector="node:0:7"),
+        lambda: manager.fill("t1", "node:0:7", "Ada"),
+        lambda: manager.type_text("t1", "node:0:7", "Ada"),
+    ):
+        with pytest.raises(BrowserError) as gone:
+            act()
+        assert _browser_failure(gone.value, None).error.code is ToolErrorCode.NOT_FOUND
+    assert fake.clicks == [] and fake.keys == [] and fake.values == {}
+
+
+def test_what_the_click_or_the_value_became_is_in_the_result(page) -> None:
+    fake, manager = page
+    fake.link = "a#open «Blue shoes»"
+    assert manager.click("t1", selector="#title")["on"] == "a#open «Blue shoes»"
+    fake.shows = "500"
+    assert manager.fill("t1", "#price", "900")["shows"] == "500"
+
+
+def test_two_elements_in_one_place_are_a_conflict_to_settle(page) -> None:
+    refused = BrowserError("TARGET_AMBIGUOUS", "Nothing done: input#min and input#max ...")
+    result = _browser_failure(refused, None)
+    assert result.error.code is ToolErrorCode.CONFLICT and not result.error.retryable
+
+
+def test_uploading_by_element_id_says_how_to_name_the_input(page, tmp_path) -> None:
+    fake, manager = page
+    with pytest.raises(BrowserError) as refused:
+        manager.set_file_input("t1", "node:0:7", tmp_path / "a.txt")
+    assert refused.value.code == "INVALID_ARGUMENT" and "input[type=file]" in refused.value.message
+    assert fake.calls == []
+
+
+def test_each_character_is_the_key_that_makes_it(page) -> None:
+    fake, manager = page
+    manager.type_text("t1", "#to", "a.B(é", press_enter=True)
+    sent = [p for m, p in fake.calls if m == "Input.dispatchKeyEvent" and p["type"] == "keyDown"]
+    told = [
+        (p["text"], p.get("code"), p["windowsVirtualKeyCode"], p.get("modifiers", 0)) for p in sent
+    ]
+    # "." is the key 190: sent as 46, its character code, it is Delete.
+    assert told == [
+        ("a", "KeyA", 65, 0),
+        (".", "Period", 190, 0),
+        ("B", "KeyB", 66, 8),
+        ("(", "Digit9", 57, 8),
+        ("é", None, 0, 0),
+        ("\r", "Enter", 13, 0),
+    ]
+
+
+def test_a_line_break_does_not_press_enter(page) -> None:
+    fake, manager = page
+    manager.type_text("t1", "#note", "a\r\nb\tc")
+    sent = [p for m, p in fake.calls if m == "Input.dispatchKeyEvent" and p["type"] != "keyUp"]
+    assert [(p["type"], p["text"], p.get("modifiers", 0)) for p in sent] == [
+        ("keyDown", "a", 0),
+        ("keyDown", "\r", 8),  # Shift+Enter: the message is not sent half written
+        ("keyDown", "b", 0),
+        ("char", "\t", 0),  # and the tab does not leave the field
+        ("keyDown", "c", 0),
+    ]
 
 
 def test_typing_stops_when_the_focus_leaves_the_field(page) -> None:
@@ -187,6 +277,7 @@ def test_enter_is_not_pressed_once_the_focus_left(page) -> None:
     with pytest.raises(BrowserError) as moved:
         manager.type_text("t1", "#to", "abc", press_enter=True)
     assert moved.value.code == "FOCUS_MOVED"
+    assert "Typed all 3 characters, but Enter was not pressed" in moved.value.message
     assert fake.keys == ["a", "b", "c"]
 
 
@@ -210,7 +301,7 @@ def test_an_element_id_from_a_semantic_snapshot_works_in_fill_and_type(page) -> 
     fake, manager = page
     assert manager.fill("t1", "node:0:7", "Ada")["chars"] == 3
     assert manager.type_text("t1", "node:0:7", "hi")["typed"] == 2
-    assert fake.specs[0] == {"box": [10.0, 1500.0, 110.0, 1530.0]}
+    assert fake.specs[0] == {"node": True} and fake.nodes == [7, 7]
     assert fake.keys == ["h", "i"]
 
 

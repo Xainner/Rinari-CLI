@@ -42,6 +42,8 @@ from typing import Any
 
 from rinari.browser.cdp import CdpError, CdpSession
 from rinari.browser.discovery import CANDIDATES, find_browser
+from rinari.browser.keys import enter, key_events
+from rinari.browser.page_input import input_expression, input_function
 
 ENV_ENDPOINT = "RINARI_BROWSER_CDP"
 ENV_COMMAND = "RINARI_BROWSER_COMMAND"
@@ -123,212 +125,12 @@ class DownloadRef:
     suggested_name: str
 
 
-# -- JS snippets (% placeholders are filled with json.dumps values) ----------
-
-# One page-side helper for every input on an element. `spec` names the element:
-# {"selector": css}, or {"box": [left, top, right, bottom]} for an element_id
-# of a semantic snapshot (its border box, from DOM.getBoxModel: page JS cannot
-# reach a CDP node, so the element is the one with exactly that box). A refusal
-# comes back as {"refused": CODE, "reason": text} and nothing was done.
-#
-# - point: scroll the element to the centre and return where to click, but only
-#   if the element (or a descendant, or its <label>) is what receives a click
-#   there; else name what covers it.
-# - type: refuse a field that cannot take text (disabled, read-only, not a text
-#   field), focus it and remember it; `focused` then says whether it still
-#   holds the keyboard focus.
-# - fill / select / check: the same checks before setting the value, and a
-#   missing option leaves the list as it was.
-_JS_INPUT = r"""
-const KEY = Symbol.for('rinari.field');
-const NO_TEXT = ['checkbox', 'radio', 'button', 'submit', 'reset', 'file', 'image', 'hidden'];
-const short = (text) => String(text || '').trim().replace(/\s+/g, ' ').slice(0, 40);
-const describe = (el) => {
-  if (!el || el.nodeType !== 1) return 'nothing';
-  const tag = el.tagName.toLowerCase();
-  if (tag === 'body' || tag === 'html') return tag;
-  let out = tag + (el.id ? '#' + el.id : '');
-  const cls = typeof el.className === 'string' ? el.className.trim().split(/\s+/) : [];
-  if (cls[0]) out += '.' + cls.slice(0, 2).join('.');
-  const role = el.getAttribute('role');
-  if (role) out += '[role=' + role + ']';
-  const label = short(el.getAttribute('aria-label') || el.getAttribute('placeholder')
-    || el.getAttribute('title') || el.innerText);
-  return label ? out + ' «' + label + '»' : out;
-};
-const within = (el, node) => {
-  for (let n = node; n; n = n.parentNode || n.host) if (n === el) return true;
-  return false;
-};
-const why = (el, use) => {
-  if (el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true') return 'is disabled';
-  if (el instanceof HTMLSelectElement) return 'is a list: use browser.select';
-  if (el instanceof HTMLInputElement) {
-    if (NO_TEXT.includes(el.type) || (use === 'type' && ['range', 'color'].includes(el.type))) {
-      return 'is a ' + el.type + ' input, not a text field';
-    }
-    return el.readOnly ? 'is read-only' : '';
-  }
-  if (el instanceof HTMLTextAreaElement) return el.readOnly ? 'is read-only' : '';
-  if (use === 'fill') {
-    return 'is not an input or textarea' + (el.isContentEditable ? ': use browser.type' : '');
-  }
-  if (el.getAttribute('aria-readonly') === 'true') return 'is read-only';
-  if (el.isContentEditable) return '';
-  const role = el.getAttribute('role');
-  const custom = ['textbox', 'searchbox', 'combobox', 'spinbutton'].includes(role);
-  return custom && el.tabIndex >= 0 ? '' : 'is not a text field';
-};
-const fits = (el) => {
-  if (op === 'type' || op === 'fill') return !why(el, op);
-  if (op === 'select') return el instanceof HTMLSelectElement;
-  const toggles = ['checkbox', 'radio'];
-  if (op === 'check') return el instanceof HTMLInputElement && toggles.includes(el.type);
-  return true;
-};
-const find = () => {
-  if (typeof spec.selector === 'string') return document.querySelector(spec.selector);
-  const [x0, y0, x1, y1] = spec.box;
-  const near = (a, b) => Math.abs(a - b) <= 1.5;
-  let best = null;
-  const visit = (root) => {
-    for (const el of root.querySelectorAll('*')) {
-      const r = el.getBoundingClientRect();
-      if (near(r.left, x0) && near(r.top, y0) && near(r.right, x1) && near(r.bottom, y1)) {
-        // The one that takes this input; else the outermost (the snapshot
-        // names semantic elements, not the wrappers inside them).
-        if (!best || (fits(el) !== fits(best) ? fits(el) : el.contains(best))) best = el;
-      }
-      if (el.shadowRoot) visit(el.shadowRoot);
-    }
-  };
-  visit(document);
-  return best;
-};
-const deepActive = () => {
-  let active = document.activeElement;
-  while (active && active.shadowRoot && active.shadowRoot.activeElement) {
-    active = active.shadowRoot.activeElement;
-  }
-  return active;
-};
-const deepHit = (x, y) => {
-  let hit = document.elementFromPoint(x, y);
-  while (hit && hit.shadowRoot) {
-    const inner = hit.shadowRoot.elementFromPoint(x, y);
-    if (!inner || inner === hit) break;
-    hit = inner;
-  }
-  return hit;
-};
-if (op === 'focused') {
-  const ref = window[KEY];
-  const el = ref ? ref.deref() : null;
-  const active = deepActive();
-  if (el && el.isConnected && within(el, active)) return {focused: true};
-  return {focused: false, now: describe(active)};
-}
-const el = find();
-if (!el) {
-  return {refused: 'TARGET_NOT_FOUND', reason: typeof spec.selector === 'string'
-    ? 'selector not found'
-    : 'the element is no longer where the snapshot saw it: take a fresh snapshot'};
-}
-const name = describe(el);
-if (op === 'point') {
-  el.scrollIntoView({block: 'center', inline: 'center', behavior: 'instant'});
-  const r = el.getBoundingClientRect();
-  if (!(r.width > 0 && r.height > 0)) {
-    return {refused: 'TARGET_NOT_VISIBLE', reason: 'Not clicked: ' + name + ' has no visible box.'};
-  }
-  const x = r.left + r.width / 2;
-  const y = r.top + r.height / 2;
-  const hit = deepHit(x, y);
-  const label = hit && hit.closest ? hit.closest('label') : null;
-  if (within(el, hit) || (label && label.control === el)) return {x, y};
-  if (!hit) {
-    return {refused: 'TARGET_NOT_VISIBLE', reason: 'Not clicked: ' + name
-      + ' is outside the visible area.'};
-  }
-  return {refused: 'TARGET_COVERED', cover: describe(hit), reason: 'Not clicked: '
-    + describe(hit) + ' covers ' + name + '. Close or move it first, then take a fresh snapshot.'};
-}
-if (op === 'type') {
-  const reason = why(el, 'type');
-  if (reason) {
-    return {refused: 'NOT_EDITABLE', reason: 'Nothing typed: ' + name + ' ' + reason + '.'};
-  }
-  el.focus();
-  const active = deepActive();
-  if (!within(el, active)) {
-    return {refused: 'FOCUS_MOVED', reason: 'Nothing typed: ' + name + ' did not take the focus ('
-      + describe(active) + ' has it).'};
-  }
-  window[KEY] = new WeakRef(el);
-  return {focused: true};
-}
-if (op === 'fill') {
-  const reason = why(el, 'fill');
-  if (reason) return {refused: 'NOT_EDITABLE', reason: 'Not filled: ' + name + ' ' + reason + '.'};
-  const proto = el instanceof HTMLTextAreaElement
-    ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-  Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, arg);
-  el.dispatchEvent(new Event('input', {bubbles: true}));
-  el.dispatchEvent(new Event('change', {bubbles: true}));
-  return {filled: true};
-}
-if (op === 'select') {
-  if (!(el instanceof HTMLSelectElement)) {
-    return {refused: 'INVALID_ARGUMENT', reason: name + ' is not a <select> element'};
-  }
-  if (el.matches(':disabled')) {
-    return {refused: 'NOT_EDITABLE', reason: 'Nothing selected: ' + name + ' is disabled.'};
-  }
-  const options = Array.from(el.options);
-  const option = options.find((o) => o.value === arg);
-  if (!option) {
-    const listed = options.slice(0, 20).map((o) => JSON.stringify(o.value)
-      + (short(o.text) && short(o.text) !== o.value ? ' (' + short(o.text) + ')' : ''));
-    return {refused: 'OPTION_NOT_FOUND', reason: 'Nothing selected (it still shows '
-      + JSON.stringify(el.value) + '): no option has the value ' + JSON.stringify(arg)
-      + '. Options: ' + listed.join(', ') + (options.length > 20 ? ', ...' : '') + '.'};
-  }
-  if (option.matches(':disabled')) {
-    return {refused: 'NOT_EDITABLE', reason: 'Nothing selected: the option '
-      + JSON.stringify(arg) + ' is disabled.'};
-  }
-  el.value = arg;
-  el.dispatchEvent(new Event('input', {bubbles: true}));
-  el.dispatchEvent(new Event('change', {bubbles: true}));
-  return {selected: el.value};
-}
-if (op === 'check') {
-  if (!fits(el)) {
-    return {refused: 'INVALID_ARGUMENT', reason: name
-      + ' is not a checkbox or radio input: click it instead (browser.click)'};
-  }
-  if (el.matches(':disabled')) {
-    return {refused: 'NOT_EDITABLE', reason: 'Not changed: ' + name + ' is disabled.'};
-  }
-  el.checked = arg;
-  el.dispatchEvent(new Event('input', {bubbles: true}));
-  el.dispatchEvent(new Event('change', {bubbles: true}));
-  return el.checked;
-}
-return {refused: 'INVALID_ARGUMENT', reason: 'unknown input operation ' + op};
-"""
-
-
-def _input_js(op: str, spec: dict[str, Any] | None = None, arg: Any = None) -> str:
-    """The expression that runs `_JS_INPUT` for one operation."""
-    return (
-        f"(() => {{\nconst op = {json.dumps(op)};\nconst spec = {json.dumps(spec)};\n"
-        f"const arg = {json.dumps(arg)};\n{_JS_INPUT}\n}})()"
-    )
-
+# -- input (what the page does with it is `page_input`) ----------------------
 
 #: Characters typed between two checks that the field still has the focus.
 TYPE_CHUNK = 10
+#: An element_id whose node is no longer in the page.
+GONE = "the element is no longer on the page: take a fresh snapshot"
 _JS_VIEWPORT = "[window.innerWidth, window.innerHeight]"
 
 
@@ -963,11 +765,7 @@ class BrowserManager:
                 timeout_s=10.0,
                 cancelled=cancelled,
             )
-            if result.get("exceptionDetails"):
-                raise BrowserError(
-                    "JS_ERROR", f"JavaScript error: {_exception_text(result['exceptionDetails'])}"
-                )
-            value = result.get("result", {}).get("value")
+            value = _returned(result)
             out: dict[str, Any] = {"value": value}
             text = (
                 value
@@ -1092,22 +890,21 @@ class BrowserManager:
 
     # -- input -------------------------------------------------------------------
 
-    def _spec(
-        self, target_id: str | None, selector: str | None, cancelled: Callable[[], bool] | None
-    ) -> dict[str, Any]:
-        """The element as `_JS_INPUT` finds it: a CSS selector, or the border box
-        of a snapshot element_id (measured now, wherever the page is scrolled)."""
-        if not selector:
-            raise BrowserError("INVALID_ARGUMENT", "Provide a selector")
-        if not selector.startswith("node:"):
-            return {"selector": selector}
-        reference = self._elements.get(selector)
+    def _node(self, target_id: str | None, element_id: str) -> int:
+        """The DOM node of an element_id of the last snapshot of this tab."""
+        reference = self._elements.get(element_id)
         if reference is None or reference[0] != target_id:
             raise BrowserError("INVALID_ARGUMENT", "Use an element_id from a fresh snapshot")
+        return reference[1]
+
+    def _box(
+        self, target_id: str | None, node: int, cancelled: Callable[[], bool] | None
+    ) -> list[float]:
+        """The border box of a node, measured now, wherever the page is scrolled."""
         box = self.call(
             target_id,
             "DOM.getBoxModel",
-            {"backendNodeId": reference[1]},
+            {"backendNodeId": node},
             domain="DOM",
             cancelled=cancelled,
         )
@@ -1116,21 +913,73 @@ class BrowserManager:
         if len(quad) != 8:
             raise BrowserError("TARGET_NOT_FOUND", "Element has no visible box; refresh snapshot")
         xs, ys = quad[::2], quad[1::2]
-        return {"box": [min(xs), min(ys), max(xs), max(ys)]}
+        return [min(xs), min(ys), max(xs), max(ys)]
+
+    def _on_node(
+        self,
+        target_id: str | None,
+        node: int,
+        op: str,
+        arg: Any,
+        cancelled: Callable[[], bool] | None,
+    ) -> Any:
+        """Run one operation on that very node, not on what looks like it."""
+        run = {"functionDeclaration": input_function(op, arg), "returnByValue": True}
+        rest: dict[str, Any] = {"timeout_s": 10.0, "cancelled": cancelled}
+        if self._backend is not None:
+            if getattr(self._backend, "runs_on_nodes", False):
+                params = {"backendNodeId": node, **run}
+                return _returned(self.call(target_id, "Runtime.callFunctionOn", params, **rest))
+            # An app from before 0.4.6: the element is told by its box.
+            spec = {"box": self._box(target_id, node, cancelled)}
+            expression = input_expression(op, spec, arg)
+            return self.evaluate(target_id, expression, cancelled=cancelled).get("value")
+        try:
+            found = self.call(
+                target_id, "DOM.resolveNode", {"backendNodeId": node}, domain="DOM", **rest
+            )
+        except BrowserError as exc:
+            if exc.code != "BROWSER_PROTOCOL":
+                raise
+            raise BrowserError("TARGET_NOT_FOUND", GONE) from exc
+        object_id = (found.get("object") or {}).get("objectId")
+        if not object_id:
+            raise BrowserError("TARGET_NOT_FOUND", GONE)
+        try:
+            return _returned(
+                self.call(
+                    target_id, "Runtime.callFunctionOn", {"objectId": object_id, **run}, **rest
+                )
+            )
+        finally:
+            with contextlib.suppress(BrowserError):
+                self.call(target_id, "Runtime.releaseObject", {"objectId": object_id})
 
     def _input(
         self,
         target_id: str | None,
         op: str,
-        spec: dict[str, Any] | None,
+        selector: str | None = None,
         arg: Any = None,
         cancelled: Callable[[], bool] | None = None,
-    ) -> Any:
-        out = self.evaluate(target_id, _input_js(op, spec, arg), cancelled=cancelled)
-        value = out.get("value")
-        if isinstance(value, dict) and value.get("refused"):
+    ) -> dict[str, Any]:
+        """One operation of `page_input` on the element a CSS selector or an
+        element_id names (none for `focused`). A refusal is raised."""
+        if selector is not None and selector.startswith("node:"):
+            value = self._on_node(target_id, self._node(target_id, selector), op, arg, cancelled)
+        else:
+            if selector == "":
+                raise BrowserError("INVALID_ARGUMENT", "Provide a selector")
+            spec = None if selector is None else {"selector": selector}
+            expression = input_expression(op, spec, arg)
+            value = self.evaluate(target_id, expression, cancelled=cancelled).get("value")
+        if not isinstance(value, dict):
+            return {"value": value}
+        if value.get("refused"):
             code = str(value["refused"])
-            raise BrowserError(code, str(value.get("reason") or code))
+            raise BrowserError(
+                code, str(value.get("reason") or code), uncertain=bool(value.get("uncertain"))
+            )
         return value
 
     def _point(
@@ -1140,18 +989,19 @@ class BrowserManager:
         x: float | None,
         y: float | None,
         cancelled: Callable[[], bool] | None,
-    ) -> tuple[float, float]:
+    ) -> tuple[float, float, str | None]:
+        """Where to press, and what gets the click there when it is not the
+        element named but the one laid over it (a card's link over its title)."""
         if x is None and y is None:
             if not selector:
                 raise BrowserError("INVALID_ARGUMENT", "Provide a selector or x/y coordinates")
             # An element below the visible area is scrolled in before it is
             # measured, and nothing is pressed when another element covers it.
-            spec = self._spec(target_id, selector, cancelled)
-            point = self._input(target_id, "point", spec, cancelled=cancelled) or {}
-            return float(point["x"]), float(point["y"])
+            point = self._input(target_id, "point", selector, cancelled=cancelled)
+            return float(point["x"]), float(point["y"]), point.get("on")
         if x is None or y is None:
             raise BrowserError("INVALID_ARGUMENT", "x and y must be given together")
-        return float(x), float(y)
+        return float(x), float(y), None
 
     def click(
         self,
@@ -1163,14 +1013,14 @@ class BrowserManager:
         cancelled: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         with self._mutation("browser.click", cancelled):
-            px, py = self._point(target_id, selector, x, y, cancelled)
+            px, py, on = self._point(target_id, selector, x, y, cancelled)
             for event in (
                 {"type": "mouseMoved", "x": px, "y": py, "button": "none"},
                 {"type": "mousePressed", "x": px, "y": py, "button": "left", "clickCount": 1},
                 {"type": "mouseReleased", "x": px, "y": py, "button": "left", "clickCount": 1},
             ):
                 self.call(target_id, "Input.dispatchMouseEvent", event, cancelled=cancelled)
-            return {"clicked": {"x": px, "y": py}}
+            return {"clicked": {"x": px, "y": py}, **({"on": on} if on else {})}
 
     def fill(
         self,
@@ -1181,27 +1031,33 @@ class BrowserManager:
         cancelled: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         with self._mutation("browser.fill", cancelled):
-            spec = self._spec(target_id, selector, cancelled)
-            self._input(target_id, "fill", spec, value, cancelled=cancelled)
-            return {"filled": selector, "chars": len(value)}
+            out = self._input(target_id, "fill", selector, value, cancelled=cancelled)
+            # What the field shows when it is not what was given (a page that
+            # formats it, a range that stops at its end).
+            shows = {"shows": out["shows"]} if "shows" in out else {}
+            return {"filled": selector, "chars": len(value), **shows}
 
     def _still_focused(
         self,
         target_id: str | None,
+        text: str,
         sent: int,
-        total: int,
         cancelled: Callable[[], bool] | None,
     ) -> None:
-        state = self._input(target_id, "focused", None, cancelled=cancelled)
-        if isinstance(state, dict) and state.get("focused"):
+        state = self._input(target_id, "focused", arg=text[:sent], cancelled=cancelled)
+        if state.get("focused"):
             return
-        now = state.get("now") if isinstance(state, dict) else None
+        now = state.get("now") or "another element"
+        done = (
+            f"Typed all {sent} characters, but Enter was not pressed: the focus moved to {now}."
+            if sent == len(text)
+            else f"Stopped after {sent} of {len(text)} characters: the focus moved to {now}."
+        )
         raise BrowserError(
             "FOCUS_MOVED",
-            f"Stopped after {sent} of {total} characters: the focus moved to "
-            f"{now or 'another element'}. Look at the page (browser.snapshot) before going on.",
+            f"{done} Look at the page (browser.snapshot) before going on.",
             uncertain=sent > 0,
-            details={"typed": sent, "total": total},
+            details={"typed": sent, "total": len(text)},
         )
 
     def type_text(
@@ -1218,38 +1074,24 @@ class BrowserManager:
                 raise BrowserError(
                     "INVALID_ARGUMENT", f"text is limited to {MAX_TYPED_CHARS} characters"
                 )
-            spec = self._spec(target_id, selector, cancelled)
-            self._input(target_id, "type", spec, cancelled=cancelled)
+            text = text.replace("\r\n", "\n").replace("\r", "\n")
+            self._input(target_id, "type", selector, "\n" in text, cancelled=cancelled)
             sent = 0
             try:
                 for start in range(0, len(text), TYPE_CHUNK):
                     if start:
-                        self._still_focused(target_id, sent, len(text), cancelled)
+                        self._still_focused(target_id, text, sent, cancelled)
                     for char in text[start : start + TYPE_CHUNK]:
-                        code = _virtual_key_code(char)
-                        for event_type in ("keyDown", "keyUp"):
+                        for event in key_events(char):
                             self.call(
-                                target_id,
-                                "Input.dispatchKeyEvent",
-                                {
-                                    "type": event_type,
-                                    "text": char,
-                                    "key": char,
-                                    "windowsVirtualKeyCode": code,
-                                },
-                                cancelled=cancelled,
+                                target_id, "Input.dispatchKeyEvent", event, cancelled=cancelled
                             )
                         sent += 1
                 if press_enter:
                     # Enter where the focus went could send another form.
-                    self._still_focused(target_id, sent, len(text), cancelled)
-                    for event_type in ("keyDown", "keyUp"):
-                        self.call(
-                            target_id,
-                            "Input.dispatchKeyEvent",
-                            {"type": event_type, "key": "Enter", "windowsVirtualKeyCode": 13},
-                            cancelled=cancelled,
-                        )
+                    self._still_focused(target_id, text, sent, cancelled)
+                    for event in enter():
+                        self.call(target_id, "Input.dispatchKeyEvent", event, cancelled=cancelled)
             except BrowserError as exc:
                 if not sent or exc.details is not None:
                     raise
@@ -1271,10 +1113,8 @@ class BrowserManager:
         cancelled: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         with self._mutation("browser.select", cancelled):
-            spec = self._spec(target_id, selector, cancelled)
-            out = self._input(target_id, "select", spec, value, cancelled=cancelled)
-            selected = out.get("selected", value) if isinstance(out, dict) else value
-            return {"selected": selected}
+            out = self._input(target_id, "select", selector, value, cancelled=cancelled)
+            return {"selected": out.get("selected", value)}
 
     def set_checked(
         self,
@@ -1285,9 +1125,8 @@ class BrowserManager:
         cancelled: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         with self._mutation("browser.check", cancelled):
-            spec = self._spec(target_id, selector, cancelled)
-            out = self._input(target_id, "check", spec, checked, cancelled=cancelled)
-            return {"checked": bool(out)}
+            out = self._input(target_id, "check", selector, checked, cancelled=cancelled)
+            return {"checked": bool(out.get("value"))}
 
     def scroll(
         self,
@@ -1338,7 +1177,7 @@ class BrowserManager:
         with self._mutation("browser.drag", cancelled):
             if steps < 1:
                 raise BrowserError("INVALID_ARGUMENT", "steps must be >= 1")
-            sx, sy = self._point(target_id, from_selector, from_x, from_y, cancelled)
+            sx, sy, _ = self._point(target_id, from_selector, from_x, from_y, cancelled)
             self.call(
                 target_id,
                 "Input.dispatchMouseEvent",
@@ -1377,6 +1216,12 @@ class BrowserManager:
         provenance: dict[str, Any] | None = None,
         cancelled: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
+        if selector.startswith("node:"):
+            raise BrowserError(
+                "INVALID_ARGUMENT",
+                "Nothing uploaded: name the file input with a CSS selector, for example "
+                "input[type=file] (it is often hidden behind the button a snapshot shows)",
+            )
         with self._mutation("browser.upload", cancelled):
             self._raise_if_cancelled(cancelled)
             resolved = Path(file_path).resolve()
@@ -1639,10 +1484,13 @@ def _pick_free_port() -> int:
         return probe.getsockname()[1]
 
 
-def _virtual_key_code(char: str) -> int:
-    if len(char) == 1 and 32 <= ord(char) < 127:
-        return ord(char)
-    return 0
+def _returned(result: dict[str, Any]) -> Any:
+    """What the page's code returned (it must be JSON); what it threw is raised."""
+    if result.get("exceptionDetails"):
+        raise BrowserError(
+            "JS_ERROR", f"JavaScript error: {_exception_text(result['exceptionDetails'])}"
+        )
+    return (result.get("result") or {}).get("value")
 
 
 def _exception_text(details: dict[str, Any]) -> str:

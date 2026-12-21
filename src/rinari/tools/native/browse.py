@@ -80,10 +80,12 @@ _CODE_MAP: dict[str, ToolErrorCode] = {
     # entregar el fichero a la página. No se reintenta con una ruta mutable.
     "UPLOAD_CHANGED": ToolErrorCode.CONFLICT,
     # The page is in the way: another element covers the one to click, it is
-    # out of sight, the field takes no text (disabled, read-only) or the focus
-    # left it while typing. Nothing was done but the characters `typed` before.
+    # out of sight, two lie in one place, it takes no click or text (disabled,
+    # read-only) or the focus left it while typing. Nothing was done but the
+    # characters `typed` before.
     "TARGET_COVERED": ToolErrorCode.CONFLICT,
     "TARGET_NOT_VISIBLE": ToolErrorCode.CONFLICT,
+    "TARGET_AMBIGUOUS": ToolErrorCode.CONFLICT,
     "NOT_EDITABLE": ToolErrorCode.CONFLICT,
     "FOCUS_MOVED": ToolErrorCode.CONFLICT,
     "OPTION_NOT_FOUND": ToolErrorCode.NOT_FOUND,
@@ -1158,7 +1160,8 @@ def browse_tools() -> list[ToolDefinition]:
         ToolDefinition(
             name="browser.type",
             description=(
-                "Focus a field and type text as key events (max 200 chars); optionally press Enter."
+                "Focus a field and type text as key events (max 200 chars; a line break is "
+                "Shift+Enter); optionally press Enter."
             ),
             input_schema={
                 "type": "object",
