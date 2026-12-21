@@ -298,6 +298,85 @@ def test_required_and_nullable_keys_are_never_dropped() -> None:
     assert notes == ["ignored empty optional cwd"]
 
 
+def test_empty_strings_inside_open_objects_reach_the_tool_as_sent(project) -> None:
+    """An empty environment variable, an empty JSON field and an empty value in a
+    forwarded row were deleted before the tool ran: any `{"type": "object"}`
+    was read as a contract whose every key was an optional argument."""
+    tmp_path, root, _ = project
+    ctx = _ctx(tmp_path, root)
+    runtime, _ = _runtime(ctx, tmp_path, answer="y")
+    tool, calls = _counting_tool(
+        "x.opens",
+        {
+            "type": "object",
+            "properties": {
+                "env": {"type": "object"},
+                "body_json": {"type": "object"},
+                "rows": {"type": "array", "items": {"type": "object"}},
+                "files": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "expected_hash": {"type": "string"},
+                        },
+                        "required": ["path"],
+                        "additionalProperties": False,
+                    },
+                },
+                "note": {"type": "string"},
+            },
+        },
+    )
+    runtime.registry.register(tool)
+
+    as_objects = runtime.execute(
+        "x.opens",
+        {
+            "env": {"EMPTY": "", "SET": "1"},
+            "body_json": {"name": "", "n": 1},
+            "rows": [{"a": "", "b": "x"}],
+            "files": [{"path": "a.txt", "expected_hash": ""}],
+            "note": "",
+        },
+        ctx,
+    )
+    as_text = runtime.execute(
+        "x.opens",
+        {"env": '{"EMPTY": ""}', "body_json": '{"name": "", "n": 1}', "rows": '[{"a": ""}]'},
+        ctx,
+    )
+
+    assert as_objects.ok and as_text.ok, (as_objects.error, as_text.error)
+    first, second = calls
+    assert first["env"] == {"EMPTY": "", "SET": "1"}
+    assert first["body_json"] == {"name": "", "n": 1}
+    assert first["rows"] == [{"a": "", "b": "x"}]
+    # What the contract declares optional still counts as absent when empty.
+    assert first["files"] == [{"path": "a.txt"}] and "note" not in first
+    assert second == {"env": {"EMPTY": ""}, "body_json": {"name": "", "n": 1}, "rows": [{"a": ""}]}
+
+
+def test_the_real_open_maps_keep_their_empty_values() -> None:
+    from rinari.tools.catalog import builtin_catalog
+    from rinari.tools.native.job_watch import INPUT_SCHEMA as JOB_WATCH
+    from rinari.tools.schema import drop_empty_optionals
+
+    registry = builtin_catalog()
+    schemas = {name: registry.get(name).input_schema for name in registry.names()}
+    schemas["job.watch"] = JOB_WATCH
+    for name, arguments in {
+        "http.request": {"url": "http://localhost:1/", "body_json": {"comment": ""}},
+        "process.start": {"command": "x", "env": {"DEBUG": ""}},
+        "environment.use": {"arguments": {"cursor": ""}},
+        "job.watch": {"server": "s", "tool": "t", "arguments": {"cursor": ""}},
+        "documents.create": {"spec": {"title": "", "blocks": [{"text": ""}]}},
+    }.items():
+        value, notes = drop_empty_optionals(schemas[name], arguments)
+        assert value == arguments and notes == [], name
+
+
 def test_patching_a_missing_file_outside_says_so_before_asking(project) -> None:
     """A stray fs.patch on a path that does not exist asked «write outside the
     project» first and failed only after approval (F36, plan 0.4.0 v2, V2-13)."""
