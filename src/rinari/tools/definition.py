@@ -141,6 +141,10 @@ class ToolResult:
                 else "exited_zero"
             )
             envelope["task_verified"] = False
+        if self.ok and process.get("success") is False:
+            # The call worked and the other side refused it (an HTTP 4xx/5xx):
+            # `ok` keeps the first fact, this the second.
+            envelope["outcome"] = "rejected"
         if self.ok:
             envelope["data"] = self.data
         else:

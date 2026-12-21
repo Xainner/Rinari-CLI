@@ -2345,6 +2345,10 @@ def _tool_activity_presentation(tool: str, arguments: dict, result: ToolResult) 
     """
 
     data = result.data if isinstance(result.data, dict) else {}
+    # What the call came to is read from the whole result: the projected copy
+    # may be an excerpt (2026-12 review).
+    whole = (result.full_observation or result).data
+    whole = whole if isinstance(whole, dict) else data
     preserved = result.presentation if isinstance(result.presentation, dict) else {}
     presentation: dict[str, object] = {
         "kind": "command" if tool in {"shell.exec", "process.output", "process.start"} else "tool",
@@ -2387,13 +2391,17 @@ def _tool_activity_presentation(tool: str, arguments: dict, result: ToolResult) 
         exit_code = data.get("exit_code")
         if not isinstance(exit_code, int):
             exit_code = presentation.get("exit_code")
-        expected = data.get("as_expected") or data.get("stop_requested")
+        expected = whole.get("as_expected") or whole.get("stop_requested")
         if isinstance(exit_code, int) and exit_code != 0 and not expected:
             presentation["status"] = "failed"
         elif result.ok and (exit_code == 0 or expected):
             presentation["status"] = "success"
     else:
         presentation["data"] = data
+        if result.ok and whole.get("success") is False:
+            # The call completed and the server refused it (an HTTP 4xx/5xx):
+            # `ok` stays true, the summary says the refusal.
+            presentation["status"] = "failed"
     if result.error is not None:
         presentation["error"] = {
             "code": result.error.code.value,

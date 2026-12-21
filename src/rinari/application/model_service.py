@@ -548,7 +548,7 @@ class ModelService:
         router = ModelRouter(self._providers, self, http_client=self._client)
         started = time.monotonic()
         try:
-            router.invoke(
+            response = router.invoke(
                 provider,
                 record.id,
                 ModelRequest(
@@ -564,6 +564,15 @@ class ModelService:
                 model=record,
                 provider=provider,
             )
+        if not _answered(response):
+            # A reply with no text, no tokens and no reasoning is no proof the
+            # model works: an endpoint can return an empty 200.
+            return ModelTestResult(
+                ok=False,
+                detail="the model returned an empty reply (no text, no reasoning, no tokens)",
+                model=record,
+                provider=provider,
+            )
         seconds = time.monotonic() - started
         current = self.resolve(record.id)
         protocol = _resolve_transport(provider, current)
@@ -573,3 +582,27 @@ class ModelService:
             model=current,
             provider=provider,
         )
+
+
+def _answered(response: Any) -> bool:
+    """Whether a test reply shows the model produced anything.
+
+    Text counts, and so does a sign of output without text: a reasoning model
+    at 32 output tokens can spend them all thinking, which the provider tells
+    by the tokens it counted, a reasoning block or stopping at the token cap.
+    """
+    from rinari.models.types import StopReason
+
+    if response is None:
+        return False
+    if (getattr(response, "content", "") or "").strip() or getattr(response, "tool_calls", ()):
+        return True
+    usage = getattr(response, "usage", None)
+    if usage is not None and ((usage.output_tokens or 0) > 0 or (usage.reasoning_tokens or 0) > 0):
+        return True
+    if getattr(response, "stop_reason", None) is StopReason.MAX_TOKENS:
+        return True
+    return any(
+        item.type != "text" or str((item.data or {}).get("text") or "").strip()
+        for item in getattr(response, "items", ()) or ()
+    )
