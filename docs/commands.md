@@ -5372,21 +5372,23 @@ Engine polls the connector's read-only status tool and starts a new turn in
 the conversation with the last answer. `until` is `{path, in?, failed?}` (a
 field of the JSON answer and the values that mean done or failed; at least one
 list) or `{text}` (any of the strings appears). The woken turn's message has
-`origin {kind: automation, source, source_label}`, where `source` says what
-happened:
+`origin {kind: automation, source, source_label, outcome?}`, where `source` is
+one a client already knows and `outcome` (additive, 0.4.6) says what is new:
 
-- `job_done`: the field reached a value listed in `in`;
-- `job_reported_failure` (0.4.6): it reached a value listed in `failed`, so the
-  job itself failed;
-- `job_condition_met` (0.4.6): one of the `text` strings appeared. Only that:
-  «not completed» contains «completed», so this never says the job finished;
-- `job_timeout`: the watch ran out of time first (also when the status tool
-  was failing at that moment);
-- `job_failed`: the status tool could not be called five times in a row,
-  which says nothing about the job.
+- `source: job_done`: the field reached a value listed in `in`;
+- `source: job_done, outcome: condition_met`: one of the `text` strings
+  appeared. Only that: «not completed» contains «completed», so this never
+  says the job finished (a text watch woke as `job_done` before, too);
+- `source: job_failed, outcome: reported_failure`: the field reached a value
+  listed in `failed`, so the job itself failed;
+- `source: job_timeout`: the watch ran out of time first (also when the status
+  tool was failing at that moment);
+- `source: job_failed` with no `outcome`: the status tool could not be called
+  five times in a row, which says nothing about the job.
 
-A text watch used to wake as `job_done`. A client that does not know a
-`source` shows the wake without a label.
+`outcome` is absent otherwise. A client that does not know a `source` shows the
+wake without a label, and one that does not know `outcome` reads the `source`
+as before.
 
 ## Presencia's hands (`presence_hands_v1`, plan 0.4.6 §9.2)
 
