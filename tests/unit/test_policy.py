@@ -1,4 +1,5 @@
 import os
+import re
 from pathlib import Path
 
 import pytest
@@ -510,7 +511,8 @@ def test_hard_list_asks_in_project_mode_never_for_good_and_not_in_full_access() 
 
 
 def test_the_catastrophic_list_is_refused_in_every_mode() -> None:
-    for profile in ("workspace", "full-access"):
+    # Read-only included: it asked once for these instead of refusing them.
+    for profile in ("read-only", "workspace", "full-access"):
         for command in (
             "rm -rf /",
             "sudo rm -rf --no-preserve-root /",
@@ -943,3 +945,167 @@ def test_read_only_test_runs_can_be_allowed_for_the_session_per_runner() -> None
     assert check("python -m pytest tests/unit -x").granted
     assert not check("npm test").granted  # another runner is asked again
     assert not check("npm run build").granted  # anything else stays exact
+
+
+# -- the profile as the prompt tells it (cli.agent_runtime._policy_summary) --------
+
+
+def _summary_probes(base: Path):
+    """A call of each kind POLICY_ASKS names, as the policy sees it."""
+    from dataclasses import replace
+
+    from rinari.policy.engine import (
+        CAPABILITY_BROWSER_WRITE,
+        CAPABILITY_DESKTOP_CLOSE,
+        CAPABILITY_DESKTOP_COMMIT,
+        CAPABILITY_MCP_WRITE,
+        CAPABILITY_NETWORK,
+    )
+    from rinari.policy.mcp_tools import McpToolFacts
+
+    home, root, outside = base / "home", base / "home" / "proj", base / "elsewhere"
+    for folder in (root, outside, home / ".ssh"):
+        folder.mkdir(parents=True, exist_ok=True)
+
+    class Dirty:
+        def classify(self, path):
+            return "modified" if path.name == "dirty.txt" else None
+
+    def scope(profile, **extra):
+        return SessionScope(
+            kind="PROJECT", root=root, cwd=root, profile=profile, user_home=home, **extra
+        )
+
+    shell = CAPABILITY_SHELL
+    return {
+        "write_outside": [lambda e, p: e.decide(CAPABILITY_FS_WRITE, scope(p), path=outside / "a")],
+        "command_outside": [
+            lambda e, p: e.decide(
+                shell, replace(scope(p), command_cwd=outside), command="npm install"
+            )
+        ],
+        "delete_outside": [lambda e, p: e.decide(shell, scope(p), command=f"rm -rf {outside}")],
+        "delete_folder": [lambda e, p: e.decide(shell, scope(p), command="rm -rf build")],
+        "preexisting_work": [
+            lambda e, p: e.decide(
+                CAPABILITY_FS_WRITE, scope(p, worktree=Dirty()), path=root / "dirty.txt"
+            )
+        ],
+        "internet_send": [
+            lambda e, p: e.decide(
+                CAPABILITY_NETWORK, scope(p), host="example.com", network_mode="send"
+            )
+        ],
+        "git_push": [lambda e, p: e.decide(shell, scope(p), command="git push origin main")],
+        "force_push": [
+            lambda e, p: e.decide(shell, scope(p), command="git push --force origin main")
+        ],
+        "remote_command": [lambda e, p: e.decide(shell, scope(p), command="ssh build-box uptime")],
+        "page_interaction": [
+            lambda e, p: e.decide(
+                CAPABILITY_BROWSER_WRITE, scope(p), risk_class="remote-reversible"
+            )
+        ],
+        "browser_upload": [
+            lambda e, p: e.decide(CAPABILITY_BROWSER_WRITE, scope(p), risk_class="communication")
+        ],
+        "mcp_tool": [
+            lambda e, p: e.decide(
+                CAPABILITY_MCP_WRITE, scope(p), mcp=McpToolFacts("srv", "t", decision="ask")
+            ),
+            lambda e, p: e.decide(
+                CAPABILITY_MCP_WRITE, scope(p), mcp=McpToolFacts("srv", "t", destructive=True)
+            ),
+        ],
+        "window_close": [lambda e, p: e.decide(CAPABILITY_DESKTOP_CLOSE, scope(p))],
+        "desktop_commit": [
+            lambda e, p: e.decide(CAPABILITY_DESKTOP_COMMIT, scope(p), target="send|click — Mail")
+        ],
+        "secret": [
+            lambda e, p: e.decide(CAPABILITY_FS_READ, scope(p), path=home / ".ssh" / "id_rsa")
+        ],
+        "paid_image": [lambda e, p: e.decide("media.generate", scope(p), cost_basis="per_image")],
+        "command": [lambda e, p: e.decide(shell, scope(p), command="npm install")],
+    }
+
+
+# Read-only asks for every command that could change files under one entry.
+_SHELL_PROBES = {
+    "command_outside",
+    "delete_outside",
+    "delete_folder",
+    "git_push",
+    "force_push",
+    "remote_command",
+}
+
+
+@pytest.mark.parametrize("profile", list(PermissionProfile))
+def test_the_policy_summary_says_exactly_what_asks(profile, tmp_path) -> None:
+    from rinari.cli.agent_runtime import POLICY_ASKS, POLICY_ASKS_BY_PROFILE, _policy_summary
+
+    probes = _summary_probes(tmp_path)
+    assert set(probes) == set(POLICY_ASKS)
+    engine = PolicyEngine()
+    listed = POLICY_ASKS_BY_PROFILE[profile]
+    for kind in ("PROJECT", "CHAT"):
+        place = "the project" if kind == "PROJECT" else "the chat's folder"
+        text = _policy_summary(kind, profile)
+        said = re.search(r"Asks(?: the user first)?: (.*?)\.(?:\s|$)", text)
+        assert said is not None, text
+        assert said.group(1).split("; ") == [POLICY_ASKS[key].format(place=place) for key in listed]
+        for key, calls in probes.items():
+            actions = {call(engine, profile).action for call in calls}
+            expected = key in listed or (key in _SHELL_PROBES and "command" in listed)
+            if expected:
+                assert actions == {PolicyAction.ASK}, (profile, key, actions)
+            else:
+                assert PolicyAction.ASK not in actions, (profile, key, actions)
+
+
+def test_full_access_promises_no_question_its_policy_does_not_ask(tmp_path) -> None:
+    from dataclasses import replace
+
+    from rinari.cli.agent_runtime import _policy_summary
+    from rinari.policy.engine import CAPABILITY_NETWORK
+    from rinari.policy.network import NetworkPolicy
+
+    full = PermissionProfile.FULL_ACCESS
+    text = _policy_summary("PROJECT", full)
+    for promise in ("Only force push and deleting outside the project ask", "stores) always ask"):
+        assert promise not in text
+    tainted = replace(_scope(profile="full-access"), external_content=True)
+
+    def send(scope, engine=None):
+        engine = engine or PolicyEngine()
+        return engine.decide(CAPABILITY_NETWORK, scope, host="example.com", network_mode="send")
+
+    guard = "sending data to a new destination asks too"
+    # The guard of external content asks only with «ask before new destinations».
+    assert send(tainted).action is PolicyAction.ALLOW and guard not in text
+    asking = replace(tainted, ask_new_destinations=True)
+    assert send(asking).action is PolicyAction.ASK
+    assert guard in _policy_summary("PROJECT", full, ask_new_destinations=True)
+    # network.mode=ask asks for every new host, even in full access.
+    strict = PolicyEngine(network=NetworkPolicy(mode="ask"))
+    reading = strict.decide(CAPABILITY_NETWORK, _scope(profile="full-access"), host="example.com")
+    assert reading.action is PolicyAction.ASK
+    assert "network.mode=ask" in _policy_summary("PROJECT", full, network_mode="ask")
+    assert "network.mode=ask" not in text
+
+
+def test_workspace_says_the_guard_of_external_content_asks() -> None:
+    from dataclasses import replace
+
+    from rinari.cli.agent_runtime import _policy_summary
+    from rinari.policy.engine import CAPABILITY_NETWORK
+
+    tainted = replace(_scope(), external_content=True)
+    decision = PolicyEngine().decide(
+        CAPABILITY_NETWORK, tainted, host="example.com", network_mode="send"
+    )
+    assert decision.action is PolicyAction.ASK
+    assert decision.rule_id == "external_content_send"
+    assert "sending data out (POST, uploads, git push" in _policy_summary(
+        "PROJECT", PermissionProfile.WORKSPACE
+    )
