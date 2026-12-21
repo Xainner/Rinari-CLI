@@ -5385,7 +5385,9 @@ or a window of the server, voice included).
   `operation_id` can be sent again once she is on. A channel operation that
   was already waiting in her queue ends with `turn.failed` and that code.
 - A scheduled run there ends `blocked` (`presence_off`); a reminder still
-  notifies.
+  notifies. «Ejecutar ahora» (`schedule.run_now`) is the owner's own action,
+  like typing: it runs (behind a turn that is running, as usual), and
+  turning her off while it works lets it finish.
 - A watched chat's report, an environment errand's report, a child's report,
   an Agency errand's delivery, a process that ended with `notify=wake` and a
   connector job's watch wait for her (kept as when she is busy). Autonomy

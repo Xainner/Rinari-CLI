@@ -311,6 +311,44 @@ def test_a_scheduled_run_in_her_conversation_is_blocked_while_she_is_off(
     _nothing_started(server, model, me)
 
 
+def test_run_now_in_her_conversation_runs_while_she_is_off(server, model) -> None:
+    """«Ejecutar ahora» is the owner's own action, like typing: it runs while she
+    is off, and turning her off again while it works lets it finish."""
+    me = _presence(server)
+    task = _here(server, me)
+    _switch(server, False)
+    hold = threading.Event()
+    model.hold = hold
+    model.answers.append("Te recuerdo la factura.")
+    run = _ok(_call(server, "schedule.run_now", {"task_id": task["id"]}))["run"]
+    _wait(lambda: len(model.requests) == 1)
+    _switch(server, False)
+    hold.set()
+    _idle(server, me)
+    final = server._services.ctx.schedule_repo.run(run["id"])
+    assert final["status"] == "completed", final
+    assert task["prompt"] in _said(model)
+
+
+def test_run_now_waits_behind_the_owner_and_runs_while_she_is_off(server, model) -> None:
+    me = _presence(server)
+    task = _here(server, me)
+    _switch(server, False)
+    hold = threading.Event()
+    model.hold = hold
+    model.answers += ["Hola.", "Te recuerdo la factura."]
+    _ok(_call(server, "session.turn.start", {"session_id": me, "message": "hola"}))
+    _wait(lambda: len(model.requests) == 1)
+    run = _ok(_call(server, "schedule.run_now", {"task_id": task["id"]}))["run"]
+    repo = server._services.ctx.schedule_repo
+    assert repo.run(run["id"])["status"] == "queued"
+    hold.set()
+    _wait(lambda: repo.run(run["id"])["status"] not in ("queued", "running"))
+    _idle(server, me)
+    assert repo.run(run["id"])["status"] == "completed"
+    assert len(model.requests) == 2 and task["prompt"] in _said(model)
+
+
 def test_a_run_waiting_in_her_queue_does_not_start_once_she_is_off(server, model) -> None:
     hold = threading.Event()
     model.hold = hold

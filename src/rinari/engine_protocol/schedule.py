@@ -105,6 +105,7 @@ class ScheduleRunner:
         self._turns.add_observer(self._observe)
         self._turns.queue_cleared = self._queue_cleared
         self._turns.queue_admit = self._admit_queued
+        self._turns.owner_asked = self._owner_asked
         self.tasks.on_runs_cancelled = self._runs_cancelled
 
     @property
@@ -182,7 +183,9 @@ class ScheduleRunner:
         if now - (run["scheduled_for"] or now) > CATCH_UP_WINDOW_S:
             self._finish(task, run["id"], "skipped", reason="missed")
             return
-        self._start_or_queue(task, run["id"], session_id=run["session_id"])
+        self._start_or_queue(
+            task, run["id"], session_id=run["session_id"], trigger=run.get("trigger") or "schedule"
+        )
 
     def _settle_gone_conversation(self, task: dict[str, Any]) -> None:
         """Runs waiting for a conversation deleted since: failed."""
@@ -272,10 +275,18 @@ class ScheduleRunner:
                 run_id, status="cancelled", finished_at=self._clock.now(), reason="task_deleted"
             )
             return False
-        if self._turns.presence_asleep(session_id):
+        if self._turns.presence_asleep(session_id) and run.get("trigger") != "manual":
             self._finish(task, run_id, "blocked", reason=PRESENCE_OFF)
             return False
         return True
+
+    def _owner_asked(self, origin: dict[str, Any]) -> bool:
+        """Whether a turn is a run the owner asked for just now («Ejecutar ahora»):
+        his own action, like typing, so Presencia's being off does not stop it.
+        The database says so, not the origin a client could send."""
+        run_id = origin.get("run_id") if origin.get("kind") == "schedule" else None
+        run = self._repo.run(run_id) if run_id else None
+        return run is not None and run.get("trigger") == "manual"
 
     def _has_active_run(self, task_id: str) -> bool:
         return self._repo.has_active_run(task_id)
@@ -421,7 +432,7 @@ class ScheduleRunner:
             self._emit("schedule.run.started", task, run_id)
             return run_id
         if task.get("target") == "this_conversation":
-            self._start_or_queue(task, run_id)
+            self._start_or_queue(task, run_id, trigger=trigger)
             return run_id
         try:
             session_id, turn_id = self._start_agent_run(task, run_id, started)
@@ -434,7 +445,12 @@ class ScheduleRunner:
         return run_id
 
     def _start_or_queue(
-        self, task: dict[str, Any], run_id: str, *, session_id: str | None = None
+        self,
+        task: dict[str, Any],
+        run_id: str,
+        *,
+        session_id: str | None = None,
+        trigger: str = "schedule",
     ) -> None:
         """«Repetir aquí»: the task's prompt as one more message in its conversation.
 
@@ -449,10 +465,11 @@ class ScheduleRunner:
             self._repo.set_enabled(task["id"], False, self._clock.now())
             self._changed(task["id"], "updated")
             return
-        if self._turns.presence_asleep(session_id):
+        if trigger != "manual" and self._turns.presence_asleep(session_id):
             # Presencia is off: nothing calls the model in her conversation. The
             # run does not wait for her either: blocked, which the desktop
-            # announces as a problem (owner, 0.4.6).
+            # announces as a problem (owner, 0.4.6). «Ejecutar ahora» is the
+            # owner's own action, like typing: it runs.
             self._finish(task, run_id, "blocked", reason=PRESENCE_OFF)
             return
         origin = {

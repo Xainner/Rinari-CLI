@@ -358,6 +358,11 @@ class TurnManager:
         # it must not run any more (its scheduled task was cancelled meanwhile),
         # set by the schedule runner.
         self.queue_admit: Any = None
+        # Asked whether an automation turn is one the owner asked for at that
+        # moment (origin) -> bool: a scheduled task's «Ejecutar ahora». It runs in
+        # Presencia's conversation while she is off, like his own typing; set by
+        # the schedule runner.
+        self.owner_asked: Any = None
         # session_id -> the processes whose end could not wake Presencia while
         # she was off: turned on again, they wake her.
         self._asleep_exits: dict[str, Any] = {}
@@ -590,20 +595,39 @@ class TurnManager:
             return False
         return presence.is_presence(record) and not presence.enabled(self._services.ctx)
 
+    def _owner_asked_for(self, origin: dict[str, Any] | None) -> bool:
+        """Whether an automation turn is one the owner asked for just now
+        (`owner_asked`): it is treated as his own turn."""
+        hook = self.owner_asked
+        if hook is None or not origin:
+            return False
+        try:
+            return bool(hook(origin))
+        except Exception:
+            logger.exception("owner-asked check failed")
+            return False
+
     def _refuse_while_asleep(
-        self, session_id: str, channel: dict | None, memory_origin: str
+        self,
+        session_id: str,
+        channel: dict | None,
+        memory_origin: str,
+        origin: dict[str, Any] | None = None,
     ) -> None:
-        """Only the owner's own typing (in the app or a window of the server,
-        never a channel or an automation) starts a turn in her conversation
-        while she is off."""
-        if (channel is not None or memory_origin != "interactive") and self.presence_asleep(
-            session_id
-        ):
-            raise EngineProtocolError(
-                errors.PRESENCE_OFF,
-                "Presencia is turned off: turn her on to talk to her from here.",
-                details={"session_id": session_id},
-            )
+        """Only the owner's own action (his typing in the app or a window of the
+        server, or a run he asked for just now; never a channel or an
+        automation) starts a turn in her conversation while she is off."""
+        if channel is None and memory_origin == "interactive":
+            return
+        if not self.presence_asleep(session_id):
+            return
+        if channel is None and self._owner_asked_for(origin):
+            return
+        raise EngineProtocolError(
+            errors.PRESENCE_OFF,
+            "Presencia is turned off: turn her on to talk to her from here.",
+            details={"session_id": session_id},
+        )
 
     def presence_stopped(self, session_id: str | None) -> str | None:
         """She was turned off: an automation turn in flight in her conversation
@@ -620,7 +644,7 @@ class TurnManager:
                 ),
                 None,
             )
-        if turn is None or turn.memory_origin != "automation":
+        if turn is None or turn.memory_origin != "automation" or self._owner_asked_for(turn.origin):
             return None
         # Her autonomous turn stops as with the brake (kept as cancelled in
         # «Hice sola»); any other automation turn there stops too.
@@ -1147,7 +1171,7 @@ class TurnManager:
                 f"Session {record.id} is closed; resume it before starting turns.",
                 details={"session_id": record.id},
             )
-        self._refuse_while_asleep(record.id, channel, memory_origin)
+        self._refuse_while_asleep(record.id, channel, memory_origin, origin)
         if record.agent_id and not compaction_only:
             self._check_agent(record)
             if reasoning_effort is None:
@@ -1259,7 +1283,7 @@ class TurnManager:
                 "Invalid memory origin",
             )
         # Before anything is claimed or queued: the client hears why at once.
-        self._refuse_while_asleep(session_id, channel, memory_origin)
+        self._refuse_while_asleep(session_id, channel, memory_origin, origin)
         with self._lock:
             turn_id = self._services.ctx.ids.new("turn")
             if when_busy == "queue" and self._busy(session_id):
