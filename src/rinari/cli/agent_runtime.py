@@ -1154,6 +1154,23 @@ def _memory_text(
         return None
 
 
+def _memory_lines(services: ServiceContainer, record: SessionRecord) -> frozenset[str] | None:
+    """Every line this conversation's memory block can show now; None when unknown.
+
+    Same scope as `_memory_text`: a line no live record holds any more leaves
+    the state notes at the next request (AgentContext.live_memory).
+    """
+    root = _root_of(record)
+    try:
+        return services.memory.held_lines(
+            str(root) if root is not None else None,
+            profile_id=getattr(record, "rinari_profile_id", None),
+            session_id=record.id,
+        )
+    except Exception:
+        return None
+
+
 def _pinned_context_text(
     services: ServiceContainer, session_id: str, root: Path | None
 ) -> str | None:
@@ -1841,6 +1858,8 @@ def build_agent_session(
     )
     session.orchestrator = orchestrator
     session.close = _end_session
+    # Read for every request, with the record the session has then.
+    context.live_memory = lambda: _memory_lines(services, session.record)
     preparing("ready")
     return session
 

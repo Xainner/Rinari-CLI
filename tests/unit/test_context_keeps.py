@@ -7,11 +7,14 @@ that projection, never on the raw history behind it.
 
 from __future__ import annotations
 
+from itertools import pairwise
+
 from rinari.context.preparation import prepare
 from rinari.context.projection import select_tail
 from rinari.models.types import ChatMessage, ToolCall
 from rinari.runtime.cancellation import CancellationToken
 from rinari.tools.native.memory import memory_propose
+from tests.unit.test_agent_loop import FakeModel
 from tests.unit.test_context_preparation import setup
 
 
@@ -234,6 +237,52 @@ def test_a_correction_needs_the_same_words_and_a_changed_value():
     # One word and a value: only with the same topic.
     assert not _changed_value("port 22", "port 2222", "ssh", "web")
     assert _changed_value("port 22", "port 2222", "ssh", "ssh")
+
+
+# -- 5. a forgotten memory leaves the chat it was shown in ---------------------------
+
+
+def test_a_forgotten_memory_is_not_sent_again_in_the_same_chat(app_ctx, tmp_path):
+    from rinari.cli import agent_runtime
+    from tests.unit.test_cache_prefix_session import _chat, _chat_turn, _script
+    from tests.unit.test_tool_list_session import _session
+
+    services, record = _session(app_ctx, tmp_path)
+    services.sessions.name_from_first_message = lambda *a, **k: None
+    (tmp_path / "work" / "a.txt").write_text("uno\n", encoding="utf-8")
+    neptune = services.memory.remember_user(
+        "Neptune is at 10.0.0.7", kind="environment", topic="neptune"
+    )
+    services.memory.remember_user(
+        "The owner prefers short answers", kind="preference", topic="answers"
+    )
+    model = FakeModel(scripted=_script(_chat_turn))
+    original = model.invoke
+
+    def invoke(request):
+        response = original(request)
+        if len(model.requests) == 1:  # «Deshacer» while the turn runs
+            assert services.memory.forget_user(neptune["id"])
+        return response
+
+    model.invoke = invoke
+    for message in ("read a.txt twice", "and again?"):
+        session = agent_runtime.build_agent_session(services, record, interactive=False)
+        session.loop._provider = model
+        agent_runtime.run_turn(session, message)
+        session.end()
+
+    def sent(request):
+        return "\n".join(str(m.get("content")) for m in _chat(request))
+
+    first, *later = model.requests
+    assert "10.0.0.7" in sent(first)
+    for request in later:  # the rest of that turn, and the next one
+        assert "10.0.0.7" not in sent(request)
+        assert "The owner prefers short answers" in sent(request)
+    # The note is rewritten once: every later request extends the one before.
+    for before, after in pairwise(later):
+        assert _chat(after)[1 : len(_chat(before))] == _chat(before)[1:]
 
 
 def test_a_scheduled_instruction_after_the_owner_is_kept_too():

@@ -229,6 +229,11 @@ class AgentContext:
     # The index of what is connected, read again for each request: an MCP
     # server that connects mid-turn shows in the turn note (C2).
     connected_index: Callable[[], str | None] | None = None
+    # Every line the conversation's memory block can show for the records
+    # live now (MemoryService.held_lines), read for each request; None when
+    # unknown. A forgotten or replaced record leaves the notes that carried
+    # it (context.keep.retire_memory).
+    live_memory: Callable[[], frozenset[str] | None] | None = None
 
 
 def _prefix_hashes(request: ModelRequest) -> dict[str, str]:
@@ -1601,6 +1606,7 @@ class AgentLoop:
             )
 
     def _build_request(self, ctx: AgentContext, wire_tools=None) -> ModelRequest:
+        self._retire_memory(ctx)
         # What the model is shown of the conversation; the same list every
         # request, so the settle boundary (an index into it) stays put.
         visible = _without_handed_answers(ctx.history)
@@ -1681,6 +1687,24 @@ class AgentLoop:
             reasoning_effort=self._reasoning_effort,
             session_id=ctx.session_id,
         )
+
+    @staticmethod
+    def _retire_memory(ctx: AgentContext) -> None:
+        """Keep a forgotten or replaced memory out of the next request.
+
+        The state notes the conversation keeps (F42) and this turn's memory
+        block lose the lines no live record holds; the note is rewritten once
+        per change, so the prefix stays put between changes.
+        """
+        held = ctx.live_memory() if ctx.live_memory is not None else None
+        if held is None:
+            return
+        from rinari.context.keep import held_memory, retire_memory
+
+        retire_memory(ctx.history, held)
+        memory = ctx.assembler_base.memory
+        if memory and held_memory(memory, held) != memory.strip():
+            ctx.assembler_base = replace(ctx.assembler_base, memory=held_memory(memory, held))
 
     def _check_pressure(self, ctx: AgentContext, response: Any, governor: TurnGovernor) -> None:
         """Let the governor authorize context compaction without risking the turn."""

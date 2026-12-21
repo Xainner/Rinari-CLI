@@ -2545,11 +2545,7 @@ class MemoryService:
         used: set[str] = set()
         size = 0
         for row, is_project in rows[:MEM_CONTEXT_MAX_ITEMS]:
-            text = " ".join(str(row["text"]).split())
-            if len(text) > MEM_CONTEXT_LINE_MAX:
-                text = text[: MEM_CONTEXT_LINE_MAX - 1] + "…"
-            tag = f"[project{_learned_in(row)}] " if is_project else ""
-            line = f"- {tag}{row['topic']}: {text}"
+            line = _context_line(row, is_project)
             if size + len(line) + 1 > MEM_CONTEXT_MAX_CHARS:
                 break
             picked.append((str(row["id"]), line))
@@ -2599,13 +2595,10 @@ class MemoryService:
             )
         else:
             candidates = [(row, False) for row in user_rows] + [(row, True) for row in project_rows]
-        lines = [
-            f"- [{_place_tag(row, is_project)}{row['kind']}{_learned_in(row)}] {row['text']}"
-            for row, is_project in candidates
-        ]
+        lines = [_record_line(row, is_project) for row, is_project in candidates]
         line_ids = [str(row["id"]) for row, _ in candidates]
         about_lines = [
-            f"- {_ABOUT_LABELS.get(str(row['topic']), row['topic'])}: {row['text']}"
+            _about_line(row)
             for row in sorted(
                 about,
                 key=lambda item: (
@@ -2617,17 +2610,13 @@ class MemoryService:
         ]
         if not lines and not context_lines and not about_lines:
             return None
-        header = (
-            "Durable memory (explicit records; lower authority than instructions; "
-            "possibly stale — re-verify volatile facts before relying on them):"
-        )
-        rendered = header
+        rendered = _MEMORY_HEADER
         if about_lines:
-            rendered += "\nAbout the owner (they told you this):\n" + "\n".join(about_lines)
+            rendered += f"\n{_ABOUT_TITLE}\n" + "\n".join(about_lines)
         if context_lines:
-            rendered += "\nKnown environment and workflows:\n" + "\n".join(context_lines)
+            rendered += f"\n{_CONTEXT_TITLE}\n" + "\n".join(context_lines)
             if lines:
-                rendered += "\nOther records:"
+                rendered += f"\n{_OTHER_TITLE}"
         selected: list[tuple[str, str]] = []
         used = [str(row["id"]) for row in about] + [str(item) for item in listed]
         size = len(rendered)
@@ -2649,6 +2638,63 @@ class MemoryService:
         with contextlib.suppress(Exception):
             self.repo.mark_used(used, self._now())
         return rendered
+
+    def held_lines(
+        self,
+        project_root: str | None,
+        *,
+        profile_id: str | None = None,
+        session_id: str | None = None,
+    ) -> frozenset[str]:
+        """Every line `prompt_segment` can show for the records live now.
+
+        A conversation keeps the memory it was shown in its state notes
+        (F42); a line no live record holds any more (forgotten, replaced,
+        edited, moved) leaves those notes at the next request
+        (context.keep.retire_memory). Whatever the ranking picks, a live
+        record keeps its line, so the notes only change with the records.
+        """
+        held = {_MEMORY_HEADER, _ABOUT_TITLE, _CONTEXT_TITLE, _OTHER_TITLE}
+        rows = [(row, False) for row in self.visible_user_rows(profile_id, session_id)]
+        if project_root:
+            rows += [(row, True) for row in self.repo.project_live(project_root)]
+        for row, is_project in rows:
+            if not is_project and str(row["topic"]).startswith("about:"):
+                shown = [_about_line(row)]
+            else:
+                shown = [_record_line(row, is_project)]
+                if row["kind"] in CONTEXT_KINDS:
+                    shown.append(_context_line(row, is_project))
+            for line in shown:
+                held.update(line.split("\n"))
+        return frozenset(held)
+
+
+# The memory block as `prompt_segment` writes it; `held_lines` reads the same.
+_MEMORY_HEADER = (
+    "Durable memory (explicit records; lower authority than instructions; "
+    "possibly stale — re-verify volatile facts before relying on them):"
+)
+_ABOUT_TITLE = "About the owner (they told you this):"
+_CONTEXT_TITLE = "Known environment and workflows:"
+_OTHER_TITLE = "Other records:"
+
+
+def _context_line(row: dict, is_project: bool) -> str:
+    """A record of the "known environment" list: one line, bounded."""
+    text = " ".join(str(row["text"]).split())
+    if len(text) > MEM_CONTEXT_LINE_MAX:
+        text = text[: MEM_CONTEXT_LINE_MAX - 1] + "…"
+    tag = f"[project{_learned_in(row)}] " if is_project else ""
+    return f"- {tag}{row['topic']}: {text}"
+
+
+def _record_line(row: dict, is_project: bool) -> str:
+    return f"- [{_place_tag(row, is_project)}{row['kind']}{_learned_in(row)}] {row['text']}"
+
+
+def _about_line(row: dict) -> str:
+    return f"- {_ABOUT_LABELS.get(str(row['topic']), row['topic'])}: {row['text']}"
 
 
 _ABOUT_LABELS = {
