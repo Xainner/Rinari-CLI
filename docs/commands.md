@@ -5603,7 +5603,8 @@ when it looks important). A group is answered only by a rule that names it.
   `unconfirmed` one `not_recorded` (her turn ended without recording it),
   `turn_failed`, `turn_stopped`, `restarted` (the Engine closed meanwhile),
   `moved` (she moved to another computer), `elsewhere` (she says she sent it
-  somewhere that did not look like the approved conversation) or
+  somewhere that did not look like the approved conversation, or like the one
+  her check said ready for) or
   `after_return` (she says she sent it after it came back). `seen_who` is who
   that other conversation was with, when it was someone else. A client that
   does not know a code shows its own general text, never `error` alone.

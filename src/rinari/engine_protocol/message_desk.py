@@ -1007,11 +1007,13 @@ class MessageDesk:
     def _changed_since(
         self, row: dict[str, Any], args: dict[str, Any], now: float, browser: Any
     ) -> list[str]:
-        """After a send she did not check first: what says it went somewhere
-        else than where it was approved, if anything does."""
+        """After a send: what says it went somewhere else than where it was
+        approved, or than what her check said ready, if anything does. A check
+        does not cover a send she then says went to someone else or from
+        another tab."""
         then = self._destination(row["id"])
         inbox = presence_messages.inbox(self.settings(), row["inbox_id"])
-        if then is None or then.get("checked") or inbox is None:
+        if then is None or inbox is None:
             return []
         seen = {
             **self._here(inbox, args.get("target_id"), browser),

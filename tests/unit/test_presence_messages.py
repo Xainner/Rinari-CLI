@@ -736,6 +736,34 @@ def test_a_reply_sent_where_it_was_not_approved_is_not_confirmed(server) -> None
     assert sent(target_id="t1", who="ana")["status"] == "sent"
 
 
+def test_a_reply_checked_ready_and_then_sent_elsewhere_is_not_confirmed(server) -> None:
+    """What she says she sent is compared with what was checked, every time."""
+    _presence(server)
+    inbox_id = _page(server, {"who": "Ana", "mode": "propose"})
+    desk = server._turns.autonomy.messages
+    browser = _Tabs(t1="https://chat.example.com/c/ana", t2="https://chat.example.com/c/berta")
+    reply_id, hers = _approved(server, inbox_id, browser)
+    _record_starts(server)
+    server._turns.autonomy.tick()
+    where = {"inbox_id": inbox_id, "proposal_id": reply_id}
+    ready = desk.call(
+        HERS, "messages.check", {**where, "who": "Ana", "target_id": "t1"}, False, hers
+    )
+    assert ready["ready"] is True
+    reply = desk.call(
+        HERS,
+        "messages.sent",
+        {"proposal_id": reply_id, "who": "Berta", "target_id": "t2"},
+        False,
+        hers,
+    )["reply"]
+    assert (reply["status"], reply["reason"], reply["seen_who"]) == (
+        "unconfirmed",
+        "elsewhere",
+        "Berta",
+    )
+
+
 def test_a_send_whose_outcome_is_not_known_is_never_sent_again(server) -> None:
     presence_id = _presence(server)
     seen = _attention(server)
