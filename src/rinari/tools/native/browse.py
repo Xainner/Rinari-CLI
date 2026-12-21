@@ -46,6 +46,7 @@ from rinari.tools.definition import (
 )
 from rinari.tools.native.fs import _resolve_read
 from rinari.tools.native.web import _guard, _ok, _validate_url
+from rinari.tools.outcome import OUTCOME_UNKNOWN
 
 _CODE_MAP: dict[str, ToolErrorCode] = {
     "BROWSER_DEPENDENCY": ToolErrorCode.DEPENDENCY_ERROR,
@@ -137,7 +138,7 @@ def _browser_failure(exc: BrowserError, manager: BrowserManager | None) -> ToolR
             "browser_error": exc.code,
             # Se dice en los datos, no sólo en el texto: el runtime y el
             # modelo tienen que poder distinguir «no pasó» de «no se sabe».
-            "outcome": "unknown" if exc.uncertain else "failed",
+            "outcome": OUTCOME_UNKNOWN if exc.uncertain else "failed",
             "diagnostics": diagnostics,
         },
         error=ToolErrorInfo(code=code, message=exc.message, retryable=_retryable_for(exc, code)),

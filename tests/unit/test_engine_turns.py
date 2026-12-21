@@ -384,6 +384,51 @@ def test_channel_request_uses_normal_runtime_and_private_resolution(server, tmp_
     assert any(e["event"] == "turn.completed" for e in events), events
 
 
+def _channel_turn():
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        channel={"binding_id": "chat-1", "capabilities": ["channel.reply", "channel.info"]},
+        operation_id="op-1",
+        turn_id="turn-1",
+        session_id="ses-1",
+        cancel_requested=threading.Event(),
+        done=threading.Event(),
+    )
+
+
+@pytest.mark.parametrize("tool", ["channel.reply", "channel.info"])
+def test_a_channel_call_cancelled_after_it_left_says_what_is_not_known(tool) -> None:
+    from types import SimpleNamespace
+
+    from rinari.engine_protocol.channels import ChannelBroker
+    from rinari.tools.outcome import MAY_HAVE_HAPPENED
+
+    turn = _channel_turn()
+    seen: list[str] = []
+
+    def emit(name, payload):
+        seen.append(name)
+        if name == "channel.requested":
+            # The owner stops the turn while the host is sending it.
+            turn.cancel_requested.set()
+
+    ctx = SimpleNamespace(tool_call_id="call-1", deadline_at=None, cancellation=None)
+    result = ChannelBroker().call(turn, emit, tool, {"text": "hola"}, ctx)
+
+    assert result.ok is False and result.error.code.value == "CANCELLED"
+    assert result.error.retryable is False
+    assert seen == ["channel.requested", "channel.cancelled"]
+    if tool == "channel.reply":
+        # The host had it: the message may be out already.
+        assert MAY_HAVE_HAPPENED in result.error.message
+        assert result.data["outcome"] == "unknown" and result.data["state"] == "uncertain"
+    else:
+        # A read changes nothing outside.
+        assert MAY_HAVE_HAPPENED not in result.error.message
+        assert result.data is None
+
+
 def test_image_protocol_preserves_reference_and_reaches_model(
     server, services, tmp_path, monkeypatch
 ):

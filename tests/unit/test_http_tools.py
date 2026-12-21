@@ -22,7 +22,7 @@ from rinari.policy.network import NetworkGuard, NetworkPolicy
 from rinari.policy.sandbox import FilesystemSandbox, ProcessLimits
 from rinari.runtime.cancellation import CancellationToken
 from rinari.shared.clock import FakeClock
-from rinari.tools.definition import ToolContext
+from rinari.tools.definition import ToolContext, ToolErrorCode
 from rinari.tools.native.http import http_tools
 from rinari.tools.registry import ToolRegistry
 from rinari.tools.runtime import ToolRuntime
@@ -292,6 +292,62 @@ def test_request_timeout_maps_to_timeout_code() -> None:
     with pytest.raises(WebRequestError) as excinfo:
         request("https://ex.com/api", client_factory=_factory(boom), timeout_s=1.0)
     assert excinfo.value.code == "TIMEOUT"
+
+
+@pytest.mark.parametrize("method", ["POST", "PATCH"])
+@pytest.mark.parametrize(
+    "lost",
+    [httpx.ReadTimeout("no answer"), httpx.ReadError("reset"), httpx.RemoteProtocolError("cut")],
+    ids=["read-timeout", "read-error", "remote-protocol"],
+)
+def test_a_post_whose_answer_was_lost_is_not_retryable(method, lost) -> None:
+    from rinari.tools.outcome import MAY_HAVE_HAPPENED
+
+    def boom(req: httpx.Request) -> httpx.Response:
+        raise lost
+
+    with pytest.raises(WebRequestError) as excinfo:
+        request("https://ex.com/api", method=method, content="x", client_factory=_factory(boom))
+    assert excinfo.value.retryable is False
+    assert excinfo.value.uncertain is True
+    assert MAY_HAVE_HAPPENED in excinfo.value.message
+
+
+def test_a_post_that_never_connected_stays_retryable() -> None:
+    def boom(req: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("refused")
+
+    with pytest.raises(WebRequestError) as excinfo:
+        request("https://ex.com/api", method="POST", content="x", client_factory=_factory(boom))
+    assert excinfo.value.retryable is True
+    assert excinfo.value.uncertain is False
+
+
+def test_a_get_timeout_stays_retryable() -> None:
+    def boom(req: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("slow")
+
+    with pytest.raises(WebRequestError) as excinfo:
+        request("https://ex.com/api", client_factory=_factory(boom), timeout_s=1.0)
+    assert excinfo.value.retryable is True
+    assert excinfo.value.uncertain is False
+
+
+def test_http_request_tool_says_a_lost_post_may_have_happened(tmp_path) -> None:
+    from rinari.tools.outcome import MAY_HAVE_HAPPENED
+
+    def boom(req: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("no answer")
+
+    ctx = _ctx(tmp_path, web=_factory(boom))
+    result = _tool("http.request").handler(
+        {"url": "https://ex.com/api/orders", "method": "POST", "body": "{}"}, ctx
+    )
+    assert result.ok is False
+    assert result.error.code is ToolErrorCode.TIMEOUT
+    assert result.error.retryable is False
+    assert MAY_HAVE_HAPPENED in result.error.message
+    assert result.data == {"outcome": "unknown"}
 
 
 def test_request_invalid_method_rejected() -> None:

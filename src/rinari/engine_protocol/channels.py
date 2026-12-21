@@ -10,6 +10,10 @@ import time
 
 from rinari.engine_protocol.errors import INVALID_PARAMS, EngineProtocolError
 from rinari.tools.definition import ToolErrorCode, ToolErrorInfo, ToolResult
+from rinari.tools.outcome import uncertain_data, uncertain_message
+
+# Channel calls that only read: cancelling one changes nothing outside.
+_READ_ONLY_TOOLS = frozenset({"channel.info", "channel.delivery_get"})
 
 
 def validate_channel(value):
@@ -105,9 +109,18 @@ class ChannelBroker:
                         raise
                 if turn.cancel_requested.is_set() or turn.done.is_set():
                     abandoned("cancelled")
+                    if tool in _READ_ONLY_TOOLS:
+                        return ToolResult(
+                            ok=False,
+                            error=ToolErrorInfo(ToolErrorCode.CANCELLED, "Channel call cancelled"),
+                        )
+                    # The host had the request already: the message may be out.
                     return ToolResult(
                         ok=False,
-                        error=ToolErrorInfo(ToolErrorCode.CANCELLED, "Channel call cancelled"),
+                        data=uncertain_data({"delivery_id": identity, "state": "uncertain"}),
+                        error=ToolErrorInfo(
+                            ToolErrorCode.CANCELLED, uncertain_message("Channel call cancelled")
+                        ),
                     )
                 if time.time() >= deadline:
                     abandoned("timeout")
