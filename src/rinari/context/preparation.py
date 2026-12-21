@@ -112,6 +112,25 @@ def summary_text(message, settled: bool) -> str:
     )
 
 
+def _trial(ctx, **changes):
+    """A copy of the context for a request that may never be sent.
+
+    Building a request plans the settled boundary (context.settle) and saves
+    it with the session. The overhead measured on an empty history reset the
+    shared boundary and saved the reset: the summarizer then read raw results
+    the model had only seen settled, and after a failed compaction those
+    results came back in full. A trial gets its own copy of the boundary and
+    saves nothing; the replacement's copy is adopted once it is published.
+    """
+    from rinari.context.settle import SettleState
+
+    state = getattr(ctx, "settle_state", None)
+    if state is None and getattr(ctx, "session_state", None) is not None:
+        state = SettleState.from_json(ctx.session_state.get("settle"))
+    own = SettleState.from_json(state.to_json()) if state is not None else SettleState()
+    return dataclasses.replace(ctx, settle_state=own, session_state=None, **changes)
+
+
 def prepare(service, ctx, request, caller, rebuild, emit, cancel):
     """Persist a verified replacement before changing the running projection."""
     config = service._ctx.config.config
@@ -183,9 +202,7 @@ def prepare(service, ctx, request, caller, rebuild, emit, cancel):
         target = points["target_tokens"]
         if force and ctx.compaction_reason == "automatic":
             target = min(target, int(used * 0.60))
-        overhead = request_size(
-            rebuild(dataclasses.replace(ctx, history=[], compact_state_text=None))
-        )
+        overhead = request_size(rebuild(_trial(ctx, history=[], compact_state_text=None)))
         # Reserve part of the target for the cumulative summary, then verify the
         # fully assembled replacement; never silently clip a generated summary.
         cut, tail = select_tail(history, target - overhead - target // 4)
@@ -409,7 +426,7 @@ def prepare(service, ctx, request, caller, rebuild, emit, cancel):
             revision=int(previous.get("revision", 0)) + 1,
             history_revision=source_revision,
         )
-        projected = dataclasses.replace(ctx, history=tail, compact_state_text=render(state))
+        projected = _trial(ctx, history=tail, compact_state_text=render(state))
         replacement = rebuild(projected)
         if missing_instructions(history, replacement.messages):
             # Checked on the request itself (keep.py): the instruction the
@@ -451,6 +468,12 @@ def prepare(service, ctx, request, caller, rebuild, emit, cancel):
                 service._ctx.session_repo.update(dataclasses.replace(fresh, compact_state=state))
         ctx.history.clear()
         ctx.history.extend(tail)
+        # The boundary the published request was built with, saved now that
+        # it is the conversation's (a trial saves nothing).
+        with contextlib.suppress(AttributeError):
+            ctx.settle_state = projected.settle_state
+            if ctx.session_state is not None:
+                ctx.session_state.put("settle", ctx.settle_state.to_json())
         ctx.compact_state_text = render(state)
         ctx.compacted = True
         ctx.dropped_total = 0

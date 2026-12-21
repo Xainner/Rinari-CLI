@@ -78,6 +78,72 @@ def test_a_mid_turn_compaction_keeps_the_owner_message_word_for_word(app_ctx):
     assert [m.content for m in sent] == [owner.content]
 
 
+def _loop(caller):
+    from rinari.policy.approvals import ApprovalEngine
+    from rinari.policy.engine import PolicyEngine
+    from rinari.prompts.assembler import PromptAssembler
+    from rinari.runtime.agent import AgentLoop
+    from rinari.tools.registry import ToolRegistry
+    from rinari.tools.runtime import ToolRuntime
+
+    return AgentLoop(
+        caller, ToolRuntime(ToolRegistry(), PolicyEngine(), ApprovalEngine()), PromptAssembler()
+    )
+
+
+# -- 2. measuring a request leaves the settled boundary alone ------------------------
+
+
+def test_measuring_the_overhead_neither_resets_nor_saves_the_settled_boundary(app_ctx, tmp_path):
+    """The overhead was measured on an empty history with the conversation's own
+    boundary: it was reset and saved, so the summarizer read raw results and a
+    failed compaction brought the settled ones back in full."""
+    import pytest
+
+    from rinari.context.projection import ContextPreparationError
+    from rinari.context.session_state import SessionState
+    from rinari.context.settle import SettleState
+    from rinari.models.types import ModelResponse
+
+    service, ctx, caller, calls, _rebuild = setup(app_ctx)
+    rounds = [m for n in range(6) for m in _round(n, 3000)]
+    ctx.history[:] = [
+        ChatMessage.user("read these files"),
+        *rounds,
+        ChatMessage.assistant("read them"),
+        ChatMessage.user("continue"),
+    ]
+    ctx.settle_state = SettleState()
+    ctx.settle_state.move_to(ctx.history.index(rounds[4]), ctx.history)  # rounds 0-1 settled
+    ctx.session_state = SessionState(tmp_path / "session.state.json")
+    before = ctx.settle_state.to_json()
+    ctx.session_state.put("settle", before)
+    loop = _loop(caller)
+    caller.invoke = lambda request: (calls.append(request), ModelResponse(content=""))[1]
+    ctx.force_compaction, ctx.compaction_reason = True, "manual"
+
+    with pytest.raises(ContextPreparationError):
+        prepare(
+            service,
+            ctx,
+            loop._build_request(ctx),
+            caller,
+            lambda state, tools=None: loop._build_request(state, tools),
+            lambda *_: None,
+            CancellationToken(),
+        )
+    sent = "".join(m.content or "" for request in calls for m in request.messages)
+    assert calls and "FILE0 " + "y" * 100 not in sent
+    assert "Earlier result of fs.read (3006 characters) left out" in sent
+    # Nothing moved, nothing saved: the next request settles the same results.
+    assert ctx.settle_state.to_json() == before
+    assert ctx.session_state.get("settle") == before
+    ctx.force_compaction = False
+    again = loop._build_request(ctx)
+    first = next(m for m in again.messages if m.tool_call_id == "c0")
+    assert first.content.startswith("[Earlier result of fs.read")
+
+
 def test_a_scheduled_instruction_after_the_owner_is_kept_too():
     from rinari.context.keep import instruction_indexes
 
