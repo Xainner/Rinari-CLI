@@ -2563,3 +2563,45 @@ def test_a_waiting_approval_the_new_permissions_refuse_is_withdrawn(
     assert not outside.exists()
     text = _tool_texts(fake.requests[1], "w-out")
     assert "POLICY_DENIED" in text and "permissions changed" in text
+
+
+def test_a_kept_wildcard_grant_is_bound_in_the_database(server, tmp_path) -> None:
+    from rinari.policy.approvals import ApprovalEngine
+    from rinari.policy.session_grants import SessionGrants
+
+    session_id = _create_chat(server, tmp_path, tag="claim")
+    db = server._services.ctx.db
+    db.execute(
+        "INSERT INTO session_approval_grants (session_id, capability, rule_id, target, "
+        "project_id, granted_at) VALUES (?, 'desktop.commit', 'desktop_commit', NULL, "
+        "'chats', 't0')",
+        (session_id,),
+    )
+    grants = SessionGrants(db, session_id)
+    engine = ApprovalEngine(prompt=lambda request: "n", session_grants=grants)
+    request = ApprovalRequest(
+        "desktop.commit",
+        "desktop.click: it cannot be undone beyond this PC",
+        target="send|click «Enviar» (button) — Outlook",
+        session_id=session_id,
+        rule_id="desktop_commit",
+        choices=("deny", "allow_once", "allow_session"),
+        grant_target="send|outlook",
+    )
+    assert engine.check(request).granted
+    rows = db.query(
+        "SELECT target FROM session_approval_grants WHERE session_id = ?", (session_id,)
+    )
+    assert [row["target"] for row in rows] == ["send|outlook"]
+    # Read back (another turn, another Engine): still bound.
+    again = ApprovalEngine(prompt=lambda request: "n", session_grants=SessionGrants(db, session_id))
+    other = ApprovalRequest(
+        "desktop.commit",
+        "desktop.click: it cannot be undone beyond this PC",
+        target="delete|click «Eliminar» (button) — Outlook",
+        session_id=session_id,
+        rule_id="desktop_commit",
+        choices=("deny", "allow_once", "allow_session"),
+        grant_target="delete|outlook",
+    )
+    assert not again.check(other).granted

@@ -660,6 +660,55 @@ def test_what_cannot_be_undone_is_classified_to_be_confirmed(tmp_path):
     assert tools["desktop.snapshot"].classify({}).capability == "desktop.read"
 
 
+def test_an_irreversible_action_is_granted_by_its_effect_and_app(tmp_path):
+    _backend, _host, tools = _setup()
+    look = _look(tools, tmp_path)
+    send = tools["desktop.click"].classify({"ref": _ref(look, "«Enviar»"), "effect": "send"})
+    assert send.grant_key == "send|outlook"
+    keys = tools["desktop.key"].classify(
+        {"keys": "ctrl+enter", "effect": "send", "window": "Slack"}
+    )
+    assert keys.target == "send|press ctrl+enter — Slack" and keys.grant_key == "send|slack"
+
+
+def test_the_card_of_an_irreversible_action_shows_what_and_where(tmp_path):
+    from rinari.policy.approvals import ApprovalEngine
+    from rinari.policy.sandbox import FilesystemSandbox, ProcessLimits
+    from rinari.shared.clock import FakeClock
+    from rinari.tools.definition import ToolContext
+    from rinari.tools.registry import ToolRegistry
+    from rinari.tools.runtime import ToolRuntime
+
+    _backend, _host, tools = _setup()
+    asked = []
+    registry = ToolRegistry()
+    for tool in tools.values():
+        registry.register(tool)
+    runtime = ToolRuntime(
+        registry,
+        PolicyEngine(),
+        ApprovalEngine(prompt=lambda request: (asked.append(request), "n")[1]),
+    )
+    ctx = ToolContext(
+        session_id="s1",
+        kind="CHAT",
+        cwd=tmp_path,
+        project_root=None,
+        user_home=tmp_path,
+        profile=PermissionProfile.WORKSPACE,
+        sandbox=FilesystemSandbox(tmp_path, (tmp_path,)),
+        limits=ProcessLimits(),
+        artifact_root=tmp_path,
+        clock=FakeClock(),
+    )
+    look = _look(tools, tmp_path)
+    runtime.execute("desktop.click", {"ref": _ref(look, "«Enviar»"), "effect": "send"}, ctx)
+    [request] = asked
+    assert request.rule_id == "desktop_commit"
+    assert request.target == "send|click «Enviar» (button) — OUTLOOK"
+    assert request.grant_target == "send|outlook"
+
+
 def test_the_owner_can_turn_the_confirmation_off(tmp_path):
     _backend, _host, tools = _setup(confirm=False)
     look = _look(tools, tmp_path)

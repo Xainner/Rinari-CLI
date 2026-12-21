@@ -40,7 +40,7 @@ from rinari.engine_protocol.messages import event
 from rinari.engine_protocol.operations import OperationStore
 from rinari.engine_protocol.token_usage import TurnTokenTracker
 from rinari.models.types import ChatMessage
-from rinari.policy.approvals import ApprovalRequest
+from rinari.policy.approvals import ApprovalRequest, session_binding
 from rinari.policy.engine import PermissionProfile
 from rinari.shared.clock import now_iso
 from rinari.shared.errors import CancelledError, RinariError
@@ -248,6 +248,9 @@ class _PendingApproval:
     recheck: Any = None
     # Set when a change of permissions withdrew it (the reason the policy gave).
     withdrawn: str | None = None
+    # What «allow for this conversation» binds to (approvals.session_binding)
+    # when narrower than the rule; «allow for this task» keeps the same.
+    binding: str | None = None
 
 
 # Events whose text is the owner's, not the model's or a tool's.
@@ -3219,6 +3222,7 @@ class TurnManager:
             rule_id=request.rule_id,
             reusable=request.reusable,
             recheck=getattr(request, "recheck", None),
+            binding=(session_binding(request) if request.binding_mode != "exact" else None),
         )
         with self._lock:
             self._approvals[approval_id] = pending
@@ -3245,6 +3249,9 @@ class TurnManager:
             ),
             # `exact`: a session grant binds to this target only.
             "binding_mode": request.binding_mode,
+            # grant_binding_v1: what «allow for this conversation» covers when
+            # narrower than the rule (`effect|app`, or a folder).
+            **({"grant_target": redact_value(pending.binding)} if pending.binding else {}),
             # Every window can say how long it waits and when it lapsed.
             "requested_at": now_iso(self._services.ctx.clock),
             "expires_at": _iso_after(self._services.ctx.clock, APPROVAL_TIMEOUT_S),
@@ -3341,6 +3348,22 @@ class TurnManager:
                 )
             )
         return _DECISION_TO_ANSWER[pending.decision]
+
+    def pending_grant(
+        self, session_id: str, capability: str, target: str | None, approval_id: str | None = None
+    ) -> tuple[str, str | None] | None:
+        """`(rule_id, binding)` of the approval waiting in `session_id` that a
+        card's «allow for this task» answers, or None when there is none."""
+        with self._lock:
+            for item in self._approvals.values():
+                if item.session_id != session_id or item.capability != capability:
+                    continue
+                if approval_id is not None and item.approval_id != approval_id:
+                    continue
+                if approval_id is None and target is not None and item.target != target:
+                    continue
+                return item.rule_id, item.binding
+        return None
 
     def withdraw_unfit_approvals(self, session_id: str) -> list[str]:
         """After the session's permissions (or mode) changed: deny each approval

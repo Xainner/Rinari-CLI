@@ -868,6 +868,15 @@ waiting that the new permissions refuse is withdrawn with
 `approval.resolved {approval_id, decision: "deny", reason: "permission_changed"}`
 (`reason` is new and only present then), and the model reads that the
 permissions changed. One they would allow, or still ask for, keeps waiting.
+With `grant_binding_v1`, «allow for this conversation» binds where the rule
+is: an irreversible action on this PC (`desktop.commit`, rule
+`desktop_commit`) to its effect and app, and a write outside the project
+(`fs.write`, rule `write_outside_root`) to its folder. A different action, app
+or folder asks again. The card says what it binds to in `grant_target`
+(`send|outlook`, or the folder); a desktop action's card carries its `target`
+as `effect|what — app` (`send|click «Enviar» (button) — Outlook`), risk `high`,
+choices `deny`, `allow_once`, `allow_session`. A session grant kept from
+before (no target) is bound, without asking, to the first call it covers.
 `workspace.file.resolve` (`session_id`, `path`, `turn_id`) authorizes a file
 exactly like `workspace.file.read` (session root, turn provenance, private
 paths) but never reads it as text: it returns `path`, `name`, `size`, `kind`
@@ -1069,7 +1078,12 @@ seeded as session grants of that session: creating the task approves them.
 Anything else asks as usual: the run turns `needs_you`, and if the approval
 expires the run ends `blocked` with what it needed as its reason.
 `schedule.grant` adds a capability to a task by task id or by the run's
-session ("allow for this task"). The lazy `schedule.propose` tool creates
+session ("allow for this task"). With `grant_binding_v1`, given the run's
+`session_id` (and optionally the card's `approval_id`), it keeps what the
+waiting card would bind to: its `rule_id`, and `effect|app` or the folder as
+the target, so the task grant covers what the owner saw and no more. A task
+grant is `{capability, target?, rule_id?}`; one without `rule_id` covers the
+capability, as before. The lazy `schedule.propose` tool creates
 the task at once when the owner asked in their own turn (`origin_kind` user)
 and only proposes it otherwise (another pane, another task); either way it
 carries no grants, so a run asks for what it needs. The desktop receives it

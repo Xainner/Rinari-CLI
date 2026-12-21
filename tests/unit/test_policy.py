@@ -1109,3 +1109,86 @@ def test_workspace_says_the_guard_of_external_content_asks() -> None:
     assert "sending data out (POST, uploads, git push" in _policy_summary(
         "PROJECT", PermissionProfile.WORKSPACE
     )
+
+
+# -- «allow for this conversation» binds where the rule is (grant_binding_v1) ------
+
+
+def _desktop(effect: str, app: str, control: str = "«Enviar» (button)") -> ApprovalRequest:
+    return ApprovalRequest(
+        capability="desktop.commit",
+        description="desktop.click: it cannot be undone beyond this PC",
+        target=f"{effect}|click {control} — {app}",
+        risk="high",
+        session_id="ses_1",
+        rule_id="desktop_commit",
+        choices=("deny", "allow_once", "allow_session"),
+        grant_target=f"{effect}|{app.casefold()}",
+    )
+
+
+def _outside_write(path: Path) -> ApprovalRequest:
+    return ApprovalRequest(
+        capability=CAPABILITY_FS_WRITE,
+        description="fs.write: write outside the project root",
+        target=str(path),
+        session_id="ses_1",
+        rule_id="write_outside_root",
+    )
+
+
+def _first_yes(asked: list):
+    def prompt(request):
+        asked.append(request.target)
+        return "s" if len(asked) == 1 else "n"
+
+    return prompt
+
+
+def test_allowing_one_desktop_action_for_this_chat_covers_only_that_action_and_app() -> None:
+    asked: list = []
+    engine = ApprovalEngine(prompt=_first_yes(asked))
+    assert engine.check(_desktop("send", "Outlook")).granted
+    # Another «send» in the same app: covered, whatever the control.
+    assert engine.check(_desktop("send", "Outlook", "«Responder» (button)")).granted
+    assert len(asked) == 1
+    assert not engine.check(_desktop("delete", "Outlook")).granted
+    assert not engine.check(_desktop("send", "Slack")).granted
+    assert len(asked) == 3
+
+
+def test_an_outside_write_allowed_for_this_chat_covers_only_its_folder(tmp_path) -> None:
+    asked: list = []
+    engine = ApprovalEngine(prompt=_first_yes(asked))
+    folder = tmp_path / "notes"
+    assert engine.check(_outside_write(folder / "one.md")).granted
+    assert engine.check(_outside_write(folder / "two.md")).granted
+    assert engine.check(_outside_write(folder / "deeper" / "three.md")).granted
+    assert len(asked) == 1
+    assert not engine.check(_outside_write(tmp_path / "elsewhere" / "four.md")).granted
+    assert len(asked) == 2
+
+
+def test_a_session_grant_kept_from_before_is_bound_to_the_first_call_it_covers(tmp_path) -> None:
+    from rinari.policy.approvals import ApprovalGrant, GrantScope
+
+    legacy = [
+        ApprovalGrant(
+            "desktop.commit", GrantScope.SESSION, None, "ses_1", rule_id="desktop_commit"
+        ),
+        ApprovalGrant(CAPABILITY_FS_WRITE, GrantScope.SESSION, None, "ses_1", rule_id=None),
+    ]
+    asked: list = []
+    engine = ApprovalEngine(
+        prompt=lambda request: (asked.append(request.target), "n")[1], session_grants=legacy
+    )
+    # Nothing new is asked for what it allowed...
+    assert engine.check(_desktop("send", "Outlook")).granted
+    assert engine.check(_outside_write(tmp_path / "notes" / "one.md")).granted
+    assert asked == []
+    # ...and from then on it behaves the new way.
+    assert [grant.target for grant in legacy] == ["send|outlook", str(tmp_path / "notes")]
+    assert engine.check(_desktop("send", "Outlook", "«Otro» (button)")).granted
+    assert not engine.check(_desktop("delete", "Outlook")).granted
+    assert not engine.check(_outside_write(tmp_path / "other" / "two.md")).granted
+    assert len(asked) == 2

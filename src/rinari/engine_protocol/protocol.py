@@ -493,6 +493,14 @@ CAPABILITIES: dict[str, bool] = {
     # that moment. An approval still waiting that they refuse is withdrawn:
     # approval.resolved {decision: "deny", reason: "permission_changed"}.
     "permission_live_v1": True,
+    # «Allow for this conversation» binds where the rule is: an irreversible
+    # action on this PC to its effect and app, a write outside the project to
+    # its folder; a different action, app or folder asks again. Such a card
+    # (approval.requested) carries grant_target (`effect|app`, or the folder),
+    # and a desktop action's card its target `effect|what — app`. A grant kept
+    # from before is bound to the first call it covers. schedule.grant keeps
+    # the card's rule_id and binding (optional approval_id picks the card).
+    "grant_binding_v1": True,
 }
 
 

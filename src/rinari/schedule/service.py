@@ -200,14 +200,19 @@ def _watch(raw: Any) -> dict[str, Any] | None:
 
 def _grant(raw: Any) -> dict[str, Any]:
     if not isinstance(raw, dict):
-        raise ScheduledTaskError("Each grant must be {capability, target?}.")
+        raise ScheduledTaskError("Each grant must be {capability, target?, rule_id?}.")
     capability = raw.get("capability")
     target = raw.get("target")
+    rule_id = raw.get("rule_id")
     if not isinstance(capability, str) or not capability.strip() or len(capability) > 120:
         raise ScheduledTaskError("A grant needs a capability.")
     if target is not None and (not isinstance(target, str) or len(target) > 1000):
         raise ScheduledTaskError("A grant target must be text.")
-    return {"capability": capability.strip(), "target": target or None}
+    if rule_id is not None and (not isinstance(rule_id, str) or len(rule_id) > 120):
+        raise ScheduledTaskError("A grant rule_id must be text.")
+    grant = {"capability": capability.strip(), "target": target or None}
+    # The rule that asked (an approval card's): the grant covers that rule only.
+    return {**grant, "rule_id": rule_id} if rule_id else grant
 
 
 class ScheduleService:
@@ -459,9 +464,11 @@ class ScheduleService:
     def delete(self, task_id: str) -> bool:
         return self._repo.delete(task_id)
 
-    def add_grant(self, task_id: str, capability: str, target: str | None) -> dict[str, Any]:
+    def add_grant(
+        self, task_id: str, capability: str, target: str | None, rule_id: str | None = None
+    ) -> dict[str, Any]:
         task = self.get(task_id)
-        grant = _grant({"capability": capability, "target": target})
+        grant = _grant({"capability": capability, "target": target, "rule_id": rule_id})
         grants = list(task["grants"])
         if grant not in grants:
             grants.append(grant)

@@ -301,10 +301,14 @@ class ClassifiedAction:
         cwd: str | None = None,
         cost_basis: str | None = None,
         mcp: Any = None,
+        grant_key: str | None = None,
     ) -> None:
         self.capability = capability
         self.target = target
         self.mode = mode
+        # What «allow for this conversation» binds to when that is narrower
+        # than the rule: an irreversible desktop effect in one app (effect|app).
+        self.grant_key = grant_key
         # MCP calls: the tool's annotations and the owner's setting
         # (policy.mcp_tools.McpToolFacts, C5).
         self.mcp = mcp

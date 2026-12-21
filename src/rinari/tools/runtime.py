@@ -636,6 +636,7 @@ class ToolRuntime:
                     tool_call_id,
                     mcp=getattr(action, "mcp", None),
                     recheck=recheck,
+                    grant_target=getattr(action, "grant_key", None),
                 )
                 if granted is None:
                     return self._error(ctx, ToolErrorCode.APPROVAL_EXPIRED, APPROVAL_EXPIRED_TEXT)
@@ -693,9 +694,13 @@ class ToolRuntime:
             risk=tool.risk,
             risk_class=tool.side_effects,
             # What the owner judges on the card: an image's connector and cost
-            # (#28), the script a page would run (V2-13).
+            # (#28), the script a page would run (V2-13), the effect and the
+            # control and app of an action on this PC.
             target=(
-                action.target if action.capability in ("media.generate", "browser.mutate") else None
+                action.target
+                if action.capability in ("media.generate", "browser.mutate")
+                or action.capability.startswith("desktop.")
+                else None
             ),
             network_mode=getattr(action, "mode", None) or "read",
             cost_basis=getattr(action, "cost_basis", None),
@@ -947,6 +952,7 @@ class ToolRuntime:
         *,
         mcp=None,
         recheck=None,
+        grant_target=None,
     ) -> tuple[bool, ToolContext]:
         scope_key = grant_scope_key(ctx)
         on_always = self._save_tool_allow(decision, ctx, mcp)
@@ -969,6 +975,7 @@ class ToolRuntime:
             binding_mode=decision.binding_mode,
             on_always=on_always,
             recheck=recheck,
+            grant_target=grant_target,
         )
         outcome = self.approvals.check(request)
         self._event(
