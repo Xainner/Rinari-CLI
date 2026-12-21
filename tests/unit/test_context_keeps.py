@@ -609,6 +609,29 @@ def test_a_correction_in_a_chat_leaves_the_general_record(app_ctx, tmp_path):
     assert memory.get_user(general["id"]) is not None
 
 
+def test_an_agents_chat_is_not_told_to_forget_the_owners_memory(app_ctx, tmp_path):
+    from tests.unit.test_learned_memory import _tool_ctx
+
+    memory, ctx, _root = _tool_ctx(app_ctx, tmp_path)
+    memory.set_learned_facts_mode("auto")
+    memory._agent_of = lambda session_id: "agt1"  # this chat is an agent's
+    general = memory.remember_user(
+        "The server port is 8080.", kind="environment", topic="port", provenance="panel"
+    )
+    own = memory.remember_user(
+        "The server port is 9090.",
+        kind="environment",
+        topic="its port",
+        provenance="panel",
+        place="agent",
+        place_ref="agt1",
+    )
+    fix = memory_propose({"topic": "agent port", "text": "The server port is 9091."}, ctx)
+    assert fix.data["place"] == "agent" and fix.data["replaced"] == ["The server port is 9090."]
+    assert memory.get_user(own["id"]) is None and memory.get_user(general["id"]) is not None
+    assert "similar" not in fix.data  # it sees the owner's record, may not forget it
+
+
 def test_a_value_in_the_other_store_is_named(app_ctx, tmp_path):
     from tests.unit.test_learned_memory import _tool_ctx
 

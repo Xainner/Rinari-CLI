@@ -1797,7 +1797,8 @@ class MemoryService:
     ) -> list[dict]:
         """Live records this conversation sees, in either store and any of its
         places, that may state what a just-saved fact states another way
-        (`_may_conflict`): newest first, for the model to settle."""
+        (`_may_conflict`): newest first, for the model to settle. Only what it
+        may forget: an agent's chat reads the owner's memory, never changes it."""
         rows = [(row, "user") for row in self._user_rows_for(session_id)]
         if project_root:
             rows += [(row, "project") for row in self.repo.project_live(str(project_root))]
@@ -1810,7 +1811,9 @@ class MemoryService:
                 "revision": int(row.get("revision") or 1),
             }
             for row, scope in rows
-            if row["id"] != saved.get("id") and _may_conflict(row, text, topic, kind)
+            if row["id"] != saved.get("id")
+            and _may_conflict(row, text, topic, kind)
+            and (scope == "project" or self.may_change_user(row["id"], session_id))
         ]
         return found[:limit]
 

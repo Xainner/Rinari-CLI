@@ -3239,7 +3239,7 @@ memory.propose
   topic alone (`remember_*(by_topic=False)`): «CLI #119 merged as 0c821ca» and
   «CLI #120 merged as 2a00ddf» under one topic are two facts.
 - Anything else is saved as its own record, and the result names up to five
-  live records this conversation sees, in either store and any place, that
+  live records this conversation sees and may forget, in either store and any place, that
   may say the same thing another way (nearly the same words with other
   values, or another text under the same kind and topic): `similar: [{id,
   scope, text, revision}]`, with one note telling the model to forget that
