@@ -397,6 +397,40 @@ def test_a_run_waiting_in_her_queue_does_not_start_once_she_is_off(server, model
     assert all(m.content != task["prompt"] for request in model.requests for m in request.messages)
 
 
+def test_turned_off_between_its_admission_and_its_start_a_run_ends_blocked(server, model) -> None:
+    hold = threading.Event()
+    model.hold = hold
+    model.answers.append("Hola.")
+    me = _presence(server)
+    _ok(_call(server, "session.turn.start", {"session_id": me, "message": "hola"}))
+    _wait(lambda: len(model.requests) == 1)
+    task = _here(server, me)
+    [run_id] = server._schedule.tick(_due(server, task))
+    repo = server._services.ctx.schedule_repo
+    assert repo.run(run_id)["status"] == "queued"
+    admit = server._turns.queue_admit
+
+    def admitted_then_off(session_id, origin):
+        allowed = admit(session_id, origin)
+        if allowed and origin.get("kind") == "schedule":
+            _switch(server, False)  # the owner turns her off at this very moment
+        return allowed
+
+    server._turns.queue_admit = admitted_then_off
+    hold.set()
+    _wait(lambda: repo.run(run_id)["status"] != "queued", timeout=5)
+    _idle(server, me)
+    run = repo.run(run_id)
+    assert (run["status"], run["reason"]) == ("blocked", "presence_off")
+    assert len(model.requests) == 1
+    # The task goes on: its next run is not skipped as if this one still ran.
+    server._turns.queue_admit = admit
+    later = server._schedule.tick(_due(server, task))
+    assert [(repo.run(r)["status"], repo.run(r)["reason"]) for r in later] == [
+        ("blocked", "presence_off")
+    ]
+
+
 def test_turning_her_off_stops_her_automation_turn_in_flight(server, model, frames) -> None:
     hold = threading.Event()
     model.hold = hold

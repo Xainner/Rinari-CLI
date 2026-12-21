@@ -2737,6 +2737,7 @@ class TurnManager:
                     return
             except Exception:
                 logger.exception("queue hold check failed")
+        asked_again: set[int] = set()
         while True:
             with self._lock:
                 if any(
@@ -2773,7 +2774,20 @@ class TurnManager:
                 )
             except EngineProtocolError as exc:
                 if exc.code == errors.PRESENCE_OFF:
-                    continue  # automation for Presencia while she is off: dropped
+                    # Automation for Presencia, turned off between its admission
+                    # and its start. Asked again, a scheduled run is settled as
+                    # its admission settles it (blocked, never left queued); one
+                    # she was turned on again for meanwhile goes first once more.
+                    # Anything else is dropped.
+                    if (
+                        (item.origin or {}).get("kind") == "schedule"
+                        and id(item) not in asked_again
+                        and self._admitted(session_id, item)
+                    ):
+                        asked_again.add(id(item))
+                        with self._lock:
+                            self._queue.setdefault(session_id, collections.deque()).appendleft(item)
+                    continue
                 with self._lock:
                     self._queue.setdefault(session_id, collections.deque()).appendleft(item)
             return
