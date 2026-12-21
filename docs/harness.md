@@ -3210,17 +3210,41 @@ facts, never for one-off details, guesses or secrets.
 memory.propose
   → secret check (memory patterns + history redactor shapes) → refused
   → forgotten earlier (suppression hash)          → status "forgotten"
-  → same/similar live record (≥ 0.9 similarity)   → "already_known"
-  → same/similar pending | declined proposal      → "already_proposed" | "declined"
+  → same/similar live record (≥ 0.9 similarity)
+      with the very same values                   → "already_known"
+  → same/similar pending | declined proposal
+      with the very same values                   → "already_proposed" | "declined"
   → setting learned_facts = auto
       and not personal-sensitive (health, money, intimacy, identity; whole words)
       and not another agent's message (origin peer)
                                                  → saved, provenance learned:session/<id>,
-                                                   activity memory.remembered
+                                                   activity memory.remembered;
+                                                   retires what it corrects, names
+                                                   what may conflict (`similar`)
   → otherwise                                    → pending candidate (classification
                                                    learned | learned_sensitive),
                                                    activity memory.candidate.created
 ```
+
+- Corrections (lote 0.4.6 review). A fact whose values differ from a record's
+  is never dropped as a duplicate. It replaces (supersedes) a live record only
+  when it corrects it: the same store, scope and place (a chat's or a
+  profile's fact never retires the owner's general record), the same words in
+  the same order with exactly one value changed and every other value the
+  same, and that value the last thing the fact says (punctuation aside) after
+  at least two words. An equal topic may stand for the «last, after two words»
+  part, never for «one value changed». A script written without spaces (Han,
+  kana, Thai…) is compared character by character, each run of digits or
+  Latin text one token. A learned fact no longer replaces a record for its
+  topic alone (`remember_*(by_topic=False)`): «CLI #119 merged as 0c821ca» and
+  «CLI #120 merged as 2a00ddf» under one topic are two facts.
+- Anything else is saved as its own record, and the result names up to five
+  live records this conversation sees and may forget, in either store and any place, that
+  may say the same thing another way (nearly the same words with other
+  values, or another text under the same kind and topic): `similar: [{id,
+  scope, text, revision}]`, with one note telling the model to forget that
+  record if the new fact corrects it. Nothing else is retired, and a value
+  kept in personal memory and another in the project's both stay until then.
 
 - Setting: `memory.settings.get` / `memory.settings.set {learned_facts: "ask"|"auto"}`,
   default `auto` since 0.4.6 (it was `ask`), stored per installation in
@@ -3241,6 +3265,14 @@ memory.propose
   `agent_sensitive`) can be answered while a turn runs; learned records can be
   edited or forgotten during a turn too. Undoing a learned fact leaves a
   suppression hash so it is not learned again.
+- Undo is not Forget. «Deshacer» on the card of a save sends `memory.forget
+  {id, expected_revision, undo: true}` and puts back the records that save
+  replaced (a correction's earlier value, or a record the same topic
+  superseded). Every other forget — the memory panel, the model's
+  `memory.forget`, `rinari memory forget`, deleting an agent or a team
+  (`forget_place`) — forgets the fact: what it had replaced stays retired,
+  including chains written before 0.4.6. Forgetting a record that was itself
+  replaced (B of A→B→C) removes it and nothing else, even as an Undo.
 - Candidate rows keep `scope` and `project_root` (migration 0044); project
   records gained `revision` and are listed/edited through `memory.list|search
   {scope: user|project|all, kind?, project_root?}`, `memory.update` and

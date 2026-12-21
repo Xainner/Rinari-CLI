@@ -79,6 +79,37 @@ request retry, and only before accepting output from that request. A timeout is 
 treated as context overflow. Manual compaction uses the session turn lock and never
 resumes the original task.
 
+## What every request keeps
+
+What must stay in force is checked on the request being built, never on the history
+behind it (`context/keep.py`):
+
+- The instruction. A compaction keeps word for word, wherever it cuts, the request
+  still being worked on — the owner's latest request, and a later one a scheduled task
+  or another agent sent — and every steer sent into the turn since. A steer adds to the
+  request and never takes its place; nor does the automatic «Continue where you left
+  off» after a provider limit (`origin.source: auto_resume`), nor a clock or state note.
+  A manual compaction keeps the exchange from that request on.
+- An instruction too large for the budget never makes the compaction fail. It goes as
+  its beginning and its end with a line in between saying how many characters were
+  left out and where to read it whole: the whole text is saved as an artifact of the
+  conversation (`artifact://<session>/context/message-<digest>.txt`, read with
+  `artifact.read`). The stored message is not changed. Cutting it can be the whole
+  reduction, with nothing summarized. Only when even its beginning and end do not fit
+  is the tail chosen as before 0.4.6, keeping the last user message alone.
+- Memory. The state notes a conversation keeps (F42) carry the memory its turns were
+  shown. A record forgotten, replaced or edited later leaves those notes at the next
+  request; a note is rewritten once per change and records the digest of what it now
+  carries. The exports (`session.review.export`, `rinari session export`) apply the
+  same filter to the stored notes, so a memory shown in one turn and forgotten later
+  does not leave the Engine either; the stored messages are not rewritten.
+- Active skills. Every active skill's procedure is in the request, in its current
+  version: when trimming, compaction or a new version leaves it missing, a harness
+  note sends it again once. A delivery is recognized by the digest of the procedure as
+  an activation result delivers it (redacted over the result's JSON text), and the
+  current procedure is digested from that same text, so a procedure that names a
+  credential is not sent twice.
+
 ## Public interface
 
 - `context.settings.get/set`: shared preferences; existing threshold configuration remains effective.
