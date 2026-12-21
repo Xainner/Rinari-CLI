@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 import pytest
 
 from rinari.models.types import ModelRequest, ModelResponse, ProviderCapabilities, StopReason
-from rinari.providers.errors import ProviderError, ProviderErrorCode
+from rinari.providers.errors import ProviderError, ProviderErrorCode, classify_stream_error
 from rinari.runtime.agent import AgentLoop
 from rinari.runtime.model_caller import SessionModelGateway
 from tests.unit import test_agent_loop as base
@@ -153,6 +153,14 @@ def test_a_network_error_may_move_to_the_fallback() -> None:
         pytest.param(_http_error(403, "forbidden"), id="403"),
         pytest.param(_http_error(404, "no such model"), id="404"),
         pytest.param(_http_error(405, "method not allowed"), id="405"),
+        pytest.param(
+            classify_stream_error({"type": "invalid_request_error", "message": "bad field"}),
+            id="400-inside-the-stream",
+        ),
+        pytest.param(
+            classify_stream_error({"code": 401, "message": "User not found."}),
+            id="401-inside-the-stream",
+        ),
     ],
 )
 def test_a_refused_request_or_credential_never_moves_the_conversation(env, failure) -> None:

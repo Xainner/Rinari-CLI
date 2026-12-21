@@ -378,48 +378,23 @@ def _clean_schema(schema):
 
 
 def _error_from(response, url, model):
-    """El 400 de Gemini llega como `[{"error": {...}}]`: Rinari solo lee
-    objetos y perdía el motivo. Se lee aquí y se añade al mensaje."""
-    import re
+    """Gemini explains a refusal at length (which field, which schema): up to
+    600 characters of it are kept, on the same taxonomy as every provider."""
+    from rinari.providers.errors import _error_payload, mask_keys
 
-    from rinari.providers.errors import ProviderError, ProviderErrorCode
-
-    detail = ""
-    try:
-        response.read()
-        body = response.json()
-        if isinstance(body, list) and body:
-            body = body[0]
-        error = body.get("error") if isinstance(body, dict) else None
-        if isinstance(error, dict):
-            detail = str(error.get("message") or error.get("status") or "")
-        elif isinstance(error, str):
-            detail = error
-    except Exception:
-        try:
-            detail = response.text
-        except Exception:
-            detail = ""
-    detail = re.sub(
-        r"[A-Za-z0-9_\-]{6}[A-Za-z0-9_\-*]{18,}",
-        lambda m: m.group(0)[:6] + "…",
-        " ".join(detail.split()),
-    )[:600]
-    if response.status_code in (401, 403):
-        return auth_failure(response, url, model=model)
-    if response.status_code == 429 or response.status_code >= 500 or not detail:
-        error = provider_error(response, url, model=model)
-        if detail and detail not in error.message:
-            error.message = f"{error.message}: {detail}"
-            error.args = (error.message,)
-        return error
-    error = ProviderError(
-        f"Provider returned HTTP {response.status_code} for {url}: {detail}",
-        code=ProviderErrorCode.SERVER_ERROR,
-        retryable=False,
-        model=model,
-    )
-    error.details["http_status"] = response.status_code
+    refused = auth_failure if response.status_code in (401, 403) else provider_error
+    error = refused(response, url, model=model)
+    payload = _error_payload(response)
+    reason = payload.get("error") if payload else None
+    if isinstance(reason, dict):
+        reason = reason.get("message") or reason.get("status")
+    elif payload is None:
+        with contextlib.suppress(Exception):
+            reason = response.text
+    detail = mask_keys(" ".join(str(reason or "").split()))[:600]
+    if detail:
+        error.message = f"{error.message.split(url, 1)[0]}{url}: {detail}"
+        error.args = (error.message,)
     return error
 
 

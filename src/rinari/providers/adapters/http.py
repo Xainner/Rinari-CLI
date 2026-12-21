@@ -189,31 +189,23 @@ def auth_failure(
     provider: str | None = None,
     model: str | None = None,
 ) -> ProviderModelError:
-    import re
+    """A 401 or a 403: a rejected credential, unless the provider says otherwise.
 
-    from rinari.providers.errors import (
-        ProviderError,
-        ProviderErrorCode,
-        _error_payload,
-        _safe_error_fields,
-    )
+    Some answer a spent balance or a rate limit with these too. Told as a bad
+    key, the owner went to change one that was fine, and the fallback model
+    never covered it. The provider's own reason is what tells the owner what to
+    do; anything in it that looks like a key is masked.
+    """
+    from rinari.providers.errors import ProviderErrorCode, classify_http_error
 
-    # The provider's own reason is what tells the owner what to do (OpenAI's
-    # Codex outage read "Incorrect API key provided: sk-svcac…"). Anything
-    # that looks like a key or token is masked even if the provider did not.
-    detail, _, _ = _safe_error_fields(_error_payload(response))
-    detail = re.sub(
-        r"[A-Za-z0-9_\-]{6}[A-Za-z0-9_\-*]{18,}", lambda m: m.group(0)[:6] + "…", detail
-    )
-    suffix = f": {detail}" if detail else ""
-    return ProviderError(
-        f"Authentication failed (HTTP {response.status_code}) for {url}{suffix}",
-        code=ProviderErrorCode.AUTH,
-        retryable=False,
-        provider=provider,
-        model=model,
-        hint="Check the provider credential: `rinari providers auth <alias>`.",
-    )
+    error = classify_http_error(response, url, provider=provider, model=model)
+    if error.error_code is ProviderErrorCode.AUTH:
+        status = response.status_code
+        error.message = error.message.replace(
+            f"Provider returned HTTP {status}", f"Authentication failed (HTTP {status})", 1
+        )
+        error.args = (error.message,)
+    return error
 
 
 def provider_error(
