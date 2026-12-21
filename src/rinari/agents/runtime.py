@@ -447,45 +447,63 @@ class _SubagentRunner:
         definition = spec.definition
         worktree_path: Path | None = spec.worktree.path if spec.worktree else None
         cwd = worktree_path or (spec.project_root or parent_ctx.cwd)
-        profile = parent_ctx.profile
         rank = {
             PermissionProfile.READ_ONLY: 0,
             PermissionProfile.WORKSPACE: 1,
             PermissionProfile.FULL_ACCESS: 2,
         }
-        if definition.profile != "inherit":
-            requested = PermissionProfile(definition.profile)
-            if rank[requested] < rank[profile]:
-                profile = requested
         from rinari.policy.sandbox import FilesystemSandbox, working_roots
         from rinari.tools.exposure import ToolExposure
 
-        parent_sandbox = parent_ctx.sandbox
-        unrestricted = profile == PermissionProfile.FULL_ACCESS and parent_sandbox.unrestricted
-        if profile == PermissionProfile.READ_ONLY:
-            write_roots: tuple[Path, ...] = ()
-        elif worktree_path:
-            write_roots = (cwd,)
-        elif parent_sandbox.unrestricted and not unrestricted:
-            # A narrower child of a full-access parent: the parent names no
-            # roots, so the child gets the session's own folders instead of
-            # none (before, it could not write even inside the project).
-            write_roots = working_roots(
-                getattr(parent_ctx, "project_root", None),
-                getattr(parent_ctx, "cwd", None),
-                tuple(getattr(parent_ctx, "extra_project_roots", ()) or ()),
-                getattr(parent_ctx, "user_home", None),
+        def permissions(parent) -> tuple[PermissionProfile, FilesystemSandbox]:
+            """The child's profile and sandbox under the parent's (never wider)."""
+            profile = parent.profile
+            if definition.profile != "inherit":
+                requested = PermissionProfile(definition.profile)
+                if rank[requested] < rank[profile]:
+                    profile = requested
+            parent_sandbox = parent.sandbox
+            unrestricted = profile == PermissionProfile.FULL_ACCESS and parent_sandbox.unrestricted
+            if profile == PermissionProfile.READ_ONLY:
+                write_roots: tuple[Path, ...] = ()
+            elif worktree_path:
+                write_roots = (cwd,)
+            elif parent_sandbox.unrestricted and not unrestricted:
+                # A narrower child of a full-access parent: the parent names no
+                # roots, so the child gets the session's own folders instead of
+                # none (before, it could not write even inside the project).
+                write_roots = working_roots(
+                    getattr(parent, "project_root", None),
+                    getattr(parent, "cwd", None),
+                    tuple(getattr(parent, "extra_project_roots", ()) or ()),
+                    getattr(parent, "user_home", None),
+                )
+            else:
+                write_roots = parent_sandbox.write_roots
+            return profile, FilesystemSandbox(
+                read_root=cwd if worktree_path else parent_sandbox.read_root,
+                write_roots=write_roots,
+                unrestricted=unrestricted,
+                # Reads are free in every profile; the policy still asks for secrets.
+                unrestricted_reads=True,
+                approved_read_roots=parent_sandbox.approved_read_roots,
             )
-        else:
-            write_roots = parent_sandbox.write_roots
-        sandbox = FilesystemSandbox(
-            read_root=cwd if worktree_path else parent_sandbox.read_root,
-            write_roots=write_roots,
-            unrestricted=unrestricted,
-            # Reads are free in every profile; the policy still asks for secrets.
-            unrestricted_reads=True,
-            approved_read_roots=parent_sandbox.approved_read_roots,
-        )
+
+        profile, sandbox = permissions(parent_ctx)
+        parent_refresh = getattr(parent_ctx, "current_permissions", None)
+        current_permissions = None
+        if parent_refresh is not None:
+
+            def current_permissions(ctx):
+                # The session's permissions now, narrowed for this child again.
+                parent_now = parent_refresh(parent_ctx)
+                now, sandbox_now = permissions(parent_now)
+                if now is ctx.profile and parent_now.read_profile is ctx.read_profile:
+                    return ctx
+                return replace(
+                    ctx, profile=now, sandbox=sandbox_now, read_profile=parent_now.read_profile
+                )
+
         token = _LinkedToken(spec.token, getattr(parent_ctx, "cancellation", None))
         from rinari.browser import BrowserManager
         from rinari.tools.activity import activity_output_sink
@@ -503,6 +521,7 @@ class _SubagentRunner:
             project_root=spec.project_root,
             profile=profile,
             sandbox=sandbox,
+            current_permissions=current_permissions,
             cancellation=token,
             processes=ProcessRegistry(),
             exposure=ToolExposure(),

@@ -107,6 +107,17 @@ def grant_scope_key(ctx: ToolContext) -> str:
     return LOOSE_CHATS
 
 
+def _current_permissions(ctx: ToolContext) -> ToolContext:
+    """`ctx` with the session's permissions as they are now (see ToolContext)."""
+    refresh = getattr(ctx, "current_permissions", None)
+    if refresh is None:
+        return ctx
+    try:
+        return refresh(ctx)
+    except Exception:  # unreadable now: the ones the turn started with
+        return ctx
+
+
 def scope_from_context(ctx: ToolContext) -> SessionScope:
     return SessionScope(
         kind=ctx.kind,
@@ -519,6 +530,9 @@ class ToolRuntime:
         `quiet`: nothing is recorded and a call that would ask returns None.
         """
         tool_name = tool.name
+        # The owner may change the session's permissions while the turn runs:
+        # each call is judged, and runs, with the ones they have now.
+        ctx = _current_permissions(ctx)
         if tool.manifest.get("source") not in _DYNAMIC_SOURCES:
             # A native tool ignores keys it does not declare. Running anyway
             # hides a wrong call: timeout_ms instead of timeout_s ran with the
@@ -584,36 +598,11 @@ class ToolRuntime:
                 )
         approved: list[str] = []
         for action in actions:
-            scope = scope_from_context(ctx)
-            if getattr(action, "cwd", None):
-                with contextlib.suppress(Exception):  # the tool reports a bad cwd itself
-                    scope = dataclasses.replace(
-                        scope, command_cwd=ctx.sandbox.resolve(action.cwd, base=ctx.cwd)
-                    )
             if tool_name.startswith("channel.") and ctx.channel_host is None:
                 return self._error(ctx, ToolErrorCode.PERMISSION_DENIED, "No channel binding")
             if not quiet:
                 self._event("PolicyChecked", {"tool": tool_name, "capability": action.capability})
-            decision = self.policy.decide(
-                action.capability,
-                scope,
-                path=action.fs_path,
-                command=action.command,
-                host=action.target if action.capability == CAPABILITY_NETWORK else None,
-                risk=tool.risk,
-                risk_class=tool.side_effects,
-                # The approval of an image shows its connector and cost (#28).
-                # What the owner judges on the card: an image's connector and cost
-                # (#28), the script a page would run (V2-13).
-                target=(
-                    action.target
-                    if action.capability in ("media.generate", "browser.mutate")
-                    else None
-                ),
-                network_mode=getattr(action, "mode", None) or "read",
-                cost_basis=getattr(action, "cost_basis", None),
-                mcp=getattr(action, "mcp", None),
-            )
+            decision = self._decide(tool, action, ctx)
             if quiet:
                 if decision.action is not PolicyAction.ALLOW:
                     return None
@@ -639,12 +628,27 @@ class ToolRuntime:
             if decision.action is PolicyAction.DENY:
                 return self._error(ctx, ToolErrorCode.POLICY_DENIED, decision.reason)
             if decision.action is PolicyAction.ASK:
+                recheck = self._recheck(tool, action, ctx)
                 granted, ctx = self._request_approval(
-                    tool, decision, ctx, tool_call_id, mcp=getattr(action, "mcp", None)
+                    tool,
+                    decision,
+                    ctx,
+                    tool_call_id,
+                    mcp=getattr(action, "mcp", None),
+                    recheck=recheck,
                 )
                 if granted is None:
                     return self._error(ctx, ToolErrorCode.APPROVAL_EXPIRED, APPROVAL_EXPIRED_TEXT)
                 if not granted:
+                    refused = recheck() if recheck is not None else None
+                    if refused:
+                        # Withdrawn, or refused, under the owner's new permissions.
+                        return self._error(
+                            ctx,
+                            ToolErrorCode.POLICY_DENIED,
+                            "The conversation's permissions changed while this waited for "
+                            f"approval: {refused}",
+                        )
                     return self._error(ctx, ToolErrorCode.APPROVAL_DENIED, decision.reason)
                 approved.append(decision.reason)
 
@@ -672,6 +676,43 @@ class ToolRuntime:
 
         run_and_mark.approved = bool(approved)
         return run_and_mark
+
+    def _decide(self, tool: ToolDefinition, action, ctx: ToolContext):
+        scope = scope_from_context(ctx)
+        if getattr(action, "cwd", None):
+            with contextlib.suppress(Exception):  # the tool reports a bad cwd itself
+                scope = dataclasses.replace(
+                    scope, command_cwd=ctx.sandbox.resolve(action.cwd, base=ctx.cwd)
+                )
+        return self.policy.decide(
+            action.capability,
+            scope,
+            path=action.fs_path,
+            command=action.command,
+            host=action.target if action.capability == CAPABILITY_NETWORK else None,
+            risk=tool.risk,
+            risk_class=tool.side_effects,
+            # What the owner judges on the card: an image's connector and cost
+            # (#28), the script a page would run (V2-13).
+            target=(
+                action.target if action.capability in ("media.generate", "browser.mutate") else None
+            ),
+            network_mode=getattr(action, "mode", None) or "read",
+            cost_basis=getattr(action, "cost_basis", None),
+            mcp=getattr(action, "mcp", None),
+        )
+
+    def _recheck(self, tool: ToolDefinition, action, ctx: ToolContext):
+        """Why the session's permissions as they are now refuse this action
+        (None while it still only asks); None when they cannot change."""
+        if ctx.current_permissions is None:
+            return None
+
+        def recheck() -> str | None:
+            again = self._decide(tool, action, _current_permissions(ctx))
+            return again.reason if again.action is PolicyAction.DENY else None
+
+        return recheck
 
     def _execute_authorized(self, tool, arguments, ctx, tool_call_id):
         tool_name = tool.name
@@ -905,6 +946,7 @@ class ToolRuntime:
         tool_call_id: str,
         *,
         mcp=None,
+        recheck=None,
     ) -> tuple[bool, ToolContext]:
         scope_key = grant_scope_key(ctx)
         on_always = self._save_tool_allow(decision, ctx, mcp)
@@ -926,6 +968,7 @@ class ToolRuntime:
             ),
             binding_mode=decision.binding_mode,
             on_always=on_always,
+            recheck=recheck,
         )
         outcome = self.approvals.check(request)
         self._event(

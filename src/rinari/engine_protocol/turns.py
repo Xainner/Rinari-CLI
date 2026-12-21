@@ -244,6 +244,10 @@ class _PendingApproval:
     reusable: bool = True
     # What approval.requested said, for approval.list (a window that connects later).
     card: dict[str, Any] = field(default_factory=dict)
+    # ApprovalRequest.recheck: why the session's permissions now refuse it.
+    recheck: Any = None
+    # Set when a change of permissions withdrew it (the reason the policy gave).
+    withdrawn: str | None = None
 
 
 # Events whose text is the owner's, not the model's or a tool's.
@@ -1774,6 +1778,12 @@ class TurnManager:
                     reasoning_effort=reasoning_effort,
                     origin_kind=_origin_kind(turn.origin),
                     session_grants=self.grants.for_session(record.id),
+                    # A permission or mode change reaches this turn at its next call.
+                    live_profile=lambda fresh: (
+                        PermissionProfile.READ_ONLY
+                        if turn.read_only
+                        else profile_for_session(fresh)
+                    ),
                     **({"remote_target": turn.remote_target} if turn.remote_target else {}),
                     **(
                         {
@@ -3208,6 +3218,7 @@ class TurnManager:
             choices=request.choices,
             rule_id=request.rule_id,
             reusable=request.reusable,
+            recheck=getattr(request, "recheck", None),
         )
         with self._lock:
             self._approvals[approval_id] = pending
@@ -3316,24 +3327,49 @@ class TurnManager:
                     self._closed_approvals.pop(next(iter(self._closed_approvals)))
         if pending.decision is None:
             return "n"
+        resolved: dict[str, Any] = {"approval_id": approval_id, "decision": pending.decision}
+        if pending.withdrawn is not None:
+            # permission_live_v1: the owner's new permissions refuse it.
+            resolved["reason"] = "permission_changed"
         if turn is not None:
-            self._activity_cb(turn)(
-                "approval.resolved",
-                {"approval_id": approval_id, "decision": pending.decision},
-            )
+            self._activity_cb(turn)("approval.resolved", resolved)
         else:
             self._emit(
                 event(
                     "approval.resolved",
-                    {
-                        "approval_id": approval_id,
-                        "session_id": request.session_id,
-                        "turn_id": turn_id,
-                        "decision": pending.decision,
-                    },
+                    {**resolved, "session_id": request.session_id, "turn_id": turn_id},
                 )
             )
         return _DECISION_TO_ANSWER[pending.decision]
+
+    def withdraw_unfit_approvals(self, session_id: str) -> list[str]:
+        """After the session's permissions (or mode) changed: deny each approval
+        still waiting that they now refuse (permission_live_v1). One they would
+        allow, or still ask for, keeps waiting for the owner."""
+        with self._lock:
+            waiting = [
+                item
+                for item in self._approvals.values()
+                if item.session_id == session_id
+                and item.recheck is not None
+                and not item.decided.is_set()
+            ]
+        withdrawn: list[str] = []
+        for item in waiting:
+            try:
+                refused = item.recheck()
+            except Exception:  # judged again when the owner answers
+                continue
+            if not refused:
+                continue
+            with self._lock:
+                if item.decided.is_set():
+                    continue
+                item.withdrawn = refused
+                item.decision = "deny"
+                item.decided.set()
+            withdrawn.append(item.approval_id)
+        return withdrawn
 
     def resolve_approval(self, approval_id: str, decision: str) -> dict[str, Any]:
         if decision not in DECISIONS:

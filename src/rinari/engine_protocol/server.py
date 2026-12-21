@@ -2302,6 +2302,7 @@ class EngineServer:
         self._turns.emit_external(
             event("session.mode.changed", {"session_id": record.id, "mode": record.mode})
         )
+        self._turns.withdraw_unfit_approvals(record.id)
         return {"session": session_to_dict(record)}
 
     def _session_permission_get(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -2660,6 +2661,9 @@ class EngineServer:
                 },
             )
         )
+        # A running turn already judges its next call with these permissions;
+        # an approval still waiting that they refuse is withdrawn.
+        self._turns.withdraw_unfit_approvals(record.id)
         return {"session": view}
 
     # -- flow (project_flow_v1) ----------------------------------------------------

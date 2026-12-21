@@ -17,6 +17,7 @@ import logging
 import os
 import sys
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -1621,7 +1622,11 @@ def build_agent_session(
     owner_text: str = "",
     direct_host=None,
     direct_refusal: str = "",
+    live_profile: Callable[[SessionRecord], PermissionProfile] | None = None,
 ) -> AgentSession:
+    """`live_profile`: the profile a fresh read of the session gives; with it,
+    a permission (or mode) change reaches the turn at its next tool call."""
+
     def preparing(stage: str) -> None:
         if activity_sink is not None:
             activity_sink("turn.preparing", {"stage": stage})
@@ -1631,22 +1636,35 @@ def build_agent_session(
     cwd = Path(record.current_cwd)
     home = user_home if user_home is not None else Path.home()
     extra_roots = _work_roots(services, record)
-    sandbox = _sandbox_for(record, home, profile, extra_roots)
-    if (
-        record.kind == "CHAT"
-        and cwd.resolve().is_relative_to((services.ctx.home / "workspaces").resolve())
-        and profile is not PermissionProfile.FULL_ACCESS
-    ):
-        sandbox = FilesystemSandbox(
-            read_root=cwd, write_roots=(cwd, *extra_roots), unrestricted_reads=True
-        )
+
+    def sandbox_for(profile: PermissionProfile) -> FilesystemSandbox:
+        if profile is PermissionProfile.READ_ONLY:
+            return FilesystemSandbox(read_root=root or cwd, write_roots=(), unrestricted_reads=True)
+        if (
+            record.kind == "CHAT"
+            and cwd.resolve().is_relative_to((services.ctx.home / "workspaces").resolve())
+            and profile is not PermissionProfile.FULL_ACCESS
+        ):
+            return FilesystemSandbox(
+                read_root=cwd, write_roots=(cwd, *extra_roots), unrestricted_reads=True
+            )
+        return _sandbox_for(record, home, profile, extra_roots)
+
+    sandbox = sandbox_for(profile)
     read_profile = _read_profile(record, profile)
-    if profile is PermissionProfile.READ_ONLY:
-        sandbox = FilesystemSandbox(
-            read_root=root or cwd,
-            write_roots=(),
-            unrestricted_reads=True,
-        )
+    current_permissions = None
+    if live_profile is not None:
+
+        def current_permissions(ctx: ToolContext) -> ToolContext:
+            fresh = services.ctx.session_repo.get(record.id)
+            if fresh is None:
+                return ctx
+            now = live_profile(fresh)
+            reading = _read_profile(fresh, now)
+            if now is ctx.profile and reading is ctx.read_profile:
+                return ctx
+            return replace(ctx, profile=now, read_profile=reading, sandbox=sandbox_for(now))
+
     token = CancellationToken()
     live_sink = _live_output_sink(interactive if live_output is None else live_output)
     output_sink = _activity_output_sink(activity_sink, live_sink)
@@ -1679,6 +1697,7 @@ def build_agent_session(
         profile=profile,
         read_profile=read_profile,
         sandbox=sandbox,
+        current_permissions=current_permissions,
         limits=ProcessLimits(timeout_s=300, max_output_bytes=128 * 1024),
         artifact_root=services.ctx.layout.artifacts_dir,
         artifact_store=services.artifacts,

@@ -488,6 +488,11 @@ CAPABILITIES: dict[str, bool] = {
     # opens no listener here and answers its redirect_uri; the host listens on
     # its own computer and passes the query with provider.auth.callback.
     "provider_auth_relay_v1": True,
+    # session.permission.set and session.mode.set reach a running turn: each
+    # tool call is judged, and runs, with the permissions the session has at
+    # that moment. An approval still waiting that they refuse is withdrawn:
+    # approval.resolved {decision: "deny", reason: "permission_changed"}.
+    "permission_live_v1": True,
 }
 
 

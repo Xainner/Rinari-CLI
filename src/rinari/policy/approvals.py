@@ -49,6 +49,10 @@ class ApprovalRequest:
     # one MCP tool, kept with its server (connectors plan, C5). Works in a
     # loose chat too, since the setting belongs to the server.
     on_always: Callable[[], None] | None = field(default=None, repr=False, compare=False)
+    # Runs the policy again with the session's permissions as they are now:
+    # why they refuse this call, or None while it still only asks. A pending
+    # approval the owner's new permissions refuse is withdrawn.
+    recheck: Callable[[], str | None] | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True)

@@ -395,6 +395,10 @@ class ToolContext:
     # TurnState of the running turn (untrusted-content guard); None outside a
     # turn, which the policy reads as "nothing external seen".
     turn_state: Any = None
+    # `(ctx) -> ctx` with the session's permissions as they are now (profile,
+    # read profile, sandbox), for a turn whose owner may change them while it
+    # runs: the runtime applies it before each call. None: they stay fixed.
+    current_permissions: Any = None
     # Session-scoped PtyRegistry (tools.native.pty); None on platforms without
     # a POSIX pty or for CHAT sessions that disable interactive processes.
     pty: Any = None

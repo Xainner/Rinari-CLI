@@ -861,6 +861,13 @@ Slice 5a adds `session.mode.set` (`ref`, `mode` plan/build/review):
 PLAN/REVIEW turns run under a READ_ONLY policy profile, BUILD under
 WORKSPACE; legacy modes keep workspace behavior. Emits
 `session.mode.changed`; the mode switch keeps session, tasks and context.
+With `permission_live_v1`, `session.permission.set` and `session.mode.set`
+reach a turn that is running: each tool call is judged, and runs, with the
+permissions the session has at that moment, lower or higher. An approval still
+waiting that the new permissions refuse is withdrawn with
+`approval.resolved {approval_id, decision: "deny", reason: "permission_changed"}`
+(`reason` is new and only present then), and the model reads that the
+permissions changed. One they would allow, or still ask for, keeps waiting.
 `workspace.file.resolve` (`session_id`, `path`, `turn_id`) authorizes a file
 exactly like `workspace.file.read` (session root, turn provenance, private
 paths) but never reads it as text: it returns `path`, `name`, `size`, `kind`
