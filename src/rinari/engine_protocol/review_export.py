@@ -66,9 +66,14 @@ def review_files(services: Any, params: dict[str, Any]) -> dict[str, str]:
     record = services.sessions.show(session_id)
     home = str(Path.home()) if anonymize else None
 
-    # From one message on: its time is the start of everything else.
+    # From one message on: its time is the start of everything else. What the
+    # owner forgot stays out, with every event of the turns that held it.
     since: str | None = None
     messages = services.ctx.message_repo.list(record.id)
+    hidden_turns: set[str] = set()
+    memory = getattr(services, "memory", None)
+    if memory is not None and messages:
+        messages, hidden_turns = memory.redact_for_export(messages)
     if from_seq is not None:
         start = next((message for message in messages if message.seq >= from_seq), None)
         since = start.created_at if start else None
@@ -84,7 +89,7 @@ def review_files(services: Any, params: dict[str, Any]) -> dict[str, str]:
     events = [
         event
         for event in services.ctx.event_repo.list(record.id)
-        if since is None or str(event.created_at) >= since
+        if (since is None or str(event.created_at) >= since) and event.turn_id not in hidden_turns
     ]
 
     def line(value: dict[str, Any]) -> str:

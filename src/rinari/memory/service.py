@@ -1679,6 +1679,21 @@ class MemoryService:
             kept.append(record)
         return kept, redacted
 
+    def redact_for_export(self, records: list) -> tuple[list, set[str]]:
+        """What may leave the Engine: the history without what the owner had
+        forgotten (`redact_history`), and the turns that hid it, whose events
+        carry the same words (the user message, the answer, tool arguments)."""
+        kept, redacted = self.redact_history(records)
+        if not redacted:
+            return kept, set()
+        kept_ids = {record.id for record in kept}
+        hidden = {
+            record.turn_id
+            for record in records
+            if record.id not in kept_ids and getattr(record, "turn_id", None)
+        }
+        return kept, hidden
+
     def invalidate_compact_state(self, session_id: str) -> None:
         record = self._ctx.session_repo.get(session_id)
         if record is None or record.compact_state is None:
