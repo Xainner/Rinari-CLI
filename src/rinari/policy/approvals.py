@@ -236,6 +236,15 @@ class ApprovalEngine:
                     # Kept «always» before it was bound to a folder: which one
                     # it was for cannot be told, so it asks once again.
                     continue
+                if (
+                    grant.target is None
+                    and request.capability == "desktop.commit"
+                    and _effect(request) != "send"
+                ):
+                    # Kept from before grants named an effect: it keeps
+                    # covering a send (a scheduled task that sends still runs),
+                    # never a delete, a purchase or a publication.
+                    continue
                 if self._matches(grant, request):
                     if scope_filter is GrantScope.SESSION and grant.target is None:
                         return self._claim(grant, request)
@@ -346,6 +355,12 @@ def session_binding(request: ApprovalRequest) -> str | None:
     if request.rule_id == "write_outside_root" and request.target:
         return str(Path(request.target).resolve().parent)
     return None
+
+
+def _effect(request: ApprovalRequest) -> str:
+    """The effect an irreversible action on this PC names (`effect|...`)."""
+    key = request.grant_target or request.target or ""
+    return key.split("|", 1)[0] if "|" in key else ""
 
 
 def _has_project(request: ApprovalRequest) -> bool:

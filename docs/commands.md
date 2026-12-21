@@ -897,8 +897,10 @@ action, app or folder asks again.
   `effect|what — app` (`send|click «Enviar» (button) — Outlook`), risk `high`,
   choices `deny`, `allow_once`, `allow_session`.
 - A session grant kept from before (no target) is bound, without asking, to
-  the first call it covers. A grant kept «always» from before that names no
-  folder, or one as wide as the home folder, asks once again.
+  the first call it covers. One for an irreversible action on this PC (also
+  a task's, with no rule) covers only a send: a delete, a purchase or a
+  publication asks. A grant kept «always» from before that names no folder,
+  or one as wide as the home folder, asks once again.
 
 `workspace.file.resolve` (`session_id`, `path`, `turn_id`) authorizes a file
 exactly like `workspace.file.read` (session root, turn provenance, private

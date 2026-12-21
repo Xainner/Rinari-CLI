@@ -725,7 +725,7 @@ class _ThreeApps(FakeHands):
         ]
 
 
-def _gated(tmp_path, answers, backend=None):
+def _gated(tmp_path, answers, backend=None, grants=None):
     """The desktop tools behind the real policy and approvals. Each answer
     answers one card; a callable one can change the desktop while it waits."""
     from rinari.policy.approvals import ApprovalEngine
@@ -747,7 +747,8 @@ def _gated(tmp_path, answers, backend=None):
         answer = answers.pop(0) if answers else "n"
         return answer() if callable(answer) else answer
 
-    runtime = ToolRuntime(registry, PolicyEngine(), ApprovalEngine(prompt=prompt))
+    approvals = ApprovalEngine(prompt=prompt, session_grants=grants)
+    runtime = ToolRuntime(registry, PolicyEngine(), approvals)
     ctx = ToolContext(
         session_id="s1",
         kind="CHAT",
@@ -841,6 +842,34 @@ def test_when_no_app_is_known_the_grant_covers_exactly_what_the_card_showed(tmp_
     backend.front = None
     keys = tools["desktop.key"].classify({"keys": "enter", "effect": "send"})
     assert keys.target == "send|press enter" and keys.grant_key == keys.target
+
+
+@pytest.mark.parametrize("rule_id", ["desktop_commit", None])
+def test_a_grant_kept_from_before_its_binding_covers_a_send_and_nothing_else(tmp_path, rule_id):
+    """A conversation's (or a task's, with no rule) grant from before grants
+    named an effect: it keeps covering a send, so a scheduled task that sends
+    still runs, but never a delete, a purchase or a publication."""
+    from rinari.policy.approvals import ApprovalGrant, GrantScope
+
+    kept = [ApprovalGrant("desktop.commit", GrantScope.SESSION, None, "s1", rule_id=rule_id)]
+    backend, tools, runtime, ctx, asked = _gated(tmp_path, ["n", "n", "n"], grants=kept)
+    look = _look(tools, tmp_path)
+    for effect, control in (
+        ("delete", "«informe.pdf»"),
+        ("buy", "«Enviar»"),
+        ("publish", "«Enviar»"),
+    ):
+        result = runtime.execute(
+            "desktop.click", {"ref": _ref(look, control), "effect": effect}, ctx
+        )
+        assert not result.ok and asked[-1].target.startswith(f"{effect}|")
+    assert len(asked) == 3 and _mouse(backend) == []
+    assert runtime.execute(
+        "desktop.click", {"ref": _ref(look, "«Enviar»"), "effect": "send"}, ctx
+    ).ok
+    assert len(asked) == 3
+    # Bound to that send from now on.
+    assert kept[0].target == "send|outlook"
 
 
 def test_the_owner_can_turn_the_confirmation_off(tmp_path):
