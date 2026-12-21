@@ -213,6 +213,9 @@ class AgentContext:
     # hands over what arrived since the last one; the loop puts them in the
     # history after the current step and the model reads them next.
     collect_steering: Callable[[], list[ChatMessage]] | None = None
+    # Gives messages taken from `collect_steering` back, first in line: they
+    # are read only by a model call that really carries them.
+    restore_steering: Callable[[list[ChatMessage]], None] | None = None
     # «Enviar ahora» (#31): set to end the answer being written; the next
     # step reads the owner's message. Cleared once honoured.
     step_interrupt: threading.Event | None = None
@@ -804,7 +807,9 @@ class AgentLoop:
             # turn going: the answer is not final, the model replies to it.
             steered = (
                 ctx.collect_steering()
-                if not response.has_tool_calls and ctx.collect_steering is not None
+                if not response.has_tool_calls
+                and ctx.collect_steering is not None
+                and not cancel.cancelled
                 else []
             )
             # A final answer in another script than the user writes in (a
@@ -992,7 +997,11 @@ class AgentLoop:
                     ctx.history.append(
                         ChatMessage.harness(_DELEGATED_RETURNED + subagent_results, "subagents")
                     )
-                if steered:
+                if steered and ctx.restore_steering is not None:
+                    # Taken again right before the next model call: a turn cut
+                    # before then leaves them pending, never applied unread.
+                    ctx.restore_steering(steered)
+                elif steered:
                     self._append_steering(ctx, steered)
                 if subagent_results or steered:
                     # The model now answers what came in; earlier answers

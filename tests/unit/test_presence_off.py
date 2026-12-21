@@ -18,6 +18,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from rinari import presence
 from rinari.application.provider_service import AddProviderInput
 from rinari.application.services import build_services
 from rinari.children.store import ChildRecord
@@ -68,12 +69,14 @@ def _ok(response):
 
 
 class _Model:
-    """Scripted answers; held while `hold` is clear."""
+    """Scripted answers; held while `hold` is clear. `on_answer` runs right before
+    an answer is handed back (a cut that lands with the answer)."""
 
     def __init__(self, *answers: str, hold: threading.Event | None = None) -> None:
         self.answers = list(answers)
         self.requests: list[ModelRequest] = []
         self.hold = hold
+        self.on_answer = None
 
     def capabilities(self) -> ProviderCapabilities:
         return ProviderCapabilities(streaming=False, tool_calls=True, structured_output=True)
@@ -82,6 +85,8 @@ class _Model:
         self.requests.append(request)
         if self.hold is not None:
             self.hold.wait(10)
+        if self.on_answer is not None:
+            self.on_answer()
         return ModelResponse(content=self.answers.pop(0), stop_reason=StopReason.END_TURN)
 
 
@@ -529,6 +534,72 @@ def test_turned_off_once_her_turn_is_registered_it_stops_before_the_model(
         and f["payload"].get("session_id") == me
     ]
     assert ends == ["turn.cancelled"]
+
+
+def _steered_report_then_cut(server, services, model, tmp_path, cut) -> str:
+    """A watched chat's report steered into her busy turn, then a cut that lands
+    at the same instant as the model's answer."""
+    hold = threading.Event()
+    model.hold = hold
+    model.answers += ["Sigo con el build.", "Vi el despliegue."]
+    me = _presence(server)
+    exited = {"kind": "automation", "source": "process_exit"}
+    assert server._turns.wake(me, "[Rinari] The build ended.", exited, "build") == "started"
+    _wait(lambda: len(model.requests) == 1)
+    chat = services.sessions.new(tmp_path, forced_chat=True, title="Despliegue")
+    services.ctx.db.execute(
+        "INSERT INTO chat_watches (watcher_session_id, session_id, turn_id, state, created_at, "
+        "updated_at) VALUES (?, ?, 'turn_gone', 'watching', 't0', 't0')",
+        (me, chat.id),
+    )
+    server._turns.hands.recover()  # its turn ended: the report is steered into hers
+    model.on_answer = lambda: cut(me)
+    hold.set()
+    _idle(server, me)
+    model.on_answer = None
+    return me
+
+
+def _last_request(model: _Model) -> str:
+    return "\n".join(str(m.content or "") for m in model.requests[-1].messages)
+
+
+def test_a_report_steered_into_her_turn_stays_unread_when_she_is_turned_off_as_it_answers(
+    server, services, model, frames, tmp_path
+) -> None:
+    def turned_off(me: str) -> None:
+        presence.set_enabled(services.ctx, False)
+        server._turns.presence_stopped(me)  # the cut, last: the answer lands with it
+
+    me = _steered_report_then_cut(server, services, model, tmp_path, turned_off)
+    time.sleep(0.2)
+    # The model never read it: it is not marked read.
+    [row] = services.ctx.db.query("SELECT state FROM chat_watches", ())
+    assert row["state"] == "reported"
+    assert [f for f in frames if f.get("event") == "steer.applied"] == []
+    assert len(model.requests) == 1
+    # On again, it reaches her once.
+    _switch(server, True)
+    _idle(server, me)
+    assert len(model.requests) == 2 and "«Despliegue»" in _last_request(model)
+    assert services.ctx.db.query("SELECT state FROM chat_watches", ()) == []
+
+
+def test_a_report_steered_into_a_turn_the_owner_stops_as_it_answers_is_not_lost(
+    server, services, model, frames, tmp_path
+) -> None:
+    me = _steered_report_then_cut(
+        server, services, model, tmp_path, lambda me: server._turns.cancel_turn(me)
+    )
+    time.sleep(0.3)
+    _idle(server, me)
+    assert [f for f in frames if f.get("event") == "steer.applied"] == []
+    # Read means seen: either it still waits, or a later model call carried it.
+    rows = services.ctx.db.query("SELECT state FROM chat_watches", ())
+    if rows:
+        assert [r["state"] for r in rows] == ["reported"]
+    else:
+        assert len(model.requests) == 2 and "«Despliegue»" in _last_request(model)
 
 
 def test_turning_her_off_stops_her_automation_turn_in_flight(server, model, frames) -> None:

@@ -1646,6 +1646,9 @@ class TurnManager:
             turn.session.context.pending_origin = dict(origin) if origin else None
             if not turn.compaction_only or turn.continue_after:
                 turn.session.context.collect_steering = lambda: self._drain_steering(turn)
+                turn.session.context.restore_steering = lambda messages: self._restore_steering(
+                    turn, messages
+                )
             if turn.compaction_only:
                 from rinari.cli.agent_runtime import compact_session
                 from rinari.runtime.agent import TurnResult
@@ -1775,6 +1778,7 @@ class TurnManager:
             turn.done.set()
             if turn.session is not None:
                 turn.session.context.collect_steering = None
+                turn.session.context.restore_steering = None
                 # Browser belongs to the desktop session, not this individual turn.
                 turn.session.context.tool_ctx = replace(turn.session.context.tool_ctx, browser=None)
                 turn.session.end()
@@ -2322,6 +2326,12 @@ class TurnManager:
 
     def _drain_steering(self, turn: _ActiveTurn) -> list[ChatMessage]:
         with self._lock:
+            session = turn.session
+            if turn.cancel_requested.is_set() or (session is not None and session.token.cancelled):
+                # A cut turn reads nothing more: what waits stays pending, and
+                # its end hands the owner's words back and leaves a report
+                # unread for the next wake.
+                return []
             taken, turn.steering = turn.steering, []
         # The turn's own thread drains them: a voice note sent meanwhile is heard here.
         return [
@@ -2330,6 +2340,11 @@ class TurnManager:
             else item
             for item in taken
         ]
+
+    def _restore_steering(self, turn: _ActiveTurn, messages: list[ChatMessage]) -> None:
+        """Messages taken but not read yet go back first in line."""
+        with self._lock:
+            turn.steering = list(messages) + turn.steering
 
     def _heard(self, session_id: str, message: str) -> str:
         """`message` with each voice note's mark replaced by what it says."""

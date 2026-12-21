@@ -997,7 +997,11 @@ history after the current step (a tool round, or an answer, which then stops
 being final) and the model continues with it. The model reads a short note
 that the owner sent it mid-task; the chat shows only the owner's text
 (`origin.steer_id`). Event `steer.applied {steer_id, content}` marks where it
-was read. With no turn running it is an ordinary message (`delivery:
+was read, emitted only as the next model call takes it: a turn cut before
+then (Stop, Presencia turned off, even at the instant its answer lands)
+never applies it, and a report steered in (a child's, an errand's, a
+watched chat's) stays unread for the next wake (0.4.6). With no turn
+running it is an ordinary message (`delivery:
 "queued"`, started at once); one that arrives while the turn is finishing
 becomes the next turn; one left unread by a turn that was stopped or failed
 comes back in `steer.returned {messages, reason}` instead of starting work
