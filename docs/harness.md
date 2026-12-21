@@ -3232,8 +3232,9 @@ memory.propose
   profile's fact never retires the owner's general record), the same words in
   the same order with exactly one value changed and every other value the
   same, and that value the last thing the fact says (punctuation aside) after
-  at least two words. An equal topic may stand for the «last, after two words»
-  part, never for «one value changed». A script written without spaces (Han,
+  at least two words. An equal topic may stand for those two words («Port:
+  8080»), never for the rest: a value before the end may be what the fact is
+  about («node1 has a GPU»). A script written without spaces (Han,
   kana, Thai…) is compared character by character, each run of digits or
   Latin text one token. A learned fact no longer replaces a record for its
   topic alone (`remember_*(by_topic=False)`): «CLI #119 merged as 0c821ca» and

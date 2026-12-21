@@ -525,9 +525,17 @@ def test_a_correction_changes_one_value_and_it_ends_the_fact():
     ]
     for old, new in two:  # two values changed: two facts, whatever the topic
         assert not _changed_value(old, new, "same", "same"), (old, new)
-    # Not at the end, or fewer than two words before it: only with the same topic.
-    assert not _changed_value("Version 0.4.5 shipped", "Version 0.4.6 shipped", "a", "b")
-    assert _changed_value("Version 0.4.5 shipped", "Version 0.4.6 shipped", "rel", "rel")
+    # Not at the end it may be what the fact is about: two facts, whatever the topic.
+    for old, new in [
+        ("Version 0.4.5 shipped", "Version 0.4.6 shipped"),
+        ("node1 has a GPU", "node2 has a GPU"),
+        ("The PR Agent #119 was merged", "The PR Agent #120 was merged"),
+    ]:
+        assert not _changed_value(old, new, "same", "same"), (old, new)
+    # Fewer than two words before it: only with the same topic.
+    assert _changed_value("Port: 8080", "Port: 8081", "server port", "Server port")
+    assert not _changed_value("Port: 8080", "Port: 8081", "server port", "database port")
+    assert not _changed_value("Port: 8080", "Port: 8081")
     assert not _changed_value("The server port is 8080", "The server port is now 8081")
     assert _changed_value("node3090 is 10.10.0.3", "node3090 is 10.10.0.4.")
     # A script written without spaces is compared character by character.

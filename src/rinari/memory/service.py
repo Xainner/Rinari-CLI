@@ -347,9 +347,10 @@ def _changed_value(old: str, new: str, old_topic: str = "", new_topic: str = "")
     The same words in the same order with exactly one value changed and every
     other value the same; the changed value is the last thing the fact says
     (punctuation aside), after at least two words. The same topic, not empty,
-    may stand for that last part, never for the rest: «CLI #119 merged as
-    0c821ca» and «CLI #120 merged as 2a00ddf», or «node1 has 64GB RAM» and
-    «node2 has 128GB RAM», are two facts, whatever their topics.
+    may stand for those two words («Port: 8080»), never for the rest: a value
+    before the end may be what the fact is about. «node1 has a GPU» and «node2
+    has a GPU», or «CLI #119 merged as 0c821ca» and «CLI #120 merged as
+    2a00ddf», are two facts, whatever their topics.
     """
     old_words, old_values = _fact_shape(old)
     new_words, new_values = _fact_shape(new)
@@ -359,11 +360,11 @@ def _changed_value(old: str, new: str, old_topic: str = "", new_topic: str = "")
     changed = [index for index, (before, after) in pairs if before != after]
     if len(changed) != 1:
         return False
-    topic = _normalize_topic(new_topic)
-    if topic and topic == _normalize_topic(old_topic):
-        return True
     where = [index for index, word in enumerate(new_words) if word == _SLOT][changed[0]]
-    return where == len(new_words) - 1 and where >= 2
+    if where != len(new_words) - 1:
+        return False
+    topic = _normalize_topic(new_topic)
+    return where >= 2 or bool(topic and topic == _normalize_topic(old_topic))
 
 
 def _restates(old: str, new: str) -> bool:
