@@ -3271,7 +3271,8 @@ memory.propose
   superseded). Every other forget — the memory panel, the model's
   `memory.forget`, `rinari memory forget`, deleting an agent or a team
   (`forget_place`) — forgets the fact: what it had replaced stays retired,
-  including chains written before 0.4.6.
+  including chains written before 0.4.6. Forgetting a record that was itself
+  replaced (B of A→B→C) removes it and nothing else, even as an Undo.
 - Candidate rows keep `scope` and `project_root` (migration 0044); project
   records gained `revision` and are listed/edited through `memory.list|search
   {scope: user|project|all, kind?, project_root?}`, `memory.update` and

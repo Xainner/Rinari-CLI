@@ -318,6 +318,41 @@ def test_only_the_cards_undo_puts_the_earlier_value_back(app_ctx, server):  # no
     assert bad["error"]["code"] == "INVALID_PARAMS"
 
 
+def test_forgetting_a_replaced_project_record_removes_only_it(app_ctx, tmp_path):
+    """A→B→C: forgetting B, even as an Undo, leaves C alone, not A next to it."""
+    from rinari.tools.native.memory import memory_forget
+    from tests.unit.test_learned_memory import _tool_ctx
+
+    memory, ctx, root = _tool_ctx(app_ctx, tmp_path, project=True)
+    memory.set_learned_facts_mode("auto")
+    key = str(root.resolve())
+
+    def chain(words: str, first: int) -> list[str]:
+        return [
+            memory_propose(
+                {
+                    "topic": f"{words}{n}",
+                    "text": f"The {words} port is {first + n}.",
+                    "scope": "project",
+                },
+                ctx,
+            ).data["id"]
+            for n in range(3)
+        ]
+
+    def live(words: str) -> list[str]:
+        return [r["text"] for r in memory.repo.project_live(key) if f" {words} " in r["text"]]
+
+    dev = chain("dev server", 8080)
+    assert memory_forget({"scope": "project", "id": dev[1]}, ctx).data["forgotten"] is True
+    assert live("dev server") == ["The dev server port is 8082."]
+
+    api = chain("api", 9000)
+    assert memory.forget_project(key, api[1], undo=True)
+    assert live("api") == ["The api port is 9002."]
+    assert memory.repo.project_get(key, api[1]) is None
+
+
 def test_a_correction_needs_the_same_words_and_a_changed_value():
     from rinari.memory.service import _changed_value
 

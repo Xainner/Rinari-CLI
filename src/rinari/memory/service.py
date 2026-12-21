@@ -2526,6 +2526,8 @@ class MemoryService:
                     topic_hash=topic_hash, text_hash=text_hash, created_at=self._now()
                 )
             # Undoing a save puts back what it replaced (`_supersede_corrected`).
+            # A record already replaced in turn is only removed: its earlier
+            # value would come back next to the current one.
             restored = (
                 [
                     row
@@ -2534,7 +2536,7 @@ class MemoryService:
                         _suppression_hashes(row["topic"], row["text"])[1]
                     )
                 ]
-                if undo
+                if undo and existing.get("superseded_by") is None
                 else []
             )
             deleted = self.repo.project_delete(project_root, memory_id)
