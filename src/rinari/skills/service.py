@@ -318,7 +318,12 @@ class SkillService:
             raise SkillError("SKILL_NOT_FOUND", f"unknown session: {session_id}")
         return rec
 
-    def activate(self, name: str, session_id: str, project: Path | None = None) -> SkillManifest:
+    def activatable(self, name: str, project: Path | None = None) -> SkillManifest:
+        """The skill an activation would pin, when this machine can run it.
+
+        A sub-agent has no session record to pin it on: it keeps what it
+        activates for its own run (skills.tools, ToolContext.skill_pins).
+        """
         manifest = self.get(name, project)
         here = skill_requirements.check(manifest.metadata, manifest.compatibility)
         if not here["available"]:
@@ -329,6 +334,10 @@ class SkillService:
                 f"The skill {manifest.name} cannot run in this environment: "
                 f"{skill_requirements.describe_missing(here['missing'])}.",
             )
+        return manifest
+
+    def activate(self, name: str, session_id: str, project: Path | None = None) -> SkillManifest:
+        manifest = self.activatable(name, project)
         rec = self._session(session_id)
         current = tuple(rec.active_skills or ())
         if (manifest.name, manifest.version) in current:

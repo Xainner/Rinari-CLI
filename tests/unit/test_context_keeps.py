@@ -395,6 +395,82 @@ def test_a_compaction_keeps_the_active_procedure_in_the_request(app_ctx):
     ]
 
 
+# -- 7. a sub-agent activates skills ----------------------------------------------
+
+
+def test_a_subagent_activates_a_skill_and_keeps_its_procedure(app_ctx, tmp_path, monkeypatch):
+    from rinari.agents.definition import AgentDefinition
+    from rinari.agents.orchestrator import SubagentRunSpec
+    from rinari.agents.runtime import SubagentRuntimeConfig, make_subagent_runner
+    from rinari.application.services import build_services
+    from rinari.policy.engine import PolicyEngine
+    from rinari.policy.sandbox import FilesystemSandbox
+    from rinari.shared.clock import FakeClock
+    from rinari.skills.tools import SkillToolHost, skill_tools
+    from rinari.tools.native import all_native_tools
+    from rinari.tools.registry import ToolRegistry
+    from tests.unit.test_agents_runtime import _AnswerModel, _NoopAssembler, _ParentCtx
+
+    services = build_services(app_ctx)
+    procedure = _write_skill(services, "1.0.0", "Check entry")
+    registry = ToolRegistry()
+    registry.register_all(all_native_tools())
+    registry.register_all(skill_tools(SkillToolHost(services.skills, None)))
+
+    class Recording(_AnswerModel):
+        def __init__(self, *args):
+            super().__init__(*args)
+            self.requests = []
+
+        def invoke(self, request):
+            self.requests.append(request)
+            return super().invoke(request)
+
+    model = Recording("skills.activate", {"name": "release-notes"}, "notes written")
+    root = tmp_path / "repo"
+    root.mkdir()
+    config = SubagentRuntimeConfig(
+        caller=model,
+        base_registry=registry,
+        parent_token=CancellationToken(),
+        policy=PolicyEngine(),
+        sandbox_factory=lambda profile, cwd, roots: FilesystemSandbox(root, tuple(roots)),
+        parent_session_ctx=_ParentCtx(root, FakeClock(start=1_700_000_000.0, step=0.05)),
+        worktrees=None,
+    )
+    writer = AgentDefinition(
+        name="writer",
+        description="Writes release notes.",
+        objective="Write the release notes with the team's skill.",
+        tool_allowlist=("skills.activate", "fs.read"),
+    )
+    monkeypatch.setattr("rinari.agents.runtime._make_assembler", lambda: _NoopAssembler())
+    import rinari.agents.runtime as subagents
+
+    contexts = []
+    real = subagents.AgentContext
+    monkeypatch.setattr(
+        subagents, "AgentContext", lambda *a, **k: contexts.append(real(*a, **k)) or contexts[-1]
+    )
+    result = make_subagent_runner(config).run(
+        SubagentRunSpec(
+            agent_id="agt_w",
+            definition=writer,
+            objective=writer.objective,
+            project_root=root,
+            session_id="parent",
+        )
+    )
+    assert result.status == "completed" and not result.error, result
+    sent = next(m for m in model.requests[1].messages if m.tool_call_id == "tc1")
+    envelope = json.loads(sent.content)
+    assert envelope["ok"] is True, envelope
+    assert envelope["data"]["procedure"] == procedure
+    assert app_ctx.session_repo.get("parent-agt_w") is None  # nothing pinned on a record
+    # Its requests keep the procedure like a conversation's (keep_skills).
+    assert contexts[0].active_skills() == (("release-notes", "1.0.0", procedure),)
+
+
 def test_a_scheduled_instruction_after_the_owner_is_kept_too():
     from rinari.context.keep import instruction_indexes
 

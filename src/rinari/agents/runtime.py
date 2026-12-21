@@ -266,6 +266,11 @@ class _SubagentRunner:
             # agent.message: what the coordinator sends while this agent
             # works is read before its next step (it was queued, never read).
             collect_steering=lambda: _coordinator_messages(spec),
+            # The skills it activated stay in its requests (keep_skills).
+            active_skills=lambda: tuple(
+                (name, version, procedure)
+                for name, (version, procedure) in (tool_ctx.skill_pins or {}).items()
+            ),
         )
         parent_budget = getattr(spec, "parent_budget", None)
         own = definition.budget
@@ -516,6 +521,8 @@ class _SubagentRunner:
             activity_sink=None,
             ask_user=None,
             web_snapshots={},
+            # What this agent activates is its own: no session record holds it.
+            skill_pins={},
             change_tracker=None,
             worktree=None,
             output_sink=activity_output_sink(

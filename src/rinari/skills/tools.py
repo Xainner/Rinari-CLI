@@ -210,8 +210,14 @@ def skill_tools(host: SkillToolHost):
                 error=ToolErrorInfo(ToolErrorCode.UNKNOWN, "no session context"),
                 origin="skills",
             )
+        # A sub-agent has no session record: what it activates is its own,
+        # for its run (AgentContext.active_skills reads these pins).
+        pins = getattr(ctx, "skill_pins", None)
         try:
-            m = service.activate(name, sid, _project())
+            if pins is None:
+                m = service.activate(name, sid, _project())
+            else:
+                m = service.activatable(name, _project())
         except SkillError as exc:
             if exc.code == "SKILL_UNAVAILABLE":
                 return ToolResult(
@@ -247,6 +253,8 @@ def skill_tools(host: SkillToolHost):
             procedure = service.load(m.name, _project())
         except SkillError:
             procedure = ""
+        if pins is not None:
+            pins[m.name] = (m.version, procedure)
         return ToolResult(
             ok=True,
             data={
@@ -270,8 +278,12 @@ def skill_tools(host: SkillToolHost):
                 error=ToolErrorInfo(ToolErrorCode.INVALID_ARGUMENT, "name required"),
                 origin="skills",
             )
+        pins = getattr(ctx, "skill_pins", None)
         try:
-            removed = service.deactivate(name, sid, _project())
+            if pins is None:
+                removed = service.deactivate(name, sid, _project())
+            else:
+                removed = pins.pop(name, None) is not None
         except SkillError as exc:
             return ToolResult(
                 ok=False,
