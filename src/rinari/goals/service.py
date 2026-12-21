@@ -99,6 +99,8 @@ class TurnOutcome:
     error_code: str = ""
     error_message: str = ""
     recoverable: bool = False
+    #: Why a stopped turn stopped (`TurnResult.stop_reason`).
+    stop_reason: str = ""
     gate: dict[str, Any] | None = None
     tokens: int = 0
     seconds: float = 0.0
@@ -258,6 +260,11 @@ class GoalService:
             state = "waiting_limits" if limits else "paused"
             reason = outcome.error_message or outcome.error_code or "the turn failed"
             return self._update(current, state=state, reason=reason[:300], **fields), False
+        if outcome.stop_reason == "approval_expired":
+            # Nobody answered an approval it needs: another iteration would ask
+            # and wait again. The owner resumes it when they are back.
+            goal = self._update(current, state="paused", reason="approval_expired", **fields)
+            return goal, False
         if reported and assessment.get("status") == "blocked":
             reason = assessment.get("remaining") or assessment.get("summary") or ""
             return self._update(current, state="blocked", reason=reason, **fields), False

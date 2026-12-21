@@ -901,7 +901,9 @@ the pixels both reach the model (capability `reading_coverage_v1`). Every
 attachment, images included, is listed for the model with its artifact URI and
 sha256, so tools can reuse the original.
 `turn.stopped.details.stop` names a loop stop (`loop`: the detector kind,
-`subject`: what repeated), so clients word it in their language.
+`subject`: what repeated), or the approval a turn paused on (`approval`:
+`{tool, capability, description}`, with `reason: "approval_expired"`), so
+clients word it in their language.
 A stream that ends without its terminal event fails with
 `STREAM_INTERRUPTED` and `close` (`eof` or `done_marker`), `transport`,
 `endpoint` (no query or credentials), `http_status`, `request_id`,
@@ -6082,6 +6084,18 @@ another PC. Conversations live in one; devices and chats are only windows.
   `approval.list {session_id?}` returns the ones waiting now with the same
   card. The first answer wins: an `approval.resolve` that arrives after the
   approval closed returns the decision that was taken (`deny` when it expired).
+- **An approval nobody answered** (`approval_pause_v1`) is not a «no». A turn
+  the owner's conversation waits for (their message, a goal, a conversation
+  that goes on after a process or a session it opened) pauses on it:
+  `approval.expired {approval_id, reason: "timeout", paused: true}`, then
+  `turn.stopped {reason: "approval_expired", recoverable: true}`. Nothing else
+  of that round runs, and the next message goes on from there: the model asks
+  again. A goal pauses with that reason (`session.goal.resume` goes on), and a
+  conversation another one opened is in state `waiting`. With a message of the
+  owner still to read, the turn goes on and reads it. What runs with nobody
+  waiting (a scheduled run, a team's work, an errand of another environment,
+  Presencia on her own, a subagent) goes on without that step and says so: no
+  `paused` there, and a scheduled run ends `blocked` with what it wanted.
 - **Channels**: a binding may grant the chat's native tools
   (`channel_native_tools_v1`): `channel.info`, `channel.send` (buttons),
   `channel.edit`, `channel.react` and `channel.poll`, on demand: out of the

@@ -578,6 +578,8 @@ class ChildSessions:
     def _report(self, turn: Any) -> tuple[str, bool] | None:
         """The child's report to its mother; returns the mother's id and whether
         the owner wrote the turn."""
+        from rinari.runtime.agent import APPROVAL_STOP
+
         store = self.store
         child = store.get(turn.session_id)
         if child is None:
@@ -587,10 +589,14 @@ class ChildSessions:
         # only once the child stays quiet (_wake_when_quiet).
         by_owner = origin.get("source") not in REPORTING_SOURCES
         terminal = (turn.terminal_event or "turn.completed").removeprefix("turn.")
-        state = {"completed": "completed", "failed": "failed", "cancelled": "cancelled"}.get(
+        result = getattr(turn, "goal_result", None)
+        # One that stopped (a loop, a limit) did not finish; one paused on an
+        # approval nobody answered waits for the owner.
+        state = {"failed": "failed", "cancelled": "cancelled", "stopped": "cancelled"}.get(
             terminal, "completed"
         )
-        result = getattr(turn, "goal_result", None)
+        if getattr(result, "stop_reason", None) == APPROVAL_STOP:
+            state = "waiting"
         text = str(getattr(result, "content", "") or "").strip()
         report = {
             "summary": " ".join(text.split())[:SUMMARY_CHARS],

@@ -333,6 +333,13 @@ APPROVAL_EXPIRED_TEXT = (
     "their decision. Tell them what you need it for and ask again when they are back, "
     "or go on without it."
 )
+#: The same when the turn pauses there (audit A7), for the model to read once
+#: the owner continues.
+APPROVAL_PAUSED_TEXT = (
+    "Nobody answered the approval in time, so the turn paused here: the owner did not "
+    "deny it. When they continue, make this call again to ask them again, unless what "
+    "they say changes the plan."
+)
 
 
 class ToolRuntime:
@@ -700,7 +707,12 @@ class ToolRuntime:
                     grant_target=getattr(action, "grant_key", None),
                 )
                 if granted is None:
-                    return self._error(ctx, ToolErrorCode.APPROVAL_EXPIRED, APPROVAL_EXPIRED_TEXT)
+                    paused = getattr(ctx.turn_state, "unanswered", None) is not None
+                    return self._error(
+                        ctx,
+                        ToolErrorCode.APPROVAL_EXPIRED,
+                        APPROVAL_PAUSED_TEXT if paused else APPROVAL_EXPIRED_TEXT,
+                    )
                 if not granted:
                     refused = recheck() if recheck is not None else None
                     if refused:
@@ -1024,6 +1036,7 @@ class ToolRuntime:
     ) -> tuple[bool, ToolContext]:
         scope_key = grant_scope_key(ctx)
         on_always = self._save_tool_allow(decision, ctx, mcp)
+        pauses = getattr(ctx.turn_state, "pauses_unanswered", None)
         request = ApprovalRequest(
             capability=decision.capability,
             description=f"{tool.name}: {decision.reason}",
@@ -1044,6 +1057,7 @@ class ToolRuntime:
             on_always=on_always,
             recheck=recheck,
             grant_target=grant_target,
+            pauses=(lambda: pauses(ctx.session_id)) if callable(pauses) else None,
         )
         outcome = self.approvals.check(request)
         self._event(
@@ -1054,8 +1068,15 @@ class ToolRuntime:
                 "reason": outcome.reason,
                 "scope": outcome.grant.scope.value if outcome.grant else None,
                 **({"expired": True} if outcome.expired else {}),
+                **({"paused": True} if outcome.paused else {}),
             },
         )
+        if outcome.paused:
+            ctx.turn_state.unanswered = {
+                "tool": tool.name,
+                "capability": decision.capability,
+                "description": self._redactor.redact(request.description),
+            }
         if not outcome.granted:
             # None: nobody answered (M-11), which the call site says apart from a «no».
             return (None if outcome.expired else False), ctx
