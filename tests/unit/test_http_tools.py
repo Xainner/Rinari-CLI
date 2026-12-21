@@ -725,3 +725,28 @@ def test_http_request_binary_body_goes_to_an_artifact_not_text(tmp_path) -> None
     assert "body" not in result.data
     assert result.data["binary"] is True
     assert result.data["artifact"]["bytes"] > 0
+
+
+def test_a_rejected_request_says_so_and_still_says_the_call_worked(tmp_path) -> None:
+    """A 4xx came back as `ok: true` and a «success» card (2026-12 review): both
+    facts stay, and the summary shows the rejection."""
+    import json
+
+    from rinari.runtime.agent import _tool_activity_presentation
+
+    routes = {
+        "https://ex.com/api/missing": httpx.Response(404, text='{"error": "nope"}'),
+        "https://ex.com/api/here": httpx.Response(200, text='{"ok": 1}'),
+    }
+    ctx = _ctx(tmp_path, web=_factory(_handler_by_url(routes)))
+    rejected = _tool("http.request").handler({"url": "https://ex.com/api/missing"}, ctx)
+    accepted = _tool("http.request").handler({"url": "https://ex.com/api/here"}, ctx)
+
+    envelope = json.loads(rejected.to_model_text("http.request"))
+    assert envelope["ok"] is True and envelope["outcome"] == "rejected"
+    assert envelope["data"]["status"] == 404
+    presentation = _tool_activity_presentation("http.request", {}, rejected)
+    assert presentation["status"] == "failed" and presentation["data"]["status"] == 404
+
+    assert "outcome" not in json.loads(accepted.to_model_text("http.request"))
+    assert _tool_activity_presentation("http.request", {}, accepted)["status"] == "success"

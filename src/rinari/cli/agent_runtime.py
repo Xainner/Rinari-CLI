@@ -3159,8 +3159,21 @@ def _required_evidence(session: AgentSession, turn_index: int) -> tuple[str, ...
             item.get("path") for item in arguments.get("files") or [] if isinstance(item, dict)
         ]
         if any(isinstance(p, str) and Path(p).suffix.lower() in _CODE_SUFFIXES for p in paths):
-            return ("test",)
+            # Never a test the project cannot run: verify.evaluate asks for
+            # one only when there is a suite, and the two told the model
+            # different things (2026-12 review, «no_suite»).
+            return ("test",) if _has_test_suite(session) else ()
     return ()
+
+
+def _has_test_suite(session: AgentSession) -> bool:
+    root = _root_of(session.record)
+    if root is None:
+        return True
+    try:
+        return bool(session.services.verification.has_test_suite(root))
+    except Exception:  # unknown: ask for the test, as before
+        return True
 
 
 def _claims_completion(content: str) -> bool:
@@ -3740,6 +3753,22 @@ def _new_history(context: AgentContext, before: int, dropped_before: int) -> lis
     return context.history[-min(new_count, len(context.history)) :]
 
 
+def _blocked_steps(services: ServiceContainer, session_id: str) -> list[str]:
+    service = getattr(services, "checklist", None)
+    if service is None:
+        return []
+    try:
+        steps = service.blocked_steps(session_id)
+    except Exception:
+        return []
+    return [
+        f"{step.get('content')}: {step.get('blocked_reason')}"
+        if step.get("blocked_reason")
+        else str(step.get("content"))
+        for step in steps
+    ]
+
+
 def _finalize_turn(
     session: AgentSession,
     result: TurnResult,
@@ -3761,9 +3790,24 @@ def _finalize_turn(
         return result
     if callable(session.activity_sink):
         session.activity_sink("verification.started", {"record_ids": sorted(validation_ids)})
+    # What the answer says is left, and the steps of the turn's list that are
+    # blocked: an answer that names them is no DONE (2026-12 review).
+    left = [
+        f"{item.get('what')} ({item.get('why')})" if item.get("why") else str(item.get("what"))
+        for item in result.left or ()
+        if isinstance(item, dict) and item.get("what")
+    ]
+    blocked = _blocked_steps(services, record.id)
+    turn_state = getattr(session.context.tool_ctx, "turn_state", None)
+    if getattr(turn_state, "blocked", None):
+        blocked.append(str(turn_state.blocked))
     try:
         decision = services.verification.evaluate(
-            root, record_ids=validation_ids, required_kinds=required_kinds
+            root,
+            record_ids=validation_ids,
+            required_kinds=required_kinds,
+            left=left,
+            blocked_reason="; ".join(blocked) or None,
         )
     except RinariError:
         if callable(session.activity_sink):

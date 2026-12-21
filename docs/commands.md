@@ -2169,6 +2169,9 @@ rinari models test opus
 ```
 
 Use the smallest meaningful request to validate access and expected capabilities.
+An empty reply (no text, no reasoning, no output tokens) fails the test (0.4.6):
+a model that answers nothing does not pass. The Engine's `model.test` applies
+the same rule.
 
 ---
 
@@ -5178,7 +5181,10 @@ card per turn (`checklist:{turn_id}`). The engine keeps it true:
 - turns a dead engine left behind settle as `interrupted` on restart
   (`reason` `engine_restart`);
 - the next turn clears a `completed` list (`reason` `rollover`) and hands an
-  `open` or `interrupted` one to the model in its task state, to reconcile;
+  `open` or `interrupted` one to the model in its task state, to reconcile; it
+  stays as it is (0.4.6: no longer made active again) until the model updates
+  it with `checklist.update`, which makes it that turn's list, so a turn about
+  something else neither takes it nor closes it;
 - compaction keeps the items in the compact state's task lists.
 
 `session.checklist.get {session_id}` → `{checklist|null}` (null once cleared).
@@ -5201,8 +5207,20 @@ it once, in its call.
 The call is refused (retryable `CONFLICT`, «Not finished: …») when its
 response also ran work other than bookkeeping (`ToolDefinition.bookkeeping`:
 checklist, notes, presented files, verification, goal, memory), when another
-call of the response failed, or once when the answer is written in another
-alphabet than the user's. With nothing `left`, an open checklist is closed.
+call of the response failed, when subagents brought back results the model has
+not read (it waits for running ones, as a plain answer does, and the results
+follow as a runtime note; 0.4.6), or once when the answer is written in another
+alphabet than the user's (the refusal lets the model send the same answer again
+when the user asked for that language, a translation for one; 0.4.6). With
+nothing `left`, the steps still `pending` or
+`in_progress` on the turn's own list are marked `completed`; a `blocked` step
+keeps its status and reason (0.4.6), so that list ends `open`.
+
+`file.present` says `presented: N` only for items whose `file.presented` card
+went out (0.4.6). With no place to show one (a subagent, a terminal session)
+or a card that failed, the result has `presented: 0`, `not_shown` and a `note`
+that tells the model to name the files in its answer, and nothing counts as
+shown, so the turn's end can still show a made image.
 
 A plain answer that the checklist note makes go on is kept: the next text is
 added under it and the final event names the earlier text in `absorbed`
@@ -5261,6 +5279,56 @@ Events on the turn: `followup.suggested {suggestion}` and `followup.resolved
   false`, no event). A new one goes out as `followup.suggested` on that turn.
   No such answer or item → `NOT_FOUND`. Every note carries `origin`
   (`rinari` | `owner`) and `from_left` (`null` for Rinari's).
+
+## The turn's verdict (completion gate)
+
+A project turn that changed files ends with `verification.started {record_ids}`
+and `verification.completed {outcome, reasons, evidence, turn_kind}` (also kept
+as `CompletionGateEvaluated`). `outcome` is `DONE | IMPLEMENTED_UNVERIFIED |
+PARTIAL | BLOCKED | FAILED`; the shape is unchanged, and since 0.4.6 it is
+decided like this (2026-12 review), first match wins:
+
+- `BLOCKED`: a step of the turn's checklist is `blocked`, or the model gave
+  `verify.evaluate` a `blocked_reason` this turn (`reasons`: `blocked: …`);
+- `FAILED`: a check of this turn failed (any kind, not only the required one)
+  and no later pass of the same check resolved it: the same command in the
+  same folder, or any later pass of the kind for a failure recorded without a
+  command. A `passed` whose output shows failures also fails; «0 failed» does
+  not;
+- `PARTIAL`: the answer's `left` names something (`left: what (why); …`);
+- `IMPLEMENTED_UNVERIFIED`: a check failed before the last change and was not
+  run again (`failed before the last change and not run again: …`), the checks
+  are stale (`stale evidence: …`), the only manual check was recorded before
+  the turn looked at what it delivered (`declared, not observed: …`), or there
+  is no evidence. A `skipped` check is no evidence;
+- `PARTIAL` when a required kind is missing, `DONE` otherwise.
+
+A test is required only when the turn edited source code and the project has
+a test suite, the rule `verify.evaluate` applies with no `required_kinds`.
+
+## Woken by a watched connector job (`job.watch`)
+
+The model can leave a connector job watched (`job.watch {server, tool,
+arguments?, until, every_s?, max_minutes?, note?}`) and end its turn; the
+Engine polls the connector's read-only status tool and starts a new turn in
+the conversation with the last answer. `until` is `{path, in?, failed?}` (a
+field of the JSON answer and the values that mean done or failed; at least one
+list) or `{text}` (any of the strings appears). The woken turn's message has
+`origin {kind: automation, source, source_label}`, where `source` says what
+happened:
+
+- `job_done`: the field reached a value listed in `in`;
+- `job_reported_failure` (0.4.6): it reached a value listed in `failed`, so the
+  job itself failed;
+- `job_condition_met` (0.4.6): one of the `text` strings appeared. Only that:
+  «not completed» contains «completed», so this never says the job finished;
+- `job_timeout`: the watch ran out of time first (also when the status tool
+  was failing at that moment);
+- `job_failed`: the status tool could not be called five times in a row,
+  which says nothing about the job.
+
+A text watch used to wake as `job_done`. A client that does not know a
+`source` shows the wake without a label.
 
 ## Presencia's hands (`presence_hands_v1`, plan 0.4.6 §9.2)
 

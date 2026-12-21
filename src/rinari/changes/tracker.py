@@ -124,9 +124,11 @@ class TurnChangeTracker:
             self.before.setdefault(key, state)
         return ToolObservation(tool, before, tuple(roots), complete)
 
-    def after_tool(self, observation: ToolObservation | None) -> None:
+    def after_tool(self, observation: ToolObservation | None) -> list[str]:
+        """Record what the tool changed; returns the paths it changed."""
         if observation is None:
-            return
+            return []
+        changed: list[str] = []
         keys = set(observation.before)
         for root in observation.roots:
             states, scanned_all = scan(root)
@@ -143,6 +145,8 @@ class TurnChangeTracker:
                 continue
             self.before.setdefault(key, prior)
             self.after[key] = current
+            changed.append(key)
+        return changed
 
     def live_files(self) -> list[dict[str, Any]]:
         """What this turn has changed so far, before `finalize()` records it.

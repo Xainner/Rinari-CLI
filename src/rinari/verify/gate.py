@@ -9,6 +9,13 @@ and the explicit prohibition of false success: a record that claims
 counts as a failure, and "fixed" claims without recorded evidence cannot
 become DONE when evidence is required.
 
+Only a pass is evidence (2026-12 review): a skipped check proves nothing, and
+neither does a manual check recorded before the turn looked at what it
+delivered (declared, not observed). A failure of any kind keeps the work from
+DONE until a later pass of the same check resolves it: the same command run
+in the same folder, or any later pass of the kind for a failure recorded
+without a command. A pass of another check does not.
+
 The gate is pure: it reads records (dictionaries, as stored) and task
 done-when reports; it does not touch storage or the filesystem.
 """
@@ -17,6 +24,8 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+
+from rinari.verify.records import record_meta
 
 OUTCOME_DONE = "DONE"
 OUTCOME_IMPLEMENTED_UNVERIFIED = "IMPLEMENTED_UNVERIFIED"
@@ -35,8 +44,11 @@ OUTCOMES = (
 # Markers that reveal a failing run even when the recorder claimed passed.
 _FAILURE_MARKERS = (
     re.compile(r"\bFAILED\b"),
-    re.compile(r"\b\d+\s+failed\b"),
-    re.compile(r"\bfailed=\d+(?![\d.])"),
+    # A count of failures, never «0 failed»: cargo and deno print it on a
+    # green run («10 passed; 0 failed»), nor the value of another field
+    # («passed=4 failed=0»).
+    re.compile(r"(?<!=)\b0*[1-9]\d*\s+failed\b"),
+    re.compile(r"\bfailed=0*[1-9]\d*(?![\d.])"),
     re.compile(r"\bTraceback \(most recent call last\)\b"),
     re.compile(r"\bbuild failed\b", re.IGNORECASE),
     re.compile(r"\berror while importing\b", re.IGNORECASE),
@@ -94,30 +106,56 @@ def evaluate_gate(
     blocked_reason: str | None = None,
     tasks: list[dict] | None = None,
     require_evidence: bool = True,
+    left: tuple[str, ...] = (),
 ) -> GateDecision:
-    """Evaluate the latest evidence for each required kind.
+    """Evaluate the evidence: the latest record of each check decides it.
 
     `tasks` is a list of done-when reports (from `done_when_report`) for the
     tasks this completion claim covers; all of them must be satisfiable for
-    DONE.
+    DONE. `left` is what the answer itself says is still to do (PARTIAL);
+    `blocked_reason` what keeps the work waiting (BLOCKED). A record marked
+    `stale` (the workspace changed after it) still says that its check ran,
+    but proves nothing about the work as it is now.
     """
-    by_kind = _latest_by_kind(records)
-    generic = not required_kinds
-    if generic:
-        # No kind is specific to the work (it was not source code): any check
-        # counts, and every kind recorded must hold.
-        required_kinds = tuple(sorted(by_kind))
+    latest: dict[tuple[str, str], dict] = {}
+    declared: list[dict] = []
+    for rec in sorted(records, key=_record_sort_key):
+        kind = str(rec.get("kind") or "")
+        result = str(rec.get("result") or "").lower()
+        if not kind or result == "skipped":
+            continue  # a skipped check proves nothing, either way
+        if _declared(rec):
+            declared.append(rec)
+            continue
+        latest[(kind, str(record_meta(rec).get("check") or ""))] = rec
+    passes = [rec for rec in latest.values() if _passes(rec)]
+    failures = [
+        rec
+        for (kind, check), rec in latest.items()
+        if _fails(rec)
+        # Recorded without a command, a failure is resolved by any later
+        # pass of its kind; a command's only by a later pass of the same run.
+        and not (
+            not check
+            and any(
+                p["kind"] == kind and _record_sort_key(p) > _record_sort_key(rec) for p in passes
+            )
+        )
+    ]
+    fresh = [rec for rec in passes if not rec.get("stale")]
     evidence = [
         {
             "id": rec.get("id"),
-            "kind": kind,
+            "kind": rec.get("kind"),
             "result": rec.get("result"),
             "summary": rec.get("summary"),
             "false_success": is_false_success(rec),
             "created_at": rec.get("created_at"),
         }
-        for kind in required_kinds
-        if (rec := by_kind.get(kind)) is not None
+        for rec in sorted(
+            [*(r for r in latest.values() if not r.get("stale") or _fails(r)), *declared],
+            key=_record_sort_key,
+        )
     ]
 
     if blocked_reason:
@@ -127,36 +165,56 @@ def evaluate_gate(
             evidence=evidence,
         )
 
-    failed_kinds: list[str] = []
-    for kind in required_kinds:
-        rec = by_kind.get(kind)
-        if rec is None:
-            continue
-        if str(rec.get("result") or "").lower() in ("failed", "error") or is_false_success(rec):
-            detail = ""
-            if is_false_success(rec):
-                text = f"{rec.get('summary') or ''}\n{rec.get('detail') or ''}"
-                markers = detect_failure_markers(text) or (
-                    ["nothing ran"] if detect_zero_run(text) else []
-                )
-                detail = f" false-success markers: {', '.join(markers[:3])}"
-            failed_kinds.append(f"{kind}{detail}")
-    if unresolved or failed_kinds:
-        rs = [f"failed or false-successful: {', '.join(failed_kinds)}"] if failed_kinds else []
+    failed_now = [_failure_text(rec) for rec in failures if not rec.get("stale")]
+    if unresolved or failed_now:
+        rs = [f"failed or false-successful: {', '.join(failed_now)}"] if failed_now else []
         if unresolved:
             rs.append(f"unresolved failures: {', '.join(str(u).strip() for u in unresolved)}")
         return GateDecision(outcome=OUTCOME_FAILED, reasons=rs, evidence=evidence)
 
-    missing = [k for k in required_kinds if by_kind.get(k) is None]
-    if require_evidence and (missing or generic) and not records:
+    if left:
+        return GateDecision(
+            outcome=OUTCOME_PARTIAL,
+            reasons=[f"left: {'; '.join(str(item).strip() for item in left[:6])}"],
+            evidence=evidence,
+        )
+
+    failed_before = [_failure_text(rec) for rec in failures if rec.get("stale")]
+    if failed_before:
         return GateDecision(
             outcome=OUTCOME_IMPLEMENTED_UNVERIFIED,
             reasons=[
-                "no validation evidence recorded; implementation may exist but was not demonstrated"
+                "failed before the last change and not run again: " + ", ".join(failed_before)
             ],
             evidence=evidence,
         )
 
+    by_kind = {str(rec["kind"]): rec for rec in sorted(fresh, key=_record_sort_key)}
+    generic = not required_kinds
+    if generic:
+        # No kind is specific to the work (it was not source code): any check
+        # counts, and every kind recorded must hold.
+        required_kinds = tuple(sorted(by_kind))
+    if require_evidence and not fresh:
+        if passes:
+            reason = (
+                "stale evidence: the workspace changed after the checks recorded this turn; "
+                "run them again"
+            )
+        elif declared:
+            reason = (
+                "declared, not observed: a manual check was recorded before anything the turn "
+                "delivered was looked at after its last write"
+            )
+        else:
+            reason = (
+                "no validation evidence recorded; implementation may exist but was not demonstrated"
+            )
+        return GateDecision(
+            outcome=OUTCOME_IMPLEMENTED_UNVERIFIED, reasons=[reason], evidence=evidence
+        )
+
+    missing = [k for k in required_kinds if by_kind.get(k) is None]
     if missing:
         return GateDecision(
             outcome=OUTCOME_PARTIAL,
@@ -179,13 +237,36 @@ def evaluate_gate(
     )
 
 
-def _latest_by_kind(records: list[dict]) -> dict[str, dict]:
-    latest: dict[str, dict] = {}
-    for rec in sorted(records, key=_record_sort_key):
-        kind = str(rec.get("kind") or "")
-        if kind:
-            latest[kind] = rec
-    return latest
+def _declared(rec: dict) -> bool:
+    """A manual pass recorded before the turn looked at what it delivered."""
+    return (
+        str(rec.get("kind") or "") == "manual"
+        and str(rec.get("result") or "").lower() == "passed"
+        and record_meta(rec).get("observed") is not True
+    )
+
+
+def _passes(rec: dict) -> bool:
+    return str(rec.get("result") or "").lower() == "passed" and not is_false_success(rec)
+
+
+def _fails(rec: dict) -> bool:
+    return str(rec.get("result") or "").lower() in ("failed", "error") or is_false_success(rec)
+
+
+def _failure_text(rec: dict) -> str:
+    text = str(rec.get("kind") or "")
+    command = " ".join(str(rec.get("command") or "").split())
+    if command:
+        # The end of a command names the check (its file, its filter).
+        text += f" ({command if len(command) <= 80 else '…' + command[-79:]})"
+    if is_false_success(rec):
+        output = f"{rec.get('summary') or ''}\n{rec.get('detail') or ''}"
+        markers = detect_failure_markers(output) or (
+            ["nothing ran"] if detect_zero_run(output) else []
+        )
+        text += f" false-success markers: {', '.join(markers[:3])}"
+    return text
 
 
 def _record_sort_key(rec: dict):

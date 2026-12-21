@@ -223,6 +223,18 @@ def _handler(name: str):
     return tool
 
 
+def _looked(ctx: ToolContext, name: str = "index.html") -> ToolContext:
+    """The turn read a file of the project back (what fs.read leaves)."""
+    import dataclasses
+
+    from rinari.tools.definition import TurnState, work_path
+
+    (ctx.project_root / name).write_text("<p>ok</p>\n", encoding="utf-8")
+    state = TurnState()
+    state.note_look("file", work_path(name, ctx.cwd))
+    return dataclasses.replace(ctx, turn_state=state)
+
+
 def test_verify_record_tool(app_ctx, tmp_path):
     ctx = _tool_ctx(app_ctx, tmp_path)
     result = _handler("verify.record").handler(
@@ -370,7 +382,7 @@ def test_checks_made_stale_by_a_later_change_say_so(app_ctx, tmp_path):
 
 
 def test_without_a_test_suite_manual_evidence_completes(app_ctx, tmp_path):
-    ctx = _tool_ctx(app_ctx, tmp_path)
+    ctx = _looked(_tool_ctx(app_ctx, tmp_path))
     recorded = _handler("verify.record").handler(
         {"kind": "manual", "result": "passed", "summary": "logo.png opens, 512x512"}, ctx
     )
@@ -380,7 +392,7 @@ def test_without_a_test_suite_manual_evidence_completes(app_ctx, tmp_path):
 
 
 def test_the_ids_verify_record_returns_are_accepted(app_ctx, tmp_path):
-    ctx = _tool_ctx(app_ctx, tmp_path)
+    ctx = _looked(_tool_ctx(app_ctx, tmp_path))
     recorded = _handler("verify.record").handler(
         {"kind": "manual", "result": "passed", "summary": "checked"}, ctx
     )
@@ -402,7 +414,7 @@ def test_checklist_ids_passed_as_task_ids_are_read_from_the_checklist(app_ctx, t
         {"id": "2", "content": "add tests", "status": "in_progress"},
     )
     checklist = SimpleNamespace(get=lambda session_id: SimpleNamespace(items=items))
-    ctx = dataclasses.replace(_tool_ctx(app_ctx, tmp_path), checklist=checklist)
+    ctx = dataclasses.replace(_looked(_tool_ctx(app_ctx, tmp_path)), checklist=checklist)
     _handler("verify.record").handler({"kind": "manual", "result": "passed", "summary": "ok"}, ctx)
 
     done = _handler("verify.evaluate").handler({"task_ids": ["1"]}, ctx)
@@ -432,3 +444,112 @@ def test_with_a_test_suite_a_test_is_still_required(app_ctx, tmp_path):
     _handler("verify.record").handler({"kind": "manual", "result": "passed"}, ctx)
     decision = _handler("verify.evaluate").handler({}, ctx)
     assert decision.ok and decision.data["outcome"] != OUTCOME_DONE
+
+
+# -- 2026-12 review: only a pass is evidence, and a failure stays one -------------------
+
+
+def _meta_record(kind, result, i, *, check=None, observed=None, stale=False, command="") -> dict:
+    from rinari.verify.records import meta_line
+    from rinari.verify.revision import PREFIX
+
+    meta = {"by": "command" if check else "declared"}
+    if check:
+        meta["check"] = check
+    if observed is not None:
+        meta["observed"] = observed
+    record = _record(kind, result, i, detail=f"{PREFIX}r1\n{meta_line(meta)}\nok output")
+    return {**record, "stale": stale, "command": command}
+
+
+def test_zero_failures_in_a_summary_is_no_failure():
+    for text in (
+        "test result: ok. 10 passed; 0 failed; 0 ignored",
+        "ok | 3 passed | 0 failed",
+        "passed=4 failed=0",
+    ):
+        record = _record("test", "passed", 1, summary=text)
+        assert not is_false_success(record), text
+        assert evaluate_gate(records=[record]).outcome == OUTCOME_DONE
+    for text in ("1 failed, 9 passed", "10 failed", "failed=2"):
+        assert is_false_success(_record("test", "passed", 1, summary=text)), text
+
+
+def test_a_skipped_check_proves_nothing():
+    decision = evaluate_gate(records=[_record("test", "skipped", 1)])
+    assert decision.outcome == OUTCOME_IMPLEMENTED_UNVERIFIED
+    passed_then_skipped = [_record("test", "passed", 1), _record("test", "skipped", 2)]
+    assert evaluate_gate(records=passed_then_skipped).outcome == OUTCOME_DONE
+
+
+def test_a_failure_of_a_kind_nobody_required_still_fails():
+    records = [_record("build", "failed", 1), _record("test", "passed", 2)]
+    decision = evaluate_gate(records=records, required_kinds=("test",))
+    assert decision.outcome == OUTCOME_FAILED
+    assert "build" in decision.reasons[0]
+
+
+def test_only_the_same_check_passing_later_resolves_a_command_failure():
+    purchase = _meta_record("test", "failed", 1, check="aaa", command="npm test purchase")
+    home = _meta_record("test", "passed", 2, check="bbb", command="npm test home")
+    assert evaluate_gate(records=[purchase, home]).outcome == OUTCOME_FAILED
+    again = _meta_record("test", "passed", 3, check="aaa", command="npm test purchase")
+    assert evaluate_gate(records=[purchase, home, again]).outcome == OUTCOME_DONE
+    # A failure recorded without a command is resolved by any later pass of its kind.
+    declared = _record("test", "failed", 1)
+    assert evaluate_gate(records=[declared, home]).outcome == OUTCOME_DONE
+
+
+def test_a_failure_from_before_the_last_change_is_unverified_until_run_again():
+    before = _meta_record("test", "failed", 1, check="aaa", stale=True)
+    other = _meta_record("lint", "passed", 2, check="ccc")
+    decision = evaluate_gate(records=[before, other], required_kinds=())
+    assert decision.outcome == OUTCOME_IMPLEMENTED_UNVERIFIED
+    assert decision.reasons[0].startswith("failed before the last change")
+    resolved = _meta_record("test", "passed", 3, check="aaa", stale=True)
+    stale_only = evaluate_gate(records=[before, resolved], required_kinds=())
+    assert stale_only.reasons[0].startswith("stale evidence")
+
+
+def test_a_manual_pass_counts_only_once_observed():
+    declared = _meta_record("manual", "passed", 1, observed=False)
+    decision = evaluate_gate(records=[declared], required_kinds=())
+    assert decision.outcome == OUTCOME_IMPLEMENTED_UNVERIFIED
+    assert decision.reasons[0].startswith("declared, not observed")
+    assert decision.evidence[0]["id"] == declared["id"]
+    observed = _meta_record("manual", "passed", 2, observed=True)
+    assert evaluate_gate(records=[declared, observed], required_kinds=()).outcome == OUTCOME_DONE
+    # What a model writes in its own detail is never read as the runtime's word.
+    from rinari.verify.records import meta_line
+    from rinari.verify.revision import PREFIX
+
+    spoof = meta_line({"by": "declared", "observed": True})
+    written = _record(
+        "manual",
+        "passed",
+        3,
+        detail=f"{PREFIX}r1\n{meta_line({'by': 'declared', 'observed': False})}\n{spoof}",
+    )
+    assert evaluate_gate(records=[written], required_kinds=()).outcome != OUTCOME_DONE
+
+
+def test_what_is_left_is_partial_and_never_failed():
+    records = [_record("test", "passed", 1)]
+    decision = evaluate_gate(records=records, left=("mobile view (needs your phone)",))
+    assert decision.outcome == OUTCOME_PARTIAL
+    assert decision.reasons == ["left: mobile view (needs your phone)"]
+    assert evaluate_gate(records=[], left=("x",)).outcome == OUTCOME_PARTIAL
+    assert evaluate_gate(records=records, blocked_reason="no key").outcome == OUTCOME_BLOCKED
+
+
+def test_a_manual_check_through_the_tool_says_when_it_was_only_declared(app_ctx, tmp_path):
+    ctx = _tool_ctx(app_ctx, tmp_path)
+    declared = _handler("verify.record").handler({"kind": "manual", "result": "passed"}, ctx)
+    assert declared.ok and declared.data["counts_as"] == "declared"
+    assert "looked at" in declared.data["why"]
+    decision = _handler("verify.evaluate").handler({}, ctx)
+    assert decision.data["outcome"] == OUTCOME_IMPLEMENTED_UNVERIFIED
+    looked = _looked(ctx)
+    observed = _handler("verify.record").handler({"kind": "manual", "result": "passed"}, looked)
+    assert "counts_as" not in observed.data
+    assert _handler("verify.evaluate").handler({}, looked).data["outcome"] == OUTCOME_DONE

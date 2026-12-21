@@ -216,3 +216,42 @@ def test_model_test_missing_from_catalog(models) -> None:
     models.add("openai-personal", "gpt-other", "gpt-other")
     result = service.test("gpt-other")
     assert result.ok is False
+
+
+def _chat_service(models, completion: dict) -> ModelService:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/chat/completions"):
+            return httpx.Response(200, json=completion)
+        return httpx.Response(200, json={"data": [{"id": "gpt-1"}]})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    service = ModelService(
+        models._ctx, ProviderService(models._ctx, http_client=client), http_client=client
+    )
+    _openai(service._providers)
+    models.add("openai-personal", "gpt-1", "gpt-main")
+    return service
+
+
+def test_model_test_fails_on_an_empty_reply(models) -> None:
+    """An endpoint that answers 200 with nothing passed as «works» (2026-12 review)."""
+    empty = {
+        "choices": [{"message": {"role": "assistant", "content": ""}, "finish_reason": "stop"}]
+    }
+    result = _chat_service(models, empty).test("gpt-main")
+    assert result.ok is False
+    assert "empty reply" in result.detail
+
+
+def test_model_test_passes_a_reasoning_model_that_spent_its_tokens_thinking(models) -> None:
+    """At 32 output tokens a reasoning model can return no text at all."""
+    thinking = {
+        "choices": [{"message": {"role": "assistant", "content": None}, "finish_reason": "length"}],
+        "usage": {
+            "prompt_tokens": 12,
+            "completion_tokens": 32,
+            "completion_tokens_details": {"reasoning_tokens": 32},
+        },
+    }
+    result = _chat_service(models, thinking).test("gpt-main")
+    assert result.ok is True, result.detail

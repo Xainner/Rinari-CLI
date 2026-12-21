@@ -251,7 +251,7 @@ class _SubagentRunner:
             reasoning_effort=effort,
             prepare_context=cfg.prepare_context,
         )
-        base = self._assembler_base(spec, definition, tool_ctx.cwd)
+        base = self._assembler_base(spec, definition, tool_ctx.cwd, registry)
         context = AgentContext(
             session_id=f"{spec.session_id}-{spec.agent_id}",
             # The model this agent really calls: its measurements carry it, and
@@ -431,6 +431,11 @@ class _SubagentRunner:
         for tool in [capability_search_tool(registry), *capability_activation_tools(registry)]:
             if definition.allows(tool.name):
                 registry.register(tool)
+            else:
+                registry.withheld[tool.name] = (
+                    f"This agent ({definition.name}) was not given it; the conversation that "
+                    "started it can run it."
+                )
         # What search finds runs through the door, always inside this child's
         # own restricted registry (F42).
         from rinari.tools.door import DOOR_TOOL, door_tool
@@ -577,7 +582,7 @@ class _SubagentRunner:
                 },
             )
 
-    def _assembler_base(self, spec: SubagentRunSpec, definition, cwd=None) -> Any:
+    def _assembler_base(self, spec: SubagentRunSpec, definition, cwd=None, registry=None) -> Any:
         cfg = self._config
         from rinari.prompts.assembler import AssemblerContext
 
@@ -608,6 +613,7 @@ class _SubagentRunner:
                 "project's instructions and language.\n"
                 f"Finish with a ```json validation block "
                 f'({{ "tests": "passed|failed|skipped" , "lint": ... }}) when you verified.'
+                + _lacking_note(cfg.constitution, registry)
             ),
             soul=cfg.soul,
             project_instructions=instructions,
@@ -652,6 +658,24 @@ def make_subagent_runner(config: SubagentRuntimeConfig) -> _SubagentRunner:
 
 
 __all__ = ["SubagentRuntimeConfig", "_LinkedToken", "make_subagent_runner"]
+
+
+def _lacking_note(constitution: Any, registry: Any) -> str:
+    """One line for the tools the shared guidelines name that this agent was
+    not given (2026-12 review): the constitution told every subagent to keep
+    follow-ups with `followup.suggest`, which no subagent has."""
+    import re
+
+    withheld = getattr(registry, "withheld", None) or {}
+    text = str(getattr(constitution, "text", constitution) or "")
+    named = dict.fromkeys(re.findall(r"`([a-z][a-z0-9_]*\.[a-z][a-z0-9_]*)`", text))
+    lacking = [name for name in named if name in withheld and registry.get(name) is None]
+    if not lacking:
+        return ""
+    return (
+        f"\nThe guidelines above name tools you do not have here ({', '.join(lacking)}): "
+        "put what they would keep in your report instead."
+    )
 
 
 def _coordinator_messages(spec: SubagentRunSpec) -> list:

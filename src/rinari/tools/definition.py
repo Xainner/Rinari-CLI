@@ -141,6 +141,10 @@ class ToolResult:
                 else "exited_zero"
             )
             envelope["task_verified"] = False
+        if self.ok and process.get("success") is False:
+            # The call worked and the other side refused it (an HTTP 4xx/5xx):
+            # `ok` keeps the first fact, this the second.
+            envelope["outcome"] = "rejected"
         if self.ok:
             envelope["data"] = self.data
         else:
@@ -353,9 +357,51 @@ class TurnState:
         # subagents share this state and keep waiting.
         self.owner_wrote = threading.Event()
         self.owner_session: str | None = None
+        # What the turn wrote and looked at, in order (2026-12 review): a
+        # manual check counts as observed only when what the turn delivered
+        # was looked at after its last write (`looked_since_last_write`).
+        # Paths are normalized (`work_path`); `page` is the local page the
+        # browser last loaded this turn, None after a page on the web.
+        self.written: set[str] = set()
+        self.page: str | None = None
+        # The blocker the model last gave verify.evaluate this turn (None once
+        # it evaluates again without one): the turn's verdict is BLOCKED too.
+        self.blocked: str | None = None
+        self._step = 0
+        self._last_write = 0
+        self._looks: list[tuple[int, str, str]] = []
 
     def owner_is_waiting(self, session_id: str | None) -> bool:
         return self.owner_wrote.is_set() and session_id == self.owner_session
+
+    def note_write(self, paths) -> None:
+        self._step += 1
+        self._last_write = self._step
+        self.written.update(paths)
+
+    def note_look(self, kind: str, target: str) -> None:
+        """`kind` file (a file read back) or page (a local page the browser showed)."""
+        self._step += 1
+        self._looks.append((self._step, kind, target))
+        del self._looks[:-64]
+
+    def looked_since_last_write(self, root: str | None = None) -> bool:
+        """Whether the turn looked at what it delivered after its last write:
+        a file it wrote, read back; a local page (served on this machine, or a
+        page file it wrote or inside `root`). With no write seen, a look at
+        anything inside `root` counts. `root` is normalized as `work_path`."""
+        import os
+
+        prefix = root.rstrip(os.sep) + os.sep if root else None
+        for step, kind, target in self._looks:
+            if step <= self._last_write:
+                continue
+            inside = prefix is not None and (target + os.sep).startswith(prefix)
+            if target in self.written or (kind == "page" and (inside or "://" in target)):
+                return True
+            if not self.written and inside:
+                return True
+        return False
 
     def mark_external(self, source: str, origin: str | None = None) -> None:
         """`origin` says who the content came from (`mcp:<server>` for a
@@ -532,6 +578,22 @@ class ToolContext:
     artifact_store: Any = None
     vision_allowed: bool = False
     image_slots: int | None = None  # Deprecated compatibility field; no session quota.
+
+
+def work_path(value: Any, base: Path | str | None) -> str | None:
+    """A local path as `TurnState` keeps it (absolute, real, case-normalized);
+    None for an address (artifact://, rev_…, a URL) or nothing."""
+    import os
+
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if "://" in text or text.startswith("rev_"):
+        return None
+    path = Path(text).expanduser()
+    if not path.is_absolute() and base is not None:
+        path = Path(base) / path
+    return os.path.normcase(os.path.realpath(path))
 
 
 def command_cwd(input: dict[str, Any]) -> str | None:
