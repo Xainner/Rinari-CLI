@@ -73,7 +73,7 @@ def test_a_check_that_exits_non_zero_is_recorded_as_failed(app_ctx, tmp_path):
     assert result.data["exit_code"] == 1
     evidence = result.data["evidence"]
     assert evidence["recorded"] is True and evidence["result"] == "failed"
-    assert "same command passes again" in evidence["why"]
+    assert "or a broader run of it, passes again" in evidence["why"]
     (record,) = ctx.validation.latest(ctx.project_root)
     assert record["result"] == "failed" and record["summary"].startswith("test: exit 1")
     assert _gate(ctx, evidence).outcome == OUTCOME_FAILED
@@ -119,6 +119,27 @@ def test_nothing_is_inferred_from_the_command_text(app_ctx, tmp_path):
     result = shell_exec({"command": f'"{sys.executable}" -c "print(\'pytest: 3 passed\')"'}, ctx)
     assert result.ok and "evidence" not in result.data
     assert ctx.validation.latest(ctx.project_root) == []
+
+
+def test_a_check_past_its_time_says_to_run_it_again(app_ctx, tmp_path):
+    """The timeout said «check its result before repeating it», which kept a
+    model from running a check again (2026-12 review)."""
+    ctx = _ctx(app_ctx, tmp_path)
+    slow = [sys.executable, "-c", "import time; time.sleep(30)"]
+    result = shell_exec({"argv": slow, "verifies": "test", "timeout_s": 1}, ctx)
+    assert not result.ok and result.error.retryable
+    assert "the check did not finish. Run it again with more time or a narrower scope" in (
+        result.error.message
+    )
+    assert "before repeating" not in result.error.message
+    assert "outcome" not in result.data
+    assert result.data["evidence"]["counts_as"] == "unfinished"
+    decision = _gate(ctx, result.data["evidence"])
+    assert decision.outcome == OUTCOME_IMPLEMENTED_UNVERIFIED
+    assert decision.reasons[0].startswith("did not finish in its time")
+    # A command that is no check still warns before it is repeated.
+    plain = shell_exec({"argv": slow, "timeout_s": 1}, ctx)
+    assert "before repeating" in plain.error.message
 
 
 def test_lint_and_build_checks_are_recorded_with_their_kind(app_ctx, tmp_path):

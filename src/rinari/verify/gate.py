@@ -13,8 +13,11 @@ Only a pass is evidence (2026-12 review): a skipped check proves nothing, and
 neither does a manual check recorded before the turn looked at what it
 delivered (declared, not observed). A failure of any kind keeps the work from
 DONE until a later pass of the same check resolves it: the same command run
-in the same folder, or any later pass of the kind for a failure recorded
-without a command. A pass of another check does not.
+in the same folder or a broader run of it (`broader_run`), or any later pass
+of the kind for a failure recorded without a command. A pass of another check
+does not. A run that did not finish in its time proves nothing either way: it
+is never a failure, and it keeps the work from DONE until it, or a broader
+run of it, passes.
 
 The gate is pure: it reads records (dictionaries, as stored) and task
 done-when reports; it does not touch storage or the filesystem.
@@ -22,6 +25,8 @@ done-when reports; it does not touch storage or the filesystem.
 
 from __future__ import annotations
 
+import os
+import posixpath
 import re
 from dataclasses import dataclass, field
 
@@ -118,6 +123,7 @@ def evaluate_gate(
     but proves nothing about the work as it is now.
     """
     latest: dict[tuple[str, str], dict] = {}
+    pending: dict[tuple[str, str], dict] = {}
     declared: list[dict] = []
     for rec in sorted(records, key=_record_sort_key):
         kind = str(rec.get("kind") or "")
@@ -127,21 +133,30 @@ def evaluate_gate(
         if _declared(rec):
             declared.append(rec)
             continue
-        latest[(kind, str(record_meta(rec).get("check") or ""))] = rec
+        key = (kind, str(record_meta(rec).get("check") or ""))
+        if _unfinished(rec):
+            pending[key] = rec  # proves nothing: the check's verdict stands
+        else:
+            latest[key] = rec
     passes = [rec for rec in latest.values() if _passes(rec)]
+
+    def resolved(kind: str, check: str, rec: dict) -> bool:
+        # Recorded without a command, a failure is resolved by any later
+        # pass of its kind; a command's by a later pass of the same run or
+        # of a broader run of it.
+        return any(
+            p["kind"] == kind
+            and _record_sort_key(p) > _record_sort_key(rec)
+            and (not check or check == record_meta(p).get("check") or broader_run(p, rec))
+            for p in passes
+        )
+
     failures = [
         rec
         for (kind, check), rec in latest.items()
-        if _fails(rec)
-        # Recorded without a command, a failure is resolved by any later
-        # pass of its kind; a command's only by a later pass of the same run.
-        and not (
-            not check
-            and any(
-                p["kind"] == kind and _record_sort_key(p) > _record_sort_key(rec) for p in passes
-            )
-        )
+        if _fails(rec) and not resolved(kind, check, rec)
     ]
+    unfinished = [rec for (kind, check), rec in pending.items() if not resolved(kind, check, rec)]
     fresh = [rec for rec in passes if not rec.get("stale")]
     evidence = [
         {
@@ -153,7 +168,11 @@ def evaluate_gate(
             "created_at": rec.get("created_at"),
         }
         for rec in sorted(
-            [*(r for r in latest.values() if not r.get("stale") or _fails(r)), *declared],
+            [
+                *(r for r in latest.values() if not r.get("stale") or _fails(r)),
+                *unfinished,
+                *declared,
+            ],
             key=_record_sort_key,
         )
     ]
@@ -185,6 +204,17 @@ def evaluate_gate(
             outcome=OUTCOME_IMPLEMENTED_UNVERIFIED,
             reasons=[
                 "failed before the last change and not run again: " + ", ".join(failed_before)
+            ],
+            evidence=evidence,
+        )
+
+    if unfinished:
+        # Proves nothing either way: what passed stands, but not as DONE.
+        return GateDecision(
+            outcome=OUTCOME_PARTIAL if fresh else OUTCOME_IMPLEMENTED_UNVERIFIED,
+            reasons=[
+                "did not finish in its time, so it proves nothing until it or a broader run "
+                "of it passes: " + ", ".join(_failure_text(rec) for rec in unfinished)
             ],
             evidence=evidence,
         )
@@ -246,12 +276,118 @@ def _declared(rec: dict) -> bool:
     )
 
 
+def _unfinished(rec: dict) -> bool:
+    """A check command stopped at its time: it neither passed nor failed."""
+    return record_meta(rec).get("unfinished") is True
+
+
 def _passes(rec: dict) -> bool:
     return str(rec.get("result") or "").lower() == "passed" and not is_false_success(rec)
 
 
 def _fails(rec: dict) -> bool:
+    if _unfinished(rec):
+        return False
     return str(rec.get("result") or "").lower() in ("failed", "error") or is_false_success(rec)
+
+
+def broader_run(later: dict, earlier: dict) -> bool:
+    """Whether the command `later` ran is a broader run of `earlier`'s check.
+
+    Same kind and program, and every other word of `later` appears in
+    `earlier` or is a path that contains one of its paths, while every path
+    of `earlier` it leaves out lies inside one of its own. No path at all,
+    `.`, `./...` and a trailing wildcard contain everything; an option
+    without a value is ignored, and one with a value `earlier` did not have
+    may narrow the run, so it does not count. Purely textual (Windows
+    spellings included): no runner is known (2026-12 review).
+    """
+    if later.get("kind") != earlier.get("kind"):
+        return False
+    meta_later, meta_earlier = record_meta(later), record_meta(earlier)
+    if not meta_later.get("check") or not meta_earlier.get("check"):
+        return False  # only what a command run recorded
+    return broader_command(
+        str(later.get("command") or ""),
+        str(meta_later.get("cwd") or ""),
+        str(earlier.get("command") or ""),
+        str(meta_earlier.get("cwd") or ""),
+    )
+
+
+def broader_command(later: str, later_cwd: str, earlier: str, earlier_cwd: str) -> bool:
+    """`broader_run` on two command lines and the folders they ran in."""
+    words, before = _words(later), _words(earlier)
+    if not words or not before or _program(words[0]) != _program(before[0]):
+        return False
+    words, before = words[1:], before[1:]
+    known = set(before)
+    paths = [_path(word, earlier_cwd) for word in before if not word.startswith("-")]
+    scopes = []
+    for word in words:
+        if word.startswith("-"):
+            if "=" in word and word not in known:
+                return False  # a value the earlier run did not have may narrow it
+            continue  # an option without a value is ignored
+        scope = _scope(word, later_cwd)
+        scopes.append(scope)
+        if word in known or scope is None:
+            continue
+        if not any(_inside(path, scope) for path in paths or [_path(".", earlier_cwd)]):
+            return False
+    if not scopes or None in scopes:
+        return True  # it names no path, or one that contains everything
+    kept = set(words)
+    return all(
+        word in kept or any(_inside(_path(word, earlier_cwd), scope) for scope in scopes)
+        for word in before
+        if not word.startswith("-")
+    )
+
+
+_WORD = re.compile(r"""(?:"[^"]*"|'[^']*'|[^\s"']+)+""")
+
+
+def _words(command: str) -> list[str]:
+    return [re.sub(r"[\"']", "", word) for word in _WORD.findall(command or "")]
+
+
+def _program(word: str) -> str:
+    name = word.replace("\\", "/").rsplit("/", 1)[-1]
+    if os.name == "nt" or re.search(r"\.(exe|cmd|bat|com)$", name, re.IGNORECASE):
+        name = re.sub(r"\.(exe|cmd|bat|com)$", "", name.lower())
+    return name
+
+
+def _path(word: str, cwd: str) -> str:
+    """`word` as a normalized path, absolute when the folder is known."""
+    text = word.replace("\\", "/")
+    if text.startswith("//?/"):
+        text = text[4:]
+    if cwd and not (text.startswith("/") or re.match(r"[A-Za-z]:/", text)):
+        text = cwd.replace("\\", "/").rstrip("/") + "/" + text
+    text = posixpath.normpath(text)
+    if os.name == "nt" or re.match(r"[A-Za-z]:", text):
+        text = text.lower()  # Windows paths ignore case
+    return text
+
+
+def _scope(word: str, cwd: str) -> str | None:
+    """What a path word covers: its path, or None for everything (`.`,
+    `./...`, `*`); a trailing wildcard (`tests/*`, `pkg/...`) covers what
+    comes before it."""
+    text = word.replace("\\", "/").rstrip("/")
+    head, _, last = text.rpartition("/")
+    while last in ("*", "**", "..."):
+        text = head
+        head, _, last = text.rpartition("/")
+    if text in ("", "."):
+        return None
+    return _path(text, cwd)
+
+
+def _inside(path: str, scope: str) -> bool:
+    return path == scope or path.startswith(scope.rstrip("/") + "/")
 
 
 def _failure_text(rec: dict) -> str:

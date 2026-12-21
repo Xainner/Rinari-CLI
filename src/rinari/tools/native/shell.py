@@ -565,7 +565,16 @@ def shell_exec(input: dict, ctx: ToolContext) -> ToolResult:
     if cancelled or timed_out:
         code = ToolErrorCode.CANCELLED if cancelled else ToolErrorCode.TIMEOUT
         message = "Command cancelled" if cancelled else timeout_message(timeout)
-        if _only_reads(input):
+        if timed_out and verifies is not None:
+            # A check that did not finish proves nothing either way: running
+            # it again is how to know, never something to be wary of (2026-12
+            # review).
+            message = (
+                f"{message}: the check did not finish. Run it again with more time or a "
+                "narrower scope"
+            )
+            result = _fail(code, message, retryable=True, data=data)
+        elif _only_reads(input):
             # Reading again reads the same: a timeout may simply be tried again.
             result = _fail(code, message, retryable=timed_out, data=data)
         else:

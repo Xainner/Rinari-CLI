@@ -5292,16 +5292,37 @@ decided like this (2026-12 review), first match wins:
   `verify.evaluate` a `blocked_reason` this turn (`reasons`: `blocked: …`);
 - `FAILED`: a check of this turn failed (any kind, not only the required one)
   and no later pass of the same check resolved it: the same command in the
-  same folder, or any later pass of the kind for a failure recorded without a
-  command. A `passed` whose output shows failures also fails; «0 failed» does
-  not;
+  same folder or a broader run of it (below), or any later pass of the kind
+  for a failure recorded without a command. A `passed` whose output shows
+  failures also fails; «0 failed» does not;
 - `PARTIAL`: the answer's `left` names something (`left: what (why); …`);
 - `IMPLEMENTED_UNVERIFIED`: a check failed before the last change and was not
-  run again (`failed before the last change and not run again: …`), the checks
-  are stale (`stale evidence: …`), the only manual check was recorded before
-  the turn looked at what it delivered (`declared, not observed: …`), or there
-  is no evidence. A `skipped` check is no evidence;
+  run again (`failed before the last change and not run again: …`);
+- `PARTIAL` when a check command did not finish in its time and others passed,
+  `IMPLEMENTED_UNVERIFIED` when none did (`did not finish in its time, so it
+  proves nothing until it or a broader run of it passes: …`). Such a run is
+  never `FAILED`, and a failure before it still stands;
+- `IMPLEMENTED_UNVERIFIED`: the checks are stale (`stale evidence: …`), the
+  only manual check was recorded before the turn looked at what it delivered
+  (`declared, not observed: …`), or there is no evidence. A `skipped` check is
+  no evidence;
 - `PARTIAL` when a required kind is missing, `DONE` otherwise.
+
+A broader run of the same check is a later command of the same kind and
+program (its file name, `.exe` and case aside on Windows) where every other
+word appears in the failed command or is a path that contains one of its
+paths, and every path of the failed command it leaves out lies inside one of
+its own. No path at all, `.`, `./...` and a trailing wildcard (`tests/*`,
+`pkg/...`) contain everything; options without a value are ignored, and one
+with a value the failed command did not have (`--maxfail=1`, or `-k fast`,
+whose `fast` is no path of it) may narrow the run, so it does not count. It is
+purely textual, with Windows spellings (`\`, case, `\\?\`) and the folder each
+command ran in: `pytest tests/test_app.py` failing and, after the fix,
+`pytest tests` passing is `DONE`. Command evidence now keeps that folder in its
+record (`rinari-check: {"by": "command", "check", "cwd", "unfinished"?}`).
+A `shell.exec` check (`verifies`) stopped at its time says so and to run it
+again with more time or a narrower scope, with no «check its result before
+repeating it».
 
 A test is required only when the turn edited source code and the project has
 a test suite, the rule `verify.evaluate` applies with no `required_kinds`.

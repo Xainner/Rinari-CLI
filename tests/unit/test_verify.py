@@ -449,11 +449,13 @@ def test_with_a_test_suite_a_test_is_still_required(app_ctx, tmp_path):
 # -- 2026-12 review: only a pass is evidence, and a failure stays one -------------------
 
 
-def _meta_record(kind, result, i, *, check=None, observed=None, stale=False, command="") -> dict:
+def _meta_record(
+    kind, result, i, *, check=None, observed=None, stale=False, command="", **more
+) -> dict:
     from rinari.verify.records import meta_line
     from rinari.verify.revision import PREFIX
 
-    meta = {"by": "command" if check else "declared"}
+    meta = {"by": "command" if check else "declared", **more}
     if check:
         meta["check"] = check
     if observed is not None:
@@ -498,6 +500,92 @@ def test_only_the_same_check_passing_later_resolves_a_command_failure():
     # A failure recorded without a command is resolved by any later pass of its kind.
     declared = _record("test", "failed", 1)
     assert evaluate_gate(records=[declared, home]).outcome == OUTCOME_DONE
+
+
+@pytest.mark.parametrize(
+    ("failed", "later", "broader"),
+    [
+        # The ordinary fix flow: the failing file, then the whole folder.
+        ("pytest tests/test_app.py", "pytest tests", True),
+        ("pytest tests/test_app.py", "pytest", True),  # no path at all
+        ("pytest tests/test_app.py", "pytest .", True),
+        ("go test ./pkg/store", "go test ./...", True),
+        ("pytest tests/unit/test_app.py", "pytest tests/*", True),
+        ("pytest -x tests/test_app.py", "pytest -q tests", True),  # no-value options
+        (
+            "python -m pytest -q -p no:cacheprovider tests/test_app.py",
+            "python -m pytest -q -p no:cacheprovider tests",
+            True,
+        ),
+        # A value the failed run did not have may narrow the run.
+        ("pytest tests/test_app.py", "pytest --maxfail=1 tests", False),
+        ("pytest tests/test_app.py", "pytest -k fast tests", False),
+        # Another check, or only part of the one that failed.
+        ("pytest tests/test_app.py", "pytest tests/test_other.py", False),
+        ("pytest tests/a.py tests/b.py", "pytest tests/a.py", False),
+        ("pytest", "pytest tests", False),
+        ("python -m pytest tests/test_app.py", "pytest tests", False),  # another program
+        ("npm test", "npm run lint", False),
+    ],
+)
+def test_a_broader_run_of_the_same_check_is_told_from_the_text(failed, later, broader):
+    from rinari.verify.gate import broader_command
+
+    assert broader_command(later, "/proj", failed, "/proj") is broader
+
+
+def test_a_broader_run_reads_windows_spellings():
+    from rinari.verify.gate import broader_command
+
+    failed = r"C:\Tools\Python\python.exe -m pytest tests\test_app.py"
+    assert broader_command("python -m pytest TESTS", r"c:\proj", failed, r"C:\Proj")
+    assert broader_command(r"python -m pytest \\?\C:\Proj\tests", "", failed, r"C:\Proj")
+    # Run from the tests folder before, from the project after.
+    assert broader_command("pytest tests", r"C:\Proj", "pytest test_app.py", r"C:\Proj\tests")
+    assert not broader_command("pytest tests", r"C:\Proj", "pytest test_app.py", r"C:\Other\tests")
+
+
+def test_a_broader_pass_resolves_a_failure_and_another_check_does_not():
+    """`pytest tests/test_app.py` failed, the code was fixed and `pytest tests`
+    passed: the gate said the failure was never run again (2026-12 review)."""
+    failed = _meta_record(
+        "test", "failed", 1, check="aaa", command="pytest tests/test_app.py", cwd="/proj"
+    )
+    broader = _meta_record("test", "passed", 2, check="bbb", command="pytest tests", cwd="/proj")
+    other = _meta_record(
+        "test", "passed", 2, check="ccc", command="pytest tests/test_other.py", cwd="/proj"
+    )
+    assert evaluate_gate(records=[failed, broader]).outcome == OUTCOME_DONE
+    assert evaluate_gate(records=[failed, other]).outcome == OUTCOME_FAILED
+    # A pass of another kind, however broad, is another check.
+    lint = _meta_record("lint", "passed", 2, check="ddd", command="pytest tests", cwd="/proj")
+    assert evaluate_gate(records=[failed, lint], required_kinds=()).outcome == OUTCOME_FAILED
+
+
+def test_a_run_that_did_not_finish_is_never_a_failure():
+    unfinished = _meta_record(
+        "test", "error", 1, check="aaa", command="pytest tests", cwd="/proj", unfinished=True
+    )
+    alone = evaluate_gate(records=[unfinished], required_kinds=())
+    assert alone.outcome == OUTCOME_IMPLEMENTED_UNVERIFIED
+    assert alone.reasons[0].startswith("did not finish in its time")
+    assert "pytest tests" in alone.reasons[0]
+    lint = _meta_record("lint", "passed", 2, check="bbb", command="ruff check", cwd="/proj")
+    with_other = evaluate_gate(records=[unfinished, lint], required_kinds=())
+    assert with_other.outcome == OUTCOME_PARTIAL
+    assert with_other.reasons[0].startswith("did not finish in its time")
+    # Until it, or a broader run of it, passes.
+    narrower = _meta_record(
+        "test", "passed", 3, check="ccc", command="pytest tests/test_app.py", cwd="/proj"
+    )
+    assert evaluate_gate(records=[unfinished, narrower]).outcome == OUTCOME_PARTIAL
+    again = _meta_record("test", "passed", 3, check="aaa", command="pytest tests", cwd="/proj")
+    assert evaluate_gate(records=[unfinished, again]).outcome == OUTCOME_DONE
+    broader = _meta_record("test", "passed", 3, check="ddd", command="pytest", cwd="/proj")
+    assert evaluate_gate(records=[unfinished, broader]).outcome == OUTCOME_DONE
+    # It proves nothing either way: a failure before it still stands.
+    failed = _meta_record("test", "failed", 0, check="aaa", command="pytest tests", cwd="/proj")
+    assert evaluate_gate(records=[failed, unfinished]).outcome == OUTCOME_FAILED
 
 
 def test_a_failure_from_before_the_last_change_is_unverified_until_run_again():
