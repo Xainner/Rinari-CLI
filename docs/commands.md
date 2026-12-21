@@ -5402,8 +5402,13 @@ or a window of the server, voice included).
   was starting at that moment never reaches the model: refused before it is
   seen (what it was for waits for her, a scheduled run ends `blocked`), or
   cut before its first model call.
-- Turning her on again (`enabled: true` after `false`) wakes her once with
-  what waited: the first report starts a turn and the others join it.
+- Turning her on again (`enabled: true` after `false`) wakes her with what
+  waited, each thing as it would while she is on, and nothing twice: a
+  report (a watched chat's, an environment errand's, a child's) starts a
+  turn, and the other reports are steered into it; an ended process reaches
+  that turn through its process note (or starts one if nothing else
+  waited); an Agency delivery waits until she is free and starts a turn of
+  its own.
 - `autonomy.paused` is unchanged: paused, reports of the chats she watches
   still wake her.
 

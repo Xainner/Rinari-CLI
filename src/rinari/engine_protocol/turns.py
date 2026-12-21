@@ -661,7 +661,10 @@ class TurnManager:
 
     def presence_resumed(self, session_id: str | None) -> None:
         """She was turned on again: what waited for her while she was off reaches
-        her now. The first report starts one turn; the rest join it."""
+        her now, each thing as it would while she is on, and nothing twice. A
+        report starts a turn and the other reports are steered into it; an ended
+        process joins through that turn's process note; an Agency delivery waits
+        for her to be free and starts its own (the board's tick)."""
         if not session_id or self._closing or self.presence_asleep(session_id):
             return
         wakes = (

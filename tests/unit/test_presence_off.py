@@ -269,6 +269,51 @@ def test_a_childs_report_the_owner_wrote_reaches_her_once_on(
     assert len(model.requests) == 1
 
 
+def test_on_again_each_thing_that_waited_wakes_her_as_when_she_is_on_once(
+    server, services, model, tmp_path
+) -> None:
+    """A report starts a turn; an Agency delivery waits until she is free and
+    starts its own, as it does while she is on. Nothing comes twice."""
+    me = _presence(server)
+    writer = _ok(_call(server, "agency.agent.create", {"agent": {"name": "Writer"}}))["agent"]
+    team = _ok(
+        _call(server, "agency.team.create", {"team": {"name": "Canal", "members": [writer["id"]]}})
+    )["team"]
+    errand = server._services.teams.create_errand(
+        team["id"], {"title": "Un guion", "to_agent_id": writer["id"]}, requester_session_id=me
+    )
+    server._services.ctx.team_repo.save_errand(
+        errand["id"], {**errand, "status": "delivered", "result": {"summary": "Guion listo"}}
+    )
+    _switch(server, False)
+    server._teams._direct.setdefault(me, []).append(
+        {"team_id": team["id"], "errand_id": errand["id"]}
+    )
+    chat = services.sessions.new(tmp_path, forced_chat=True, title="Despliegue")
+    services.ctx.db.execute(
+        "INSERT INTO chat_watches (watcher_session_id, session_id, turn_id, state, created_at, "
+        "updated_at) VALUES (?, ?, 'turn_gone', 'watching', 't0', 't0')",
+        (me, chat.id),
+    )
+    server._turns.hands.recover()
+    server._teams.tick()
+    _nothing_started(server, model, me)
+    model.answers += ["Vi el despliegue.", "Reviso el guion."]
+    _switch(server, True)
+    _idle(server, me)
+    assert len(model.requests) == 1
+    assert "«Despliegue»" in _last_request(model)
+    assert "[Errand delivered]" not in _last_request(model)
+    # The board's own tick (every 3 s in a serving Engine), once she is free.
+    server._teams.tick()
+    _idle(server, me)
+    assert len(model.requests) == 2 and "[Errand delivered]" in _last_request(model)
+    server._teams.tick()
+    server._turns.hands.wake(me)
+    time.sleep(0.2)
+    assert len(model.requests) == 2
+
+
 def test_an_ended_process_or_a_job_does_not_wake_her_and_autonomy_cannot(server, model) -> None:
     me = _presence(server)
     _switch(server, False)
