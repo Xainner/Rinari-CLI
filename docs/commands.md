@@ -5283,10 +5283,11 @@ Events on the turn: `followup.suggested {suggestion}` and `followup.resolved
 ## The turn's verdict (completion gate)
 
 A project turn that changed files ends with `verification.started {record_ids}`
-and `verification.completed {outcome, reasons, evidence, turn_kind}` (also kept
-as `CompletionGateEvaluated`). `outcome` is `DONE | IMPLEMENTED_UNVERIFIED |
-PARTIAL | BLOCKED | FAILED`; the shape is unchanged, and since 0.4.6 it is
-decided like this (2026-12 review), first match wins:
+and `verification.completed {outcome, reasons, details, evidence, turn_kind}`
+(also kept as `CompletionGateEvaluated`; `verify.evaluate` returns the same
+decision). `outcome` is `DONE | IMPLEMENTED_UNVERIFIED | PARTIAL | BLOCKED |
+FAILED`, and since 0.4.6 it is decided like this (2026-12 review), first match
+wins:
 
 - `BLOCKED`: a step of the turn's checklist is `blocked`, or the model gave
   `verify.evaluate` a `blocked_reason` this turn (`reasons`: `blocked: …`). A
@@ -5338,6 +5339,30 @@ does.
 
 A test is required only when the turn edited source code and the project has
 a test suite, the rule `verify.evaluate` applies with no `required_kinds`.
+
+`reasons` are English sentences, kept as they were. `details` (additive,
+0.4.6) says the same for a client to word in the owner's language: one
+`{code, items: [str]}` per reason, in the same order. `items` carry only names
+and commands (a check's command line, or its kind without one; a task title;
+the model's own words for what is left or blocked), never the Engine's
+sentences:
+
+| `code` | outcome | `items` |
+|---|---|---|
+| `blocked` | `BLOCKED` | the blocker as given |
+| `failed` | `FAILED` | the checks that failed (a `passed` whose output shows failures too) |
+| `unresolved` | `FAILED` | the failures the caller named (`verify.evaluate` `unresolved`) |
+| `left` | `PARTIAL` | what the answer's `left` names (`what (why)`, up to 6) |
+| `failed_before` | `IMPLEMENTED_UNVERIFIED` | checks that failed before the last change and were not run again |
+| `unfinished` | `PARTIAL` / `IMPLEMENTED_UNVERIFIED` | check commands that did not finish in their time |
+| `stale` | `IMPLEMENTED_UNVERIFIED` | passes from before the last change |
+| `declared` | `IMPLEMENTED_UNVERIFIED` | kinds of the passes only declared |
+| `no_evidence` | `IMPLEMENTED_UNVERIFIED` | none |
+| `missing` | `PARTIAL` | the required kinds with no pass |
+| `tasks` | `PARTIAL` | titles of the tasks whose done-when is unsatisfied |
+| `passed` | `DONE` | the kinds that passed |
+
+A client that does not know a code shows the reason as it is.
 
 ## Woken by a watched connector job (`job.watch`)
 

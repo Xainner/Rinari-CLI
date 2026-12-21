@@ -89,18 +89,50 @@ def is_false_success(record: dict) -> bool:
     return bool(detect_failure_markers(text) or detect_zero_run(text))
 
 
+#: What each reason is, for a client to say it in the owner's language: one
+#: `{code, items}` per reason, in the same order. `items` are only names and
+#: commands (a kind, a command line, a task title, the model's own words for
+#: what is left or blocked), never sentences of the Engine (2026-12 review).
+DETAIL_CODES = (
+    "blocked",
+    "failed",
+    "unresolved",
+    "left",
+    "failed_before",
+    "unfinished",
+    "stale",
+    "declared",
+    "no_evidence",
+    "missing",
+    "tasks",
+    "passed",
+)
+
+
 @dataclass(slots=True)
 class GateDecision:
     outcome: str
     reasons: list[str] = field(default_factory=list)
     evidence: list[dict] = field(default_factory=list)
+    details: list[dict] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return {
             "outcome": self.outcome,
             "reasons": list(self.reasons),
+            "details": [{"code": d["code"], "items": list(d["items"])} for d in self.details],
             "evidence": [dict(e) for e in self.evidence],
         }
+
+
+def _decided(outcome: str, evidence: list[dict], *said: tuple[str, str, list[str]]):
+    """A decision from (reason, code, items) triples: `details` parallel to `reasons`."""
+    return GateDecision(
+        outcome=outcome,
+        reasons=[reason for reason, _, _ in said],
+        evidence=evidence,
+        details=[{"code": code, "items": [str(i) for i in items]} for _, code, items in said],
+    )
 
 
 def evaluate_gate(
@@ -178,45 +210,49 @@ def evaluate_gate(
     ]
 
     if blocked_reason:
-        return GateDecision(
-            outcome=OUTCOME_BLOCKED,
-            reasons=[f"blocked: {str(blocked_reason).strip()}"],
-            evidence=evidence,
-        )
+        blocker = str(blocked_reason).strip()
+        return _decided(OUTCOME_BLOCKED, evidence, (f"blocked: {blocker}", "blocked", [blocker]))
 
-    failed_now = [_failure_text(rec) for rec in failures if not rec.get("stale")]
-    if unresolved or failed_now:
-        rs = [f"failed or false-successful: {', '.join(failed_now)}"] if failed_now else []
+    now = [rec for rec in failures if not rec.get("stale")]
+    if unresolved or now:
+        said = []
+        if now:
+            text = ", ".join(_failure_text(rec) for rec in now)
+            said.append((f"failed or false-successful: {text}", "failed", _labels(now)))
         if unresolved:
-            rs.append(f"unresolved failures: {', '.join(str(u).strip() for u in unresolved)}")
-        return GateDecision(outcome=OUTCOME_FAILED, reasons=rs, evidence=evidence)
+            items = [str(u).strip() for u in unresolved]
+            said.append((f"unresolved failures: {', '.join(items)}", "unresolved", items))
+        return _decided(OUTCOME_FAILED, evidence, *said)
 
     if left:
-        return GateDecision(
-            outcome=OUTCOME_PARTIAL,
-            reasons=[f"left: {'; '.join(str(item).strip() for item in left[:6])}"],
-            evidence=evidence,
-        )
+        items = [str(item).strip() for item in left[:6]]
+        return _decided(OUTCOME_PARTIAL, evidence, (f"left: {'; '.join(items)}", "left", items))
 
-    failed_before = [_failure_text(rec) for rec in failures if rec.get("stale")]
-    if failed_before:
-        return GateDecision(
-            outcome=OUTCOME_IMPLEMENTED_UNVERIFIED,
-            reasons=[
-                "failed before the last change and not run again: " + ", ".join(failed_before)
-            ],
-            evidence=evidence,
+    before = [rec for rec in failures if rec.get("stale")]
+    if before:
+        text = ", ".join(_failure_text(rec) for rec in before)
+        return _decided(
+            OUTCOME_IMPLEMENTED_UNVERIFIED,
+            evidence,
+            (
+                f"failed before the last change and not run again: {text}",
+                "failed_before",
+                _labels(before),
+            ),
         )
 
     if unfinished:
         # Proves nothing either way: what passed stands, but not as DONE.
-        return GateDecision(
-            outcome=OUTCOME_PARTIAL if fresh else OUTCOME_IMPLEMENTED_UNVERIFIED,
-            reasons=[
+        text = ", ".join(_failure_text(rec) for rec in unfinished)
+        return _decided(
+            OUTCOME_PARTIAL if fresh else OUTCOME_IMPLEMENTED_UNVERIFIED,
+            evidence,
+            (
                 "did not finish in its time, so it proves nothing until it or a broader run "
-                "of it passes: " + ", ".join(_failure_text(rec) for rec in unfinished)
-            ],
-            evidence=evidence,
+                f"of it passes: {text}",
+                "unfinished",
+                _labels(unfinished),
+            ),
         )
 
     by_kind = {str(rec["kind"]): rec for rec in sorted(fresh, key=_record_sort_key)}
@@ -227,44 +263,54 @@ def evaluate_gate(
         required_kinds = tuple(sorted(by_kind))
     if require_evidence and not fresh:
         if passes:
-            reason = (
+            said = (
                 "stale evidence: the workspace changed after the checks recorded this turn; "
-                "run them again"
+                "run them again",
+                "stale",
+                _labels(passes),
             )
         elif declared:
-            reason = (
+            said = (
                 "declared, not observed: nothing the runtime saw after the turn's last write "
                 "backs the checks recorded by hand (a look at what it delivered, or the "
-                "command ending well)"
+                "command ending well)",
+                "declared",
+                list(dict.fromkeys(str(rec.get("kind")) for rec in declared)),
             )
         else:
-            reason = (
-                "no validation evidence recorded; implementation may exist but was not demonstrated"
+            said = (
+                "no validation evidence recorded; implementation may exist but was not "
+                "demonstrated",
+                "no_evidence",
+                [],
             )
-        return GateDecision(
-            outcome=OUTCOME_IMPLEMENTED_UNVERIFIED, reasons=[reason], evidence=evidence
-        )
+        return _decided(OUTCOME_IMPLEMENTED_UNVERIFIED, evidence, said)
 
     missing = [k for k in required_kinds if by_kind.get(k) is None]
     if missing:
-        return GateDecision(
-            outcome=OUTCOME_PARTIAL,
-            reasons=[f"missing required evidence: {', '.join(missing)}"],
-            evidence=evidence,
+        return _decided(
+            OUTCOME_PARTIAL,
+            evidence,
+            (f"missing required evidence: {', '.join(missing)}", "missing", missing),
         )
 
     task_blockers = _task_blockers(tasks or [])
     if task_blockers:
-        return GateDecision(
-            outcome=OUTCOME_PARTIAL,
-            reasons=[f"task done-when unsatisfied: {', '.join(task_blockers[:6])}"],
-            evidence=evidence,
+        titles = [str(t.get("title") or t.get("id") or "task") for t in _blocking(tasks or [])]
+        return _decided(
+            OUTCOME_PARTIAL,
+            evidence,
+            (f"task done-when unsatisfied: {', '.join(task_blockers[:6])}", "tasks", titles),
         )
 
-    return GateDecision(
-        outcome=OUTCOME_DONE,
-        reasons=[f"all required kinds passed: {', '.join(required_kinds)}"],
-        evidence=evidence,
+    return _decided(
+        OUTCOME_DONE,
+        evidence,
+        (
+            f"all required kinds passed: {', '.join(required_kinds)}",
+            "passed",
+            list(required_kinds),
+        ),
     )
 
 
@@ -409,8 +455,20 @@ def _failure_text(rec: dict) -> str:
     return text
 
 
+def _labels(records: list[dict]) -> list[str]:
+    """Each check by name for `details`: its command, or its kind without one."""
+    return [
+        " ".join(str(rec.get("command") or "").split()) or str(rec.get("kind")) for rec in records
+    ]
+
+
 def _record_sort_key(rec: dict):
     return (str(rec.get("created_at") or ""), str(rec.get("id") or ""))
+
+
+def _blocking(tasks: list[dict]) -> list[dict]:
+    """The tasks whose done-when report has a blocker (`_task_blockers`)."""
+    return [task for task in tasks if _task_blockers([task])]
 
 
 def _task_blockers(tasks: list[dict]) -> list[str]:

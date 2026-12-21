@@ -687,6 +687,57 @@ def _tool_ctx_again(app_ctx, tmp_path, name):
     return _tool_ctx(app_ctx, tmp_path / name)
 
 
+def _details(decision) -> list[tuple[str, list[str]]]:
+    data = decision.to_dict()
+    assert len(data["details"]) == len(data["reasons"])  # parallel, in order
+    return [(detail["code"], detail["items"]) for detail in data["details"]]
+
+
+def test_each_reason_has_a_code_and_the_names_it_is_about():
+    """The reasons are English sentences the owner may not read: `details`
+    says the same as codes and names a client can word (2026-12 review)."""
+    cmd = {"cwd": "/proj"}
+    fails = _meta_record("test", "failed", 1, check="a", command="pytest tests/x.py", **cmd)
+    false_pass = _meta_record("build", "passed", 2, check="b", command="make", **cmd)
+    false_pass["summary"] = "2 FAILED"
+    stale_fail = {**fails, "stale": True}
+    late = _meta_record("test", "error", 1, check="c", command="pytest", unfinished=True, **cmd)
+    stale_pass = _meta_record("lint", "passed", 1, check="d", command="ruff check", stale=True)
+    declared = _meta_record("custom", "passed", 1, observed=False)
+    lint = _meta_record("lint", "passed", 3, check="e", command="ruff check .", **cmd)
+    blocked_task = {"title": "Checkout", "can_complete": False}
+
+    def gate(records, **kwargs):
+        return _details(evaluate_gate(records=records, **kwargs))
+
+    assert gate([lint], blocked_reason="no key ") == [("blocked", ["no key"])]
+    assert gate([fails, false_pass], unresolved=("the login",), required_kinds=()) == [
+        ("failed", ["pytest tests/x.py", "make"]),
+        ("unresolved", ["the login"]),
+    ]
+    assert gate([lint], left=("mobile view (your phone)",), required_kinds=()) == [
+        ("left", ["mobile view (your phone)"])
+    ]
+    assert gate([stale_fail, lint], required_kinds=()) == [("failed_before", ["pytest tests/x.py"])]
+    assert gate([late, lint], required_kinds=()) == [("unfinished", ["pytest"])]
+    assert gate([stale_pass], required_kinds=()) == [("stale", ["ruff check"])]
+    assert gate([declared], required_kinds=()) == [("declared", ["custom"])]
+    assert gate([]) == [("no_evidence", [])]
+    assert gate([lint], required_kinds=("test", "lint")) == [("missing", ["test"])]
+    assert gate([lint], required_kinds=(), tasks=[blocked_task]) == [("tasks", ["Checkout"])]
+    assert gate([lint], required_kinds=("lint",)) == [("passed", ["lint"])]
+    from rinari.verify.gate import DETAIL_CODES
+
+    assert len(DETAIL_CODES) == 12
+
+
+def test_verify_evaluate_and_the_turns_verdict_carry_the_details(app_ctx, tmp_path):
+    ctx = _tool_ctx(app_ctx, tmp_path)
+    data = _handler("verify.evaluate").handler({"blocked_reason": "sin clave"}, ctx).data
+    assert data["details"] == [{"code": "blocked", "items": ["sin clave"]}]
+    assert data["reasons"] == ["blocked: sin clave"]
+
+
 def test_what_is_left_is_partial_and_never_failed():
     records = [_record("test", "passed", 1)]
     decision = evaluate_gate(records=records, left=("mobile view (needs your phone)",))

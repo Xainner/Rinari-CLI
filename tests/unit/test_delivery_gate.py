@@ -341,6 +341,9 @@ def test_a_check_past_its_time_proves_nothing_either_way(workspace, tmp_path):
     )
     assert with_other["outcome"] == OUTCOME_PARTIAL, with_other["reasons"]
     assert with_other["reasons"][0].startswith("did not finish in its time")
+    # The same, as a code and the command, for a client to say in Spanish.
+    [detail] = with_other["details"]
+    assert detail["code"] == "unfinished" and "time.sleep(30)" in detail["items"][0]
     alone = _verdict(
         tmp_path,
         "timeout-alone",
