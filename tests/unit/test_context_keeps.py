@@ -144,6 +144,49 @@ def test_measuring_the_overhead_neither_resets_nor_saves_the_settled_boundary(ap
     assert first.content.startswith("[Earlier result of fs.read")
 
 
+# -- 3. only writes that worked are changed files ------------------------------------
+
+
+def test_changed_files_leave_out_writes_that_failed():
+    import json
+
+    from rinari.context.compact_state import extract_from_history
+    from rinari.runtime.agent import tool_message
+    from rinari.runtime.durable_history import complete_tool_pairs
+    from rinari.tools.definition import ToolErrorCode, ToolErrorInfo, ToolResult
+
+    def call(cid, tool, args):
+        return ToolCall(id=cid, name=tool, arguments=args)
+
+    def door(cid, tool, args):  # tools outside the core go through tool.call
+        return call(cid, "tool.call", {"name": tool, "arguments": args})
+
+    denied = ToolResult(False, error=ToolErrorInfo(ToolErrorCode.APPROVAL_DENIED, "denied"))
+    failed = ToolResult(False, error=ToolErrorInfo(ToolErrorCode.CONFLICT, "stale"))
+    calls = [
+        call("w1", "fs.write", {"path": "src/kept.py"}),
+        call("w2", "fs.write", {"path": "src/denied.py"}),
+        call("w3", "fs.patch", {"path": "src/stale.py"}),
+        door("w4", "fs.mkdir", {"path": "build/out"}),
+        door("w5", "fs.delete", json.dumps({"path": "old.txt"})),
+        door("w6", "fs.rename", {"path": "a.txt"}),
+        call("w7", "fs.write", {"path": "src/interrupted.py"}),
+    ]
+    history = [
+        ChatMessage.user("Set up the build"),
+        ChatMessage.assistant("", tuple(calls)),
+        tool_message(calls[0], "fs.write", ToolResult(True, data={"path": "src/kept.py"})),
+        tool_message(calls[1], "fs.write", denied),
+        tool_message(calls[2], "fs.patch", failed),
+        tool_message(calls[3], "tool.call", ToolResult(True, data={"path": "build/out"})),
+        tool_message(calls[4], "tool.call", ToolResult(True, data={"deleted": "old.txt"})),
+        tool_message(calls[5], "tool.call", failed),
+    ]
+    # The last call never got a result: the restored history marks it unknown.
+    history = complete_tool_pairs(history)
+    assert extract_from_history(history).changed_files == ("src/kept.py", "build/out", "old.txt")
+
+
 def test_a_scheduled_instruction_after_the_owner_is_kept_too():
     from rinari.context.keep import instruction_indexes
 
