@@ -6086,12 +6086,14 @@ another PC. Conversations live in one; devices and chats are only windows.
   approval closed returns the decision that was taken (`deny` when it expired).
 - **An approval nobody answered** (`approval_pause_v1`) is not a «no». A turn
   the owner's conversation waits for (their message, a goal, a conversation
-  that goes on after a process or a session it opened) pauses on it:
+  that goes on after a process it left running or a report it waited for)
+  pauses on it:
   `approval.expired {approval_id, reason: "timeout", paused: true}`, then
   `turn.stopped {reason: "approval_expired", recoverable: true}`. Nothing else
   of that round runs, and the next message goes on from there: the model asks
-  again. A goal pauses with that reason (`session.goal.resume` goes on), and a
-  conversation another one opened is in state `waiting`. With a message of the
+  again. A goal pauses with that reason (`session.goal.resume` goes on), also
+  when the turn that paused was the owner's own message, and a conversation
+  another one opened is in state `waiting`. With a message of the
   owner still to read, the turn goes on and reads it. What runs with nobody
   waiting (a scheduled run, a team's work, an errand of another environment,
   Presencia on her own, a subagent) goes on without that step and says so: no

@@ -55,9 +55,10 @@ logger = logging.getLogger(__name__)
 #: How long an approval waits for an answer, from any window: an hour, like a
 #: question (owner, 2026-11-29). Then the Engine answers «no».
 APPROVAL_TIMEOUT_S = 3600.0
-#: Automatic turns that go on with what the owner asked in that conversation:
-#: a process it left running ended, the sessions it opened reported.
-GOES_ON = ("process_exit", "child_report")
+#: Automatic turns that go on with what the owner asked in that conversation: a
+#: process it left running ended, or the sessions it opened, the chats it watched
+#: or the errands it sent to other environments reported.
+GOES_ON = ("process_exit", "child_report", "chat_report", "errand_report")
 APPROVAL_POLL_S = 0.05
 PREPARATION_TIMEOUT_S = 20.0
 PREPARATION_POLL_S = 0.05
@@ -2569,6 +2570,7 @@ class TurnManager:
         if service is None:
             return
         from rinari.goals.service import TurnOutcome
+        from rinari.runtime.agent import APPROVAL_STOP
 
         try:
             origin = turn.origin or {}
@@ -2603,9 +2605,13 @@ class TurnManager:
                 self.emit_goal(goal, turn.session_id)
             else:
                 goal = service.pursuing(turn.session_id)
-                if goal is not None and terminal == "cancelled":
-                    # The owner pressed Stop: nothing starts behind their back.
-                    self.emit_goal(service.pause(turn.session_id, "stopped"), turn.session_id)
+                paused = {"cancelled": "stopped"}.get(terminal)
+                if getattr(turn.goal_result, "stop_reason", None) == APPROVAL_STOP:
+                    paused = APPROVAL_STOP
+                if goal is not None and paused:
+                    # The owner pressed Stop, or did not answer an approval:
+                    # nothing starts behind their back.
+                    self.emit_goal(service.pause(turn.session_id, paused), turn.session_id)
                     return
                 go_on = goal is not None
             if go_on:

@@ -179,6 +179,24 @@ def test_a_goal_pauses_instead_of_asking_again(server, services, tmp_path, monke
     assert len(fake.requests) == 1
 
 
+def test_the_owners_own_turn_pauses_the_goal_it_ran_beside(
+    server, services, tmp_path, monkeypatch
+) -> None:
+    """Nobody is there to answer: the goal's next turn would ask and wait again."""
+    sid, _work = _work_chat(server, tmp_path, "beside")
+    services.sessions.set_permission(sid, "workspace")
+    services.goals.set(sid, "dejar todo anotado")
+    fake = FakeModel([_calls(_write("out1", _outside(tmp_path)))])
+    monkeypatch.setattr(agent_runtime, "_caller_for", lambda *args: fake)
+    _start(server, sid, "anota fuera", "beside-1")
+    seen = _until_end(server, sid)
+    assert seen[-1]["event"] == "turn.stopped"
+    assert _wait(lambda: services.goals.get(sid).state != "pursuing")
+    goal = services.goals.get(sid)
+    assert (goal.state, goal.reason) == ("paused", "approval_expired")
+    assert _wait(lambda: _idle(server, sid)) and len(fake.requests) == 1
+
+
 def test_only_an_unanswered_approval_pauses_the_goal(services, tmp_path) -> None:
     sid = services.sessions.start(tmp_path).session.id
     services.goals.set(sid, "algo")
@@ -200,6 +218,8 @@ def test_only_an_unanswered_approval_pauses_the_goal(services, tmp_path) -> None
         ({"kind": "user", "source": "auto_resume"}, True),
         ({"kind": "automation", "source": "process_exit"}, True),
         ({"kind": "automation", "source": "child_report"}, True),
+        ({"kind": "automation", "source": "chat_report"}, True),
+        ({"kind": "automation", "source": "errand_report"}, True),
         ({"kind": "automation", "source": "presence_autonomy"}, False),
         ({"kind": "schedule", "task_id": "t"}, False),
         ({"kind": "agency_errand"}, False),
