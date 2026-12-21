@@ -102,6 +102,8 @@ class ScheduleRunner:
         self._change_failures: dict[str, tuple[str, int]] = {}
         self._turns.add_observer(self._observe)
         self._turns.queue_cleared = self._queue_cleared
+        self._turns.queue_admit = self._admit_queued
+        self.tasks.on_runs_cancelled = self._runs_cancelled
 
     @property
     def tasks(self):
@@ -210,20 +212,65 @@ class ScheduleRunner:
             else:
                 self._finish(task, run["id"], "failed", reason=CONVERSATION_DELETED)
 
-    def _discard_queued(self, task_id: str, *, settle: bool) -> None:
-        """A deleted or switched-off task: its waiting runs leave their queues."""
-        runs = self._repo.queued_runs_of(task_id)
+    def _runs_cancelled(self, task: dict[str, Any], runs: list[dict[str, Any]]) -> None:
+        """A task cancelled, switched off or deleted by any path here (the owner's
+        methods, a model's tools): its waiting runs, already cancelled in the
+        database, leave their queues, and the desktop hears each one."""
         by_session: dict[str, set[str]] = {}
         for run in runs:
             if run["session_id"]:
                 by_session.setdefault(run["session_id"], set()).add(run["id"])
         for session_id, run_ids in by_session.items():
             self._turns.queue_discard(session_id, run_ids)
-        task = self._repo.get(task_id) if settle else None
-        if task is None:
-            return
         for run in runs:
-            self._finish(task, run["id"], "cancelled", reason="cancelled_by_owner", quiet=True)
+            self._emit(
+                "schedule.run.completed",
+                task,
+                run["id"],
+                status="cancelled",
+                session_id=run.get("session_id"),
+                reason="cancelled_by_owner",
+                quiet=True,
+            )
+
+    def _admit_queued(self, session_id: str, origin: dict[str, Any]) -> bool:
+        """Whether a scheduled run that waited in a conversation's queue may start now.
+
+        Its task may have been cancelled, switched off or deleted while it
+        waited, from this Engine, the terminal or another process: the
+        database says so, not the queue. Its row must still be `queued` and its
+        task must still exist (not be switched on: a one-time task switches off
+        as it fires, while its run waits). Anything else in the queue is not a
+        run.
+        """
+        run_id = origin.get("run_id") if origin.get("kind") == "schedule" else None
+        if not run_id:
+            return True
+        # No runner lock: this runs on whichever thread ends the turn before it.
+        run = self._repo.run(run_id)
+        if run is None:
+            return False  # deleted with its task
+        task = self._repo.get(run["task_id"])
+        if run["status"] != "queued":
+            if run["status"] == "cancelled" and task is not None:
+                # Cancelled where this Engine did not hear it (the terminal, a
+                # pause of the Agency): the desktop hears it now.
+                self._emit(
+                    "schedule.run.completed",
+                    task,
+                    run_id,
+                    status="cancelled",
+                    session_id=run.get("session_id"),
+                    reason=run.get("reason"),
+                    quiet=True,
+                )
+            return False
+        if task is None:
+            self._repo.save_run(
+                run_id, status="cancelled", finished_at=self._clock.now(), reason="task_deleted"
+            )
+            return False
+        return True
 
     def _has_active_run(self, task_id: str) -> bool:
         return self._repo.has_active_run(task_id)
@@ -1010,19 +1057,16 @@ class ScheduleRunner:
         if not isinstance(patch, dict):
             raise EngineProtocolError(INVALID_PARAMS, "Param 'patch' must be an object.")
         try:
+            # Switched off, its waiting runs are cancelled and leave their queues
+            # (the service tells `_runs_cancelled`).
             updated = self.tasks.update(task["id"], patch)
         except ScheduledTaskError as exc:
             raise EngineProtocolError(INVALID_PARAMS, str(exc)) from None
-        if task.get("enabled") and not updated.get("enabled"):
-            with self._lock:
-                self._discard_queued(task["id"], settle=True)
         self._changed(task["id"], "updated")
         return {"task": updated}
 
     def delete(self, params: dict[str, Any]) -> dict[str, Any]:
         task = self._task(params.get("task_id"))
-        with self._lock:
-            self._discard_queued(task["id"], settle=False)
         self.tasks.delete(task["id"])
         self._changed(task["id"], "deleted")
         return {"deleted": True, "task_id": task["id"]}

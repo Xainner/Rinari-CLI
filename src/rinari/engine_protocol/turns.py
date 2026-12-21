@@ -347,6 +347,10 @@ class TurnManager:
         # Told what «Vaciar» took out of a session's queue: a scheduled run
         # waiting there ends cancelled, set by the schedule runner.
         self.queue_cleared: Any = None
+        # Asked before a queued entry starts: (session_id, origin) -> False when
+        # it must not run any more (its scheduled task was cancelled meanwhile),
+        # set by the schedule runner.
+        self.queue_admit: Any = None
         # approval_id -> {status, decision}: an answer that arrives after it
         # closed learns what was decided (R14), not its own decision back.
         self._closed_approvals: dict[str, dict[str, Any]] = {}
@@ -2601,17 +2605,19 @@ class TurnManager:
                     return
             except Exception:
                 logger.exception("queue hold check failed")
-        with self._lock:
-            if any(
-                not turn.done.is_set() and turn.session_id == session_id
-                for turn in self._turns.values()
-            ):
+        while True:
+            with self._lock:
+                if any(
+                    not turn.done.is_set() and turn.session_id == session_id
+                    for turn in self._turns.values()
+                ):
+                    return
+                pending = self._queue.get(session_id)
+                item = pending.popleft() if pending else None
+                if pending is not None and not pending:
+                    self._queue.pop(session_id, None)
+            if item is None:
                 return
-            pending = self._queue.get(session_id)
-            item = pending.popleft() if pending else None
-            if pending is not None and not pending:
-                self._queue.pop(session_id, None)
-        if item is not None:
             self._emit(
                 event(
                     "session.queue.updated",
@@ -2621,6 +2627,8 @@ class TurnManager:
             if item.operation_id:
                 self._start_queued_operation(session_id, item)
                 return
+            if not self._admitted(session_id, item):
+                continue  # it must not run any more: the next one goes instead
             try:
                 self.start_turn(
                     session_id,
@@ -2635,6 +2643,17 @@ class TurnManager:
                 with self._lock:
                     self._queue.setdefault(session_id, collections.deque()).appendleft(item)
             return
+
+    def _admitted(self, session_id: str, item: _QueuedPrompt) -> bool:
+        """Asked of each queued entry as it comes to start (`queue_admit`)."""
+        admit = self.queue_admit
+        if admit is None:
+            return True
+        try:
+            return bool(admit(session_id, item.origin or {"kind": "user"}))
+        except Exception:
+            logger.exception("queue admission check failed")
+            return True
 
     # -- operations that wait for the conversation's turn --------------------
 
