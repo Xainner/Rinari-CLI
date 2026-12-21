@@ -1695,3 +1695,52 @@ def test_a_subagent_works_with_the_parents_environment_instructions_and_compacti
     assert "User-visible progress" not in system
     assert "Your report goes to the agent that delegated this task" in system
     assert prepared == ["parent-agt_env"]
+
+
+def test_a_subagent_hears_which_tools_its_guidelines_name_that_it_lacks(tmp_path):
+    """The constitution told every subagent to keep follow-ups with
+    followup.suggest, which no subagent gets (2026-12 review)."""
+    from dataclasses import replace
+    from pathlib import Path as _Path
+
+    from rinari.agents.runtime import SubagentRuntimeConfig, make_subagent_runner
+    from rinari.cli.agent_runtime import subagent_constitution
+    from rinari.policy.engine import PolicyEngine
+
+    constitution = subagent_constitution(
+        _Path(__file__)
+        .resolve()
+        .parents[2]
+        .joinpath("src/rinari/assets/constitution.md")
+        .read_text(encoding="utf-8")
+    )
+    assert "`followup.suggest`" in constitution and "`memory.propose`" in constitution
+    config = SubagentRuntimeConfig(
+        None,
+        None,
+        CancellationToken(),
+        PolicyEngine(),
+        None,
+        _ParentCtx(tmp_path, FakeClock()),
+        constitution=constitution,
+    )
+    runner = make_subagent_runner(config)
+    spec = SubagentRunSpec(
+        agent_id="a",
+        definition=AgentDefinition("custom", "", ""),
+        objective="inspect",
+        project_root=tmp_path,
+        session_id="parent",
+    )
+
+    def policy(run_spec):
+        registry = runner._build_registry(run_spec)
+        return runner._assembler_base(run_spec, run_spec.definition, tmp_path, registry)
+
+    wide = policy(spec).runtime_policy
+    assert "(followup.suggest)" in wide and "put what they would keep in your report" in wide
+    narrow = replace(spec, definition=replace(spec.definition, tool_allowlist=("fs.read",)))
+    named = policy(narrow).runtime_policy
+    for name in ("followup.suggest", "memory.propose", "capability.search"):
+        assert name in named
+    assert "fs.read," not in named and "turn.finish" not in named

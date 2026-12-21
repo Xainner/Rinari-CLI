@@ -414,3 +414,32 @@ def test_a_subagent_past_its_deadline_is_said_once_and_the_answer_goes(env):  # 
     assert result.content == SUMMARY and len(model.requests) == 2
     seen = " ".join(m.content or "" for m in model.requests[1].messages)
     assert "ran past its deadline and was stopped" in seen
+
+
+# -- 2026-12 review: a translation the user asked for is not rewritten ------------------
+
+TRANSLATE = "Traduce al chino el párrafo sobre los módulos y el modo multijugador"
+
+
+def test_a_translation_the_user_asked_for_goes_out_in_that_language(env):  # noqa: F811
+    """The check sent any answer in another alphabet back «in their language»,
+    so a requested translation came back in Spanish."""
+    _, loop, activity, _ = _loop(
+        env,
+        [
+            ModelResponse(content="", tool_calls=(_finish(CHINESE, call_id="f1"),)),
+            ModelResponse(content="", tool_calls=(_finish(CHINESE, call_id="f2"),)),
+        ],
+    )
+    result = loop.turn(env["ctx"], TRANSLATE)
+    assert result.content == CHINESE.strip()
+    refused = [p for name, p in activity if name == "tool.failed" and p["tool_call_id"] == "f1"]
+    assert refused and "call turn.finish again with the same answer" in refused[0]["observation"]
+
+
+def test_a_plain_answer_in_the_asked_language_may_be_sent_again_as_is(env):  # noqa: F811
+    model, loop, _, _ = _loop(env, [ModelResponse(content=CHINESE), ModelResponse(content=CHINESE)])
+    result = loop.turn(env["ctx"], TRANSLATE)
+    assert result.content == CHINESE.strip()
+    notes = [m.content or "" for m in model.requests[1].messages if m.role != "assistant"]
+    assert any("send the same answer again, unchanged" in note for note in notes)

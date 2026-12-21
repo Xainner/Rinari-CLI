@@ -1131,8 +1131,10 @@ class AgentLoop:
                     ):
                         language_asked = True
                         door_errors[call.id] = _not_finished(
-                            "the answer is not in the language the user writes in. Write it "
-                            "again, complete, in their language"
+                            "the answer is not in the language the user writes in. If they "
+                            "asked for it in this language (a translation, or to be answered "
+                            "in it), call turn.finish again with the same answer; otherwise "
+                            "write it again, complete, in their language"
                         )
                 requested_payload: dict = {
                     "tool_call_id": call.id,
@@ -2448,9 +2450,14 @@ _BUDGET_REASONS = {
 }
 
 
+# The model judges whether the language was asked for (a translation, a reply
+# in another language): no word list decides it (prompts/language.py). A
+# requested translation was rewritten in the user's language (2026-12 review).
 _LANGUAGE_REMINDER = (
     "[Runtime note, not from the user] Your last answer is not in the language the user "
-    "writes in. Write it again, complete, in the user's language. Do not explain the switch."
+    "writes in. If the user asked for it in this language (a translation, or to be answered "
+    "in it), send the same answer again, unchanged. Otherwise write it again, complete, in "
+    "the user's language. Do not explain the switch."
 )
 # Letters outside Latin that a reply to a Latin-script user should not be
 # made of: CJK, kana, hangul, Cyrillic, Arabic, Hebrew, Devanagari, Thai.

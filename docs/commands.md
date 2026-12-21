@@ -5151,7 +5151,9 @@ checklist, notes, presented files, verification, goal, memory), when another
 call of the response failed, when subagents brought back results the model has
 not read (it waits for running ones, as a plain answer does, and the results
 follow as a runtime note; 0.4.6), or once when the answer is written in another
-alphabet than the user's. With nothing `left`, the steps still `pending` or
+alphabet than the user's (the refusal lets the model send the same answer again
+when the user asked for that language, a translation for one; 0.4.6). With
+nothing `left`, the steps still `pending` or
 `in_progress` on the turn's own list are marked `completed`; a `blocked` step
 keeps its status and reason (0.4.6), so that list ends `open`.
 
