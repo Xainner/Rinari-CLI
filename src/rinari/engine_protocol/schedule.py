@@ -92,6 +92,9 @@ class ScheduleRunner:
         self._lock = threading.RLock()
         # session_id -> run_id of runs whose turn is live in this process.
         self._live: dict[str, str] = {}
+        # session_id -> the run its queue just admitted: if its row is gone when
+        # its turn starts (deleted with its task in between), the turn is cut.
+        self._admitted_runs: dict[str, str] = {}
         # run_id -> what an expired approval wanted (the run ends blocked).
         self._blocked: dict[str, str] = {}
         self._stop = threading.Event()
@@ -281,6 +284,7 @@ class ScheduleRunner:
         if self._turns.presence_asleep(session_id) and run.get("trigger") != "manual":
             self._finish(task, run_id, "blocked", reason=PRESENCE_OFF)
             return False
+        self._admitted_runs[session_id] = run_id
         return True
 
     def _owner_asked(self, origin: dict[str, Any]) -> bool:
@@ -1033,12 +1037,13 @@ class ScheduleRunner:
         run_id = origin.get("run_id") if origin.get("kind") == "schedule" else None
         if not run_id:
             return
+        admitted = self._admitted_runs.pop(session_id, None) == run_id
         run = self._repo.run(run_id)
-        if run is None or run["status"] in _ENDED:
+        if (run is None and admitted) or (run is not None and run["status"] in _ENDED):
             with contextlib.suppress(EngineProtocolError):
                 self._turns.cancel_turn(session_id, turn_id=payload.get("turn_id"))
             return
-        if run["status"] != "queued":
+        if run is None or run["status"] != "queued":
             return
         task = self._repo.get(run["task_id"])
         if task is None:
