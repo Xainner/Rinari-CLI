@@ -239,6 +239,104 @@ def test_an_owner_step_waits_for_the_owner_and_a_cancelled_run_cancels_its_erran
     assert {repo.errand(e["id"])["status"] for e in finals} == {"cancelled"}
 
 
+def _chief_review_flow(server, team):
+    flow = _flow(server, team, [{"name": "Video", "agents": ["Video"], "approval": "chief"}])
+    start = {"team_id": team["id"], "flow_id": flow["id"], "input": "Un zorro"}
+    return _ok(_call(server, "agency.flow.start", start))["run"]
+
+
+def test_a_cancelled_run_starts_no_review_and_its_delivery_cannot_go_back_to_work(
+    server, turns
+) -> None:
+    """Stop means stop (0.4.6): the chief's review that waited, and a return that
+    would have the step done again, never start after the run is cancelled."""
+    team, writer, _image, video = _studio(server)
+    run = _chief_review_flow(server, team)
+    (errand,) = _errands(server, team, run["id"])
+    chief = _post(team, writer)
+    # The chief is busy: its review of the delivery waits in its queue.
+    server._teams._live[chief] = {"kind": "mention", "team_id": team["id"], "chain_id": "c0"}
+    _finish(server, _post(team, video), "Video listo")
+    repo = server._services.ctx.team_repo
+    assert repo.errand(errand["id"])["status"] == "delivered"
+    before = len(turns)
+    cancelled = _ok(_call(server, "agency.flow.run.cancel", {"run_id": run["id"]}))["run"]
+    assert cancelled["status"] == "cancelled"
+    assert repo.errand(errand["id"])["status"] == "cancelled"
+    server._teams._live.pop(chief)
+    server._teams.tick()
+    assert turns[before:] == []
+    sent_back = _tools(server, chief)["errand.review"].handler(
+        {"errand_id": errand["id"], "accepted": False, "reason": "Otra vez"}, None
+    )
+    assert not sent_back.ok
+    server._teams.tick()
+    assert turns[before:] == []
+    assert repo.flow_run(run["id"])["status"] == "cancelled"
+
+
+def test_review_and_dispatch_look_at_the_run_before_any_turn(server, turns) -> None:
+    """Even when an errand of the run was not settled (a cancel that raced it)."""
+    team, _writer, image, video = _studio(server)
+    run = _chief_review_flow(server, team)
+    (delivered,) = _errands(server, team, run["id"])
+    _finish(server, _post(team, video), "Video listo")
+    repo = server._services.ctx.team_repo
+    waiting = server._services.teams.create_errand(
+        team["id"],
+        {"title": "Otra toma", "to_agent_id": image["id"], "production_run_id": run["id"]},
+    )
+    # The run ended while those errands stayed as they were.
+    stopped = repo.flow_run(run["id"])
+    repo.save_flow_run(run["id"], {**stopped, "status": "cancelled"})
+    before = len(turns)
+    refused = _call(
+        server,
+        "agency.errand.review",
+        {"errand_id": delivered["id"], "accepted": False, "reason": "Otra vez"},
+    )
+    assert refused["ok"] is False
+    assert repo.errand(delivered["id"])["status"] == "delivered"
+    server._teams.tick()
+    assert repo.errand(waiting["id"])["status"] == "cancelled"
+    assert [t["session_id"] for t in turns[before:]] == []
+
+
+def test_a_step_cancelled_errand_by_errand_never_leaves_the_run_running(server, turns) -> None:
+    team, _writer, image, video = _studio(server)
+    _flow(
+        server,
+        team,
+        [
+            {"name": "Tomas", "agents": ["Image", "Video"], "approval": "auto"},
+            {"name": "Montaje", "agents": ["Video"], "approval": "auto"},
+        ],
+    )
+    run = _ok(_call(server, "agency.flow.start", {"team_id": team["id"], "flow_id": "Pieza"}))[
+        "run"
+    ]
+    repo = server._services.ctx.team_repo
+    takes = {e["to_agent_id"]: e for e in _errands(server, team, run["id"])}
+    # One take delivered (and accepted on its own), the other cancelled: the run goes on.
+    _finish(server, _post(team, image), "Toma lista")
+    _ok(_call(server, "agency.errand.cancel", {"errand_id": takes[video["id"]]["id"]}))
+    assert repo.flow_run(run["id"])["step"] == 1
+    (edit,) = [e for e in _errands(server, team, run["id"]) if e["flow_step"] == 1]
+    # The only errand of the next step cancelled: nothing to hand on, the run ends.
+    _ok(_call(server, "agency.errand.cancel", {"errand_id": edit["id"]}))
+    assert repo.flow_run(run["id"])["status"] == "cancelled"
+
+
+def test_archiving_a_team_ends_its_running_flow(server, turns) -> None:
+    team, _writer, _image, video = _studio(server)
+    run = _chief_review_flow(server, team)
+    _finish(server, _post(team, video), "Video listo")
+    _ok(_call(server, "agency.team.archive", {"team_id": team["id"]}))
+    repo = server._services.ctx.team_repo
+    assert repo.flow_run(run["id"])["status"] == "cancelled"
+    assert {e["status"] for e in _errands(server, team, run["id"])} == {"cancelled"}
+
+
 def test_only_the_chief_saves_a_flow_and_any_post_starts_one(server, turns) -> None:
     team, writer, image, _video = _studio(server)
     steps = [{"name": "Uno", "agents": ["Image"]}]

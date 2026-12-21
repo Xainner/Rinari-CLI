@@ -439,9 +439,11 @@ class TeamWork:
         # run's context reaches the model when it starts (errand_context).
         body = step.get("instructions") or ""
         chief = self._board._active_chief(team)
+        made = 0
         for agent_id in step["agents"]:
             if self._repo.post(team["id"], agent_id) is None:
                 continue  # it left the team: the step goes on with the others
+            made += 1
             self._services.teams.create_errand(
                 team["id"],
                 {
@@ -455,6 +457,11 @@ class TeamWork:
                 chain_id=run["chain_id"],
                 hop=0,
             )
+        if not made:
+            # Nobody of the step is in the team any more: the run cannot go on,
+            # and it is not left running.
+            self._end(run)
+            return
         self._board.tick()
 
     def errand_context(self, errand: dict[str, Any]) -> str:
@@ -519,6 +526,12 @@ class TeamWork:
 
     def on_reviewed(self, errand: dict[str, Any]) -> None:
         """An accepted errand of a flow step: when the whole step is, the next one starts."""
+        self.step_settled(errand)
+
+    def step_settled(self, errand: dict[str, Any]) -> None:
+        """An errand of a flow step was accepted or cancelled. When none of the step
+        is left open, the next step starts; when all of it was cancelled, the run
+        has nothing to hand on and ends cancelled (never left running)."""
         run_id = errand.get("production_run_id")
         run = self._repo.flow_run(run_id) if run_id else None
         if run is None or run["status"] != "running" or errand.get("flow_step") != run["step"]:
@@ -533,6 +546,9 @@ class TeamWork:
             if item.get("production_run_id") == run["id"] and item.get("flow_step") == run["step"]
         ]
         if any(item["status"] not in ("reviewed", "cancelled") for item in step_errands):
+            return
+        if not any(item["status"] == "reviewed" for item in step_errands):
+            self._end(run)
             return
         outputs = list(run.get("outputs") or []) + [
             {
@@ -607,26 +623,29 @@ class TeamWork:
             author_kind="system",
         )
 
+    def run_active(self, errand: dict[str, Any]) -> bool:
+        """False for an errand of a flow run that no longer runs: nothing starts for it."""
+        return not self._services.teams.run_stopped(errand)
+
     def cancel_run(self, run_id: Any) -> dict[str, Any]:
+        """Stop a run: it ends cancelled first, so a review, a dispatch or a delivery
+        that comes meanwhile finds it stopped; then all of its work stops."""
         run = self._repo.flow_run(run_id) if isinstance(run_id, str) else None
         if run is None:
             raise LookupError(f"Unknown flow run: {run_id}")
         if run["status"] != "running":
             return run
-        for item in self._repo.errands(run["team_id"]):
-            if item.get("production_run_id") == run["id"] and item["status"] in (
-                "pending",
-                "in_progress",
-                "returned",
-                "blocked",
-                "delivered",
-            ):
-                self._board.errand_cancel({"errand_id": item["id"]})
+        return self._end(run)
+
+    def _end(self, run: dict[str, Any]) -> dict[str, Any]:
         now = self._clock.now()
         run = self._repo.save_flow_run(
             run["id"], {**run, "status": "cancelled", "updated_at": now, "finished_at": now}
         )
-        self._board._changed(run["team_id"], "flow")
+        try:
+            self._board.stop_run_work(run)
+        finally:
+            self._board._changed(run["team_id"], "flow")
         return run
 
     def _flow_view(self, flow: dict[str, Any]) -> dict[str, Any]:

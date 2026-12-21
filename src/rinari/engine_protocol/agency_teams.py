@@ -951,6 +951,9 @@ class AgencyTeams:
         archived = self._guard(lambda: self.teams.archive(team["id"]))
         self._halt_teams({team["id"]})
         self._drop_queues(team["id"])
+        # Its flow runs end too: never left running on an archived team.
+        for run in self._repo.flow_runs(team["id"], statuses=("running",)):
+            self.work.cancel_run(run["id"])
         # Archived wins over a stop: unarchiving resumes it ready to work.
         paused = self._pause_team_rules(team["id"], PAUSED_BY_TEAM_ARCHIVE)
         for task in self._team_rules(team["id"]):
@@ -1779,7 +1782,41 @@ class AgencyTeams:
                     self._turns.cancel_turn(errand["session_id"])
                 except Exception:  # the turn may have just ended
                     logger.info("agency errand %s: turn already over", errand["id"])
+        if cancelled["status"] == "cancelled":
+            # A flow's step with nothing left open goes on, or its run ends.
+            self.work.step_settled(cancelled)
         return {"errand": cancelled}
+
+    def stop_run_work(self, run: dict[str, Any]) -> None:
+        """A flow run ended cancelled: all of its work stops. Its errands and the
+        ones its agents left each other in its chain end cancelled (a delivered
+        one too, so nobody reviews it), the turns working in that chain are cut
+        and what was queued for it is dropped."""
+        chain = run["chain_id"]
+        now = self._clock.now()
+        # Any team: an errand left to another team keeps the run's chain.
+        for item in self._repo.errands(None, statuses=(*OPEN_STATUSES, "delivered")):
+            if item.get("production_run_id") == run["id"] or item.get("chain_id") == chain:
+                self._repo.save_errand(
+                    item["id"], {**item, "status": "cancelled", "updated_at": now}
+                )
+                if item["team_id"] != run["team_id"]:
+                    self._changed(item["team_id"], "errand")
+        with self._lock:
+            for queue in self._mentions.values():
+                queue[:] = [m for m in queue if (m.get("message") or {}).get("chain_id") != chain]
+            working = [
+                (session_id, live.get("turn_id"))
+                for session_id, live in self._live.items()
+                if live.get("chain_id") == chain
+            ]
+        for session_id, turn_id in working:
+            try:
+                self._turns.cancel_turn(session_id, turn_id=turn_id)
+            except Exception:  # it may have just ended
+                logger.info("agency run %s: turn already over", run["id"])
+        self._persist_queues()
+        self._changed(run["team_id"], "errand")
 
     def errand_retry(self, params: dict[str, Any]) -> dict[str, Any]:
         errand = self._guard(lambda: self.teams.retry(params.get("errand_id")))
@@ -2019,6 +2056,8 @@ class AgencyTeams:
         errand = self._repo.errand(mention["errand_id"])
         if errand is None or errand["status"] != "delivered":
             return  # reviewed meanwhile (the owner can), or cancelled
+        if not self.work.run_active(errand):
+            return  # its flow run was cancelled: nothing to review
         message = mention["message"]
         deliverer = self._author(message.get("agent_id"))
         prompt = self._delivery_prompt(
@@ -2223,6 +2262,13 @@ class AgencyTeams:
 
     def _start_errand(self, team: dict, post: dict, errand: dict) -> None:
         if self._busy(post["session_id"]):
+            return
+        if not self.work.run_active(errand):
+            # Its flow run was cancelled meanwhile: no turn, it ends cancelled.
+            self._repo.save_errand(
+                errand["id"], {**errand, "status": "cancelled", "updated_at": self._clock.now()}
+            )
+            self._changed(team["id"], "errand")
             return
         checks = "\n".join(f"- {one_line(item, 300)}" for item in errand.get("done_when") or [])
         returned = (
