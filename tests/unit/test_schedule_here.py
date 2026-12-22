@@ -573,6 +573,28 @@ def test_the_same_name_in_another_project_is_another_task(services, tmp_path) ->
     assert len(services.schedules.list()) == 3
 
 
+def test_asking_again_for_a_reminder_that_already_fired_switches_it_on(services) -> None:
+    """The same name changed the finished one, which stayed off: the tool gave a next
+    run and nothing would ever happen."""
+    owner = SimpleNamespace(session_id="ses_x", origin_kind="user")
+    propose = _tools(services)["schedule.propose"].handler
+    call = {"name": "Call the clinic", "kind": "reminder", "prompt": "Call the clinic"}
+    assert propose({**call, "schedule": {"kind": "once", "after": {"minutes": 5}}}, owner).ok
+    [task] = services.schedules.list()
+    services.schedules.advance(services.schedules.get(task["id"]), task["next_run_at"])
+    assert services.schedules.get(task["id"])["enabled"] is False
+    again = propose({**call, "schedule": {"kind": "once", "after": {"minutes": 9}}}, owner)
+    [task] = services.schedules.list()
+    assert again.ok and task["enabled"] is True
+    assert again.data["enabled"] is True and again.data["next_run_at"] == task["next_run_at"]
+    # One the owner paused with a stop is changed, stays off and says so.
+    services.ctx.schedule_repo.set_enabled(task["id"], False, 0.0, paused_by="agency_stop")
+    paused = propose({**call, "schedule": {"kind": "daily", "time": "09:00"}}, owner)
+    assert paused.ok and paused.data["enabled"] is False
+    assert paused.data["next_run_local"] is None and "only the owner" in paused.data["note"]
+    assert services.schedules.get(task["id"])["enabled"] is False
+
+
 def test_a_model_lists_changes_and_cancels_only_its_own_tasks(services) -> None:
     session_id = _chat(services)
     owner = SimpleNamespace(session_id=session_id, origin_kind="user")

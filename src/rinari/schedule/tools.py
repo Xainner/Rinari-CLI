@@ -223,8 +223,13 @@ def schedule_tools(host: ScheduleToolHost):
             and _place(task) == _place(args)
         ]
         if len(same) == 1 and not command:
+            # Asked for again it is on: a one-time task switches off as it fires. One a
+            # stop of the owner paused stays off until the owner resumes it.
+            stopped = bool(same[0].get("paused_by"))
             try:
-                saved = host.service.update(same[0]["id"], args)
+                saved = host.service.update(
+                    same[0]["id"], args if stopped else {**args, "enabled": True}
+                )
             except ScheduledTaskError as exc:
                 return fail(ToolErrorCode.INVALID_ARGUMENT, str(exc))
             changed(saved["id"], "updated")
@@ -234,9 +239,16 @@ def schedule_tools(host: ScheduleToolHost):
                     "status": "updated",
                     "task_id": saved["id"],
                     "description": saved.get("description") or "",
-                    "next_run_at": saved.get("next_run_at"),
-                    "next_run_local": _local(saved.get("next_run_at")),
-                    "note": "A task of yours had this name here: it was changed, not duplicated.",
+                    "enabled": saved["enabled"],
+                    "next_run_at": None if stopped else saved.get("next_run_at"),
+                    "next_run_local": None if stopped else _local(saved.get("next_run_at")),
+                    "note": "A task of yours had this name here: it was changed, not duplicated."
+                    + (
+                        " It stays off: the owner paused it with a stop and only the owner "
+                        "resumes it."
+                        if stopped
+                        else ""
+                    ),
                 },
                 origin="schedule",
             )
