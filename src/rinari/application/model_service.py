@@ -22,6 +22,7 @@ from rinari.application.model_catalog import (
     ModelCatalog,
     free_alias,
     hidden_models,
+    why_no_list,
 )
 from rinari.application.model_selection import require_selectable
 from rinari.application.provider_service import (
@@ -55,6 +56,8 @@ class RefreshResult:
     marked_unavailable: int
     discovered: int
     error: str | None = None
+    #: The kind of `error`, for whoever says it in the owner's language.
+    error_kind: str | None = None
     #: Aliases saved by `refresh(add_new=True)` for models the provider started offering.
     added: tuple[str, ...] = ()
     #: What really changed, apart from the totals above.
@@ -205,15 +208,16 @@ class ModelService:
 
     def available(self, provider_ref: str | None = None) -> dict[str, list[DiscoveredModel]]:
         """Query provider discovery without saving anything."""
-        provider = self._selected_provider(provider_ref)
+        provider = self.selected_provider(provider_ref)
         self._providers.ensure_enabled(provider)
         return {provider.alias: self.described(provider, self._read_listing(provider))}
 
     def discover(self, provider_ref: str | None = None) -> CatalogUpdate:
         """Ask a provider for its models and save what is new or different (#93)."""
-        return self.catalog.refresh(self._selected_provider(provider_ref).id, add_new=True)
+        return self.catalog.refresh(self.selected_provider(provider_ref).id, add_new=True)
 
-    def _selected_provider(self, provider_ref: str | None) -> ProviderRecord:
+    def selected_provider(self, provider_ref: str | None) -> ProviderRecord:
+        """The provider asked for, or the active one."""
         provider = self._providers.get(provider_ref) if provider_ref else self._active_provider()
         if provider is None:
             raise NotFoundError("No provider selected", hint="Pass --provider <alias>.")
@@ -474,7 +478,9 @@ class ModelService:
                 continue
             except Exception as exc:
                 error = f"{exc.__class__.__name__}: {getattr(exc, 'message', exc)}"
-                results[rec.alias] = RefreshResult(saved, 0, 0, 0, error=error)
+                results[rec.alias] = RefreshResult(
+                    saved, 0, 0, 0, error=error, error_kind=why_no_list(exc)
+                )
                 continue
             results[rec.alias] = RefreshResult(
                 saved=update.saved,
@@ -483,8 +489,8 @@ class ModelService:
                 discovered=len(update.listing.models),
                 added=update.added,
                 changes=update.changes,
-                coverage=update.listing.coverage,
-                detail=update.listing.detail,
+                coverage=update.coverage,
+                detail=update.detail,
                 revision=update.revision,
             )
         return results

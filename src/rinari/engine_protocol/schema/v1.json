@@ -63,6 +63,8 @@
     "modelCheck",
     "modelChanges",
     "modelChangeCounts",
+    "modelListUpdate",
+    "modelsChanged",
     "modelCatalogState",
     "turnTokenUsage",
     "mcpSecretState",
@@ -4372,6 +4374,94 @@
         "changed": {
           "type": "integer",
           "minimum": 0
+        }
+      }
+    },
+    "modelListUpdate": {
+      "type": "object",
+      "description": "What reading one provider's list changed, apart from its totals (model_catalog_v1): in `updates` by provider alias (model.discover, model.discovery.completed) and in each provider of model.refresh. A second reading of the same list changes nothing.",
+      "required": [
+        "coverage",
+        "detail",
+        "changes",
+        "counts",
+        "revision"
+      ],
+      "properties": {
+        "coverage": {
+          "enum": [
+            "complete",
+            "partial",
+            "estimated",
+            null
+          ],
+          "description": "How much of the account's list it was. null: there was none."
+        },
+        "detail": {
+          "type": "string",
+          "description": "Why it was not all of it, in plain English. Empty otherwise."
+        },
+        "changes": {
+          "$ref": "#/$defs/modelChanges"
+        },
+        "counts": {
+          "$ref": "#/$defs/modelChangeCounts"
+        },
+        "revision": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      }
+    },
+    "modelsChanged": {
+      "type": "object",
+      "description": "The payload of models.changed: what a client shows of the models or their providers is old and is read again. One per change, after it is saved. A list that only confirms what was there sends none.",
+      "required": [
+        "reason",
+        "revision"
+      ],
+      "properties": {
+        "reason": {
+          "type": "string",
+          "enum": [
+            "added",
+            "refreshed",
+            "renamed",
+            "hidden",
+            "checked"
+          ],
+          "description": "added: models saved. refreshed: a provider's list changed something else too. renamed. hidden: one taken out. checked: one answered for the first time, or its test went another way."
+        },
+        "revision": {
+          "type": "integer"
+        },
+        "provider_id": {
+          "type": "string"
+        },
+        "provider": {
+          "type": "string",
+          "description": "The provider's alias."
+        },
+        "model_id": {
+          "type": "string"
+        },
+        "added": {
+          "type": "object",
+          "description": "Aliases of the models saved, by provider alias.",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "changes": {
+          "$ref": "#/$defs/modelChanges"
+        },
+        "counts": {
+          "$ref": "#/$defs/modelChangeCounts"
         }
       }
     },

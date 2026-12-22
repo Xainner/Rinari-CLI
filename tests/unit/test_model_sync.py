@@ -9,9 +9,12 @@ is where the clients take their types from.
 from __future__ import annotations
 
 import json
+import threading
+import time
 from pathlib import Path
 
 import httpx
+import pytest
 
 from rinari.application.introspection import Introspection
 from rinari.engine_protocol import protocol
@@ -293,3 +296,231 @@ def test_a_revision_that_is_no_number_is_refused(server) -> None:
 
 def test_the_clients_are_told_that_this_engine_says_all_that() -> None:
     assert protocol.CAPABILITIES["model_catalog_v1"] is True
+
+
+# -- what reading a list changed ----------------------------------------------------------
+
+
+def _refreshed(server, provider: str = "main", **params) -> dict:
+    return _call(server, "model.refresh", provider=provider, **params)["providers"][provider]
+
+
+def test_a_refresh_tells_what_changed_apart_from_its_totals(services, server, lists) -> None:
+    lists.offer(["mx-a", "mx-b"])
+    _call(server, "model.refresh", provider="main", add_new=True)
+    a = _saved(services)["mx-a"].id
+    told = []
+    for offer in (["mx-b", "mx-c"], ["mx-b", "mx-c"], ["mx-a", "mx-b", "mx-c"]):
+        lists.offer(offer)
+        told.append(_refreshed(server, add_new=True))
+    c = _saved(services)["mx-c"].id
+    for result in told:
+        _fits(
+            {k: result[k] for k in SCHEMA["$defs"]["modelListUpdate"]["properties"]},
+            "modelListUpdate",
+        )
+        assert result["coverage"] == "complete" and result["detail"] == ""
+        assert result["error"] is None and result["error_kind"] is None
+    assert [result["counts"] for result in told] == [
+        {"new": 1, "unlisted": 1, "recovered": 0, "changed": 0},
+        {"new": 0, "unlisted": 0, "recovered": 0, "changed": 0},
+        {"new": 0, "unlisted": 0, "recovered": 1, "changed": 0},
+    ]
+    assert told[0]["changes"] == {"new": [c], "unlisted": [a], "recovered": [], "changed": []}
+    # The totals say how things stand, and still say it when nothing changed.
+    assert [result["marked_unavailable"] for result in told] == [1, 1, 0]
+    assert [result["saved"] for result in told] == [3, 3, 3]
+    assert told[0]["revision"] == told[1]["revision"] < told[2]["revision"]
+
+
+def test_a_refresh_that_got_no_list_tells_the_kind_of_its_failure(services, server, lists) -> None:
+    lists.offer(["mx-a"])
+    _call(server, "model.discover", provider="main")
+    lists.offer(httpx.Response(401, json={"error": {"message": "sign in again"}}))
+    failed = _refreshed(server)
+    assert failed["error_kind"] == "AUTH" and "sign in again" in failed["error"]
+    assert failed["coverage"] is None and set(failed["counts"].values()) == {0}
+    # One that is off is no failure, and nothing was asked.
+    _call(server, "provider.update", ref="main", enabled=False)
+    asked = len(lists.asked)
+    off = _refreshed(server)
+    assert (off["error"], off["error_kind"], len(lists.asked)) == ("disabled", None, asked)
+
+
+def test_the_first_list_after_an_update_is_no_news_when_it_confirms(
+    services, server, lists
+) -> None:
+    """A model saved by an earlier version has no note of being listed. That the
+    next list names it changes nothing of what the owner sees."""
+    lists.offer(["mx-a", "mx-b"])
+    _call(server, "model.discover", provider="main")
+    services.ctx.db.execute("UPDATE models SET origin = NULL, listed = NULL")
+    services.ctx.db.execute("DELETE FROM provider_catalogs")
+    before = _shown(server)
+    revision = _call(server, "model.list")["revision"]
+    server.drain_events()
+    result = _refreshed(server)
+    assert set(result["counts"].values()) == {0} and result["revision"] == revision
+    assert _news(server) == []
+    after = _shown(server)
+    assert {k: v["selection"] for k, v in after.items()} == {
+        k: v["selection"] for k, v in before.items()
+    }
+
+
+# -- a discovery that finished ---------------------------------------------------------------
+
+
+def _finished(server, job_id: str) -> dict:
+    """The payload the job ended with, whichever way."""
+    for _ in range(500):
+        for item in server.drain_events():
+            if item["event"].startswith("model.discovery.") and item["payload"]["job_id"] == job_id:
+                return {"event": item["event"], **item["payload"]}
+        time.sleep(0.01)
+    raise AssertionError("the discovery never ended")
+
+
+def _discover(server, provider: str = "main") -> dict:
+    started = _call(server, "model.discovery.start", provider=provider)
+    assert started["cached"] is False and started["status"] == "running"
+    return _finished(server, started["job_id"])
+
+
+def test_a_fresh_discovery_is_shared_and_tells_what_it_changed(services, server, lists) -> None:
+    lists.offer(["mx-a", "mx-b"])
+    done = _discover(server)
+    assert done["event"] == "model.discovery.completed"
+    assert done["added"] == {"main": ["mx-a", "mx-b"]}
+    _fits(done["updates"]["main"], "modelListUpdate")
+    assert done["updates"]["main"]["counts"]["new"] == 2
+    asked = len(lists.asked)
+    again = _call(server, "model.discovery.start", provider="main")
+    assert again["cached"] is True and again["job_id"] == done["job_id"]
+    assert [m["provider_model_id"] for m in again["providers"]["main"]] == ["mx-a", "mx-b"]
+    # By another name, and the active provider when none is named: it is the same one.
+    by_id = _call(server, "model.discovery.start", provider=services.providers.get("main").id)
+    assert by_id["job_id"] == done["job_id"]
+    services.providers.use("main")
+    assert _call(server, "model.discovery.start")["job_id"] == done["job_id"]
+    assert len(lists.asked) == asked
+
+
+def _another_key(services, server) -> None:
+    _call(server, "provider.update", ref="main", secret="sk-second-not-real")
+
+
+def _another_address(services, server) -> None:
+    _call(server, "provider.update", ref="main", endpoint=f"{catalog.HOST}/beta")
+
+
+def _off_and_on(services, server) -> None:
+    for enabled in (False, True):
+        _call(server, "provider.update", ref="main", enabled=enabled)
+
+
+def _by_hand(services, server) -> None:
+    assert _refreshed(server)["counts"]["unlisted"] == 1
+
+
+def _by_another_program(services, server) -> None:
+    assert services.models.refresh("main")["main"].changes.counts()["unlisted"] == 1
+
+
+@pytest.mark.parametrize(
+    "change", [_by_hand, _by_another_program, _another_key, _another_address, _off_and_on]
+)
+def test_an_old_discovery_never_brings_its_list_back(services, server, lists, change) -> None:
+    lists.offer(["mx-a", "mx-b"])
+    _discover(server)
+    lists.offer(["mx-b"])
+    change(services, server)
+    done = _discover(server)
+    assert [m["provider_model_id"] for m in done["providers"]["main"]] == ["mx-b"]
+    assert _shown(server)["mx-a"]["selectable"] is False
+
+
+def test_an_old_discovery_does_not_hide_that_the_list_cannot_be_read(server, lists) -> None:
+    lists.offer(["mx-a"])
+    _discover(server)
+    lists.offer(httpx.Response(503, json={"error": {"message": "busy"}}))
+    assert _refreshed(server)["error_kind"] == "SERVER_ERROR"
+    assert _discover(server)["event"] == "model.discovery.failed"
+    lists.offer(["mx-a"])
+    assert _discover(server)["event"] == "model.discovery.completed"
+
+
+def test_a_discovery_under_way_is_shared_only_while_the_setup_is_the_same(
+    services, server, lists
+) -> None:
+    held, go = threading.Event(), threading.Event()
+
+    def wait() -> None:
+        held.set()
+        assert go.wait(10)
+
+    lists.offer(["mx-old"])
+    lists.meanwhile = [wait]
+    first = _call(server, "model.discovery.start", provider="main")
+    assert held.wait(10)
+    same = _call(server, "model.discovery.start", provider="main")
+    assert (same["job_id"], same["status"]) == (first["job_id"], "running")
+    running = _call(server, "runtime.snapshot.get")["snapshot"]["model_discovery_jobs"]
+    assert [set(job) for job in running] == [{"job_id", "provider", "status", "started_at"}]
+
+    _another_key(services, server)
+    lists.offer(["mx-new"])
+    other = _call(server, "model.discovery.start", provider="main")
+    assert other["job_id"] != first["job_id"]
+    _finished(server, other["job_id"])
+    go.set()
+    # The first one found its setup gone and asked again: no list of the old account.
+    for _ in range(500):
+        if not _call(server, "runtime.snapshot.get")["snapshot"]["model_discovery_jobs"]:
+            break
+        time.sleep(0.01)
+    assert set(_saved(services)) == {"mx-new"}
+
+
+def test_a_discovery_that_failed_tells_its_kind_and_is_tried_again(server, lists) -> None:
+    lists.offer(httpx.Response(401, json={"error": {"message": "sign in again"}}))
+    failed = _discover(server)
+    assert failed["event"] == "model.discovery.failed"
+    assert failed["error"]["kind"] == "AUTH" and failed["error"]["retryable"] is True
+    lists.offer(["mx-a"])
+    assert _discover(server)["event"] == "model.discovery.completed"
+    unknown = _discover(server, "nobody")
+    assert unknown["event"] == "model.discovery.failed" and "nobody" in unknown["error"]["message"]
+
+
+def test_finished_discoveries_do_not_pile_up(server, lists, monkeypatch) -> None:
+    monkeypatch.setattr("rinari.engine_protocol.server.DISCOVERY_KEPT_S", 0)
+    lists.offer(["mx-a"])
+    for _ in range(3):
+        _discover(server)
+    assert len(server._model_jobs) == 1
+
+
+# -- what the event says -------------------------------------------------------------------------
+
+
+def test_every_change_is_told_in_the_words_of_the_schema(services, server, lists) -> None:
+    lists.offer(["mx-a", "mx-b"])
+    _call(server, "model.discover", provider="main")
+    lists.offer([{"id": "mx-a", "context_length": 128_000}])
+    _call(server, "model.refresh", provider="main")
+    _call(server, "model.alias", ref="mx-a", new_alias="favourite")
+    _call(server, "model.test", ref="mx-b")
+    _call(server, "model.remove", ref="mx-b")
+    told = _news(server)
+    assert [news["reason"] for news in told] == [
+        "added",
+        "refreshed",
+        "renamed",
+        "checked",
+        "hidden",
+    ]
+    for news in told:
+        _fits(news, "modelsChanged")
+    assert told[1]["counts"] == {"new": 0, "unlisted": 1, "recovered": 0, "changed": 1}
+    assert [news["revision"] for news in told] == sorted({news["revision"] for news in told})

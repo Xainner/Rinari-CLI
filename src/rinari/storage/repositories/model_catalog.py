@@ -14,7 +14,9 @@ class CatalogState:
     #: Goes up when the destination, the account or the credential change. It
     #: tells one setup from another without saying anything of either.
     generation: int = 0
-    #: The last query whose answer counted. They are numbered as they go out.
+    #: Queries are numbered as they go out: the last one, and the last one
+    #: whose answer counted.
+    asked: int = 0
     applied: int = 0
     #: The last query, whatever came of it.
     checked_at: str | None = None
@@ -38,6 +40,7 @@ class ModelCatalogRepository:
             return CatalogState()
         return CatalogState(
             generation=row["generation"],
+            asked=row["asked"],
             applied=row["applied"],
             checked_at=row["checked_at"],
             answered_at=row["answered_at"],

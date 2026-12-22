@@ -20,6 +20,8 @@ from typing import Any
 
 from rinari import presence, presence_messages
 from rinari.application import model_selection
+from rinari.application.model_catalog import CatalogUpdate, why_no_list
+from rinari.application.model_service import RefreshResult
 from rinari.application.project_service import default_permission
 from rinari.application.provider_service import AddProviderInput
 from rinari.application.services import ServiceContainer
@@ -74,6 +76,9 @@ from rinari.shared.errors import (
 from rinari.soul.store import SoulStore
 
 logger = logging.getLogger(__name__)
+
+#: How long a finished discovery answers for a new one, if nothing changed.
+DISCOVERY_KEPT_S = 300
 
 _TEXT_EXTENSIONS = {
     ".c",
@@ -6003,10 +6008,25 @@ class EngineServer:
 
     def _model_discover(self, params: dict[str, Any]) -> dict[str, Any]:
         # What the provider offers is saved (#93): nothing stays «por guardar».
-        update = self._services.models.discover(self._opt_str(params, "provider"))
+        return self._discovered(self._services.models.discover(self._opt_str(params, "provider")))
+
+    @staticmethod
+    def _told(read: CatalogUpdate | RefreshResult) -> dict[str, Any]:
+        """What reading a list really changed, apart from its totals, and how
+        much of the list it was."""
+        return {
+            "coverage": read.coverage,
+            "detail": read.detail,
+            "changes": read.changes.ids(),
+            "counts": read.changes.counts(),
+            "revision": read.revision,
+        }
+
+    def _discovered(self, update: CatalogUpdate) -> dict[str, Any]:
         alias = update.provider.alias
         return {
             "added": {alias: list(update.added)} if update.added else {},
+            "updates": {alias: self._told(update)},
             "providers": {
                 alias: [
                     {
@@ -6019,34 +6039,41 @@ class EngineServer:
             },
         }
 
+    def _discovery_of(self, ref: str | None) -> tuple[str, int, int] | None:
+        """The provider a discovery is about, the way it is set up now and the
+        last time it was asked. None: the discovery itself says why."""
+        try:
+            provider = self._services.models.selected_provider(ref)
+        except NotFoundError:
+            return None
+        state = self._services.ctx.catalog_repo.state(provider.id)
+        return provider.id, state.generation, state.asked
+
     def _model_discovery_start(self, params: dict[str, Any]) -> dict[str, Any]:
         provider = self._opt_str(params, "provider")
-        cache_key = provider or "*"
         now = time.time()
+        about = self._discovery_of(provider)
         with self._model_jobs_lock:
-            cached = next(
-                (
-                    job
-                    for job in reversed(list(self._model_jobs.values()))
-                    if job.get("cache_key") == cache_key
-                    and job.get("status") == "completed"
-                    and now - float(job.get("finished_at") or 0) < 300
-                ),
-                None,
-            )
-            if cached is not None:
+            self._model_jobs = {
+                key: job
+                for key, job in self._model_jobs.items()
+                if job["status"] == "running" or now - job["finished_at"] < DISCOVERY_KEPT_S
+            }
+            jobs = list(reversed(self._model_jobs.values())) if about is not None else []
+            # A finished one stands while nobody has asked again and the provider
+            # is set up the same way. After a refresh, another account or a
+            # provider turned off and on, it would bring back a list that is not
+            # true any more, or hide that it can no longer be read.
+            kept = next((job for job in jobs if job.get("answer") == about), None)
+            if kept is not None:
                 return {
-                    "job_id": cached["job_id"],
+                    "job_id": kept["job_id"],
                     "status": "completed",
                     "cached": True,
-                    "providers": cached.get("result", {}).get("providers", {}),
+                    "providers": kept["result"]["providers"],
                 }
             running = next(
-                (
-                    job
-                    for job in self._model_jobs.values()
-                    if job.get("cache_key") == cache_key and job.get("status") == "running"
-                ),
+                (job for job in jobs if job["status"] == "running" and job["setup"] == about[:2]),
                 None,
             )
             if running is not None:
@@ -6054,31 +6081,32 @@ class EngineServer:
             job_id = self._services.ctx.ids.new("job")
             self._model_jobs[job_id] = {
                 "job_id": job_id,
-                "cache_key": cache_key,
                 "provider": provider,
                 "status": "running",
                 "started_at": now,
+                "setup": about[:2] if about is not None else None,
             }
 
         def discover() -> None:
             try:
-                result = self._model_discover({"provider": provider})
-                payload = {
-                    "job_id": job_id,
-                    "provider": provider,
-                    "providers": result["providers"],
-                    "added": result.get("added", {}),
-                    "cached": False,
-                }
+                update = self._services.models.discover(provider)
+                result = self._discovered(update)
+                payload = {"job_id": job_id, "provider": provider, **result, "cached": False}
                 with self._model_jobs_lock:
                     self._model_jobs[job_id].update(
                         status="completed",
                         finished_at=time.time(),
+                        answer=(update.provider.id, update.generation, update.query),
                         result=result,
                     )
                 self._turns.emit_external(event("model.discovery.completed", payload))
             except Exception as exc:
-                error = {"code": "MODEL_DISCOVERY_FAILED", "message": str(exc), "retryable": True}
+                error = {
+                    "code": "MODEL_DISCOVERY_FAILED",
+                    "message": str(exc),
+                    "retryable": True,
+                    "kind": why_no_list(exc),
+                }
                 with self._model_jobs_lock:
                     self._model_jobs[job_id].update(
                         status="failed",
@@ -6118,6 +6146,8 @@ class EngineServer:
                 "discovered": result.discovered,
                 "added": list(result.added),
                 "error": result.error,
+                "error_kind": result.error_kind,
+                **self._told(result),
             }
         if provider is None and self._services.models.last_catalog_refresh is not None:
             return {"providers": providers, "catalog": self._services.models.last_catalog_refresh}
@@ -6145,7 +6175,7 @@ class EngineServer:
             ]
         with self._model_jobs_lock:
             snapshot["model_discovery_jobs"] = [
-                {key: value for key, value in job.items() if key not in ("cache_key", "result")}
+                {key: job[key] for key in ("job_id", "provider", "status", "started_at")}
                 for job in self._model_jobs.values()
                 if job.get("status") == "running"
             ]

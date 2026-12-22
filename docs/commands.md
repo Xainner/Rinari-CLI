@@ -877,6 +877,20 @@ old they are (the rule itself is in section 18, «Which models can be chosen»):
   `model.list` with `known_revision` answers `{models: [], revision,
   unchanged: true}` when nothing did. A client in another process than the
   change gets no event: it asks when its window comes back to the front.
+- Reading a list tells what it changed apart from its totals: `coverage`,
+  `detail` (why it was not the whole list), `changes` and `counts` `{new,
+  unlisted, recovered, changed}` (model ids, and how many) and `revision`. They
+  come in each provider of `model.refresh`, with `error_kind` beside `error`,
+  and in `updates.<alias>` of `model.discover` and `model.discovery.completed`.
+  `marked_unavailable` still counts every saved model that is missing, not only
+  the ones that left this time.
+- `models.changed` is sent once per change, after it is saved: `reason`
+  (`added`, `refreshed`, `renamed`, `hidden`, `checked`), `revision` and what it
+  is about (`provider_id`, `provider`, `model_id`, `added`, `changes`,
+  `counts`). A list that only confirms what was there sends none.
+- A finished `model.discovery.start` answers for the next one for five minutes,
+  unless the provider was asked again, set up another way or turned off and on
+  since. `model.discovery.failed` says the kind of the failure in `error.kind`.
 
 Slice 4a adds `session.history` (`ref`, `limit` 1..500 default 200):
 persisted conversation rows (`seq`, `role`, `content`, `tool_calls`),

@@ -16,7 +16,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
-from rinari.application.model_selection import answers, first_choice
+from rinari.application.model_selection import answers, first_choice, standing
 from rinari.providers.adapters.base import (
     COMPLETE,
     ESTIMATED,
@@ -79,6 +79,17 @@ class CatalogUpdate:
     revision: int = 0
     #: Whether a client that shows the models has something to reload.
     news: bool = False
+    #: Which setup of the provider answered, and which of its queries this was.
+    generation: int = 0
+    query: int = 0
+
+    @property
+    def coverage(self) -> str:
+        return self.listing.coverage
+
+    @property
+    def detail(self) -> str:
+        return self.listing.detail
 
 
 def hidden_models(ctx: AppContext, provider_id: str) -> list[str]:
@@ -300,20 +311,21 @@ class ModelCatalog:
             still = gone = 0
             news = False
             for model in saved:
+                was = standing(ctx, model, provider)
                 if model.provider_model_id in named:
                     still += 1
                     if idle:
                         continue
-                    kind, shown = _named(model, named[model.provider_model_id], listing, now)
+                    kind, moved = _named(model, named[model.provider_model_id], listing, now)
                 elif listing.coverage == COMPLETE:
                     gone += 1
                     if model.listed is False:
                         continue
-                    kind, shown = _left_out(model, now)
+                    kind, moved = _left_out(model, now)
                 else:
                     continue
                 ctx.model_repo.save_listing(model)
-                news |= shown
+                news |= moved or standing(ctx, model, provider) != was
                 if kind is not None:
                     changes[kind].append(model.id)
             added = [] if idle or not add_new else self._save_new(provider, saved, listing, now)
@@ -339,6 +351,8 @@ class ModelCatalog:
             marked_unavailable=gone,
             revision=revision,
             news=news,
+            generation=generation,
+            query=query,
         )
 
     def _save_new(
@@ -383,7 +397,8 @@ class ModelCatalog:
 def _named(
     model: ModelRecord, item: DiscoveredModel, listing: ModelListing, now: str
 ) -> tuple[str | None, bool]:
-    """The answer names it. Which change that is, and whether a client shows it."""
+    """The answer names it. Which change that is, and whether it says more of
+    the model than the date."""
     said = listing.coverage != ESTIMATED
     back = said and model.availability == "unavailable" and model.listed_at is not None
     before = (model.settings or {}).get("discovered_capabilities") or {}
@@ -391,7 +406,6 @@ def _named(
     announced = dict(item.capabilities or {}) or before
     differs = _said(announced) != _said(before)
     moved = back or differs or model.availability != item.availability
-    settled = said and model.listed is not True
     model.settings = {
         **(model.settings or {}),
         "discovered_capabilities": announced,
@@ -402,17 +416,18 @@ def _named(
         model.listed, model.listed_at, model.unlisted_at = True, now, None
     if moved:
         model.updated_at = now
-    return "recovered" if back else "changed" if differs else None, moved or settled
+    return "recovered" if back else "changed" if differs else None, moved
 
 
 def _left_out(model: ModelRecord, now: str) -> tuple[str | None, bool]:
     """A whole list does not name it."""
     offered = was_offered(model)
     model.listed, model.unlisted_at = False, now
-    if model.availability != "unavailable":
+    moved = model.availability != "unavailable"
+    if moved:
         model.availability = "unavailable"
         model.updated_at = now
-    return "unlisted" if offered else None, True
+    return "unlisted" if offered else None, moved
 
 
 def _said(capabilities: dict[str, Any]) -> dict[str, Any]:
