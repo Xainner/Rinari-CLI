@@ -18,6 +18,7 @@ import threading
 import time
 from contextlib import suppress
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -31,6 +32,7 @@ from rinari.policy.sandbox import FilesystemSandbox, ProcessLimits
 from rinari.runtime.cancellation import CancellationToken
 from rinari.shared.clock import FakeClock
 from rinari.tools.definition import ToolContext
+from rinari.tools.native import browse
 from rinari.tools.native.browse import browse_tools
 from rinari.tools.registry import ToolRegistry
 from rinari.tools.runtime import ToolRuntime
@@ -61,6 +63,7 @@ class FakeCdpServer:
         self.cdp_url = f"{self.base_url}/devtools/browser/fake"
         self._stop = threading.Event()
         self.big_html = big_html
+        self.filler = "x"
         self.targets: dict[str, dict] = {
             "t1": {"type": "page", "title": "Home", "url": "about:blank"},
             "t2": {"type": "page", "title": "Docs", "url": "https://example.com/"},
@@ -532,7 +535,7 @@ class FakeCdpServer:
             }
         if "document.documentElement" in expression:
             if self.big_html:
-                html = "<html><body>" + ("x" * 300_000) + "</body></html>"
+                html = "<html><body>" + (self.filler * 300_000) + "</body></html>"
             else:
                 html = "<html><body>fake page</body></html>"
             return {"type": "string", "value": html}
@@ -1321,6 +1324,34 @@ def test_browser_snapshot_truncated_spills_artifact(tmp_path, monkeypatch) -> No
         full_path = Path(artifact[len("file://") :])
         assert full_path.read_text(encoding="utf-8", errors="replace")
         assert result.artifacts
+        manager.close()
+    finally:
+        server.stop()
+
+
+def test_two_readings_of_the_same_second_are_two_files(tmp_path, monkeypatch) -> None:
+    """The second one was written over the first, whose address still named it."""
+    server = FakeCdpServer(big_html=True).start()
+    try:
+        monkeypatch.delenv("RINARI_BROWSER_CDP", raising=False)
+        monkeypatch.setattr(browse, "time", SimpleNamespace(time=lambda: 1_700_000_000.5))
+        manager = _manager(tmp_path)
+        manager.connect(server.base_url)
+        runtime = _runtime(tmp_path, manager=manager, network_mode="allow")
+        ctx = _ctx(tmp_path, manager=manager, network=NetworkGuard(NetworkPolicy(mode="allow")))
+        files = []
+        for letter in "ab":
+            server.filler = letter
+            result = runtime.execute("browser.snapshot", {"target_id": "t1"}, ctx)
+            assert result.ok, result.error
+            files.append(Path(result.data["artifact"][len("file://") :]))
+        assert ["a" * 50 in file.read_text(encoding="utf-8") for file in files] == [True, False]
+        assert ["b" * 50 in file.read_text(encoding="utf-8") for file in files] == [False, True]
+        captures = [
+            runtime.execute("browser.screenshot", {"target_id": "t1"}, ctx).data["artifact"]
+            for _ in range(2)
+        ]
+        assert len(set(captures)) == 2
         manager.close()
     finally:
         server.stop()

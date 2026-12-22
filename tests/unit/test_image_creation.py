@@ -308,6 +308,31 @@ def test_generate_stores_the_image_shows_it_and_records_its_cost(
     assert upscale is not None and upscale.error.details["reason"] == "OPERATION_UNSUPPORTED"
 
 
+def test_two_images_made_in_the_same_second_are_two_files(server, tmp_path, monkeypatch) -> None:
+    """The second one took the first one's file: a paid image was gone."""
+    from rinari.tools.native import image_create
+
+    pictures = [_png("gold"), _png("navy")]
+    asked = iter(pictures)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        encoded = base64.b64encode(next(asked)).decode()
+        return httpx.Response(200, json={"data": [{"b64_json": encoded}]})
+
+    _openai_images(handler, monkeypatch)
+    connector = {"id": "openai", "kind": "openai", "label": "OpenAI", "api_key": "sk-x"}
+    chosen = {"connectors": [connector], "default_connector": "openai"}
+    assert _call(server, "images.settings.set", chosen)["ok"]
+    clock = types.SimpleNamespace(strftime=lambda form: "20260101-120000")
+    monkeypatch.setattr(image_create, "time", clock)
+    ctx = _ctx(server, tmp_path, _session(server), [])
+    host = ImageHost(server._services)
+    made = [host.run("generate", {"prompt": "a moon"}, ctx).data["images"][0] for _ in pictures]
+    assert [Path(image["path"]).read_bytes() for image in made] == pictures
+    store = server._services.artifacts
+    assert [store.meta(image["uri"]).sha256 for image in made] == [i["sha256"] for i in made]
+
+
 def test_an_image_the_model_never_presents_is_shown_when_the_turn_ends(
     server, tmp_path, monkeypatch
 ) -> None:
