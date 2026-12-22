@@ -122,7 +122,10 @@ def _settings(ctx: Any) -> dict[str, Any]:
 
 
 def _save(ctx: Any, **changes: Any) -> None:
-    ctx.config_repo.set_json(SETTINGS_KEY, {**_settings(ctx), **changes}, now_iso(ctx.clock))
+    # Read and written in one piece: her own thread writes here too, and a
+    # change of the owner's in between would be lost.
+    with ctx.db.transaction():
+        ctx.config_repo.set_json(SETTINGS_KEY, {**_settings(ctx), **changes}, now_iso(ctx.clock))
 
 
 def enabled(ctx: Any) -> bool:
@@ -230,6 +233,17 @@ def set_autonomy(ctx: Any, changes: dict[str, Any]) -> dict[str, Any]:
         current["pulse_minutes"] = changes["pulse_minutes"]
     _save(ctx, autonomy=current)
     return current
+
+
+def looks_since(ctx: Any) -> str | None:
+    """Since when her periodic look (the pulse) is on, None while it is off:
+    what was kept before that is not for it."""
+    value = _settings(ctx).get("looks_since")
+    return value if isinstance(value, str) and value else None
+
+
+def set_looks_since(ctx: Any, value: str | None) -> None:
+    _save(ctx, looks_since=value)
 
 
 def in_quiet_hours(settings: dict[str, Any], minute_of_day: int) -> bool:

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import re
 import threading
 import time
 from datetime import datetime
@@ -21,6 +22,9 @@ from rinari import presence
 from rinari.application.provider_service import AddProviderInput
 from rinari.application.services import build_services
 from rinari.cli import agent_runtime
+from rinari.engine_protocol import errors
+from rinari.engine_protocol.autonomy import JUDGE_MAX_TOKENS
+from rinari.engine_protocol.errors import EngineProtocolError
 from rinari.engine_protocol.messages import event
 from rinari.engine_protocol.server import EngineServer
 from rinari.models.types import (
@@ -159,6 +163,34 @@ def _record_starts(server):
 
     server._turns.start_turn = start_turn
     return started
+
+
+def _judged(server, answer) -> list[ModelRequest]:
+    """The owner's auxiliary model answers this to every order it is asked about."""
+    asked: list[ModelRequest] = []
+
+    class _Judge:
+        model_id = "aux"
+
+        def invoke(self, request):
+            asked.append(request)
+            said = answer(request) if callable(answer) else answer
+            if isinstance(said, Exception):
+                raise said
+            return said
+
+    server._turns.autonomy.auxiliary = lambda: _Judge()
+    return asked
+
+
+def _fail(server, *titles: str) -> None:
+    for title in titles:
+        _emit(server, "turn.failed", {"session_id": _chat(server, title), "error": "x"})
+
+
+def _told(started: list[dict]) -> list[list[str]]:
+    """The chats each turn of hers was told about, in order."""
+    return [re.findall(r"^- turn\.failed «(.+?)»", s["message"], flags=re.M) for s in started]
 
 
 def _local_hour(now: float) -> int:
@@ -432,6 +464,175 @@ def test_events_that_arrive_together_go_in_one_turn(server) -> None:
     assert started[0]["activate_tools"] == ("autonomy.note",)
 
 
+def test_every_order_an_event_meets_gets_it_once(server) -> None:
+    _presence(server)
+    started = _record_starts(server)
+    autonomy = server._turns.autonomy
+    look = _order(server, text="Cuando falle un chat, mira por qué")
+    tell = _order(server, text="Avísame si falla el panel", words=["panel"])
+    other = _order(server, text="Avísame si falla el gateway", words=["gateway"])
+    _fail(server, "Panel")
+    autonomy.tick()
+    [item] = _inbox(server)
+    assert (item["status"], item["order_id"]) == ("matched", look["id"])
+    for _ in range(4):
+        autonomy.tick()
+    assert [s["origin"]["order_id"] for s in started] == [look["id"], tell["id"]]
+    assert "mira por qué" in started[0]["message"] and "falla el panel" in started[1]["message"]
+    assert _told(started) == [["Panel"], ["Panel"]]
+    # One entry for the owner, with the last thing she did about it.
+    [item] = _inbox(server)
+    actions = {action["order_id"]: action["id"] for action in _actions(server)}
+    assert (item["status"], item["order_id"]) == ("woke", tell["id"])
+    assert item["action_id"] == actions[tell["id"]]
+    orders = _ok(_call(server, "presence.orders.list"))["orders"]
+    assert [(o["id"], o["fired_count"]) for o in orders] == [
+        (look["id"], 1),
+        (tell["id"], 1),
+        (other["id"], 0),
+    ]
+
+
+def test_an_order_that_is_paused_or_gone_does_not_get_the_event(server) -> None:
+    _presence(server)
+    started = _record_starts(server)
+    autonomy = server._turns.autonomy
+    off = _order(server, text="Una que ya estaba en pausa")
+    _ok(_call(server, "presence.order.update", {"id": off["id"], "status": "paused"}))
+    first, paused, gone, last = (_order(server, text=f"La número {n}") for n in range(1, 5))
+    _fail(server, "Panel")
+    autonomy.tick()
+    _ok(_call(server, "presence.order.update", {"id": paused["id"], "status": "paused"}))
+    _ok(_call(server, "presence.order.delete", {"id": gone["id"]}))
+    for _ in range(5):
+        autonomy.tick()
+    assert [s["origin"]["order_id"] for s in started] == [first["id"], last["id"]]
+    assert _inbox(server)[0]["status"] == "woke"
+
+    # The last one left is paused: the event stays with the one that took it.
+    _ok(_call(server, "presence.order.update", {"id": last["id"], "status": "active"}))
+    _fail(server, "Otro")
+    autonomy.tick()
+    _ok(_call(server, "presence.order.update", {"id": last["id"], "status": "paused"}))
+    for _ in range(3):
+        autonomy.tick()
+    assert [s["origin"]["order_id"] for s in started[2:]] == [first["id"]]
+    item = next(item for item in _inbox(server) if item["title"] == "Otro")
+    assert (item["status"], item["order_id"]) == ("woke", first["id"])
+
+    # And with none that took it, it is kept for the owner.
+    _fail(server, "Tercero")
+    server._turns.has_active_turn = lambda _session: True
+    autonomy.tick()
+    _ok(_call(server, "presence.order.update", {"id": first["id"], "status": "paused"}))
+    server._turns.has_active_turn = lambda _session: False
+    autonomy.tick()
+    item = next(item for item in _inbox(server) if item["title"] == "Tercero")
+    assert (item["status"], item["attention"], item["action_id"]) == ("filed", "later", None)
+    assert len(started) == 3
+
+
+def test_several_events_for_several_orders_take_one_turn_each(server) -> None:
+    _presence(server)
+    started = _record_starts(server)
+    autonomy = server._turns.autonomy
+    panel = _order(server, text="Mira los paneles", words=["panel"])
+    every = _order(server, text="Mira cualquier chat")
+    _fail(server, "Otro", "Panel uno", "Panel dos")
+    for _ in range(5):
+        autonomy.tick()
+    # The oldest event goes first, and its order takes all it has waiting.
+    assert [s["origin"]["order_id"] for s in started] == [every["id"], panel["id"]]
+    assert _told(started) == [["Otro", "Panel uno", "Panel dos"], ["Panel uno", "Panel dos"]]
+    assert {item["status"] for item in _inbox(server)} == {"woke"}
+
+
+def test_what_repeats_between_two_orders_reaches_both(server) -> None:
+    """The first order took the event and the second waits: the same thing
+    again is news for the first one too, not one more on what it already saw."""
+    _presence(server)
+    started = _record_starts(server)
+    autonomy = server._turns.autonomy
+    now = time.time()
+    first, second = _order(server, text="La primera"), _order(server, text="La segunda")
+    again = {"session_id": _chat(server, "Panel"), "error": "x"}
+    _emit(server, "turn.failed", again)
+    autonomy.tick(now)
+    _emit(server, "turn.failed", again)
+    for seconds in (10, 20, 30):
+        autonomy.tick(now + seconds)
+    told = [(s["origin"]["order_id"], len(s["origin"]["events"])) for s in started]
+    assert told == [(first["id"], 1), (second["id"], 2), (first["id"], 1)]
+    seen = [
+        item
+        for order in (first, second)
+        for s in started
+        if s["origin"]["order_id"] == order["id"]
+        for item in s["origin"]["events"]
+    ]
+    assert seen[:2] == seen[2:] and len(set(seen)) == 2
+
+
+def test_what_an_order_did_not_get_before_the_brake_is_kept_for_the_owner(server) -> None:
+    _presence(server)
+    started = _record_starts(server)
+    autonomy = server._turns.autonomy
+    _order(server, text="La primera")
+    _order(server, text="La segunda")
+    _fail(server, "Panel")
+    autonomy.tick()
+    _ok(_call(server, "presence.set", {"autonomy": {"paused": True}}))
+    autonomy.tick()
+    [item] = _inbox(server)
+    assert (item["status"], item["attention"]) == ("filed", "later")
+    _ok(_call(server, "presence.set", {"autonomy": {"paused": False}}))
+    autonomy.tick()
+    assert len(started) == 1
+
+
+def test_two_orders_take_an_event_in_two_turns_of_hers(server, monkeypatch) -> None:
+    """The same, with her conversation really running."""
+    script = _Script([_text("Falló el build."), _text("Te aviso: falló el panel.")])
+    monkeypatch.setattr(agent_runtime, "_caller_for", script.caller)
+    presence_id = _presence(server)
+    autonomy = server._turns.autonomy
+    look = _order(server, text="Cuando falle un chat, mira por qué")
+    tell = _order(server, text="Avísame si falla el panel")
+    _fail(server, "Panel")
+    _wait(lambda: [a["status"] for a in _actions(server)] == ["done", "done"], tick=autonomy.tick)
+    _wait(_idle(server, presence_id))
+    asked = [
+        [m.content for m in request.messages if "a standing order of" in str(m.content)]
+        for request in script.requests
+    ]
+    assert [len(wakes) for wakes in asked] == [1, 2]
+    assert look["text"] in asked[0][-1] and tell["text"] in asked[1][-1]
+    summaries = {action["order_id"]: action["summary"] for action in _actions(server)}
+    assert summaries == {
+        look["id"]: "Falló el build.",
+        tell["id"]: "Te aviso: falló el panel.",
+    }
+    assert [item["status"] for item in _inbox(server)] == ["woke"]
+
+
+def test_each_order_is_judged_by_its_own_words(server) -> None:
+    _presence(server)
+    started = _record_starts(server)
+    _order(server, text="Solo si es el gateway")
+    any_chat = _order(server, text="Cualquier chat")
+    asked = _judged(
+        server,
+        lambda request: SimpleNamespace(
+            content="YES" if "Cualquier chat" in request.messages[-1].content else "NO"
+        ),
+    )
+    _fail(server, "Panel")
+    for _ in range(3):
+        server._turns.autonomy.tick()
+    assert [s["origin"]["order_id"] for s in started] == [any_chat["id"]]
+    assert len(asked) == 2  # once for each order, not again at every pass
+
+
 def test_the_auxiliary_model_confirms_the_order(server) -> None:
     presence_id = _presence(server)
     started = _record_starts(server)
@@ -457,6 +658,63 @@ def test_the_auxiliary_model_confirms_the_order(server) -> None:
     assert sessions == [presence_id, presence_id]
     # A pause she remembers was lifted: the wake says autonomy is on.
     assert "Your autonomy is on" in started[0]["message"]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    ["YES", "yes.", "**Yes**", "__YES__", "YES, the order is about any chat and has no limits."],
+)
+def test_a_clear_yes_wakes_her(server, answer) -> None:
+    _presence(server)
+    started = _record_starts(server)
+    _order(server)
+    asked = _judged(server, SimpleNamespace(content=answer, stop_reason=StopReason.END_TURN))
+    _fail(server, "Panel")
+    server._turns.autonomy.tick()
+    assert len(started) == 1
+    # A model that thinks first needs room to get to its answer.
+    assert asked[0].max_tokens == JUDGE_MAX_TOKENS >= 1024
+
+
+@pytest.mark.parametrize(
+    ("content", "stop"),
+    [
+        ("NO", StopReason.END_TURN),
+        ("", StopReason.END_TURN),
+        (None, StopReason.END_TURN),
+        (" \n", StopReason.END_TURN),
+        ("UNKNOWN", StopReason.END_TURN),
+        ("I cannot tell from the title.", StopReason.END_TURN),
+        ("YES or NO", StopReason.END_TURN),
+        ("YES/NO", StopReason.END_TURN),
+        ("Yesterday it failed too", StopReason.END_TURN),
+        ("Hard to say YES", StopReason.END_TURN),
+        # It spent its limit thinking, or was cut while it answered.
+        ("", StopReason.MAX_TOKENS),
+        ("YES, although", StopReason.MAX_TOKENS),
+    ],
+)
+def test_without_a_clear_yes_the_event_is_kept_for_the_owner(server, content, stop) -> None:
+    _presence(server)
+    started = _record_starts(server)
+    _order(server)
+    _judged(server, SimpleNamespace(content=content, stop_reason=stop))
+    _fail(server, "Panel")
+    for _ in range(2):
+        server._turns.autonomy.tick()
+    assert started == []
+    [item] = _inbox(server)
+    assert (item["status"], item["attention"], item["order_id"]) == ("filed", "later", None)
+
+
+def test_when_the_auxiliary_model_fails_the_orders_words_decide(server) -> None:
+    _presence(server)
+    started = _record_starts(server)
+    _order(server, words=["panel"])
+    _judged(server, RuntimeError("the provider is down"))
+    _fail(server, "Panel", "Otro")
+    server._turns.autonomy.tick()
+    assert _told(started) == [["Panel"]]
 
 
 # -- who may do what ----------------------------------------------------------------------
@@ -738,6 +996,106 @@ def test_the_pulse_wakes_her_only_with_something_kept(server) -> None:
     autonomy.tick(now + 17 * 60)
     autonomy.tick(now + 33 * 60)
     assert len(started) == 1 and started[0]["origin"]["trigger"] == "pulse"
+
+
+MINUTE = 60.0
+
+
+def _pulse_on(server, now: float, minutes: int = 15) -> None:
+    _ok(_call(server, "presence.set", {"autonomy": {"pulse_minutes": minutes}}))
+    server._turns.autonomy.tick(now)
+
+
+def test_what_does_not_fit_in_a_look_comes_in_the_next_one(server) -> None:
+    _presence(server)
+    started = _record_starts(server)
+    autonomy = server._turns.autonomy
+    now = time.time()
+    _pulse_on(server, now)
+    names = [f"Chat {n:02}" for n in range(1, 44)]
+    _fail(server, *names)
+    for minutes in (1, 16, 32, 48, 64):
+        autonomy.tick(now + minutes * MINUTE)
+    # In the order they came in (they all came in the same instant), once each.
+    assert _told(started) == [names[:20], names[20:40], names[40:]]
+    left = [re.findall(r"^(\d+) more are kept", s["message"], flags=re.M) for s in started]
+    assert left == [["23"], ["3"], []]
+
+
+def test_what_comes_in_with_a_look_is_shown_once(server) -> None:
+    _presence(server)
+    started = _record_starts(server)
+    autonomy = server._turns.autonomy
+    now = time.time()
+    _pulse_on(server, now)
+    _fail(server, "Panel")
+    # Kept and shown in the same pass, so it is as new as the look itself.
+    for minutes in (16, 32, 48):
+        autonomy.tick(now + minutes * MINUTE)
+    assert _told(started) == [["Panel"]]
+
+
+def test_a_look_that_does_not_start_loses_nothing(server) -> None:
+    _presence(server)
+    started = _record_starts(server)
+    begin = server._turns.start_turn
+    autonomy = server._turns.autonomy
+    now = time.time()
+    _pulse_on(server, now)
+    _fail(server, "Panel")
+    autonomy.tick(now + 1 * MINUTE)
+
+    def closed(*_args, **_kwargs):
+        raise EngineProtocolError(errors.SESSION_CLOSED, "closed")
+
+    server._turns.start_turn = closed
+    autonomy.tick(now + 16 * MINUTE)
+    server._turns.start_turn = begin
+    for minutes in (32, 48):
+        autonomy.tick(now + minutes * MINUTE)
+    assert _told(started) == [["Panel"]]
+
+
+def test_what_was_left_for_the_next_look_outlives_a_restart(server, services, tmp_path) -> None:
+    _presence(server)
+    started = _record_starts(server)
+    now = time.time()
+    _pulse_on(server, now)
+    names = [f"Chat {n:02}" for n in range(1, 24)]
+    _fail(server, *names)
+    for minutes in (1, 16):
+        server._turns.autonomy.tick(now + minutes * MINUTE)
+    again = EngineServer(services, user_home=tmp_path / "home")
+    try:
+        after = _record_starts(again)
+        for minutes in (20, 36, 52):
+            again._turns.autonomy.tick(now + minutes * MINUTE)
+    finally:
+        again.close()
+    assert _told(started) == [names[:20]]
+    assert _told(after) == [names[20:]]
+
+
+def test_a_look_is_for_what_was_kept_while_it_is_on(server) -> None:
+    _presence(server)
+    started = _record_starts(server)
+    autonomy = server._turns.autonomy
+    now = time.time()
+    _fail(server, "Antes")
+    autonomy.tick(now)
+    _pulse_on(server, now + 1 * MINUTE)
+    autonomy.tick(now + 17 * MINUTE)
+    assert started == []
+    _fail(server, "Durante")
+    autonomy.tick(now + 18 * MINUTE)
+    # Off and on again: it starts over from that moment.
+    _pulse_on(server, now + 19 * MINUTE, minutes=0)
+    _pulse_on(server, now + 20 * MINUTE)
+    autonomy.tick(now + 36 * MINUTE)
+    assert started == []
+    _fail(server, "Después")
+    autonomy.tick(now + 52 * MINUTE)
+    assert _told(started) == [["Después"]]
 
 
 def test_her_own_notes_never_wake_her_pulse(server) -> None:

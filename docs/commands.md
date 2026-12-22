@@ -5647,13 +5647,19 @@ standing order of the owner's asks for it. Without an order she never acts.
   event, title and detail hold all the words (case and accents aside). When
   the owner set an auxiliary model, it confirms with YES/NO that the events
   meet the order's text: it reads what each category means and judges only
-  how the order narrows it. When there is none, or it fails, the categories
-  and words decide.
+  how the order narrows it. Only a clear YES counts: with an answer that is
+  empty, cut or anything else the event is kept for the owner, as with a NO.
+  When there is no auxiliary model, or it fails, the categories and words
+  decide.
 - **Waking.** Events that meet an active order start a turn in her
   conversation, all at once (up to 20), with `origin {kind: automation,
   source: autonomy, action_id, order_id, trigger: order, events: [inbox
   ids]}` and `autonomy.note` loaded. The message tells her that her autonomy
   is on, because a pause she remembers may have been lifted from the app.
+  - An event that meets several orders goes to each of them once, a turn for
+    each. An order paused or removed before its turn is skipped. The item is
+    one: `matched` until the last of them, and its `order_id` and `action_id`
+    are those of the last one that took it.
   - If she is busy they wait (`matched`): she never cuts into another turn.
   - At most 10 wakes an hour.
   - Paused, with the mode off or with the day's cap reached, they are kept
@@ -5696,7 +5702,9 @@ standing order of the owner's asks for it. Without an order she never acts.
   - No caps by default.
 - **Pulse.** `pulse_minutes` (0, 15, 30, 60, 120, 240; 0 by default) wakes
   her every so often with what was kept for the owner (`now` or `later`)
-  since the last pulse, and only if there is something (`trigger: pulse`).
+  while it is on and she has not seen yet, oldest first, and only if there is
+  something (`trigger: pulse`). Up to 20 at a time: the message tells her how
+  many are left, and those come in the next one, also after a restart.
 
 Methods:
 
