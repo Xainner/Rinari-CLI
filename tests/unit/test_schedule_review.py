@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import io
+import json
 import threading
+from datetime import datetime
 
 import pytest
 
@@ -123,3 +125,42 @@ def test_a_task_that_always_fails_does_not_grow_without_end(server, monkeypatch)
     assert all("the error" in item["text"] for item in kept)
     assert all(len(item["text"]) > 10_000 for item in kept[:3])
     assert all(item["cut"] and len(item["text"]) < 2100 for item in kept[3:])
+
+
+def _local(text: str) -> float:
+    return datetime.fromisoformat(text).astimezone().timestamp()
+
+
+# `planned` earlier than the rule reads now: worked out in a zone east of this one.
+@pytest.mark.parametrize(
+    ("schedule", "planned", "then"),
+    [
+        ({"kind": "once", "at": "2026-03-10T08:00"}, "2026-03-10T02:00", None),
+        ({"kind": "daily", "time": "08:00"}, "2026-03-10T07:00", "2026-03-11T08:00"),
+        ({"kind": "daily", "time": "08:00"}, "2026-03-10T02:00", "2026-03-11T08:00"),
+        ({"kind": "cron", "expr": "0 8 * * *"}, "2026-03-10T07:00", "2026-03-11T08:00"),
+        ({"kind": "cron", "expr": "0 9,17 * * *"}, "2026-03-10T08:00", "2026-03-10T17:00"),
+        # Moved east: what is still ahead by this clock was never run.
+        ({"kind": "cron", "expr": "0 9,17 * * *"}, "2026-03-10T12:00", "2026-03-10T17:00"),
+        ({"kind": "daily", "time": "08:00"}, "2026-03-10T11:00", "2026-03-11T08:00"),
+    ],
+)
+def test_the_same_local_time_does_not_run_twice_after_a_zone_change(
+    server, schedule, planned, then
+) -> None:
+    task = _ok(
+        _call(server, "schedule.create", {"task": _task(kind="reminder", schedule=_later())})
+    )["task"]
+    due = _local(planned)
+    server._services.ctx.db.execute(
+        "UPDATE scheduled_tasks SET schedule_json = ?, next_run_at = ? WHERE id = ?",
+        (json.dumps(schedule), due, task["id"]),
+    )
+    row = server._services.ctx.schedule_repo.get(task["id"])
+    moved = server._services.schedules.advance(row, due + 2)
+    assert moved["next_run_at"] == (None if then is None else _local(then))
+    assert moved["enabled"] is (then is not None)
+
+
+def _later() -> dict:
+    return {"kind": "once", "after": {"minutes": 5}}

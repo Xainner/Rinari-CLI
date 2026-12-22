@@ -19,6 +19,7 @@ from rinari.schedule.rules import (
     Schedule,
     ScheduleError,
     describe,
+    following,
     last_due,
     next_run,
     parse_schedule,
@@ -649,6 +650,6 @@ class ScheduleService:
         as it is now, None when it was removed meanwhile.
         """
         planned = task["next_run_at"]
-        upcoming = next_run(self._schedule(task), after, planned)
+        upcoming = following(self._schedule(task), planned, after)
         self._repo.move_on(task["id"], planned, upcoming, self._clock.now())
         return self._repo.get(task["id"])

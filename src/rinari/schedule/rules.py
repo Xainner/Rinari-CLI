@@ -38,6 +38,8 @@ MAX_INTERVAL_SECONDS = 7 * 24 * 3600
 # A run that was due while the app was closed still runs when it comes back,
 # but not a stale one: after this it is recorded as skipped.
 CATCH_UP_WINDOW_S = 12 * 3600
+# The furthest a change of zone is looked for in a time worked out before it (`following`).
+_ZONE_SHIFT_S = 12 * 3600
 
 _TIME = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 KINDS = ("once", "interval", "daily", "weekly", "cron")
@@ -209,6 +211,25 @@ def next_run(schedule: Schedule, after: float, planned: float | None = None) -> 
         if due > after:
             return due
     return None  # unreachable for valid daily/weekly schedules
+
+
+def following(schedule: Schedule, planned: float, after: float) -> float | None:
+    """The time after the one a task was due at (`planned`), seen at `after`.
+
+    A time runs once: a one-time schedule has no other, whatever its date reads as now.
+    A daily or cron time worked out before the system's zone moved west reads an hour or
+    more early by this clock, with the same time of the rule still ahead: that one was
+    this run. A rule that comes round often enough to match either way is left alone.
+    """
+    if schedule.kind == "once":
+        return None
+    if schedule.kind != "interval" and next_run(schedule, planned - 1) != planned:
+        ahead = next_run(schedule, planned)
+        if ahead is not None and ahead - planned <= _ZONE_SHIFT_S:
+            # Unless a time of the rule is just as near behind.
+            if next_run(schedule, planned - (ahead - planned)) == ahead:
+                after = max(after, ahead)
+    return next_run(schedule, after, planned)
 
 
 def times_before(schedule: Schedule, first: float, until: float, most: int = 1000) -> int:
