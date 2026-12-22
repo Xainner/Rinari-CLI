@@ -14,6 +14,7 @@ import logging
 import secrets
 import threading
 import time
+from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 
@@ -2642,9 +2643,16 @@ class EngineServer:
         return {"checklist": done.as_dict() if done is not None else None}
 
     def _session_model_set(self, params: dict[str, Any]) -> dict[str, Any]:
+        from rinari.application.model_selection import require_selectable
+
         ref = self._need_str(params, "ref")
         model_ref = self._need_str(params, "model")
         provider_ref = self._opt_str(params, "provider")
+        ctx = self._services.ctx
+        chosen = ctx.model_repo.get(model_ref)
+        if chosen is not None and chosen.id != self._services.sessions.show(ref).model_id:
+            # The one it has stays its own even if its provider dropped it.
+            require_selectable(ctx, chosen, ctx.provider_repo.get(chosen.provider_id))
         record = self._services.sessions.set_model(ref, model_ref, provider_ref)
         model = self._services.models.resolve(record.model_id)
         self._turns.emit_external(
@@ -3698,9 +3706,10 @@ class EngineServer:
             effort = None
         # Strict at config time: no dangling aliases, no tool-less models.
         # (Spawn time stays lenient so stale assignments degrade, never break.)
+        held = self._services.agent_configs.get(definition.name)
         for alias in (model, fallback):
             if alias:
-                self._check_agent_model(alias)
+                self._check_agent_model(alias, (held.model, held.fallback))
         assignment = self._services.agent_configs.set(
             definition.name,
             model=model,
@@ -3721,10 +3730,15 @@ class EngineServer:
             }
         }
 
-    def _check_agent_model(self, alias: str) -> None:
+    def _check_agent_model(self, alias: str, held: Collection[str | None] = ()) -> None:
+        """`held`: the models it already had, which are not chosen again here."""
+        from rinari.application.model_selection import require_selectable
+
         models = self._services.models
         record = models.resolve(alias)
         provider = self._services.providers.get(record.provider_id)
+        if alias not in held:
+            require_selectable(self._services.ctx, record, provider)
         router = ModelRouter(self._services.providers, models)
         if not router.capabilities(provider, record.id).tool_calls:
             raise EngineProtocolError(
@@ -4746,7 +4760,10 @@ class EngineServer:
             for key in ("name", "description", "soul_id", "agents")
             if key in params
         }
-        self._check_bundle_agents(changes.get("agents"))
+        had = self._bundles().get(bundle_id).agents.values()
+        self._check_bundle_agents(
+            changes.get("agents"), {a.get(key) for a in had for key in ("model", "fallback")}
+        )
         bundle = self._bundles().update(bundle_id, **changes)
         self._emit_profiles_changed(bundle.id, "updated")
         return {"profile": bundle.to_summary()}
@@ -4778,7 +4795,7 @@ class EngineServer:
         )
         return {"active_id": bundle.id, "previous_id": previous, "profile": bundle.to_summary()}
 
-    def _check_bundle_agents(self, agents: Any) -> None:
+    def _check_bundle_agents(self, agents: Any, held: Collection[str | None] = ()) -> None:
         """A profile's agents map names known agents and saved models."""
         if not isinstance(agents, dict) or not agents:
             return
@@ -4789,7 +4806,7 @@ class EngineServer:
             for key in ("model", "fallback"):
                 alias = (assignment or {}).get(key) if isinstance(assignment, dict) else None
                 if alias:
-                    self._check_agent_model(alias)
+                    self._check_agent_model(alias, held)
 
     # -- projects with several folders ---------------------------------------------
 

@@ -114,7 +114,9 @@ def new_setup(db: Database, provider_id: str, *, same_account: bool) -> None:
         )
         db.execute(
             "UPDATE models SET listed = NULL, unlisted_at = NULL, check_kind = NULL, "
-            "check_at = NULL, check_error = NULL, answered_at = NULL WHERE provider_id = ?",
+            "check_at = NULL, check_error = NULL, answered_at = NULL, "
+            "availability = CASE availability WHEN 'available' THEN 'unknown' "
+            "ELSE availability END WHERE provider_id = ?",
             (provider_id,),
         )
         catalog_changed(db)

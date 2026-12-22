@@ -62,8 +62,13 @@ def settings(services):
 def specialist(services, main, config):
     if not config.get("model_id"):
         return None
+    from rinari.application.model_selection import selectable
+
     model = services.models.resolve(config["model_id"])
-    return ModelCaller(main.router, services.providers.get(model.provider_id), model.id)
+    provider = services.providers.get(model.provider_id)
+    if not selectable(services.ctx, model, provider):
+        return None
+    return ModelCaller(main.router, provider, model.id)
 
 
 def configure(services, value):
@@ -88,12 +93,15 @@ def configure(services, value):
     if config["mode"] == "dedicated" and not config["model_id"]:
         raise ValueError("Select a visual model")
     if config["model_id"]:
+        from rinari.application.model_selection import require_selectable
         from rinari.models.router import ModelRouter
 
         model = services.models.resolve(config["model_id"])
-        caps = ModelRouter(services.providers, services.models).capabilities(
-            services.providers.get(model.provider_id), model.id
-        )
+        provider = services.providers.get(model.provider_id)
+        if model.id != settings(services).get("model_id"):
+            # Only a new choice: this also saves what was learned of any model.
+            require_selectable(services.ctx, model, provider)
+        caps = ModelRouter(services.providers, services.models).capabilities(provider, model.id)
         if config["model_overrides"].get(config["model_id"], caps.vision) is False:
             raise ValueError("This model explicitly declares no vision support")
         config["model_id"] = model.id

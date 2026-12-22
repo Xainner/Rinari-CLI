@@ -34,10 +34,15 @@ def save(services, value):
         or not 1 <= value["compact_at_percent"] <= 100
     ):
         raise ConfigurationError("Specify enabled and compact_at_percent (1-100).")
+    stored = load(ctx := services.ctx)
     model_id = value.get("model_id")
     if model_id:
-        model_id = services.models.resolve(model_id).id
-    stored = load(ctx := services.ctx)
+        from rinari.application.model_selection import require_selectable
+
+        model = services.models.resolve(model_id)
+        if model.id != stored["model_id"]:
+            require_selectable(ctx, model, ctx.provider_repo.get(model.provider_id))
+        model_id = model.id
     # A client that does not know these fields (an older app) keeps what is set.
     limit = value.get("compact_at_tokens", stored["compact_at_tokens"])
     if limit is not None and (type(limit) is not int or limit < MIN_COMPACT_AT_TOKENS):
@@ -214,6 +219,7 @@ def summarizer(ctx, caller):
             if auxiliary is not None:
                 return auxiliary
         return main
+    from rinari.application.model_selection import selectable
     from rinari.runtime.model_caller import ModelCaller
 
     model = ctx.model_repo.get(ref)
@@ -222,4 +228,7 @@ def summarizer(ctx, caller):
             "Configured context summarizer is unavailable. Select a model in Settings."
         )
     provider = ctx.provider_repo.get(model.provider_id)
+    if not selectable(ctx, model, provider):
+        # Gone from its provider, or turned off: the conversation's own writes it.
+        return main
     return ModelCaller(main.router, provider, model.id)

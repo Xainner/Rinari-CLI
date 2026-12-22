@@ -305,13 +305,17 @@ def speak(services: Any, text: str, *, transports: dict[str, Any] | None = None)
     else:
         if not ref:
             raise SpeakError("SETUP", f"Choose an OpenAI connection in {where}.")
+        problem = "has no key"
         try:
             provider = settings.provider("gpt-live", ref)
-            secret = services.providers.resolve_secret(provider)
+            if getattr(provider, "enabled", True):
+                secret = services.providers.resolve_secret(provider)
+            else:
+                secret, problem = None, "is turned off"
         except Exception:
             secret = None
         if not secret:
-            raise SpeakError("SETUP", f"The OpenAI connection in {where} has no key.")
+            raise SpeakError("SETUP", f"The OpenAI connection in {where} {problem}.")
         voice, note = realtime_voice(chosen)
         try:
             pcm = realtime_speak(secret, voice, text, connect=transports.get("connect"), home=home)

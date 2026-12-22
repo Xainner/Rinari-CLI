@@ -121,6 +121,7 @@ class ChatHands:
 
     def open(self, watcher: str, args: dict[str, Any]) -> dict[str, Any]:
         from rinari import presence
+        from rinari.application.model_selection import answers, require_selectable
 
         title = " ".join(str(args.get("title") or "").split())
         message = str(args.get("message") or "").strip()
@@ -131,6 +132,9 @@ class ChatHands:
         if args.get("model"):
             model = self._services.models.resolve(
                 str(args["model"]).strip(), str(args.get("provider") or "").strip() or None
+            )
+            require_selectable(
+                self._services.ctx, model, self._services.providers.get(model.provider_id)
             )
         params: dict[str, Any] = {"title": title}
         project = None
@@ -167,7 +171,7 @@ class ChatHands:
         if model is not None:
             provider = self._services.providers.get(model.provider_id)
             result["model"] = f"{provider.alias}/{model.alias}"
-            if model.availability == "unavailable":
+            if model.availability == "unavailable" and not answers(model):
                 result["note"] += (
                     " Its provider did not list this model at the last refresh: if the "
                     "chat's turn fails, the model is not being served."

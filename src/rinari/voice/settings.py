@@ -146,7 +146,7 @@ class VoiceSettings:
         product = spec.product
         return [
             {"id": p.id, "name": p.alias}
-            for p in self.services.providers.list()
+            for p in self.services.providers.list(include_disabled=False)
             if product_for(p) == product and p.auth_method == "api-key"
         ]
 
@@ -203,7 +203,14 @@ class VoiceSettings:
                 raise InvalidUsageError("Invalid provider_id.")
             value["provider_id"] = self.provider(value["layer"], value["provider_id"]).id
         if value["brain_model_id"] is not None:
-            value["brain_model_id"] = self.services.models.resolve(value["brain_model_id"]).id
+            from rinari.application.model_selection import require_selectable
+
+            brain = self.services.models.resolve(value["brain_model_id"])
+            if brain.id != current["brain_model_id"]:
+                require_selectable(
+                    self.services.ctx, brain, self.services.providers.get(brain.provider_id)
+                )
+            value["brain_model_id"] = brain.id
         if "notes" in patch:
             value["notes"] = self._notes(patch["notes"])
         reasoning = value["brain_reasoning"]

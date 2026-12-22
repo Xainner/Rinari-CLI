@@ -23,6 +23,7 @@ from rinari.application.model_catalog import (
     free_alias,
     hidden_models,
 )
+from rinari.application.model_selection import require_selectable
 from rinari.application.provider_service import (
     KEY_ACTIVE_MODEL,
     KEY_ACTIVE_PROVIDER,
@@ -340,7 +341,7 @@ class ModelService:
     def use(self, ref: str, provider_ref: str | None = None) -> ResolvedModel:
         record = self.resolve(ref, provider_ref)
         provider = self._providers.get(record.provider_id)
-        self._providers.ensure_enabled(provider, record.alias)
+        require_selectable(self._ctx, record, provider)
         active_id = self._ctx.config_repo.get(KEY_ACTIVE_PROVIDER)
         switched = active_id != provider.id
         now = self._now()
@@ -360,6 +361,7 @@ class ModelService:
     def set_provider_default(self, provider_ref: str, model_ref: str) -> ModelRecord:
         model = self.resolve(model_ref, provider_ref)
         provider = self._providers.get(provider_ref)
+        require_selectable(self._ctx, model, provider)
         with self._ctx.db.transaction():
             provider.default_model_id = model.id
             provider.updated_at = self._now()
@@ -375,11 +377,7 @@ class ModelService:
         )
         if provider is None:
             return None
-        fallback = (
-            self._ctx.model_repo.get(provider.default_model_id)
-            or self._ctx.model_repo.get(provider.last_used_model_id)
-            or next(iter(self._ctx.model_repo.list(provider.id)), None)
-        )
+        fallback = self._providers.default_model(provider)
         now = self._now()
         if fallback is None:
             self._ctx.config_repo.delete(KEY_ACTIVE_MODEL)

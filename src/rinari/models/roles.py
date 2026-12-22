@@ -33,6 +33,7 @@ def get_roles(ctx) -> dict[str, Any]:
 def set_roles(ctx, models, **changes: Any) -> dict[str, Any]:
     """Set any of fallback, auxiliary (a model alias or id, None clears) and
     auxiliary_compaction (bool)."""
+    from rinari.application.model_selection import require_selectable
     from rinari.storage.records import ConfigValue
 
     stamp = now_iso(ctx.clock)
@@ -44,6 +45,8 @@ def set_roles(ctx, models, **changes: Any) -> dict[str, Any]:
             ctx.config_repo.delete(key)
             continue
         model = models.resolve(str(ref))
+        if model.id != ctx.config_repo.get(key):
+            require_selectable(ctx, model, ctx.provider_repo.get(model.provider_id))
         ctx.config_repo.set(ConfigValue(key=key, value=model.id, updated_at=stamp))
     if "auxiliary_compaction" in changes:
         value = "true" if changes["auxiliary_compaction"] else "false"
@@ -54,7 +57,9 @@ def set_roles(ctx, models, **changes: Any) -> dict[str, Any]:
 
 
 def role_caller(ctx, router, role: str, *, exclude_model_id: str | None = None):
-    """A ModelCaller for the model of `role`, or None (unset, gone, or the same model)."""
+    """A ModelCaller for the model of `role`, or None: unset, removed, no longer
+    listed, not fit for it, of a provider turned off, or the same model."""
+    from rinari.application.model_selection import choice
     from rinari.runtime.model_caller import ModelCaller
 
     model_id = get_roles(ctx).get(role)
@@ -64,7 +69,7 @@ def role_caller(ctx, router, role: str, *, exclude_model_id: str | None = None):
     if model is None:
         return None
     provider = ctx.provider_repo.get(model.provider_id)
-    if provider is None or not provider.enabled:
+    if not choice(ctx, model, provider, role).usable:
         return None
     return ModelCaller(router, provider, model.id)
 

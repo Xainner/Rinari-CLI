@@ -16,6 +16,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
+from rinari.application.model_selection import answers, first_choice
 from rinari.providers.adapters.base import (
     COMPLETE,
     ESTIMATED,
@@ -106,14 +107,6 @@ def was_offered(model: ModelRecord) -> bool:
     if model.availability == "unknown":
         return model.listed_at is not None
     return model.availability == "available"
-
-
-def answers(model: ModelRecord) -> bool:
-    """Whether it answered a real call, and has since its provider stopped
-    listing it. A list can be wrong about a model. An answer cannot."""
-    if model.answered_at is None:
-        return False
-    return model.unlisted_at is None or model.answered_at > model.unlisted_at
 
 
 class _Flight:
@@ -369,10 +362,13 @@ class ModelCatalog:
             )
             ctx.model_repo.insert(record)
             added.append(record)
-        if added and provider.default_model_id is None:
-            provider.default_model_id = added[0].id
-            provider.updated_at = now
-            ctx.provider_repo.update(provider)
+        if provider.default_model_id is None:
+            # Not whichever comes first: that can be one that makes images.
+            default = first_choice(ctx, provider, added)
+            if default is not None:
+                provider.default_model_id = default.id
+                provider.updated_at = now
+                ctx.provider_repo.update(provider)
         return added
 
 
