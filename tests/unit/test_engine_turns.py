@@ -2751,12 +2751,12 @@ def test_a_waiting_approval_the_new_permissions_refuse_is_withdrawn(
             )
         )["ok"]
         resolved = _wait_event(server, sid, "approval.resolved")["payload"]
+        _collect_until(server, sid)  # the turn goes on, and ends by itself
     finally:
         server.handle_line(_req("live-w-x", "session.turn.cancel", {"session_id": sid}))
     assert resolved["approval_id"] == asked["approval_id"]
     assert resolved["decision"] == "deny"
     assert resolved["reason"] == "permission_changed"
-    _collect_until(server, sid)
     assert not outside.exists()
     text = _tool_texts(fake.requests[1], "w-out")
     assert "POLICY_DENIED" in text and "permissions changed" in text
