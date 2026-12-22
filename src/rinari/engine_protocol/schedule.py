@@ -619,6 +619,11 @@ class ScheduleRunner:
             if board is None:
                 raise AgencyError("The Agency is not running.")
             team = self._services.teams.get(spec.get("team_id"))
+            # «Detener a todos» pauses the agents' rules; a flow's routine is the
+            # team's. It ends here: a run left on the board would start on resume.
+            if team.get("archived_at") is None and board._team_halted(team["id"]):
+                self._finish(task, run_id, "skipped", reason="the team is stopped by the owner")
+                return
             run = board.work.start(team, spec.get("flow_id"), spec.get("input") or "")
         except (AgencyError, LookupError) as exc:
             self._finish(task, run_id, "failed", reason=str(exc)[:500])

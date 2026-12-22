@@ -1153,3 +1153,19 @@ def _read_only_scope():
     return SessionScope(
         kind="CHAT", root=None, cwd=root, profile=normalize_profile("read-only"), user_home=root
     )
+
+
+def test_a_flow_routine_starts_nothing_while_the_team_is_stopped(server, turns) -> None:
+    from tests.unit.test_agency_team_builder import _plan
+
+    team = _ok(_call(server, "agency.team.apply", {"plan": _plan()}))["team"]
+    (routine,) = _ok(_call(server, "agency.routine.list", {"team_id": team["id"]}))["routines"]
+    _ok(_call(server, "agency.stop_all", {}))
+
+    run = _ok(_call(server, "schedule.run_now", {"task_id": routine["id"]}))["run"]
+
+    assert run["status"] == "skipped" and "stopped" in run["reason"]
+    repo = server._services.ctx.team_repo
+    assert repo.flow_runs(team["id"]) == []
+    _ok(_call(server, "agency.resume", {}))
+    assert repo.flow_runs(team["id"]) == [] and turns == []
