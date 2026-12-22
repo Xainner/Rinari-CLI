@@ -4108,9 +4108,10 @@ Recommended stable codes:
 Document and version these carefully.
 
 The code is the same with `--json` and without it. A check that ran and found a failure
-(`verify`, `sandbox exec`, `doctor`, `agents validate`, `tools doctor`, `api validate`,
-`hooks test`, `eval compare`) ends in `1` and keeps `"ok": true` in its envelope: the command did
-its work, and what it found is in `data`. So does a task (`ask`, `plan`, `agent`, `review`,
+(`verify`, `sandbox exec`, `doctor`, `agents validate`, `skills validate`, `skills test`,
+`tools doctor`, `plugins doctor`, `api validate`, `mcp test`, `secrets test`, `hooks test`,
+`hooks doctor`, `eval compare`) ends in `1` and keeps `"ok": true` in its envelope: the command
+did its work, and what it found is in `data`. So does a task (`ask`, `plan`, `agent`, `review`,
 `run`, `agents run`) that did not end in an answer; one that was cancelled ends in `130`.
 
 ---

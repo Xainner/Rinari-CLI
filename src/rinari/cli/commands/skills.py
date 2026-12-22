@@ -413,17 +413,19 @@ def skills_validate_cmd(
         ok = all(entry["ok"] for entry in report)
         if is_json(ctx):
             emit_json(success_envelope("skills.validate", {"ok": ok, "report": report}))
-            return
-        for entry in report:
-            mark = "OK " if entry["ok"] else "FAIL"
-            typer.echo(f"{mark}  {entry['name']} ({entry['source']}, v{entry['version']})")
-            for issue in entry["issues"]:
-                typer.echo(f"      {issue['code']}: {issue['message']}")
-        typer.echo(
-            f"{sum(1 for e in report if e['ok'])}/{len(report)} skills valid"
-            if report
-            else "No skills found."
-        )
+        else:
+            for entry in report:
+                mark = "OK " if entry["ok"] else "FAIL"
+                typer.echo(f"{mark}  {entry['name']} ({entry['source']}, v{entry['version']})")
+                for issue in entry["issues"]:
+                    typer.echo(f"      {issue['code']}: {issue['message']}")
+            typer.echo(
+                f"{sum(1 for e in report if e['ok'])}/{len(report)} skills valid"
+                if report
+                else "No skills found."
+            )
+        if not ok:
+            raise typer.Exit(1)
 
 
 @app.command("test")
@@ -434,11 +436,12 @@ def skills_test_cmd(ctx: typer.Context, name: str = typer.Argument(...)) -> None
         data = s.skills.test(name, _project())
         if is_json(ctx):
             emit_json(success_envelope("skills.test", data))
-            return
-        if data["ok"]:
+        elif data["ok"]:
             typer.echo(f"OK: {name} v{data['version']} ({data['source']}) parses and validates")
         else:
             typer.echo(f"FAIL: {name}: {data.get('message') or data.get('issues')}")
+        if not data["ok"]:
+            raise typer.Exit(1)
 
 
 @app.command("create")

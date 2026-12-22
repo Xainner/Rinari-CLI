@@ -506,14 +506,15 @@ def mcp_test(ctx: typer.Context, name: str = typer.Argument(...)) -> None:
         data = s.mcp.test(name, _project())
         if is_json(ctx):
             emit_json(success_envelope("mcp.test", data))
-            return
-        if data.get("ok"):
+        elif data.get("ok"):
             typer.echo(f"OK: {data['tools']} tool(s) available ({data.get('latency_ms')} ms)")
         else:
             status = f" HTTP {data['http_status']}" if data.get("http_status") else ""
             typer.echo(f"FAIL [{data.get('code')}{status}]: {data.get('message')}")
             if data.get("hint"):
                 typer.echo(f"hint: {data['hint']}")
+        if not data.get("ok"):
+            raise typer.Exit(1)
 
 
 @app.command("logs")

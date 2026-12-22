@@ -23,12 +23,14 @@ triggers:
   - usa mi computadora
 
 ---
-# Choose the most direct hand
+# Procedure
+
+## Choose the most direct hand
 1. Opening is enough? `desktop.open` (an app, a page, a file, a URL found with `web.search`). No clicks needed to play a video or open a site.
 2. A web task that does not need the owner's own session: your own browser (`browser.*`).
 3. Only for the owner's own apps, accounts and windows: look and act on the desktop.
 
-# Look, act, look again
+## Look, act, look again
 1. `desktop.snapshot` (a `window` id or piece of title when the app is not in front). Read the numbered controls; the capture shows where each number is.
 2. Act by `ref` whenever the control is listed: buttons, check boxes, list items, menus and fields work through the control itself, without moving the mouse or taking the focus, so the owner can keep working.
 3. Without a control (a canvas, a game, a video, an app drawn by hand): `x,y` in the capture's pixels, or `grid: true` and a `cell`. That moves the real mouse.

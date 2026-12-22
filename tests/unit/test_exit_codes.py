@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -18,10 +19,14 @@ from rinari.application.services import build_services
 from rinari.cli import deps as cli_deps
 from rinari.cli import main as cli_main
 from rinari.evals.reports import save_report
+from rinari.mcp.service import McpService
+from rinari.mcp.transport import InProcessTransport
 from rinari.runtime.agent import TurnResult
 from rinari.shared.paths import ENV_HOME
 from tests.unit.test_cli_commands_coverage import _provider
+from tests.unit.test_mcp_runtime import FakeMcpServer
 from tests.unit.test_openapi_runtime import PETSTORE
+from tests.unit.test_plugins_runtime import make_plugin_dir
 from tests.unit.test_session_delete import _terminal
 
 
@@ -179,12 +184,61 @@ def test_a_spec_that_no_longer_reads(work) -> None:
     assert (exits, data["ok"]) == (1, False)
 
 
-@pytest.mark.parametrize(("ends", "code"), [(0, 0), (3, 1)])
-def test_a_hook_that_fails(work, tmp_path, ends, code) -> None:
-    said = _terminal("hooks", "test", "PreToolUse")
-    assert (said.exit_code, said.output.strip()) == (0, "No hooks for PreToolUse.")
-    hook = {"name": "h", "event": "PreToolUse", "handler_type": "shell", "command": f"exit {ends}"}
-    hooks = [{**hook, "capabilities": ["shell.exec"]}]
+def test_a_skill_that_is_not_well_made(work) -> None:
+    made = _terminal("skills", "create", "tidy", "-d", "Puts things in order.", as_json=True)
+    file = Path(json.loads(made.stdout)["data"]["path"])
+    for command in ("validate", "test"):
+        exits, data = _exits("skills", command, "tidy")
+        assert (exits, data["ok"]) == (0, True)
+    file.write_text(file.read_text("utf-8").split("# Procedure")[0], "utf-8")
+    for command in ("validate", "test"):
+        exits, data = _exits("skills", command, "tidy")
+        assert (exits, data["ok"]) == (1, False)
+    assert _exits("skills", "test", "nobody")[0] == 1
+
+
+def test_a_server_that_does_not_answer(work, monkeypatch) -> None:
+    assert _terminal("mcp", "add", "notes", "--", "no-such-program-for-notes").exit_code == 0
+    exits, data = _exits("mcp", "test", "notes")
+    assert (exits, data["ok"]) == (1, False)
+    server = FakeMcpServer(tools=[{"name": "read", "inputSchema": {"type": "object"}}])
+    monkeypatch.setattr(
+        McpService, "_transport_from_draft", lambda *_a, **_k: InProcessTransport(server.handle)
+    )
+    exits, data = _exits("mcp", "test", "notes")
+    assert (exits, data["ok"]) == (0, True)
+
+
+def test_a_secret_that_is_not_there(work, monkeypatch) -> None:
+    monkeypatch.setenv("NOTES_API_KEY", "sk-not-real")
+    key = ("--api-key-env", "NOTES_API_KEY")
+    assert _terminal("providers", "add", "openai", "--name", "notes", *key).exit_code == 0
+    assert _exits("secrets", "test", "notes") == (0, {"provider": "notes", "resolvable": True})
+    monkeypatch.delenv("NOTES_API_KEY")
+    assert _exits("secrets", "test", "notes") == (1, {"provider": "notes", "resolvable": False})
+
+
+def test_a_plugin_that_does_not_load(work, tmp_path) -> None:
+    assert _exits("plugins", "doctor")[0] == 0
+    good, bad = tmp_path / "good", tmp_path / "bad"
+    for folder, body in ((good, None), (bad, "raise RuntimeError('no')")):
+        plugin = make_plugin_dir(folder, folder.name, entrypoint_body=body)
+        assert _terminal("plugins", "install", str(plugin)).exit_code == 0
+        assert _exits("plugins", "doctor")[0] == int(folder is bad)
+
+
+def test_a_project_plugin_that_waits_for_trust(work, tmp_path) -> None:
+    (work / ".git").mkdir()
+    assert _terminal("trust", "add", str(work)).exit_code == 0
+    plugin = str(make_plugin_dir(tmp_path / "made"))
+    assert _terminal("plugins", "install", plugin, "--source", "project").exit_code == 0
+    assert _terminal("trust", "remove", str(work)).exit_code == 0
+    exits, data = _exits("plugins", "doctor")
+    codes = [diag["code"] for diag in data["plugins"][0]["diagnostics"]]
+    assert (exits, codes) == (0, ["TRUST_REQUIRED"])
+
+
+def _user_hooks(hooks: list[dict]) -> None:
     ctx = build_app_context()
     try:
         file = build_services(ctx).hooks.user_hooks_file()
@@ -192,5 +246,19 @@ def test_a_hook_that_fails(work, tmp_path, ends, code) -> None:
         ctx.close()
     file.parent.mkdir(parents=True, exist_ok=True)
     file.write_text(json.dumps(hooks), "utf-8")
+
+
+@pytest.mark.parametrize(("event", "code"), [("PreToolUse", 0), ("NoSuchEvent", 1)])
+def test_a_hook_that_cannot_be_read(work, event, code) -> None:
+    _user_hooks([{"name": "h", "event": event, "handler_type": "python", "handler": "m:f"}])
+    assert _exits("hooks", "doctor")[0] == code
+
+
+@pytest.mark.parametrize(("ends", "code"), [(0, 0), (3, 1)])
+def test_a_hook_that_fails(work, tmp_path, ends, code) -> None:
+    said = _terminal("hooks", "test", "PreToolUse")
+    assert (said.exit_code, said.output.strip()) == (0, "No hooks for PreToolUse.")
+    hook = {"name": "h", "event": "PreToolUse", "handler_type": "shell", "command": f"exit {ends}"}
+    _user_hooks([{**hook, "capabilities": ["shell.exec"]}])
     exits, data = _exits("hooks", "test", "PreToolUse")
     assert (exits, [outcome["ok"] for outcome in data["outcomes"]]) == (code, [code == 0])

@@ -237,14 +237,17 @@ def plugins_doctor(ctx: typer.Context) -> None:
         report = s.plugins.doctor(project=project_folder(s))
         if is_json(ctx):
             emit_json(success_envelope("plugins.doctor", {"plugins": report}))
-            return
-        if not report:
+        elif not report:
             typer.echo("No plugins installed.")
-            return
-        for entry in report:
-            typer.echo(f"{entry['name']}  [{entry['source']}]")
-            for diag in entry["diagnostics"]:
-                typer.echo(f"  {diag['code']:<20} {diag['message']}")
+        else:
+            for entry in report:
+                typer.echo(f"{entry['name']}  [{entry['source']}]")
+                for diag in entry["diagnostics"]:
+                    typer.echo(f"  {diag['code']:<20} {diag['message']}")
+        # Waiting for the project's trust is not a fault of the plugin.
+        codes = {diag["code"] for entry in report for diag in entry["diagnostics"]}
+        if codes - {"OK", "TRUST_REQUIRED"}:
+            raise typer.Exit(1)
 
 
 __all__ = ["app"]

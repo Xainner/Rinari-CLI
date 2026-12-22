@@ -158,8 +158,7 @@ def hooks_doctor(ctx: typer.Context) -> None:
         report = s.hooks.doctor(_project(ctx))
         if is_json(ctx):
             emit_json(success_envelope("hooks.doctor", {"report": report}))
-            return
-        for entry in report:
+        for entry in () if is_json(ctx) else report:
             if entry.get("file") is None:
                 if entry.get("status") == "errors":
                     for diag in entry["diagnostics"]:
@@ -174,6 +173,8 @@ def hooks_doctor(ctx: typer.Context) -> None:
                     )
                 continue
             typer.echo(f"{entry['file']}: {entry['status']} ({entry['hooks']} hook(s))")
+        if any(entry["status"] == "errors" for entry in report):
+            raise typer.Exit(1)
 
 
 __all__ = ["app"]
