@@ -5545,7 +5545,10 @@ standing order of the owner's asks for it. Without an order she never acts.
   - `chat_finished`: `turn.completed`;
   - `chat_failed`: `turn.failed`;
   - `chat_waiting`: `approval.requested`, `question.requested`;
-  - `schedule`: `schedule.run.completed`, `schedule.run.needs_you`;
+  - `schedule`: `schedule.run.completed`, `schedule.run.needs_you`. The first
+    is the same event however the run ended, so the item carries it as
+    `outcome` (`completed | failed | blocked | cancelled | skipped`), and its
+    `detail` is why it ended so before what its answer says;
   - `channel`: `channel.requested`;
   - `repo`: `repo.pr.created`, `repo.pr.failed`, `repo.status.updated`;
   - `agency`: `agency.chain.stopped`;
@@ -5565,8 +5568,12 @@ standing order of the owner's asks for it. Without an order she never acts.
     her own message started (`chat.open`, `chat.send`): her work never wakes
     her.
 
-  The same event of the same conversation within a minute is one row
-  (`repeats`). Rows live 30 days.
+  A run of a rule or a watched folder with nothing to do that time (`skipped`,
+  `quiet`) is left out too.
+
+  The same event about the same thing (conversation, task, server) within a
+  minute is one row (`repeats`), and runs that ended differently are not the
+  same. Rows live 30 days.
 - **Attention without an order.** These interrupt the owner (`now`):
   `repo.pr.failed`, `schedule.run.needs_you` and `channel.requested`. A
   failed turn, a chat waiting, an Agency chain that stopped, a connector down

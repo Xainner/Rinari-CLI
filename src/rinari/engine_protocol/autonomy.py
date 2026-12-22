@@ -78,6 +78,16 @@ CATEGORY_MEANING = {
     "proposals": "a proposal is waiting for them",
     "messages": "someone wrote to them in one of the inboxes they gave her",
 }
+#: How a scheduled run ended (the event is the same for all): what an order
+#: about a failure is judged by, and what keeps her from telling it as done.
+RUN_EVENT = "schedule.run.completed"
+RUN_ENDED = {
+    "completed": "it finished",
+    "failed": "it failed",
+    "blocked": "it could not get done",
+    "cancelled": "it was cancelled",
+    "skipped": "it did not run",
+}
 ATTENTION = ("now", "later", "log")
 TERMINAL = {"turn.completed", "turn.failed", "turn.cancelled", "turn.stopped"}
 ENDED_AS = {
@@ -280,13 +290,16 @@ class Autonomy:
             return
         if name == "mcp.status.changed" and str(payload.get("status") or "") not in MCP_DOWN:
             return
+        outcome = str(payload.get("status") or "") if name == RUN_EVENT else ""
+        if outcome == "skipped" and payload.get("quiet"):
+            return  # a rule or a watched folder with nothing to do this time
         about_a_chat = bool(session) and category in CHAT_CATEGORIES
         if about_a_chat and (
             self._skip_session(session) or self._her_turn(session, payload.get("turn_id"))
         ):
             return
         title, detail = self._describe(name, payload, session)
-        self._record(name, category, attention, session, title, detail, now)
+        self._record(name, category, attention, session, title, detail, now, outcome)
 
     def _skip_session(self, session_id: str) -> bool:
         """A chat she watches reports to her itself, a child to its mother and
@@ -339,7 +352,11 @@ class Autonomy:
         if not detail and isinstance(payload.get("connection"), dict):
             detail = str(payload["connection"].get("message") or "")
         if not detail:
-            for key in ("question", "summary", "reason", "message", "topic", "text", "status"):
+            keys = ("question", "summary", "reason", "message", "topic", "text", "status")
+            if name == RUN_EVENT:
+                # Why it ended so before what its answer says, which may be «done».
+                keys = ("reason", "summary")
+            for key in keys:
                 value = payload.get(key)
                 if isinstance(value, dict):
                     value = value.get("text") or value.get("summary") or value.get("question")
@@ -360,13 +377,17 @@ class Autonomy:
         title: str,
         detail: str,
         now: float,
+        outcome: str = "",
     ) -> None:
         stamp = iso_utc(now)
+        # The same again: about the same (two tasks or servers have no chat to tell
+        # them apart) and, for a run, with the same end.
         recent = self._ctx.db.query_one(
             "SELECT id FROM presence_inbox WHERE event = ? AND COALESCE(session_id, '') = ? "
+            "AND title = ? AND COALESCE(json_extract(data_json, '$.outcome'), '') = ? "
             "AND status IN ('new', 'matched', 'filed') AND updated_at >= ? "
             "ORDER BY updated_at DESC LIMIT 1",
-            (name, session_id, iso_utc(now - COALESCE_S)),
+            (name, session_id, title, outcome, iso_utc(now - COALESCE_S)),
         )
         if recent is not None:
             self._ctx.db.execute(
@@ -377,7 +398,8 @@ class Autonomy:
             return
         self._ctx.db.execute(
             "INSERT INTO presence_inbox (id, event, category, session_id, title, detail, "
-            "attention, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'new', ?, ?)",
+            "attention, status, data_json, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, 'new', ?, ?, ?)",
             (
                 _new_id("inb"),
                 name,
@@ -386,6 +408,7 @@ class Autonomy:
                 title,
                 detail,
                 attention,
+                json.dumps({"outcome": outcome} if outcome else {}),
                 stamp,
                 stamp,
             ),
@@ -645,7 +668,7 @@ class Autonomy:
     def _meets(self, order: dict[str, Any], row: dict[str, Any]) -> bool:
         if row["category"] not in order["categories"]:
             return False
-        haystack = _fold(" ".join((row["event"], row["title"], row["detail"])))
+        haystack = _fold(" ".join((row["event"], _outcome(row), row["title"], row["detail"])))
         if not all(_fold(word) in haystack for word in order["words"]):
             return False
         return self._judge(order, [row])
@@ -662,9 +685,7 @@ class Autonomy:
         from rinari.models.types import ChatMessage, ModelRequest
 
         lines = "\n".join(
-            f"- {CATEGORY_MEANING.get(row['category'], row['event'])}: «{row['title']}» "
-            f"{row['detail']}".strip()
-            for row in rows
+            f"- {_meaning(row)}: «{row['title']}» {row['detail']}".strip() for row in rows
         )
         try:
             response = caller.invoke(
@@ -1045,9 +1066,11 @@ class Autonomy:
 
     @staticmethod
     def _inbox_view(row: dict[str, Any]) -> dict[str, Any]:
+        outcome = _outcome(row)
         return {
             "id": row["id"],
             "event": row["event"],
+            **({"outcome": outcome} if outcome else {}),
             "category": row["category"],
             "session_id": row.get("session_id"),
             "title": row.get("title") or "",
@@ -1292,8 +1315,25 @@ class Autonomy:
             self._turns.emit_external(event(name, payload))
 
 
+def _outcome(row: dict[str, Any]) -> str:
+    """How the scheduled run of a row ended; '' for any other event."""
+    if row.get("event") != RUN_EVENT:
+        return ""
+    return str(_loads(row.get("data_json"), {}).get("outcome") or "")
+
+
+def _meaning(row: dict[str, Any]) -> str:
+    ended = RUN_ENDED.get(_outcome(row))
+    if ended:
+        return f"a scheduled task, and {ended}"
+    return CATEGORY_MEANING.get(row["category"], row["event"])
+
+
 def _event_line(row: dict[str, Any]) -> str:
     parts = [f"- {row['event']}"]
+    ended = RUN_ENDED.get(_outcome(row))
+    if ended:
+        parts.append(f"({ended})")
     if row.get("title"):
         parts.append(f"«{row['title']}»")
     if row.get("detail"):

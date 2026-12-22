@@ -7826,13 +7826,23 @@
     },
     "presenceInboxItem": {
       "type": "object",
-      "description": "An event Presencia kept. title is who it is about (a chat, a task, a server) and detail the line worth keeping: the client words the rest. status: matched (an order wants her), woke (a turn of hers took it), filed (kept for the owner) or seen.",
+      "description": "An event Presencia kept. title is who it is about (a chat, a task, a server) and detail the line worth keeping: the client words the rest. outcome is how a scheduled run ended (schedule.run.completed only: the event is the same for all). status: matched (an order wants her), woke (a turn of hers took it), filed (kept for the owner) or seen.",
       "properties": {
         "id": {
           "type": "string"
         },
         "event": {
           "type": "string"
+        },
+        "outcome": {
+          "type": "string",
+          "enum": [
+            "completed",
+            "failed",
+            "blocked",
+            "cancelled",
+            "skipped"
+          ]
         },
         "category": {
           "type": "string",
