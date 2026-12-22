@@ -1244,6 +1244,21 @@ run's `flow`, `steps` and `step_name` stay those it started with; runs in
 progress when the Engine updates keep the flow they had then. A step saved
 with no `approval` is the chief's to approve (`chief`); a saved flow keeps
 the approvals it stored.
+A team made from a description keeps what it still needs in `setup` (its «To
+get started» list; `agency.team.setup.get {team_id}` looks at it again and
+`agency.team.setup.resolve {team_id, item_id, action: "assign" | "manual",
+connector?}` settles a piece): `{id, agent_id, kind: "catalog" | "missing",
+catalog_id?, name?, need?, connector?, status: "pending" | "done",
+resolution?}`. With `agency_setup_ready_v1` (0.4.6) a piece is done when its
+connector works, not when it is added: signed in if it needs it, connected
+and with its tools listed. Until then it is `pending`, and so is one whose
+state is not known yet; the Engine settles it by itself when it sees it, with
+`agency.team.changed`. `connector` is the one chosen for the piece: assigned
+(it stays pending until that one works; the account of another agent or team
+is refused), or an installed one of the plan that misses its sign-in (also in
+`pending` of `agency.team_draft.ready` and `agency.team.check`). The routines
+that waited (`paused_by: "setup"`) start with the last piece; in a team
+stopped or archived meanwhile they take that pause and start when it ends.
 `agency.agent.archive` → `{agent, left_teams, paused_rules}`: it leaves every
 team (as `agency.team.leave`: turn cut, errands to the chief, next member as
 chief), its rules are paused (`paused_by: "agent_archived"`) and its running
