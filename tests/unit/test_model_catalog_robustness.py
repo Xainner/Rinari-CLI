@@ -180,3 +180,33 @@ def test_does_not_exist_cancels_that_the_model_answered(services, lists) -> None
     services.models.test("mx-a")
     with pytest.raises(ModelNotListedError):
         services.models.use("mx-a")
+
+
+# -- agents and tasks ---------------------------------------------------------------
+
+
+def _task(**more) -> dict:
+    schedule = {"kind": "interval", "minutes": 600}
+    return {"name": "night", "kind": "agent", "prompt": "do it", "schedule": schedule, **more}
+
+
+def test_an_agent_and_a_task_refuse_a_model_that_is_gone_only_when_choosing_it(
+    services, lists
+) -> None:
+    a = _offer(services, lists, "mx-a", "mx-b")["mx-a"]
+    agent = services.agency.create({"name": "Ana", "model": "mx-a"})
+    task = services.schedules.create(_task(model="mx-a"))
+    other = services.agency.create({"name": "Demo"})
+    plain = services.schedules.create(_task())
+    _offer(services, lists, "mx-b")
+
+    for choose in (
+        lambda: services.agency.create({"name": "Eva", "model": a.id}),
+        lambda: services.agency.update(other["id"], {"model": "mx-a"}),
+        lambda: services.schedules.create(_task(model="mx-a")),
+        lambda: services.schedules.update(plain["id"], {"model": "mx-a"}),
+    ):
+        with pytest.raises(ModelNotListedError):
+            choose()
+    assert services.agency.update(agent["id"], {"role": "watch"})["model"] == a.id
+    assert services.schedules.update(task["id"], {"name": "day"})["model"] == "mx-a"

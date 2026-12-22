@@ -16,6 +16,7 @@ from rinari.agents.registry import AgentRegistry
 from rinari.application.context import AppContext
 from rinari.application.credentials import CredentialStore
 from rinari.application.job_watches import JobWatchService
+from rinari.application.model_selection import require_selectable
 from rinari.application.model_service import ModelService
 from rinari.application.network_service import NetworkService
 from rinari.application.project_service import ProjectService
@@ -129,6 +130,7 @@ def build_services(
         model_exists=lambda model: _exists(models.resolve, model),
         # A task may name a project skill: its folder is only known at run time.
         skill_exists=lambda name: True,
+        check_model=lambda model: _require_model(ctx, models, model),
         # Rinari Agency: a permanent rule belongs to an agent.
         agent_exists=lambda agent_id: ctx.agency_repo.get(agent_id) is not None,
         # «Repetir aquí»: the conversation the task runs in.
@@ -145,6 +147,7 @@ def build_services(
         ctx.clock,
         ctx.ids,
         resolve_model=lambda model: _model_id(models, model),
+        check_model=lambda model: _require_model(ctx, models, model),
         connector_exists=lambda name: any(
             row.get("name") == name for row in ctx.mcp_server_repo.list(None)
         ),
@@ -236,6 +239,11 @@ def _model_id(models, ref: str) -> str | None:
         return models.resolve(ref).id
     except Exception:
         return None
+
+
+def _require_model(ctx: AppContext, models, ref: str) -> None:
+    model = models.resolve(ref)
+    require_selectable(ctx, model, ctx.provider_repo.get(model.provider_id))
 
 
 def _exists(lookup, ref: str) -> bool:
