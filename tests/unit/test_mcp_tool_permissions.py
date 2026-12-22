@@ -520,6 +520,22 @@ def test_a_setting_for_a_tool_the_server_no_longer_lists_is_shown(services) -> N
     assert tools["old_tool"]["listed"] is False and tools["old_tool"]["setting"] == "deny"
 
 
+def test_the_identifier_shown_is_the_one_the_setting_applies_to(services) -> None:
+    """Two tools whose names come out the same: the block of one is not the other's."""
+    tools = [{"name": name, "inputSchema": {"type": "object"}} for name in ("move/all", "move all")]
+    services.mcp._transport_for = lambda row: InProcessTransport(_Server(tools).handle)
+    services.mcp.add("files", ["fake"])
+    services.mcp.connect("files")
+    registry = ToolRegistry()
+    services.mcp.follow(registry)
+    view = McpToolMethods(services).set({"name": "files", "tool": "move/all", "decision": "deny"})
+    decisions = {
+        tool["name"]: facts_of(registry.get(tool["tool"])).decision
+        for tool in view["server"]["tools"]
+    }
+    assert decisions == {"move/all": "deny", "move all": None}
+
+
 def test_tools_methods_validate_their_params(services) -> None:
     methods = McpToolMethods(services)
     with pytest.raises(NotFoundError):

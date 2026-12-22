@@ -41,7 +41,7 @@ from rinari.trust import TrustService
 
 from . import oauth
 from . import permissions as tool_permissions
-from .adapter import mcp_tool_definitions, with_permissions
+from .adapter import mcp_tool_definitions, server_groups, with_permissions
 from .client import TOOLS_LIST_CHANGED, McpClient, McpError, McpToolInfo
 from .config import (
     AUTH_BEARER,
@@ -1373,20 +1373,23 @@ class McpService:
     ) -> list[dict[str, Any]]:
         """The servers a session in `project` can see, with their state now (C6).
 
-        `{name, status, hint, stopped}` (`stopped`: it failed and nothing tries
-        it again on its own) plus what the server said it is for at its
-        last connection (`description`, `title`, `instructions`), sorted by
-        name and never a secret. For the model's index of what is connected.
+        `{name, group, status, hint, stopped}` (`group`: what its tools are
+        called by; `stopped`: it failed and nothing tries it again on its
+        own) plus what the server said it is for at its last connection
+        (`description`, `title`, `instructions`), sorted by name and never a
+        secret. For the model's index of what is connected.
         An agent's conversation (by `session_id`, or `allowed`/`agent` given)
         sees only its connectors (Rinari Agency).
         """
         self._check_trust(project)
         if allowed is None and agent is None:
             allowed, agent = self.session_scope(session_id)
+        groups = self._groups()
         with self._lock:
             return [
                 {
                     "name": name,
+                    "group": state.tools[0].namespace if state.tools else groups.get(name),
                     "status": state.status,
                     "hint": (
                         (state.error.hint or _HINTS.get(state.error.code))
@@ -1430,8 +1433,15 @@ class McpService:
 
     # -- capabilities -------------------------------------------------------------
 
+    def _groups(self) -> dict[str, str]:
+        """What the tools of each saved server are called by (`mcp.<server>`)."""
+        rows = sorted(self.list(), key=lambda row: (row.get("created_at") or "", row["id"]))
+        return server_groups(row["name"] for row in rows)
+
     def _definitions(self, name: str, client: McpClient, infos: list[McpToolInfo]) -> list:
-        definitions = mcp_tool_definitions(name, infos, self.permissions(name))
+        definitions = mcp_tool_definitions(
+            name, infos, self.permissions(name), self._groups().get(name)
+        )
         note = getattr(client, "instructions", None)
         if note:
             from dataclasses import replace

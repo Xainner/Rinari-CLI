@@ -77,6 +77,7 @@ class McpToolMethods:
         permissions: dict[str, Any],
         *,
         listed: bool,
+        tool: str | None = None,
     ) -> dict[str, Any]:
         facts = tool_facts(server, raw, server_annotations, permissions)
         entry = (permissions.get("tools") or {}).get(raw) or {}
@@ -95,7 +96,7 @@ class McpToolMethods:
         title = server_annotations.get("title")
         return {
             "name": raw,
-            "tool": tool_name(server, raw),
+            "tool": tool or tool_name(server, raw),
             "title": title if isinstance(title, str) else None,
             "description": description,
             "listed": listed,
@@ -131,6 +132,7 @@ class McpToolMethods:
                     str(manifest.get("server_description") or ""),
                     permissions,
                     listed=True,
+                    tool=tool.name,
                 )
             )
         for raw in sorted(set(permissions.get("tools") or {}) - seen):

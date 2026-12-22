@@ -16,8 +16,10 @@ owner changes a setting.
 
 from __future__ import annotations
 
+import hashlib
 import re
-from collections.abc import Mapping
+from collections import Counter
+from collections.abc import Iterable, Mapping
 from dataclasses import replace
 from typing import Any
 
@@ -47,6 +49,45 @@ def _safe_tool_name(raw: str) -> str:
     return cleaned[:63] or "tool"
 
 
+def _marked(raw: str) -> str:
+    """`_safe_tool_name` with a mark of the whole name, for one that comes out like another."""
+    mark = hashlib.sha256(raw.encode("utf-8", "backslashreplace")).hexdigest()[:8]
+    return f"{_safe_tool_name(raw)[:54]}_{mark}"
+
+
+def _tool_parts(raws: Iterable[str]) -> dict[str, str]:
+    """A server's tools as an identifier takes them, no two the same.
+
+    Characters are replaced and a long name is cut, so two could come out
+    alike and the last one listed hid the other. Each of those is marked, in
+    whatever order they came; a name that needed no change keeps it, and so
+    does a changed one that is alone.
+    """
+    names = set(raws)
+    shared = Counter(map(_safe_tool_name, names))
+    parts = {raw: _safe_tool_name(raw) for raw in names}
+    return {
+        raw: _marked(raw) if shared[part] > 1 and part != raw else part
+        for raw, part in parts.items()
+    }
+
+
+def server_groups(servers: Iterable[str]) -> dict[str, str]:
+    """What each server's tools are called by, `mcp.<server>`, no two the same.
+
+    Two names in letters an identifier does not take come out alike when they
+    are as long. `servers` go from the oldest: it keeps the name it has, and
+    the conversations that use it do not notice the new one.
+    """
+    groups: dict[str, str] = {}
+    for server in servers:
+        part = _safe_tool_name(server)
+        if f"mcp.{part}" in groups.values():
+            part = _marked(server)
+        groups[server] = f"mcp.{part}"
+    return groups
+
+
 def tool_name(server: str, tool: str) -> str:
     return f"mcp.{_safe_tool_name(server)}.{_safe_tool_name(tool)}"
 
@@ -55,20 +96,24 @@ def mcp_tool_definitions(
     server: str,
     tools: list[McpToolInfo],
     permissions: Mapping[str, Any] | None = None,
+    group: str | None = None,
 ) -> list[ToolDefinition]:
     """The server's tools, classified with their annotations and the owner's
-    `permissions` (`mcp/permissions.py`; None: nothing set)."""
+    `permissions` (`mcp/permissions.py`; None: nothing set). `group` is what
+    they are called by when another server's name comes out like this one's."""
     definitions: list[ToolDefinition] = []
+    group = group or f"mcp.{_safe_tool_name(server)}"
+    parts = _tool_parts(info.name for info in tools)
     for info in tools:
         if not info.name:
             continue
         definition = ToolDefinition(
-            name=tool_name(server, info.name),
+            name=f"{group}.{parts[info.name]}",
             description=(info.description or f"MCP tool {info.name} (server {server})").strip(),
             input_schema=info.input_schema or {"type": "object", "properties": {}},
             output_schema=info.output_schema,
             timeout_ms=60_000,
-            namespace=f"mcp.{_safe_tool_name(server)}",
+            namespace=group,
             manifest={
                 "source": "mcp",
                 "server": server,
@@ -283,4 +328,11 @@ class _Keeper:
         return uri
 
 
-__all__ = ["facts_of", "mcp_tool_definitions", "tool_error", "tool_name", "with_permissions"]
+__all__ = [
+    "facts_of",
+    "mcp_tool_definitions",
+    "server_groups",
+    "tool_error",
+    "tool_name",
+    "with_permissions",
+]

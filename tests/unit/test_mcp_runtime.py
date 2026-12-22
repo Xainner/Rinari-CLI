@@ -227,6 +227,64 @@ def test_tool_name_namespacing_and_sanitization():
     assert tool_name("weird name!", "a/b") == "mcp.weird_name_.a_b"
 
 
+def _names_of(*raws: str) -> dict[str, str]:
+    tools = mcp_tool_definitions("srv", [McpToolInfo.from_raw({"name": raw}) for raw in raws])
+    return {tool.manifest["raw_name"]: tool.name for tool in tools}
+
+
+def test_tools_whose_names_come_out_the_same_are_all_kept():
+    """The last one listed hid the others: a long name was cut without a mark,
+    and two names in letters an identifier does not take were the same one."""
+    stem = "query_the_records_of_the_warehouse_by_their_reference_and_the_"  # 62 characters
+    long = [f"{stem}date_of_entry", f"{stem}date_of_exit"]
+    names = _names_of(*long, "поиск", "почта", "plain", "a b", "a_b")
+    assert len(set(names.values())) == len(names) == 7
+    assert all(len(name) <= len("mcp.srv.") + 63 for name in names.values())
+    assert _names_of("почта", "a_b", *reversed(long), "a b", "plain", "поиск") == names
+    # Marked only the ones that would be mistaken: an identifier in use stays.
+    assert names["plain"] == "mcp.srv.plain" and names["a_b"] == "mcp.srv.a_b"
+    assert names["a b"].startswith("mcp.srv.a_b_")
+    alone = _names_of(long[0], "поиск", "x/y")
+    assert alone == {raw: tool_name("srv", raw) for raw in alone}
+    assert _names_of("bad \ud800 name", "bad ? name").keys() == {"bad \ud800 name", "bad ? name"}
+
+
+def test_two_servers_whose_names_come_out_the_same_are_both_there(mcp_service, tmp_path):
+    from rinari.tools.index import connected_index
+    from rinari.tools.registry import ToolRegistry
+
+    mcp = mcp_service.mcp
+    calls: list[str] = []
+
+    def transport(row):
+        fake = FakeMcpServer([RO_TOOL], {})
+        return InProcessTransport(
+            lambda frame: (
+                calls.append(row["name"]) if json.loads(frame).get("method") == "tools/call" else 0,
+                fake.handle(frame),
+            )[1]
+        )
+
+    mcp._transport_for = transport
+    for name in ("メモ", "予定"):  # both are "__" to an identifier
+        mcp.add(name, ["fake"])
+    registry = ToolRegistry()
+    mcp.follow(registry)
+    registry.context = make_ctx(tmp_path, mcp)
+    mcp.connect("予定")
+    mcp.connect("メモ")
+    tools = {registry.get(name).manifest["server"]: name for name in registry.names()}
+    raw = RO_TOOL["name"]
+    # The oldest keeps the name it had, whichever connects first.
+    assert tools["メモ"] == f"mcp.__.{raw}"
+    assert tools["予定"].startswith("mcp.___") and tools["予定"].endswith(f".{raw}")
+    index = connected_index(registry, mcp)
+    assert tools["メモ"] in index and tools["予定"] in index
+    for server, name in tools.items():
+        assert registry.get(name).handler({}, registry.context).ok
+        assert calls[-1] == server
+
+
 def test_adapter_classifies_read_only_hint():
     defs = mcp_tool_definitions("srv", [McpToolInfo.from_raw(t) for t in [RO_TOOL, WRITE_TOOL]])
     by_name = {d.name: d for d in defs}

@@ -69,6 +69,8 @@ class Connector:
 
     name: str
     status: str
+    #: What its tools are called by, `mcp.<name>` unless another's came out the same.
+    group: str | None = None
     hint: str | None = None
     #: It failed and nothing tries it again on its own.
     stopped: bool = False
@@ -105,6 +107,7 @@ def connectors_from(
             Connector(
                 name=str(row["name"]),
                 status=str(row.get("status") or "idle"),
+                group=text(row, "group"),
                 hint=text(row, "hint"),
                 stopped=row.get("stopped") is True,
                 description=text(row, "description"),
@@ -158,10 +161,12 @@ def unavailable_reason(name: str, status: str, hint: str | None = None) -> str |
     return f"MCP server {name}{detail}: {said}"
 
 
-def server_of(tool_name: str, servers: Iterable[str]) -> str | None:
-    """The MCP server among `servers` whose tools are named like `tool_name`."""
-    for server in sorted(servers, key=len, reverse=True):
-        if tool_name.startswith(_server_group(server) + "."):
+def server_of(tool_name: str, servers: Mapping[str, Mapping[str, Any]]) -> str | None:
+    """The MCP server whose tools are named like `tool_name`, among the rows
+    of `McpService.connectors()` by name."""
+    groups = {name: row.get("group") or _server_group(name) for name, row in servers.items()}
+    for server in sorted(servers, key=lambda name: len(groups[name]), reverse=True):
+        if tool_name.startswith(groups[server] + "."):
             return server
     return None
 
@@ -187,7 +192,7 @@ def _note(text: str) -> str:
 
 
 def _connector_lines(connector: Connector, tools: list[str]) -> list[str]:
-    group = _server_group(connector.name)
+    group = connector.group or _server_group(connector.name)
     if connector.status == "connected":
         lines = [f"- {group}: {_names(tools)}" if tools else f"- {group}: no tools"]
         about = purpose(connector, with_instructions=False)
@@ -260,7 +265,7 @@ def deferred_index(
     for connector in known.values():
         lines = _connector_lines(connector, by_server.get(connector.name, []))
         if lines:
-            entries[_server_group(connector.name)] = lines
+            entries[connector.group or _server_group(connector.name)] = lines
     if not entries:
         return None
     lines = [
