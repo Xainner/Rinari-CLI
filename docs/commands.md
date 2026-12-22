@@ -874,9 +874,10 @@ old they are (the rule itself is in section 18, «Which models can be chosen»):
   use then, and no model is taken away for it.
 - `model.list` and `provider.list` carry `revision`, and the snapshot
   `models_revision`: it goes up with every change a client would show.
-  `model.list` with `known_revision` answers `{models: [], revision,
-  unchanged: true}` when nothing did. A client in another process than the
-  change gets no event: it asks when its window comes back to the front.
+  `model.list` with `known_revision` (the one that came with the same list, not
+  with one of another provider) answers `{models: [], revision, unchanged:
+  true}` when nothing did. A client in another process than the change gets no
+  event: it asks when its window comes back to the front.
 - Reading a list tells what it changed apart from its totals: `coverage`,
   `detail` (why it was not the whole list), `changes` and `counts` `{new,
   unlisted, recovered, changed}` (model ids, and how many) and `revision`. They
