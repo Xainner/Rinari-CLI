@@ -932,9 +932,11 @@ class Autonomy:
         rows = [
             dict(row)
             for row in self._ctx.db.query(
-                # Her own notes are for the owner: they never wake her.
+                # Her own notes are for the owner: they never wake her. One with an
+                # action already was in a turn of hers: it is not new to her.
                 "SELECT * FROM presence_inbox WHERE status = 'filed' AND attention IN "
                 "('now', 'later') AND event != ? AND created_at >= ? "
+                "AND action_id IS NULL "
                 "AND json_extract(data_json, '$.looked') IS NULL ORDER BY created_at, rowid",
                 (NOTE_EVENT, since),
             )

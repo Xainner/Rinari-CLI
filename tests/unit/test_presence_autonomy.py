@@ -1131,3 +1131,44 @@ def test_the_owner_manages_orders_and_marks_the_inbox_seen(server) -> None:
     _ok(_call(server, "presence.inbox.seen", {"ids": [item["id"]]}))
     assert _inbox(server, unseen=True) == []
     assert _inbox(server)[0]["status"] == "seen"
+
+
+@pytest.mark.parametrize("brake", ["paused", "budget", "closed"])
+def test_the_pulse_does_not_show_as_new_what_an_order_of_hers_already_took(server, brake) -> None:
+    _presence(server)
+    started = _record_starts(server)
+    begin = server._turns.start_turn
+    autonomy = server._turns.autonomy
+    now = time.time()
+    _pulse_on(server, now)
+    _order(server, text="La primera")
+    _order(server, text="La segunda")
+    _fail(server, "Panel")
+    autonomy.tick(now + 1)
+    assert _told(started) == [["Panel"]]
+
+    # The second order's turn does not start: the event is filed again.
+    if brake == "paused":
+        _ok(_call(server, "presence.set", {"autonomy": {"paused": True}}))
+        autonomy.tick(now + 2)
+        _ok(_call(server, "presence.set", {"autonomy": {"paused": False}}))
+    elif brake == "budget":
+        spent = autonomy.spent_today
+        _ok(_call(server, "presence.set", {"autonomy": {"budget_day_usd": 1.0}}))
+        autonomy.spent_today = lambda _now: 2.0
+        autonomy.tick(now + 2)
+        autonomy.spent_today = spent
+    else:
+
+        def closed(*_args, **_kwargs):
+            raise EngineProtocolError(errors.SESSION_CLOSED, "closed")
+
+        server._turns.start_turn = closed
+        autonomy.tick(now + 2)
+        server._turns.start_turn = begin
+    [item] = _inbox(server)
+    assert item["status"] == "filed" and item["action_id"]
+
+    autonomy.tick(now + 17 * MINUTE)
+
+    assert _told(started) == [["Panel"]]
