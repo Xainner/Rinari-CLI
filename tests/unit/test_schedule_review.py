@@ -81,3 +81,19 @@ def test_nothing_is_told_as_soon_as_the_engine_starts(server, monkeypatch) -> No
         assert not ticked.wait(0.3)  # the client has not mounted what listens yet
     finally:
         server._schedule.close()
+
+
+def test_a_reminder_told_late_stays_to_be_shown_until_seen(server) -> None:
+    once = {"kind": "once", "after": {"minutes": 5}}
+    task = _ok(
+        _call(server, "schedule.create", {"task": _task(kind="reminder", schedule=once)})
+    )["task"]
+    [run_id] = server._schedule.tick(task["next_run_at"] + 3600)
+
+    repo = server._services.ctx.schedule_repo
+    assert (repo.run(run_id)["unseen"], repo.run(run_id)["problem"]) == (True, False)
+    assert _ok(_call(server, "schedule.get", {"task_id": task["id"]}))["task"][
+        "unseen_problems"
+    ] == 0
+    _ok(_call(server, "schedule.seen", {"run_id": run_id}))
+    assert repo.run(run_id)["unseen"] is False

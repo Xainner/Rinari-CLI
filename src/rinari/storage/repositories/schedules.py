@@ -493,7 +493,8 @@ class ScheduleRepository:
 
     def unseen(self, task_id: str) -> int:
         row = self._db.query_one(
-            "SELECT COUNT(*) AS n FROM scheduled_runs WHERE task_id = ? AND unseen = 1", (task_id,)
+            "SELECT COUNT(*) AS n FROM scheduled_runs WHERE task_id = ? AND unseen = 1 AND problem = 1",
+            (task_id,),
         )
         return row["n"] if row else 0
 

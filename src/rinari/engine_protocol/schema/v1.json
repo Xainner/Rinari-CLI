@@ -3317,7 +3317,7 @@
         },
         "unseen": {
           "type": "boolean",
-          "description": "schedule_history_v1: it ended in a problem and no client said yet that the owner saw it (schedule.seen). It stays in the history until then."
+          "description": "schedule_history_v1: it ended in a problem, or it is a reminder that was told late (not a problem), and no client said yet that the owner saw it (schedule.seen). A client that starts listening late finds in it what it missed."
         },
         "times": {
           "type": "integer",

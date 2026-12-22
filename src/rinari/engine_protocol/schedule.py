@@ -546,7 +546,7 @@ class ScheduleRunner:
             if late and scheduled_for is not None:
                 # No words of ours: the reminder is in the owner's language.
                 text = f"[{_stamp(scheduled_for)}] {text}"
-            self._finish(task, run_id, "completed", summary=text)
+            self._finish(task, run_id, "completed", summary=text, late=late)
             return run_id
         if task["kind"] == "tool":
             threading.Thread(
@@ -1117,6 +1117,7 @@ class ScheduleRunner:
         result: str | None = None,
         external: bool = False,
         again: bool = True,
+        late: bool = False,
         **fields: Any,
     ) -> None:
         """A run's work is over, and `status` is how. What it made then goes where its task
@@ -1156,6 +1157,7 @@ class ScheduleRunner:
             "problem": problem,
             "quiet": quiet,
             "change": change[1] if change else None,
+            "late": late,
         }
         refused: set[str] = set()
         if goes:
@@ -1205,6 +1207,9 @@ class ScheduleRunner:
             status=status,
             finished_at=self._clock.now(),
             problem=problem,
+            # A reminder told late is no problem, and may not have been heard: it stays
+            # to be shown until a client says it was (`schedule.seen`).
+            unseen=problem or bool(work.get("late")),
             record=record,
             **fields,
         )

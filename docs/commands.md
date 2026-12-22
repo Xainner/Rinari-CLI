@@ -1286,7 +1286,9 @@ ended in a problem the owner has not seen (`unseen`), those with a result still 
 its way, the last that did something and the last 20 that went well; the rest go,
 with the result they kept. Reading the runs is not seeing them: `schedule.seen
 {task_id}` (or `{run_id}`, for one) → `{task}` is a client saying that the owner was
-shown how they ended. Until then the task counts them in `unseen_problems`, and
+shown how they ended. A reminder told late, because nothing was open at its time, is
+no problem and reads `unseen: true` too, so a client that starts slowly can still show
+it. Until then the task counts its problems in `unseen_problems`, and
 `schedule.changed` with `change: "seen"` tells the other clients. A run from before
 0.4.6 reads `unseen: false`: whether it was seen is not known, so one that ended in a
 problem is kept too, until then. `schedule.runs {task_id, limit?, cursor?}` → `{runs,
