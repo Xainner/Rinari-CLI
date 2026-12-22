@@ -108,6 +108,15 @@ class SegmentSummary:
 # repository scan reorders languages and finds new commands as files appear.
 VOLATILE_ENVIRONMENT_KEYS = frozenset({"repository"})
 
+#: The resolver's rule, said before the instruction files when there are several
+#: to weigh. It goes with them and not in the runtime policy: it holds in every
+#: permission profile, and for a subagent, which reads the same files.
+INSTRUCTION_ORDER = (
+    "When the instruction files below conflict, the most specific one wins: a deeper "
+    "folder's over the project root's, and the project's over the global one. A "
+    "RINARI.override.md replaces the RINARI.md of its folder."
+)
+
 #: Source of the turn state kept in the conversation (F42).
 TURN_STATE_SOURCE = "turn-state"
 
@@ -320,6 +329,17 @@ class PromptAssembler:
                     content=context.preferences,
                     trust=SegmentTrust.TRUSTED,
                     cache_policy=CachePolicy.SESSION,
+                )
+            )
+        if len(context.project_instructions) > 1:
+            segments.append(
+                PromptSegment(
+                    id="project-instruction-order",
+                    kind=SegmentKind.PROJECT_INSTRUCTION,
+                    content=INSTRUCTION_ORDER,
+                    trust=SegmentTrust.TRUSTED,
+                    cache_policy=CachePolicy.SESSION,
+                    provenance="order",
                 )
             )
         for index, instruction in enumerate(context.project_instructions):

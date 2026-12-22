@@ -2643,6 +2643,8 @@ resolver    rinari.instructions.resolver.resolve_project_instructions
 chain       ~/.rinari/RINARI.md (global, user-owned, always trusted)
             then root -> ... -> cwd, deeper files take precedence
 override    RINARI.override.md replaces RINARI.md at its own level
+prompt      with more than one file loaded, one line before them says which wins,
+            in every mode and permission profile and for subagents too
 metadata    per file: scope (global|root|dir:<rel>), kind, trust, sha256, size
 boundary    files are bounded to 32 KiB; README/other files are data,
             never instructions; untrusted projects contribute nothing

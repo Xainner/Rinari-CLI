@@ -1476,10 +1476,7 @@ def _policy_summary(
         return (
             "Runtime policy: workspace. Read anything and the internet freely; write and run "
             "commands inside the project, on localhost and the LAN; other MCP tools run. "
-            f"Asks the user first: {asks}.{guard}{network} {never} {data} {secrets}\n"
-            "Project instructions are layered root -> current directory and more "
-            "specific (deeper) files take precedence on conflict; a "
-            "RINARI.override.md replaces RINARI.md at its own level."
+            f"Asks the user first: {asks}.{guard}{network} {never} {data} {secrets}"
         )
     return (
         "Runtime policy: chat session, workspace = the folder opened for it ($HOME is never "
