@@ -150,6 +150,7 @@ class TaskService:
         )
 
     def update(self, path: str | Path, task_id: str, **fields: str | None) -> dict:
+        """Change those fields of a task; `evidence` is added to what it has."""
         task = self._get(path, task_id)
         if "blocker" in fields:
             if fields["blocker"] is not None:
@@ -159,8 +160,13 @@ class TaskService:
         if not changes:
             raise InvalidUsageError(
                 "No fields to update.",
-                hint="Pass at least one of --title/--description/--status/--blocker/...",
+                hint="Pass at least one of --title/--description/--status/--blocker/--evidence/...",
             )
+        if "evidence" in changes:
+            added = changes["evidence"].strip()
+            if not added:
+                raise InvalidUsageError("Evidence reference must not be empty.")
+            changes["evidence"] = f"{task['evidence']};{added}".strip(";")
         if "depends_on" in changes:
             changes["depends_on"] = self._validate_dependencies(task, changes["depends_on"])
         if "status" in changes:
@@ -189,18 +195,6 @@ class TaskService:
             )
         changes = self._status_change(core.PENDING)
         changes["blockers"] = ""
-        return self.repo.update(task_id, changes) or task
-
-    def resolve_blocker(self, path: str | Path, task_id: str, evidence: str) -> dict:
-        """Attach evidence refs to a task (semicolon-separated list appends)."""
-        task = self._get(path, task_id)
-        evidence = evidence.strip()
-        if not evidence:
-            raise InvalidUsageError("Evidence reference must not be empty.")
-        existing = (task["evidence"] + ";" + evidence).strip(";")
-        changes = self._status_change(None)
-        changes["evidence"] = existing
-        changes["updated_at"] = now_iso(self._ctx.clock)
         return self.repo.update(task_id, changes) or task
 
     # -- status machine ----------------------------------------------------------------
@@ -259,9 +253,5 @@ class TaskService:
                 )
         return ",".join(deps)
 
-    def _status_change(self, status: str | None) -> dict:
-        changes: dict = {}
-        if status is not None:
-            changes["status"] = status
-            changes["updated_at"] = now_iso(self._ctx.clock)
-        return changes
+    def _status_change(self, status: str) -> dict:
+        return {"status": status, "updated_at": now_iso(self._ctx.clock)}

@@ -88,7 +88,7 @@ def test_another_projects_task_is_neither_seen_nor_changed_from_this_one(
         lambda: services.tasks.update(other, task["id"], title="Mine now"),
         lambda: services.tasks.cancel(other, task["id"]),
         lambda: services.tasks.retry(other, task["id"]),
-        lambda: services.tasks.resolve_blocker(other, task["id"], "a reference"),
+        lambda: services.tasks.update(other, task["id"], evidence="a reference"),
     ):
         with pytest.raises(NotFoundError) as refused:
             call()
@@ -217,6 +217,27 @@ def test_block_cancel_retry_cycle(services, project) -> None:
 
     with pytest.raises(InvalidUsageError):
         services.tasks.retry(project, task["id"])
+
+
+def test_evidence_is_added_alone_and_with_the_rest_or_nothing_is(
+    services, project, monkeypatch
+) -> None:
+    from rinari.cli.main import app
+
+    task_id = services.tasks.add(project, "Patch auth callback")["id"]
+    monkeypatch.chdir(project)
+
+    def update(*options) -> tuple[int, str, str]:
+        done = runner.invoke(app, ["tasks", "update", task_id, *options])
+        task = services.tasks.show(project, task_id)
+        return done.exit_code, task["title"], task["evidence"]
+
+    assert update("--evidence", "run 12") == (0, "Patch auth callback", "run 12")
+    assert update("--evidence", "log.txt", "-t", "Patch it") == (0, "Patch it", "run 12;log.txt")
+    # What is refused leaves nothing half done.
+    assert update("--evidence", " ", "-t", "Lost") == (2, "Patch it", "run 12;log.txt")
+    refused = runner.invoke(app, ["tasks", "update", task_id])
+    assert refused.exit_code == 2 and "--evidence" in refused.output
 
 
 def test_show_missing_task_raises(services, project) -> None:
