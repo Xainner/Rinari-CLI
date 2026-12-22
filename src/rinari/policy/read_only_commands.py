@@ -23,8 +23,9 @@ asks for a command that touches them.
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 
-from rinari.policy.command_line import read_line, without_quoted, words
+from rinari.policy.command_line import read_line
 
 # Verbs that only read what they are given (lower case, without `.exe`).
 _READERS = frozenset(
@@ -104,16 +105,12 @@ _WRITING_OPTIONS = {
     # Programs ripgrep runs on each file, or to know the machine's name.
     "rg": re.compile(r"^--(?:pre|hostname-bin)(?:=.*)?$"),
     # GNU `sort -o` and Windows `sort /o` write the sorted file.
-    "sort": re.compile(r"^(?:-[bcdfghimnrsuvz]*o.*|--(?:o|comp).*|/o.*)$", re.IGNORECASE),
+    "sort": re.compile(r"^(?:-[bcdfghimnrsuvz]*o.*|--(?:o|co).*|/o.*)$", re.IGNORECASE),
     "tree": re.compile(r"^-[a-z]*o", re.IGNORECASE),
     # `file -C` writes its compiled rules.
-    "file": re.compile(r"^(?:-[a-zA-Z]*C.*|--comp.*)$"),
+    "file": re.compile(r"^(?:-[a-zA-Z]*C.*|--co.*)$"),
     "git": re.compile(r"^--(?:out|ext-|textc).*$", re.IGNORECASE),
 }
-
-# What the shell writes again before the program gets it: a list in braces
-# (`{--pre,rm}`) or `$'\x2d-pre'`. What they say there is not looked into.
-_WRITTEN_AGAIN = re.compile(r"[{}`]|\$'")
 
 
 def reads_only(command: str, shell: str | None = None) -> bool:
@@ -123,19 +120,11 @@ def reads_only(command: str, shell: str | None = None) -> bool:
         line.plain
         and not line.outputs
         and bool(line.commands)
-        and all(_reads(text) for text in line.commands)
+        and all(is_reader(each.words) for each in line.commands)
     )
 
 
-def _reads(command: str) -> bool:
-    if _WRITTEN_AGAIN.search(without_quoted(command)):
-        return False
-    tokens = words(command)
-    # `--p\re` is `--pre` for the shell that reads it.
-    return is_reader(tokens) and is_reader([re.sub(r"[\\^]", "", token) for token in tokens])
-
-
-def is_reader(tokens: list[str]) -> bool:
+def is_reader(tokens: Sequence[str]) -> bool:
     """One command, as its words: it only reads and runs none of them."""
     verb = tokens[0].lower()
     if verb.endswith(".exe"):

@@ -561,6 +561,18 @@ _ONLY_NAMED = (
     ("cmd", "findstr /s diskpart docs\\*.md"),
     ("powershell", "Get-Content a.txt | Select-String 'Format-Volume'"),
     ("argv", 'git commit -m "docs: \\"diskpart\\" is refused"'),
+    # Next to other commands, or in a file's name.
+    ("sh", "rg mkfs src || true"),
+    ("sh", "git commit -m 'docs: never run mkfs' && npm run build"),
+    ("sh", "git log -G'rm -rf /' --oneline"),
+    ("sh", "grep -rn mkfs src | sed 's/:.*//' | sort -u"),
+    ("sh", "grep -rn mkfs src | awk -F: '{print $1}' | uniq"),
+    ("sh", "mkdir -p docs && cat > docs/a.md <<'EOF'\nNever run rm -rf /\nEOF"),
+    ("sh", "npx eslint src/mkfs.ts && rm src/mkfs.py"),
+    ("sh", "curl -s 'https://a.com/search?q=mkfs'"),
+    ("cmd", "findstr /s diskpart src\\*.py | more"),
+    ("powershell", "Set-Content a.md 'never run diskpart'"),
+    ("powershell", "Get-Content a.md | Where-Object { $_ -match 'diskpart' }"),
 )
 # What runs it, however it is wrapped.
 _RUN = (
@@ -587,6 +599,35 @@ _RUN = (
     ("cmd", "cmd /c diskpart"),
     ("powershell", "Get-ChildItem | ForEach-Object { diskpart }"),
     ("argv", 'bash -c "mkfs.ext4 /dev/sda1"'),
+    # Whatever is before and after it.
+    ("sh", "rm -rf /; ls"),
+    ("sh", "(cd a && rm -rf /)"),
+    ("sh", "if true; then rm -rf /; fi"),
+    ("sh", "rm / -rf"),
+    ("sh", "rm --recursive --force /"),
+    ("cmd", "rd C:\\ /s /q"),
+    ("powershell", "Remove-Item C:\\ -Recurse -Force"),
+    ("powershell", "$null = Remove-Item -Recurse C:\\"),
+    # A quote, a `#` or a tag that is not what it looks like.
+    ("sh", "echo \\&#39; rm -rf / "),
+    ("sh", "echo a\\ #b; rm -rf / "),
+    ("sh", "echo $'it\\'s'; rm -rf / # don't"),
+    ("sh", 'echo "${x#"\'"}"; rm -rf / # \'""'),
+    ("sh", "echo `echo \\`rm -rf / \\``"),
+    ("sh", "cat <<EOF+\na\nEOF+\nrm -rf / \nEOF"),
+    ("sh", "cat <<'EOF'x\na\nEOFx\nrm -rf / \nEOF"),
+    ("powershell", 'echo <# " #> a; rm -Recurse C:\\ # "'),
+    ("powershell", "echo a` #b; rm -Recurse C:\\ "),
+    ("powershell", "echo 'a'# don't\nrm -Recurse C:\\ \n# it's"),
+    ("powershell", "echo --% don't\rrm -Recurse C:\\ \r# it's"),
+    # What a program is told to run.
+    ("sh", "git grep --op='rm -rf / ' x"),
+    ("sh", "git fetch --upl='rm -rf / ' ./r"),
+    ("sh", "git -c alias.x='!rm -rf /' x"),
+    ("sh", "npm test --script-shell='rm -rf / '"),
+    ("sh", "python -c \"import os; os.system('rm -rf /')\" -m pytest"),
+    ("sh", "ssh a \"ssh b 'rm -rf /'\""),
+    ("sh", "grep -rn x . | sed '1e mkfs.ext4 /dev/sda1'"),
 )
 
 
@@ -600,6 +641,7 @@ def test_naming_a_catastrophic_command_is_not_running_it(known, monkeypatch) -> 
             scope = _replace(_scope(profile=profile), command_shell=shell if known else None)
             d = PolicyEngine().decide(CAPABILITY_SHELL, scope, command=command)
             assert d.action is PolicyAction.ALLOW, (profile, command, d.reason)
+    for profile in ("read-only", "workspace", "full-access"):
         for shell, command in _RUN:
             scope = _replace(_scope(profile=profile), command_shell=shell if known else None)
             d = PolicyEngine().decide(CAPABILITY_SHELL, scope, command=command)
@@ -749,12 +791,16 @@ def test_commands_on_another_machine_are_reviewed() -> None:
     assert remote_actions('git commit -m "ssh notes: host"') == []
     # What it reads from a document runs over there too, and what follows here.
     script = "ssh host bash -s <<'EOF'\nrm -rf /srv/x\nEOF"
-    assert [a.payload for a in remote_actions(script)] == ["bash -s\nrm -rf /srv/x"]
+    (there,) = remote_actions(script)
+    assert there.payload == "bash -s <<'WHAT IT READS'\nrm -rf /srv/x\nWHAT IT READS"
     assert decide(script).rule_id == "remote_destructive"
     assert decide('ssh host "ls" && rm -rf /srv/x', full).action is PolicyAction.ALLOW
     assert decide('scp a host: ; echo "a; ssh b"').rule_id == "shell_remote"
     assert decide(f'ssh host "ls" && cat {HOME}/.ssh/id_rsa').rule_id == "system_secret"
     assert decide('ssh host "cat ~/.ssh/id_rsa"').rule_id == "shell_remote"
+    # Rewriting a remote's history is asked every time from there too.
+    force = decide("ssh host 'cd /srv; git push -f'")
+    assert force.rule_id == "git_force_push" and force.choices == ("deny", "allow_once")
 
 
 def test_a_script_for_another_machine_is_read_as_what_runs_there() -> None:
@@ -938,7 +984,29 @@ def test_the_runtime_judges_a_command_as_its_shell_reads_it(tmp_path) -> None:
         ("powershell", "if ($x) { Remove-Item ../../out/x }", "delete_outside_root"),
         ("powershell", "Get-Date | Tee-Object ../../out/x", "shell_external_mutation"),
         ("argv", 'bash -c "rm -rf /srv/x"', "delete_outside_root"),
+        # ...what is given to another shell too, in any of the ways to do it...
+        ("sh", "eval 'cd a; rm -rf /srv/x'", "delete_outside_root"),
+        ("sh", "bash -ce 'cd a; rm -rf /srv/x'", "delete_outside_root"),
+        ("sh", "bash -c -- 'cd a; cp b /srv/x'", "shell_external_mutation"),
+        ("sh", "echo 'cd a; rm -rf /srv/x' | sh", "delete_outside_root"),
+        ("sh", "bash <<< 'cd a; rm -rf /srv/x'", "delete_outside_root"),
+        ("sh", "ls | xargs -I% sh -c 'cp % /srv/x/'", "shell_external_mutation"),
+        ("sh", "eval 'cd a; git push -f'", "git_force_push"),
+        ("powershell", "iex 'cd a; rm -r ../../out/x'", "delete_outside_root"),
+        ("powershell", "powershell -NoProfile 'cd a; rm ../../out/x'", "delete_outside_root"),
+        ("powershell", "$null = Remove-Item ../../out/x -Recurse", "delete_outside_root"),
+        ("powershell", "$said = git push -f", "git_force_push"),
+        ("cmd", 'powershell -NoProfile "cd a; rm ../../out/x"', "delete_outside_root"),
+        ("cmd", 'powershell /c "cd a; rm ../../out/x"', "delete_outside_root"),
+        ("cmd", "cmd /c cd a ^& rd /s /q ../../out/x", "delete_outside_root"),
+        ("cmd", '%COMSPEC% /c "cd a & rd /s /q ../../out/x"', "delete_outside_root"),
         # ...and what is only text in it does not.
+        ("sh", "git commit -m $'fix: don\\'t crash; move /api to /v2'", "default"),
+        ("sh", "cat > a.md <<'END OF FILE'\nrm -rf /srv/x\nEND OF FILE", "default"),
+        ("sh", "names=(rm cp /srv/x)", "default"),
+        ("powershell", "Add-Content .gitignore '/dist'", "default"),
+        ("powershell", "<# cp a ../../out #> npm test", "default"),
+        ("cmd", "del /a:h src\\x", "default"),
         ("sh", 'git commit -m "docs: tidy; move /api/users to /v2/users"', "default"),
         ("sh", "git commit -m \"$(cat <<'EOF'\nfix: a; rm -rf /srv/x\nEOF\n)\"", "default"),
         ("sh", "cat > run.sh <<'EOF'\nrm -rf /srv/x > /srv/log\nEOF", "default"),
@@ -978,6 +1046,20 @@ def test_a_folder_deleted_next_to_a_write_outside_is_asked_for_that_command() ->
         both = engine.decide(CAPABILITY_SHELL, scope, command=command)
         assert both.rule_id == rule and both.binding_mode == "exact" and both.risk == "high"
         assert both.choices == ("deny", "allow_once", "allow_session")
+
+
+def test_a_path_too_long_to_open_is_not_looked_for() -> None:
+    """The disk was asked about each of its folders: seconds for one line."""
+    engine = PolicyEngine()
+    for start, longer, rule, binding in (
+        ("src", "/x" * 1000, "default", "capability"),
+        ("/srv", "/x" * 1000, "shell_external_mutation", "capability"),
+        # Where it leads is not known, so only this command is allowed.
+        ("src", "/x" * 5000, "shell_external_mutation", "exact"),
+        ("/srv", "/x" * 5000, "shell_external_mutation", "exact"),
+    ):
+        written = engine.decide(CAPABILITY_SHELL, _scope(), command=f"touch {start}{longer}/y")
+        assert (written.rule_id, written.binding_mode) == (rule, binding), start
 
 
 def test_shell_outside_workspace_only_plain_inspection_runs_free() -> None:

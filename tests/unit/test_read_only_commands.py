@@ -116,7 +116,22 @@ def test_anything_that_could_write_or_run_is_asked(command: str) -> None:
         # A document is text, but only a POSIX shell has them (cmd runs one line).
         ("cat <<'EOF'\nrm x; rm y\nEOF", ("sh", "bash", "cmd", None), ("powershell",)),
         ("cat <<EOF\n$(rm x)\nEOF", (), ("sh", "bash")),
-        ("ls `\n-la", ("powershell",), ("sh", "cmd")),
+        ("ls `\n-la", ("powershell", "cmd"), ("sh",)),
+        # A quote, a `#` or a tag that is not what it looks like.
+        ("echo $'it\\'s'; python evil.py # don't", (), ("sh", "bash")),
+        ("echo \\&#39; python evil.py", (), ("sh", "bash")),
+        ("cat <<EOF+\na\nEOF+\npython evil.py\nEOF", (), ("sh", "bash")),
+        ("echo 'a'# don't\npython evil.py\n# it's", (), ("powershell",)),
+        ('echo <# " #> a; python evil.py # "', (), ("powershell",)),
+        # The option that writes a file, or runs a program, in pieces.
+        ('git diff --"output"=a.py', (), ("sh", "bash", "powershell", "cmd")),
+        ("git diff --ou^tput=a.py", (), ("cmd",)),
+        ("git diff --ou\\tput=a.py", (), ("sh", "bash")),
+        ("sort --co=./tool.sh big.txt", (), ("sh", "bash", "powershell", "cmd")),
+        ("file --com -m rules", (), ("sh", "bash", "powershell", "cmd")),
+        # Only PowerShell has a `$null`; quoted in bash it is a file.
+        ("cat a.txt > $null", ("powershell",), ("cmd",)),
+        ("cat a.txt > '$null'", (), ("sh", "bash")),
     ],
 )
 def test_the_same_text_is_read_as_its_shell_reads_it(
