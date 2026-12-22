@@ -419,6 +419,29 @@ def test_a_rule_posts_a_reminder_in_its_agents_office(server, turns) -> None:
     assert turns == []  # no mention: nobody woken
 
 
+def test_a_text_full_of_at_words_says_the_first_ones_whole_and_how_many_more(server, turns) -> None:
+    """The run's reason ended in the middle of a name."""
+    ana = _agent(server, "Ana")
+    _team(server, "Mesa", [ana, _agent(server, "Beto")])
+    words = [f"paquete-{n:02d}" for n in range(40)]
+    made = _propose(
+        server,
+        ana,
+        name="Paquetes",
+        kind="reminder",
+        schedule={"kind": "interval", "minutes": 30},
+        prompt=" ".join(f"@{word}" for word in words),
+        deliver_to={"kind": "office", "team": "Mesa"},
+    )
+    assert made.ok, made.error
+    run = server._schedule.run_now(made.data["task_id"])["run"]
+    reason = server._services.ctx.schedule_repo.run(run["id"])["reason"]
+    said = reason.removeprefix("not delivered: posted, but not woken: ").split(", ")
+    assert len(reason) < 500 and 10 < len(said) < 40
+    assert said[:-1] == [f"{word} (unknown_name)" for word in words[: len(said) - 1]]
+    assert said[-1] == f"+{40 - (len(said) - 1)}"
+
+
 def test_a_rule_delivers_its_runs_answer_to_a_teammate_and_wakes_only_them(server, turns) -> None:
     ana, beto, cris = _agent(server, "Ana"), _agent(server, "Beto"), _agent(server, "Cris")
     team = _team(server, "Mesa", [ana, beto, cris])

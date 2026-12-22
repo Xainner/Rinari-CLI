@@ -93,6 +93,8 @@ RETRY_BUDGET_S = 600
 RETRY_FAILURE_S = 300
 #: Why nothing starts on a board the owner stopped («Detener a todos»).
 _HALTED = "stopped_by_owner"
+#: What a rule's run says of the mentions that woke nobody: so much, whole names.
+_MISSED_CHARS = 400
 _OWNER = "the owner"
 #: Presencia, when she leaves an errand on the owner's behalf (plan 0.4.6 §9.2).
 RINARI = "Rinari"
@@ -1391,12 +1393,22 @@ class AgencyTeams:
                 woken=set(),
                 report=report,
             )
-        missed = [item for item in report.get("not_woken") or [] if item["reason"] != _HALTED]
-        if missed:
-            return "posted, but not woken: " + ", ".join(
-                f"{item['name']} ({item['reason']})" for item in missed
-            )
-        return None
+        missed = [
+            f"{item['name'][:80]} ({item['reason']})"
+            for item in report.get("not_woken") or []
+            if item["reason"] != _HALTED
+        ]
+        if not missed:
+            return None
+        # A text may be full of words with «@» that name nobody (packages, accounts):
+        # the first ones, whole, and how many more.
+        said: list[str] = []
+        for name in missed:
+            if len(", ".join([*said, name])) > _MISSED_CHARS:
+                said.append(f"+{len(missed) - len(said)}")
+                break
+            said.append(name)
+        return "posted, but not woken: " + ", ".join(said)
 
     # -- waiting for a teammate (D-29) -----------------------------------------------------
 

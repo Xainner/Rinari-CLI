@@ -1242,7 +1242,8 @@ agent, team?}` (a teammate), by id or name, stored as `{kind: "office",
 team_id}` / `{kind: "agent", agent_id, team_id}`: a completed run's result
 (the final answer, the reminder or the connector's result) is posted in that
 office as the agent, mentioning only the teammate for `agent`; a failed
-delivery is the run's `reason` (`not delivered: …`). `schedule.propose`
+delivery is the run's `reason` (`not delivered: …`; of the mentions that woke
+nobody, the first ones and `+N` for the rest). `schedule.propose`
 takes `deliver_to` with names. An agent's direct chat has `office.say {team,
 text}` for the offices of its teams, and `teams.list` says which are `yours`.
 `agency.templates.list {language?}` → `{templates: [{id, language,
