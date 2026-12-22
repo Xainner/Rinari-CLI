@@ -79,6 +79,8 @@ logger = logging.getLogger(__name__)
 
 #: How long a finished discovery answers for a new one, if nothing changed.
 DISCOVERY_KEPT_S = 300
+#: The methods that can change what the lists of models and providers show.
+_ABOUT_MODELS = frozenset({"library", "model", "models", "provider", "vision"})
 
 _TEXT_EXTENSIONS = {
     ".c",
@@ -353,6 +355,8 @@ class EngineServer:
             resolve_session=self._services.sessions.show,
         )
         self._dispatcher = EngineDispatcher()
+        self._dispatcher.after = self._tell_models
+        self._models_told = services.ctx.catalog_repo.revision()
         self._model_jobs: dict[str, dict[str, Any]] = {}
         self._model_jobs_lock = threading.Lock()
         # GitHub reads in flight for repo.status (#82), by (root, branch).
@@ -5994,7 +5998,18 @@ class EngineServer:
         with contextlib.suppress(Exception):
             # The list a client reads next is at least this new.
             payload["revision"] = self._services.ctx.catalog_repo.revision()
+            self._models_told = max(self._models_told, payload["revision"])
             self._turns.emit_external(event("models.changed", payload))
+
+    def _tell_models(self, method: str) -> None:
+        """What a request changed and nobody told (a provider turned off, another
+        account, the model in use) reaches every window too. So does what
+        another process changed on this home."""
+        if (
+            method.split(".", 1)[0] in _ABOUT_MODELS
+            and self._services.ctx.catalog_repo.revision() > self._models_told
+        ):
+            self._models_changed("updated")
 
     def _model_use(self, params: dict[str, Any]) -> dict[str, Any]:
         resolved = self._services.models.use(

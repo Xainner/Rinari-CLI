@@ -426,11 +426,23 @@ class ModelService:
         self._ctx.config_repo.set(
             ConfigValue(key=self._KEY_CATALOG_REFRESHED, value=str(now), updated_at=self._now())
         )
+        self._download_public_catalog()
+
+    def _download_public_catalog(self) -> None:
+        """Bring the public model list up to date. Offline, the one in use stays."""
+        from rinari.providers import metadata
+
+        before = metadata.catalog()["models"]
         try:
             get = self._client.get if self._client is not None else httpx.get
             self.last_catalog_refresh = metadata.refresh_public_catalog(get)
-        except Exception as exc:  # offline: the catalog already in use stays
-            self.last_catalog_refresh = {"error": f"{exc.__class__.__name__}: {exc}"}
+        except Exception as exc:
+            self.last_catalog_refresh = {
+                "error": f"{exc.__class__.__name__}: {getattr(exc, 'message', exc)}"
+            }
+            return
+        if metadata.catalog()["models"] != before:
+            self._ctx.catalog_repo.changed()
 
     def refresh(
         self,
@@ -448,15 +460,7 @@ class ModelService:
         often names models without saying how large they are.
         """
         if public_catalog:
-            from rinari.providers import metadata
-
-            try:
-                get = self._client.get if self._client is not None else httpx.get
-                self.last_catalog_refresh = metadata.refresh_public_catalog(get)
-            except Exception as exc:  # offline: keep the catalog already in use
-                self.last_catalog_refresh = {
-                    "error": f"{exc.__class__.__name__}: {getattr(exc, 'message', exc)}"
-                }
+            self._download_public_catalog()
         provider = self._providers.get(provider_ref) if provider_ref else None
         providers = [provider] if provider else self._providers.list()
         results: dict[str, RefreshResult] = {}

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import re
@@ -110,6 +111,8 @@ class EngineDispatcher:
         self._handlers: dict[str, Handler] = {}
         self._seen_ids: set[Any] = set()
         self._watch = _Watch()
+        #: Called with the method when a request is over, whatever came of it.
+        self.after: Callable[[str], None] | None = None
 
     def register(self, method: str, handler: Handler) -> None:
         self._handlers[method] = handler
@@ -169,6 +172,9 @@ class EngineDispatcher:
         except Exception as err:  # defensive: never break the stdio frame stream
             return failure(request_id, errors.ENGINE_ERROR, f"{type(err).__name__}: {err}")
         finally:
+            if self.after is not None:
+                with contextlib.suppress(Exception):
+                    self.after(method)
             self._watch.end()
             elapsed = time.monotonic() - started
             if elapsed >= SLOW_REQUEST_S:

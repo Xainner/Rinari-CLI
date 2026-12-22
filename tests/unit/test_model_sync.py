@@ -17,6 +17,7 @@ import httpx
 import pytest
 
 from rinari.application.introspection import Introspection
+from rinari.application.vision import remember_vision
 from rinari.engine_protocol import protocol
 from tests.unit import test_model_catalog as catalog
 from tests.unit import test_model_selection as selection
@@ -524,3 +525,126 @@ def test_every_change_is_told_in_the_words_of_the_schema(services, server, lists
         _fits(news, "modelsChanged")
     assert told[1]["counts"] == {"new": 0, "unlisted": 1, "recovered": 0, "changed": 1}
     assert [news["revision"] for news in told] == sorted({news["revision"] for news in told})
+
+
+# -- everything else the lists show ----------------------------------------------------------------
+
+
+@pytest.fixture
+def settled(services, server, lists):
+    """Two providers, one model in use, and every window up to date."""
+    lists.offer(["mx-a", "mx-b"])
+    _call(server, "model.discover", provider="main")
+    lists.offer(["mx-c"], catalog.OTHER)
+    _provider(services, "part", catalog.OTHER)
+    _call(server, "model.discover", provider="part")
+    _call(server, "model.use", ref="mx-a")
+    server.drain_events()
+    return _call(server, "model.list")["revision"]
+
+
+def _a_new_name(services, server) -> None:
+    _call(server, "provider.update", ref="main", alias="mine")
+
+
+def _turned_off(services, server) -> None:
+    _call(server, "provider.update", ref="part", enabled=False)
+
+
+def _signed_out(services, server) -> None:
+    _call(server, "provider.auth.logout", ref="main")
+
+
+def _removed(services, server) -> None:
+    _call(server, "provider.remove", ref="part")
+
+
+def _another_in_use(services, server) -> None:
+    _call(server, "model.use", ref="mx-b")
+
+
+def _another_provider_in_use(services, server) -> None:
+    _call(server, "provider.use", ref="part")
+
+
+def _what_it_sees(services, server) -> None:
+    seen = {_saved(services)["mx-b"].id: True}
+    _call(server, "vision.settings.set", model_overrides=seen)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        _a_new_name,
+        _another_key,
+        _another_address,
+        _turned_off,
+        _signed_out,
+        _removed,
+        _another_in_use,
+        _another_provider_in_use,
+        _what_it_sees,
+    ],
+)
+def test_what_a_request_changed_reaches_every_window_once(
+    services, server, settled, change
+) -> None:
+    change(services, server)
+    (news,) = _news(server)
+    _fits(news, "modelsChanged")
+    assert news["reason"] == "updated" and news["revision"] > settled
+    after = _call(server, "model.list", known_revision=settled)
+    assert "unchanged" not in after and after["revision"] == news["revision"]
+    _call(server, "provider.list")
+    assert _news(server) == []
+
+
+def test_a_request_that_changes_nothing_tells_nothing(services, server, settled) -> None:
+    _call(server, "model.use", ref="mx-a")
+    _call(server, "provider.use", ref="main")
+    _call(server, "provider.update", ref="main", enabled=True)
+    _call(server, "provider.update", ref="main", settings={}, endpoint=catalog.HOST)
+    _call(server, "vision.settings.set", mode="automatic")
+    for method in ("provider.list", "model.list", "vision.settings.get", "models.roles.get"):
+        _call(server, method)
+    assert _news(server) == []
+    assert _call(server, "model.list", known_revision=settled)["unchanged"] is True
+
+
+def test_what_another_program_changed_is_told_with_the_next_request(
+    services, server, settled
+) -> None:
+    services.models.alias("mx-b", "favourite")
+    assert _news(server) == []
+    _call(server, "model.capabilities", provider="main", provider_model_id="mx-a")
+    assert [news["reason"] for news in _news(server)] == ["updated"]
+    _call(server, "model.list")
+    assert _news(server) == []
+
+
+def test_the_revision_follows_what_a_turn_learned_and_what_was_downloaded(
+    services, lists, settled
+) -> None:
+    model = _saved(services)["mx-b"]
+    raised, last = [], settled
+
+    def after(name: str) -> None:
+        nonlocal last
+        now = services.ctx.catalog_repo.revision()
+        if now != last:
+            raised.append(name)
+        last = now
+
+    for name in ("learned", "learned again"):
+        remember_vision(services, model.id, False)
+        after(name)
+    public = {"openai": {"models": {"mx-b": {"limit": {"context": 64_000}}}}}
+    lists.says = httpx.Response(200, json=public)
+    for name in ("downloaded", "downloaded again"):
+        services.models.refresh(public_catalog=True)
+        after(name)
+    lists.says = httpx.Response(503)
+    services.models.refresh(public_catalog=True)
+    after("not downloaded")
+    assert "error" in services.models.last_catalog_refresh
+    assert raised == ["learned", "downloaded"]

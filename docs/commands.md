@@ -887,7 +887,9 @@ old they are (the rule itself is in section 18, «Which models can be chosen»):
 - `models.changed` is sent once per change, after it is saved: `reason`
   (`added`, `refreshed`, `renamed`, `hidden`, `checked`), `revision` and what it
   is about (`provider_id`, `provider`, `model_id`, `added`, `changes`,
-  `counts`). A list that only confirms what was there sends none.
+  `counts`). A list that only confirms what was there sends none. `updated`
+  names nothing: something else the lists show changed (a provider turned off or
+  on, set up another way or removed, the model in use, what a model sees).
 - A finished `model.discovery.start` answers for the next one for five minutes,
   unless the provider was asked again, set up another way or turned off and on
   since. `model.discovery.failed` says the kind of the failure in `error.kind`.

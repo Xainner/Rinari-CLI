@@ -105,6 +105,9 @@ def configure(services, value):
         if config["model_overrides"].get(config["model_id"], caps.vision) is False:
             raise ValueError("This model explicitly declares no vision support")
         config["model_id"] = model.id
+    before = {}
+    with contextlib.suppress(OSError, ValueError, TypeError):
+        before = settings(services)
     fd, tmp = tempfile.mkstemp(prefix="vision-", suffix=".json", dir=services.ctx.home)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
@@ -113,6 +116,8 @@ def configure(services, value):
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
+    if any(before.get(key) != config[key] for key in ("model_overrides", "learned")):
+        services.ctx.catalog_repo.changed()  # The lists of models show what each one sees.
     if execution is not None:
         fd, tmp = tempfile.mkstemp(prefix="execution-", suffix=".json", dir=services.ctx.home)
         try:

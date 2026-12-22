@@ -210,6 +210,7 @@ class ProviderRepository:
         if cursor.rowcount > 0:
             # Signed out: the last list stands until another account comes in.
             new_setup(self._db, provider_id, same_account=True)
+            catalog_changed(self._db)
         return cursor.rowcount > 0
 
 

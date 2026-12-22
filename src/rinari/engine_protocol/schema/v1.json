@@ -4430,9 +4430,10 @@
             "refreshed",
             "renamed",
             "hidden",
-            "checked"
+            "checked",
+            "updated"
           ],
-          "description": "added: models saved. refreshed: a provider's list changed something else too. renamed. hidden: one taken out. checked: one answered for the first time, or its test went another way."
+          "description": "added: models saved. refreshed: a provider's list changed something else too. renamed. hidden: one taken out. checked: one answered for the first time, or its test went another way. updated: anything else they show, such as a provider turned off or on, set up another way or removed, or the one in use."
         },
         "revision": {
           "type": "integer"
