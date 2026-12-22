@@ -32,6 +32,7 @@ from typing import Any
 
 from rinari.engine_protocol.errors import PTY_UNSUPPORTED, EngineProtocolError
 from rinari.engine_protocol.messages import event
+from rinari.shared.copies import work_tree
 from rinari.shared.errors import NotFoundError, PermissionDeniedError
 from rinari.tools.native.ptytools import POSIX_ONLY_ERROR, PtyRegistry
 
@@ -228,7 +229,8 @@ class EnginePtyService:
                     "INVALID_PARAMS", "Param 'session_id' is not supported here."
                 )
             record = self._resolve_session(session_id)
-            cwd = record.project_root_snapshot or record.current_cwd
+            tree = work_tree(record.project_root_snapshot, record.current_cwd)
+            cwd = str(tree) if tree is not None else record.current_cwd
             implicit = True
         if not isinstance(cwd, str) or not cwd:
             raise EngineProtocolError(

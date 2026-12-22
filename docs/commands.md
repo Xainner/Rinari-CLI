@@ -961,7 +961,14 @@ before writing does not count. The event is persisted with the turn, so
 Slice 6a adds project workspace reads: `task.tree/get`,
 `verification.latest/plan`, `checkpoint.list/show/restore`,
 `project.changes` (porcelain files + branch/head/dirty, `available:false`
-outside a repo), `project.diff` (unified, truncated, binary-safe).
+outside a repo; every path as it is on disk, accents included), `project.diff`
+(unified, truncated, binary-safe). `checkpoint.show` says of each file whose it
+is, whether it was there and how many bytes were kept (`bytes: null`: none), and
+never its content. `checkpoint.restore {path, checkpoint_id?, preview?,
+allow_mixed?}` answers a preview with `operations: [{path, action, code, reason,
+ownership}]` (`action`: `restore`, `delete`, `noop` or `skip`; `code`: `agent`,
+`same`, `user`, `mixed`, `not_kept` or `failed`) and a restore with `applied` and
+`skipped` (the same rows).
 Slice 7a adds agent routing: `agent.list` (definitions + assignments),
 `agent.config.get/set` (model/fallback/enabled/effort per agent, `clear`
 to reset; aliases must resolve and support tool calls; effort is low,
@@ -1106,7 +1113,8 @@ unknown until an adapter determines it, never an invented false).
 Post-v1 runtime: `pty.start` (`command`, `cwd?`, `env?`, `cols?`,
 `rows?`, `session_id?` → user-initiated terminal over the shared PTY
 backend) + `pty.write/resize/read/list/terminate` with `pty.output` /
-single `pty.exit` events; cwd never the home root; dead-handle terminate is
+single `pty.exit` events; `cwd` defaults to the folder the session works in
+(its `work_root`) and is never the home root; dead-handle terminate is
 no-op success; restart reports no handles.
 Desktop terminal (`desktop_terminal_v1`): Windows spawns through ConPTY
 (pywinpty, a win32-only dependency), so `PTY_UNSUPPORTED` now means only a
@@ -2886,11 +2894,12 @@ checkpoint remove
 Examples:
 
 ```bash
-rinari checkpoint create --name before-migration
+rinari checkpoint create --label before-migration
 rinari checkpoint restore chk_123 --dry-run
 ```
 
-Restore must preview affected scope.
+`--dry-run` (or `--preview`) says what a restore would do to each path and
+changes nothing. What is kept, and what is put back, is in section 36.
 
 ---
 
@@ -2905,12 +2914,17 @@ rinari undo restore --checkpoint ID [--allow-mixed]
 rinari undo remove ID
 ```
 
-A checkpoint snapshots the working tree dirty state at create time (content
-bytes per path, relative paths, 16MB cap per file). Each dirty path is
+A checkpoint is made only when asked for. It snapshots the working tree dirty
+state at create time: the content of each changed file, the ones of a new folder
+included. A file that was clean then is not in it, so what is done to it later is
+not undone (git has it). Files of 16 MB or more, past 256 MB in all, links and
+nested repositories are listed without their content, and over 5,000 changed
+files, or if git cannot list them, no checkpoint is made. Each dirty path is
 classified against the session's worktree baseline. It is captured once, at
 session start, a clean tree included, so what the agent edits in later turns
 never counts as the user's. A fork, and a child in the same project, go on
-from the baseline of the session they come from.
+from the baseline of the session they come from. In a child's own copy of the
+project all changes are the agent's: it starts from the last commit.
 
 ```text
 agent   dirty now, absent from baseline (the agent did it)
@@ -2920,7 +2934,10 @@ mixed   dirty before the session AND changed since (both owners)
 
 Restore semantics are deliberately conservative:
 
-- only `agent` paths are rewritten to their checkpoint content;
+- only `agent` paths are rewritten to their checkpoint content, and removed when
+  they were not there then (a file, never a folder);
+- a path whose content was not kept is reported and left as it is, and so is one
+  that cannot be written: the rest goes on;
 - `user` paths are never touched;
 - `mixed` paths are reported and skipped unless `--allow-mixed` is passed
   (mixed ownership detection);
@@ -3656,6 +3673,9 @@ Inside the interactive agent:
 ```
 
 Slash commands are a UI over the same application services, not a separate command implementation.
+`/diff`, `/checkpoint` and `/undo` are about the folder the conversation works in:
+the project, or the child's own copy of it. `/undo` lists what the latest checkpoint
+would put back and asks before doing it.
 
 The list lives in one catalog (`rinari.commands`) shared with the desktop
 composer (`command.list`); `/help` prints it. Kinds:

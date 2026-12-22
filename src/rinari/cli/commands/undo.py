@@ -37,7 +37,7 @@ def _undo_default(ctx: typer.Context, project: str = ProjectOpt) -> None:
             typer.echo(f"  skipped   {item['path']}  ({item['reason']})")
 
 
-def _print_ops(operations: list[dict]) -> None:
+def print_operations(operations: list[dict]) -> None:
     for op in operations:
         action = op["action"]
         typer.echo(f"[{action:<8}] {op['path']}  ({op['reason']})")
@@ -105,7 +105,7 @@ def undo_preview(
             emit_json(success_envelope("undo.preview", result))
             return
         typer.echo(f"Checkpoint {result['checkpoint_id']} (preview):")
-        _print_ops(result["operations"])
+        print_operations(result["operations"])
 
 
 @app.command("restore")

@@ -12,8 +12,11 @@ from rinari.application.provider_service import AddProviderInput
 from rinari.application.services import build_services
 from rinari.engine_protocol.server import EngineServer
 
+from . import test_checkpoints as points
+
 GIT = shutil.which("git")
 needs_git = pytest.mark.skipif(GIT is None, reason="git executable not available")
+git_repo = points.repo
 
 
 @pytest.fixture
@@ -112,6 +115,27 @@ def test_checkpoint_list_empty_and_show_missing(server, tmp_path) -> None:
     error = server.handle_line(_req("w8", "checkpoint.show", {"checkpoint_id": "chk-nope"}))
     assert error is not None and error["ok"] is False
     assert error["error"]["code"] == "INVALID_USAGE"
+
+
+@needs_git
+def test_a_checkpoint_says_what_it_kept_and_never_the_content(server, services, git_repo) -> None:
+    """The content went in the answer as bytes, and opening one ended the Engine."""
+    session_id, kept = points._session(services.ctx, git_repo), git_repo / "año.txt"
+    kept.write_bytes(b"secret\n")
+    point = services.checkpoints.create(git_repo, session_id=session_id)["id"]
+    shown = _ok(server.handle_line(_req("c1", "checkpoint.show", {"checkpoint_id": point})))
+    assert "secret" not in json.dumps(shown)
+    [row] = shown["checkpoint"]["files"]
+    assert (row["path"], row["exists"], row["bytes"]) == ("año.txt", True, 7)
+    kept.unlink()
+    params = {"path": str(git_repo), "checkpoint_id": point, "preview": True}
+    plan = _ok(server.handle_line(_req("c2", "checkpoint.restore", params)))["result"]
+    assert [(op["path"], op["action"], op["code"]) for op in plan["operations"]] == [
+        ("año.txt", "restore", "agent")
+    ]
+    params["preview"] = False
+    done = _ok(server.handle_line(_req("c3", "checkpoint.restore", params)))["result"]
+    assert done["applied"] == ["año.txt"] and kept.read_bytes() == b"secret\n"
 
 
 def test_project_changes_outside_repo(server, tmp_path) -> None:

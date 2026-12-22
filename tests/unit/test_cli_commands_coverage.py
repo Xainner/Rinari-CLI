@@ -182,8 +182,13 @@ def test_checkpoint_full_flow(env):
     res = _call("--json", "checkpoint", "show")
     assert json.loads(res.output)["data"]["id"] == created["id"]
 
+    (work / "b.txt").write_text("c\n")
+    for option in ("--preview", "--dry-run"):
+        res = _call("checkpoint", "restore", created["id"], option)
+        assert res.exit_code == 0 and "[restore ] b.txt" in res.output, res.output
+    assert (work / "b.txt").read_text() == "c\n"
     res = _call("--json", "checkpoint", "restore", created["id"])
-    assert res.exit_code == 0
+    assert res.exit_code == 0 and (work / "b.txt").read_text() == "b\n"
 
     res = _call("--json", "checkpoint", "remove", created["id"])
     assert res.exit_code == 0

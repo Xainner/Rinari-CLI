@@ -59,6 +59,7 @@ from rinari.engine_protocol import presence_travel
 from rinari.engine_protocol.errors import INVALID_PARAMS, TURN_RUNNING, EngineProtocolError
 from rinari.engine_protocol.snapshots import session_to_dict
 from rinari.shared.clock import iso_utc, now_iso
+from rinari.shared.copies import work_tree
 from rinari.shared.errors import NotFoundError
 from rinari.storage.records import SessionMessageRecord
 
@@ -304,7 +305,8 @@ class Elsewhere:
         from rinari.projects.git import git_state
 
         root = Path(record.project_root_snapshot)
-        status = local_status(root)
+        # What travels or stays is of the tree it works in: a child's own copy.
+        status = local_status(work_tree(root, record.current_cwd) or root)
         state = git_state(Path(status["root"])) if status.get("available") else None
         return {
             "root": str(root),

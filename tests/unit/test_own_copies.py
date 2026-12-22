@@ -13,15 +13,19 @@ import subprocess
 import sys
 from itertools import count
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from rich.console import Console
 
 from rinari.agents.worktree_manager import WorktreeManager
 from rinari.changes.tracker import TurnChangeTracker, scan
-from rinari.cli import agent_runtime
+from rinari.cli import agent_runtime, slash
+from rinari.cli.session_flow import _snapshot
 from rinari.models.types import ModelResponse, ProviderCapabilities, StopReason, ToolCall
 from rinari.shared.clock import FakeClock
 from rinari.shared.copies import copy_of, own_copy, work_tree
+from rinari.storage.records import WorktreeBaselineRecord
 from rinari.tools.definition import TurnState, work_path
 from rinari.tools.native.git import git_diff, git_log, git_status
 from rinari.verify.revision import revision
@@ -429,6 +433,58 @@ def test_opening_the_project_in_a_terminal_leaves_a_child_in_its_copy(
     assert services.sessions.resume(mother, cwd=repo).session.current_cwd == str(repo)
 
 
+def _terminal(services, record, command) -> str:
+    """What Rinari's own terminal answers to `command` in that conversation."""
+    console = Console(record=True, no_color=True, width=200)
+    slash.handle(SimpleNamespace(record=record, services=services), console, command)
+    return console.export_text()
+
+
+def test_what_the_owner_opens_or_undoes_in_a_child_is_in_its_copy(
+    server, services, repo, model, monkeypatch
+) -> None:
+    """The terminal opened in the project's folder, and `/diff` and `/undo` were
+    about its files."""
+    child, own = _child_chat(server, services, repo)
+    record = services.sessions.show(child)
+    mother = services.sessions.show(record.parent_session_id)
+    assert server._pty._resolve_cwd(None, child) == own.resolve()
+    assert server._pty._resolve_cwd(None, mother.id) == repo.resolve()
+    branch = _git(own, "rev-parse", "--abbrev-ref", "HEAD").strip()
+    assert record.git_branch == branch != "main"
+    # What the project had pending when the child began is not in the copy.
+    (repo / "app.py").write_text("# app\n", encoding="utf-8")
+    pending = [WorktreeBaselineRecord(child, "app.py", "M", "0" * 64, "2026-12-22")]
+    services.ctx.worktree_repo.insert_many(child, pending, taken_at="2026-12-22")
+    (own / "app.py").write_text("# copy\n", encoding="utf-8")
+    # With no `--session`: the one that works in that folder.
+    made = {tree: services.checkpoints.create(tree) for tree in (own, repo)}
+    assert [made[own]["project_root"], made[repo]["project_root"]] == [str(own), str(repo)]
+    assert (made[own]["session_ref"], made[own]["agent_changes"]) == (child, 1)
+    for row, tree, other in ((record, own, repo), (mother, repo, own)):
+        diff, points = (_terminal(services, row, word) for word in ("/diff", "/checkpoint"))
+        assert ("+# copy" in diff, "+# app" in diff) == (tree == own, tree == repo)
+        assert made[tree]["id"] in points and made[other]["id"] not in points
+        (tree / "app.py").write_text("# broken\n", encoding="utf-8")
+    monkeypatch.setattr("typer.prompt", lambda *args, **kwargs: "y")
+    done = _terminal(services, record, "/undo")
+    assert "would put back 1 path(s)" in done and "restored" in done and "app.py" in done
+    assert [(tree / "app.py").read_text("utf-8") for tree in (own, repo)] == [
+        "# copy\n",
+        "# broken\n",
+    ]
+    assert "nothing to undo" in _terminal(services, record, "/undo")
+    assert _snapshot(services, record)["git"] == {"branch": branch, "dirty": True}
+    assert server._elsewhere._project_of(record) == {
+        "root": str(repo),
+        "name": "app",
+        "remote": None,
+        "commit": _git(own, "rev-parse", "HEAD").strip(),
+        "branch": branch,
+        "dirty": True,
+    }
+
+
 def test_a_file_pinned_in_a_child_is_the_one_of_its_copy(server, services, repo, model) -> None:
     child, own = _child_chat(server, services, repo)
     (own / "app.py").write_text(RIGHT, encoding="utf-8")
@@ -494,7 +550,6 @@ def test_git_looks_at_the_copy_it_is_used_in(repo, copy) -> None:
 
 def test_a_copy_is_no_part_of_the_project(services, repo, copy) -> None:
     from dataclasses import replace
-    from types import SimpleNamespace
 
     before = revision(repo), revision(copy)
     (copy / "app.py").write_text(WRONG + "# otra\n", encoding="utf-8")

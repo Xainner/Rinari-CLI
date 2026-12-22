@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import pytest
 import typer
@@ -20,6 +21,7 @@ from rinari.models.types import (
     StopReason,
     Usage,
 )
+from rinari.projects._git_process import run_git
 from rinari.shared.errors import InvalidUsageError
 
 
@@ -321,7 +323,57 @@ def test_checkpoint_and_undo_empty(env, monkeypatch) -> None:
     try:
         console = Console(record=True, no_color=True, width=100)
         slash.handle(session, console, "/checkpoint")
-        assert "checkpoint" in console.export_text().lower()
+        assert "rinari checkpoint create" in console.export_text()
+        with pytest.raises(InvalidUsageError, match="No checkpoints found"):
+            slash.handle(session, console, "/undo")
+    finally:
+        session.end()
+
+
+def test_undo_puts_back_what_the_latest_checkpoint_kept(env, monkeypatch) -> None:
+    """It read the preview for what only the restore answers, and never undid anything."""
+    _, s, record, session = _session(env, monkeypatch, project=True)
+
+    def said(command: str) -> str:
+        console = Console(record=True, no_color=True, width=140)
+        slash.handle(session, console, command)
+        return console.export_text()
+
+    try:
+        root = Path(record.project_root_snapshot)
+        ids = []
+        for index in range(6):
+            (root / "año.txt").write_text(f"[/b] {index}\n", encoding="utf-8")
+            made = s.checkpoints.create(root, label=f"[{index}]", session_id=record.id)
+            ids.append(made["id"])
+        points = said("/checkpoint")
+        assert ids[0] not in points and "[5]" in points  # the newest five
+        (root / "año.txt").write_text("broken\n", encoding="utf-8")
+        answers = iter(["n", "y"])
+        monkeypatch.setattr(typer, "prompt", lambda *args, **kwargs: next(answers))
+        assert "cancelled" in said("/undo")
+        assert (root / "año.txt").read_text("utf-8") == "broken\n"
+        done = said("/undo")
+        assert f"{ids[5]} would put back 1 path(s)" in done and "año.txt" in done
+        assert f"restored {ids[5]}: 1 path(s)" in done
+        assert (root / "año.txt").read_text("utf-8") == "[/b] 5\n"
+        assert "nothing to undo" in said("/undo")
+    finally:
+        session.end()
+
+
+def test_diff_shows_what_is_in_the_files_as_it_is(env, monkeypatch) -> None:
+    """A `[/b]` in a file ended the command, and accents came broken on Windows."""
+    _, _s, record, session = _session(env, monkeypatch, project=True)
+    try:
+        root = Path(record.project_root_snapshot)
+        (root / "año.txt").write_text("uno\n", encoding="utf-8")
+        run_git(root, ["add", "-N", "año.txt"], timeout_s=30)
+        (root / "año.txt").write_text("[/b] canción\n", encoding="utf-8")
+        console = Console(record=True, no_color=True, width=140)
+        slash.handle(session, console, "/diff")
+        shown = console.export_text()
+        assert "+[/b] canción" in shown and "b/año.txt" in shown
     finally:
         session.end()
 

@@ -22,6 +22,7 @@ from rinari.cli.output import emit_json, success_envelope
 from rinari.cli.serializers import session_dict
 from rinari.projects.git import git_state
 from rinari.runtime.agent import TurnResult
+from rinari.shared.copies import work_tree
 from rinari.shared.errors import RinariError
 
 
@@ -51,7 +52,7 @@ def _snapshot(s, session) -> dict:
         "cwd": session.current_cwd,
     }
     if session.kind == "PROJECT" and session.project_root_snapshot:
-        state = git_state(Path(session.project_root_snapshot))
+        state = git_state(work_tree(session.project_root_snapshot, session.current_cwd))
         data["git"] = {"branch": state.branch, "dirty": state.dirty} if state.available else None
     return data
 

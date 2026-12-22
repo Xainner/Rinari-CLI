@@ -1,3 +1,4 @@
+import base64
 import subprocess
 from pathlib import Path
 
@@ -198,10 +199,178 @@ def test_plan_restore_classifies(app_ctx, repo):
     assert by_path["a.py"] == "restore"
     assert by_path["u.py"] == "skip"
     assert by_path["m.py"] == "skip"
-    assert by_path["d.py"] == "restore"
+    assert by_path["d.py"] == "delete"
     assert (
         core.apply_restore(
             repo, core.CheckpointEntry("d.py", core.OWNERSHIP_AGENT, "??", None, None, False)
         )
         == "noop"
     )
+
+
+# -- what is put back, and what is never removed (2026-12 review) ------------------
+
+
+@pytest.fixture
+def made(app_ctx, repo):
+    """The service, and what makes a checkpoint of what is there now: all the agent's."""
+    sid = _session(app_ctx, repo)
+    service = CheckpointService(app_ctx)
+    return service, lambda: service.create(repo, session_id=sid)["id"]
+
+
+def _actions(service, repo, checkpoint_id) -> dict[str, tuple[str, str]]:
+    plan = service.restore(repo, checkpoint_id=checkpoint_id, preview=True)
+    return {op["path"]: (op["action"], op["code"]) for op in plan["operations"]}
+
+
+def test_a_new_folder_and_an_empty_file_are_put_back_not_removed(made, repo) -> None:
+    """The folder was kept as one path with no content, and an empty content was read
+    as none: restoring removed both."""
+    service, create = made
+    (repo / "mod" / "sub").mkdir(parents=True)
+    (repo / "mod" / "a.py").write_text("a = 1\n", encoding="utf-8")
+    (repo / "mod" / "sub" / "año nuevo.md").write_text("uno\n", encoding="utf-8")
+    (repo / "empty.py").write_text("", encoding="utf-8")
+    (repo / "same.py").write_text("s = 1\n", encoding="utf-8")
+    point = create()
+    (repo / "mod" / "a.py").write_text("a = 2\n", encoding="utf-8")
+    (repo / "mod" / "after.py").write_text("later\n", encoding="utf-8")
+    (repo / "mod" / "sub" / "año nuevo.md").unlink()
+    (repo / "empty.py").write_text("no longer\n", encoding="utf-8")
+    assert _actions(service, repo, point) == {
+        "empty.py": ("restore", "agent"),
+        "mod/a.py": ("restore", "agent"),
+        "mod/sub/año nuevo.md": ("restore", "agent"),
+        "same.py": ("noop", "same"),
+    }
+    result = service.restore(repo, checkpoint_id=point)
+    assert result["applied"] == ["empty.py", "mod/a.py", "mod/sub/año nuevo.md"]
+    assert (repo / "mod" / "a.py").read_text("utf-8") == "a = 1\n"
+    assert (repo / "mod" / "after.py").read_text("utf-8") == "later\n"
+    assert (repo / "mod" / "sub" / "año nuevo.md").read_text("utf-8") == "uno\n"
+    assert (repo / "empty.py").read_bytes() == b""
+
+
+def test_what_could_not_be_kept_is_said_and_left_alone(made, repo, monkeypatch) -> None:
+    """A big file came back cut at the limit."""
+    service, create = made
+    monkeypatch.setattr(core, "MAX_SNAPSHOT_BYTES", 10)
+    monkeypatch.setattr(core, "MAX_CHECKPOINT_BYTES", 12)
+    for name, size in (("big.bin", 10), ("one.bin", 9), ("two.bin", 9)):
+        (repo / name).write_bytes(b"x" * size)
+    nested = repo / "nested"
+    nested.mkdir()
+    _git(nested, "init", "-q")
+    (nested / "inside.py").write_text("i = 1\n", encoding="utf-8")
+    point = create()
+    kept = {row["path"]: row["bytes"] for row in service.show(point)["files"]}
+    assert kept == {"big.bin": None, "nested": None, "one.bin": 9, "two.bin": None}
+    for name in kept:
+        if name != "nested":
+            (repo / name).write_bytes(b"now")
+    result = service.restore(repo, checkpoint_id=point)
+    assert result["applied"] == ["one.bin"]
+    assert {(row["path"], row["code"]) for row in result["skipped"]} == {
+        ("big.bin", "not_kept"),
+        ("nested", "not_kept"),
+        ("two.bin", "not_kept"),
+    }
+    assert (repo / "big.bin").read_bytes() == b"now" and (nested / "inside.py").is_file()
+
+
+def test_what_the_agent_had_deleted_is_deleted_again_and_never_a_folder(made, repo) -> None:
+    service, create = made
+    (repo / "committed.py").unlink()
+    point = create()
+    assert _actions(service, repo, point) == {"committed.py": ("noop", "same")}
+    (repo / "committed.py").write_text("back\n", encoding="utf-8")
+    assert _actions(service, repo, point) == {"committed.py": ("delete", "agent")}
+    assert service.restore(repo, checkpoint_id=point)["applied"] == ["committed.py"]
+    assert not (repo / "committed.py").exists()
+    (repo / "committed.py").mkdir()
+    (repo / "committed.py" / "mine.txt").write_text("mine\n", encoding="utf-8")
+    [left] = service.restore(repo, checkpoint_id=point)["skipped"]
+    assert left["code"] == "failed" and "folder" in left["reason"]
+    assert (repo / "committed.py" / "mine.txt").is_file()
+
+
+def test_one_file_that_cannot_be_written_does_not_stop_the_rest(made, repo) -> None:
+    service, create = made
+    for name in ("a.py", "b.py"):
+        (repo / name).write_text("1\n", encoding="utf-8")
+    point = create()
+    (repo / "a.py").unlink()
+    (repo / "a.py").mkdir()
+    (repo / "b.py").write_text("2\n", encoding="utf-8")
+    result = service.restore(repo, checkpoint_id=point)
+    assert result["applied"] == ["b.py"]
+    assert [(row["path"], row["code"]) for row in result["skipped"]] == [("a.py", "failed")]
+
+
+def test_a_checkpoint_made_before_does_not_remove_what_it_did_not_keep(app_ctx, made, repo) -> None:
+    """Rows of a 0.4.5: a folder and an unread file have no content, like a deleted one."""
+    service, create = made
+    (repo / "kept.py").write_text("k = 1\n", encoding="utf-8")
+    point = create()
+    cut = base64.b64encode(b"x" * core.MAX_SNAPSHOT_BYTES).decode()
+    for path, status, blob in (
+        ("mod", "??", None),
+        ("con espacio \\303\\261.txt", "??", None),
+        ("big.bin", "??", cut),
+        ("empty.py", "??", ""),
+        ("gone.py", "D", None),
+    ):
+        app_ctx.db.execute(
+            "INSERT INTO checkpoint_files (checkpoint_id, path, ownership, prior_status, "
+            "prior_blob) VALUES (?, ?, 'agent', ?, ?)",
+            (point, path, status, blob),
+        )
+    (repo / "mod").mkdir()
+    (repo / "mod" / "a.py").write_text("a\n", encoding="utf-8")
+    for name in ("big.bin", "empty.py", "gone.py"):
+        (repo / name).write_text("now\n", encoding="utf-8")
+    result = service.restore(repo, checkpoint_id=point)
+    assert result["applied"] == ["empty.py", "gone.py"]
+    assert {row["code"] for row in result["skipped"]} == {"not_kept"}
+    assert (repo / "mod" / "a.py").is_file()
+    assert (repo / "big.bin").read_text("utf-8") == "now\n"
+    assert (repo / "empty.py").read_bytes() == b"" and not (repo / "gone.py").exists()
+
+
+def test_a_folder_of_the_owner_is_one_path_and_nothing_of_it_is_kept(app_ctx, repo) -> None:
+    from rinari.projects.worktree import snapshot_worktree
+    from rinari.storage.records import WorktreeBaselineRecord
+
+    (repo / "datos año").mkdir()
+    (repo / "datos año" / "uno.csv").write_text("1\n", encoding="utf-8")
+    sid = _session(app_ctx, repo)
+    app_ctx.worktree_repo.insert_many(
+        sid,
+        [
+            WorktreeBaselineRecord(sid, path, status, sha, "2026-01-01T00:00:01Z")
+            for path, (status, sha) in snapshot_worktree(repo).items()
+        ],
+    )
+    (repo / "datos año" / "dos.csv").write_text("2\n", encoding="utf-8")
+    (repo / "agent.py").write_text("a\n", encoding="utf-8")
+    service = CheckpointService(app_ctx)
+    point = service.create(repo, session_id=sid)
+    assert (point["agent_changes"], point["user_owned"]) == (1, 1)
+    files = {row["path"]: row for row in service.show(point["id"])["files"]}
+    assert files["datos año"]["ownership"] == "user" and files["datos año"]["bytes"] is None
+    assert _actions(service, repo, point["id"])["datos año"] == ("skip", "user")
+
+
+def test_a_checkpoint_that_cannot_cover_the_changes_is_not_made(made, repo, monkeypatch) -> None:
+    service, create = made
+    for name in ("a.py", "b.py", "c.py"):
+        (repo / name).write_text("1\n", encoding="utf-8")
+    monkeypatch.setattr(core, "MAX_CHECKPOINT_FILES", 2)
+    with pytest.raises(InvalidUsageError, match="Too many changed files"):
+        create()
+    monkeypatch.setattr(core, "MAX_CHECKPOINT_FILES", 5_000)
+    (repo / ".git" / "HEAD").write_text("broken", encoding="utf-8")
+    with pytest.raises(InvalidUsageError, match="Git could not list"):
+        create()
+    assert service.list(repo) == []

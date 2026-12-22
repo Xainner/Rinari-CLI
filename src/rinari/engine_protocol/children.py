@@ -161,6 +161,7 @@ class ChildSessions:
             if worktree is not None:
                 record = sessions.show(record.id)
                 record.current_cwd = str(worktree["cwd"])
+                record.git_branch = worktree["branch"]
                 repo.update(record)
             if record.project_root_snapshot == parent.project_root_snapshot:
                 # What her mother edited in that project is not the owner's
