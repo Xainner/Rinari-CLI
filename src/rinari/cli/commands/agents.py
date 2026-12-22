@@ -116,16 +116,16 @@ def validate(
         bad = [r for r in rows if not r["ok"]]
         if is_json(ctx):
             emit_json(success_envelope("agents.validate", rows))
-            return
-        if not rows:
+        elif not rows:
             typer.echo(f"no agent named {name!r}")
-            return
-        if bad:
+        elif not bad:
+            typer.echo(f"OK: {len(rows)} definition(s) valid")
+        else:
             for row in rows:
                 for issue in row["issues"]:
                     typer.echo(f"  [x] {issue['message']}", err=True)
+        if bad:
             raise typer.Exit(1)
-        typer.echo(f"OK: {len(rows)} definition(s) valid")
 
 
 @app.command("create")

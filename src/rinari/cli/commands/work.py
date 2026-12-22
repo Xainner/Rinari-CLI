@@ -176,10 +176,10 @@ def _one_shot(ctx: typer.Context, command: str, target: list[str] | None) -> Non
             "completion": result.completion,
             "usage": result.usage,
         }
+        answered = result.kind in ("answer", "truncated")
         if json_mode:
             emit_json(success_envelope(f"{command}", data))
-            return
-        if result.kind in ("answer", "truncated"):
+        elif answered:
             # A `turn.finish` answer never streamed: it travels in the tool call.
             if (not streamed["any"] or result.handed_in) and result.content:
                 if tty:
@@ -189,12 +189,13 @@ def _one_shot(ctx: typer.Context, command: str, target: list[str] | None) -> Non
                     typer.echo(result.content)
             if result.kind == "truncated":
                 typer.echo("(output stopped at the model's max tokens)", err=True)
+            if result.completion:
+                typer.echo(_completion_line(result), err=True)
+            typer.echo(f"(session {record.id})", err=True)
         else:
             typer.echo(f"[{result.kind}] {result.content}", err=True)
-            raise typer.Exit(1 if result.kind not in ("cancelled",) else 130)
-        if result.completion:
-            typer.echo(_completion_line(result), err=True)
-        typer.echo(f"(session {record.id})", err=True)
+        if not answered:
+            raise typer.Exit(130 if result.kind == "cancelled" else 1)
 
 
 def _completion_line(result) -> str:
@@ -314,13 +315,13 @@ def verify(
         }
         if is_json(ctx):
             emit_json(success_envelope("verify", data))
-            return
-        if stdout.rstrip():
-            typer.echo(stdout.rstrip())
-        if stderr.rstrip():
-            typer.echo(stderr.rstrip(), err=True)
-        status = {"passed": "PASS", "failed": "FAIL"}.get(result, "NOT FINISHED")
-        typer.echo(f"[{status}] {' '.join(cmd)} ({ended})")
+        else:
+            if stdout.rstrip():
+                typer.echo(stdout.rstrip())
+            if stderr.rstrip():
+                typer.echo(stderr.rstrip(), err=True)
+            status = {"passed": "PASS", "failed": "FAIL"}.get(result, "NOT FINISHED")
+            typer.echo(f"[{status}] {' '.join(cmd)} ({ended})")
         if code != 0:
             raise typer.Exit(1)
 
