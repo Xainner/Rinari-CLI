@@ -7,13 +7,26 @@ Runs modes selected by argv:
                  tests).
   --minimal      advertises no providers (capability-gating tests).
   --crash        exits as soon as the first document is opened (crash tests).
+  --stays        answers neither `shutdown` nor `exit`, and does not leave.
+  --deaf         reads nothing after `initialize`.
+  --mute         never answers `initialize`.
+  --slow         takes a while to answer `shutdown`.
+
+What it receives is written to the file FAKE_LSP_LOG names, one method a line.
 
 Protocol: standard LSP framing (Content-Length + JSON-RPC).
 """
 
 import json
+import os
 import sys
 import time
+
+
+def note(msg):
+    if path := os.environ.get("FAKE_LSP_LOG"):
+        with open(path, "a", encoding="utf-8") as log:
+            log.write(msg["method"] + (" with params" if "params" in msg else "") + "\n")
 
 
 def read_message(stream):
@@ -81,8 +94,11 @@ def main():
         method = msg.get("method")
         rid = msg.get("id")
         params = msg.get("params") or {}
+        note(msg)
 
         if method == "initialize":
+            if mode == "mute":
+                continue
             respond(
                 rid,
                 {
@@ -90,6 +106,8 @@ def main():
                     "serverInfo": {"name": "fake", "version": "0"},
                 },
             )
+            if mode == "deaf":
+                time.sleep(60)
             continue
         if method == "initialized":
             continue
@@ -121,10 +139,15 @@ def main():
             continue
         if method in ("textDocument/didChange", "textDocument/didClose"):
             continue
+        if mode == "stays" and method in ("shutdown", "exit"):
+            continue
         if method == "exit":
             return
         if method == "shutdown":
+            time.sleep(0.5 if mode == "slow" else 0)
             respond(rid, None)
+            continue
+        if method == "textDocument/unanswered":
             continue
 
         if rid is None:

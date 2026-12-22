@@ -6,6 +6,7 @@ and the confirmed proposal becomes the team, all at once or nothing."""
 
 from __future__ import annotations
 
+import threading
 import time
 from dataclasses import dataclass
 
@@ -20,6 +21,9 @@ from rinari.agency.plan import (
     validate_plan,
 )
 from rinari.agency.templates import templates
+from rinari.mcp import catalog
+from rinari.mcp.oauth import OAuthStore
+from rinari.mcp.transport import TransportError
 from rinari.models.types import ModelResponse, StopReason
 from tests.unit.test_agency_teams import (  # noqa: F401  (fixtures)
     _agent,
@@ -30,6 +34,7 @@ from tests.unit.test_agency_teams import (  # noqa: F401  (fixtures)
     services,
     turns,
 )
+from tests.unit.test_mcp_background import FailingTransport, FakeServer, wait_for
 
 EVERY_DAY = {"kind": "daily", "time": "09:00"}
 
@@ -421,21 +426,229 @@ def test_pending_pieces_hold_the_routine_and_the_flow_until_they_are_done(server
     assert routine["enabled"] is True
 
 
-def test_a_catalog_piece_is_done_once_the_owner_connects_it(server, monkeypatch) -> None:
-    from rinari.mcp import catalog
+class _Services:
+    """The servers behind the connectors: each one wants a sign-in to say anything, but
+    those in `open_to_anyone`, which list their tools without one."""
 
-    team = _ok(_call(server, "agency.team.apply", {"plan": _with_pieces()}))["team"]
-    row = {"name": "mi-notion", "owner": "", "enabled": True}
-    monkeypatch.setattr(server._services.ctx.mcp_server_repo, "list", lambda scope=None: [row])
-    real = catalog.entry_for_row
-    monkeypatch.setattr(
-        catalog, "entry_for_row", lambda r: {"id": "notion"} if r is row else real(r)
+    def __init__(self, server) -> None:
+        self.server = server
+        self.open_to_anyone: set[str] = set()
+        self.answers = FakeServer()
+
+    def transport(self, row):
+        signed_in = OAuthStore(self.server._services.credentials, row["id"]).load_tokens()
+        if signed_in or row["name"] in self.open_to_anyone:
+            return self.answers.transport()
+        return FailingTransport(
+            TransportError(
+                "TRANSPORT_AUTH",
+                "this server is not signed in",
+                http_status=401,
+                hint="oauth_required",
+            )
+        )
+
+
+@pytest.fixture
+def connectors(server, monkeypatch):
+    """Connectors connect by themselves, as in a serving Engine; nothing leaves the test."""
+    behind = _Services(server)
+    mcp = server._services.mcp
+    monkeypatch.setattr(mcp, "_transport_for", behind.transport)
+    mcp.start_background()
+    return behind
+
+
+def _notion_url() -> str:
+    return next(entry for entry in catalog.entries() if entry["id"] == "notion")["server"]["url"]
+
+
+def _add(server, name, *, url=None, owner=None):
+    """The owner adds a connector that needs a sign-in, as the catalog does."""
+    fields = {"transport": "http", "url": url or _notion_url(), "auth": {"kind": "oauth"}}
+    _ok(_call(server, "mcp.create", {"name": name, **fields, "owner": owner}))
+    assert wait_for(lambda: _state(server, name) in ("connected", "error"))
+
+
+def _state(server, name):
+    mcp = server._services.mcp
+    return mcp.status(mcp.show(name))["status"]
+
+
+def _sign_in(server, name):
+    """What a sign-in does when the browser comes back: keep the tokens and say so."""
+    row = server._services.mcp.show(name)
+    OAuthStore(server._services.credentials, row["id"]).save_tokens({"access_token": "a-token"})
+    server._mcp_auth._on_event(
+        "mcp.auth.finished", {"name": name, "flow_id": "flow-1", "outcome": "signed_in"}
     )
-    setup = _ok(_call(server, "agency.team.setup.get", {"team_id": team["id"]}))["setup"]
-    assert setup[0]["status"] == "done" and setup[0]["resolution"] == "connected:mi-notion"
-    assert setup[1]["status"] == "pending"
+
+
+def _made(server, uses, **overrides):
+    """A team whose second agent uses that, with a routine a day."""
+    raw = _plan(**overrides)
+    raw["agents"][1]["uses"] = uses
+    return _ok(_call(server, "agency.team.apply", {"plan": raw}))["team"]
+
+
+def _piece(server, team):
+    """The team's only piece as it is kept: asking for the list looks at it again."""
+    (piece,) = server._services.teams.get(team["id"])["setup"]
+    return piece
+
+
+def _asked(server, team):
+    (piece,) = _ok(_call(server, "agency.team.setup.get", {"team_id": team["id"]}))["setup"]
+    return piece
+
+
+def _routine(server, team):
+    (routine,) = _ok(_call(server, "agency.routine.list", {"team_id": team["id"]}))["routines"]
+    return routine
+
+
+def _settled(server, team) -> bool:
+    return wait_for(lambda: _piece(server, team)["status"] == "done") and wait_for(
+        lambda: _routine(server, team)["enabled"]
+    )
+
+
+NOTION = [{"kind": "catalog", "id": "notion"}]
+SMS = [{"kind": "missing", "need": "enviar SMS"}]
+
+
+@pytest.mark.parametrize("open_to_anyone", [False, True], ids=["refuses", "lists-its-tools"])
+def test_a_piece_waits_for_the_sign_in_of_its_connector(server, connectors, open_to_anyone) -> None:
+    team = _made(server, NOTION)
+    if open_to_anyone:
+        connectors.open_to_anyone.add("notion-equipo")
+    _add(server, "notion-equipo", owner=f"team:{team['id']}")
+    # Added and on is not signed in, not even when the server lists its tools to anyone.
+    assert _state(server, "notion-equipo") == ("connected" if open_to_anyone else "error")
+    assert _asked(server, team)["status"] == "pending"
+    assert _routine(server, team)["enabled"] is False
+
+    server.drain_events()
+    _sign_in(server, "notion-equipo")
+    # Nobody asks for the list again: it is settled when the connector connects.
+    assert _settled(server, team)
+    assert _piece(server, team)["resolution"] == "connected:notion-equipo"
+    said = [(e["event"], e["payload"].get("team_id")) for e in server.drain_events()]
+    assert ("agency.team.changed", team["id"]) in said
+
+
+def test_a_connector_not_tried_yet_settles_its_piece_when_it_answers(server, connectors) -> None:
+    team = _made(server, NOTION)
+    connectors.open_to_anyone.add("mi-notion")
+    connectors.answers.gate = threading.Event()
+    # Added from a terminal: this Engine did not hear it, and it needs no sign-in.
+    server._services.ctx.mcp_server_repo.add(
+        "mcp_notion", name="mi-notion", transport="http", url=_notion_url()
+    )
+    assert _state(server, "mi-notion") == "idle"
+    assert _asked(server, team)["status"] == "pending"
+    assert _asked(server, team)["status"] == "pending"  # still connecting
+    assert _routine(server, team)["enabled"] is False
+
+    connectors.answers.gate.set()
+    assert _settled(server, team)
     # A connector of everyone reaches this team's posts as the team's.
     assert "mi-notion" in server._services.teams.get(team["id"])["connectors"]
+
+
+def test_an_assigned_connector_settles_its_piece_once_it_is_ready(server, connectors) -> None:
+    team = _made(server, SMS)
+    _add(server, "mensajes", url="https://sms.example.com/mcp")
+    params = {"team_id": team["id"], "item_id": "piece-1", "action": "assign"}
+    after = _ok(_call(server, "agency.team.setup.resolve", {**params, "connector": "mensajes"}))
+    (piece,) = after["setup"]
+    assert (piece["status"], piece["connector"]) == ("pending", "mensajes")
+    assert "mensajes" in server._services.teams.get(team["id"])["connectors"]
+    assert _routine(server, team)["enabled"] is False
+    _sign_in(server, "mensajes")
+    assert _settled(server, team)
+    assert _piece(server, team)["resolution"] == "assigned:mensajes"
+
+    # One that works already settles it at once.
+    other = _made(server, SMS)
+    params["team_id"] = other["id"]
+    after = _ok(_call(server, "agency.team.setup.resolve", {**params, "connector": "mensajes"}))
+    assert after["setup"][0]["status"] == "done"
+    assert _routine(server, other)["enabled"] is True
+
+
+def test_an_account_of_another_team_covers_no_piece(server, connectors) -> None:
+    team, other = _made(server, NOTION), _made(server, SMS)
+    _add(server, "notion-otro", owner=f"team:{other['id']}")
+    _sign_in(server, "notion-otro")
+    assert wait_for(lambda: _state(server, "notion-otro") == "connected")
+    assert _asked(server, team)["status"] == "pending"
+    params = {"team_id": team["id"], "item_id": "piece-1", "action": "assign"}
+    refused = _call(server, "agency.team.setup.resolve", {**params, "connector": "notion-otro"})
+    assert refused["ok"] is False and "notion-otro" in refused["error"]["message"]
+    assert _piece(server, team)["status"] == "pending"
+    assert "notion-otro" not in server._services.teams.get(team["id"])["connectors"]
+
+
+def test_a_team_made_with_a_signed_out_connector_waits_for_its_sign_in(server, connectors) -> None:
+    _add(server, "notion-ana")
+    _add(server, "notion-tienda")
+    _sign_in(server, "notion-tienda")
+    assert wait_for(lambda: _state(server, "notion-tienda") == "connected")
+    raw = _plan()
+    raw["agents"][1]["uses"] = [{"kind": "connector", "name": "notion-ana"}]
+    # The review says so before anything is made.
+    assert _ok(_call(server, "agency.team.check", {"plan": raw}))["pending"] == [
+        {
+            "agent": "archivo",
+            "kind": "catalog",
+            "catalog_id": "notion",
+            "name": "Notion",
+            "connector": "notion-ana",
+        }
+    ]
+    team = _ok(_call(server, "agency.team.apply", {"plan": raw}))["team"]
+    # The other account works, but it is not the one that was chosen.
+    assert _asked(server, team)["status"] == "pending"
+    assert _routine(server, team)["enabled"] is False
+    assert "notion-tienda" not in server._services.teams.get(team["id"])["connectors"]
+    _sign_in(server, "notion-ana")
+    assert _settled(server, team)
+    assert _piece(server, team)["resolution"] == "connected:notion-ana"
+
+
+@pytest.mark.parametrize(
+    ("stop", "resume", "paused_by"),
+    [
+        ("agency.team.stop", "agency.team.resume", "team_stopped"),
+        ("agency.team.archive", "agency.team.unarchive", "team_archived"),
+        ("agency.stop_all", "agency.resume", "agency_stop"),
+    ],
+)
+def test_the_last_piece_starts_nothing_in_a_team_that_is_stopped(
+    server, turns, stop, resume, paused_by
+) -> None:
+    daily = {"name": "Cada día", "schedule": EVERY_DAY, "agent": "archivo", "prompt": "Ordena."}
+    team = _made(server, SMS, routines=[daily])
+    _ok(_call(server, stop, {"team_id": team["id"]}))
+    done = {"team_id": team["id"], "item_id": "piece-1", "action": "manual"}
+    assert _ok(_call(server, "agency.team.setup.resolve", done))["setup"][0]["status"] == "done"
+    routine = _routine(server, team)
+    assert (routine["enabled"], routine["paused_by"]) == (False, paused_by)
+    _ok(_call(server, resume, {"team_id": team["id"]}))
+    assert _routine(server, team)["enabled"] is True
+
+
+def test_a_team_back_from_the_archive_finds_its_connector_ready(server, connectors) -> None:
+    team = _made(server, NOTION)
+    _ok(_call(server, "agency.team.archive", {"team_id": team["id"]}))
+    _add(server, "mi-notion")
+    _sign_in(server, "mi-notion")
+    assert wait_for(lambda: _state(server, "mi-notion") == "connected")
+    assert _piece(server, team)["status"] == "pending"  # archived, it takes no changes
+    _ok(_call(server, "agency.team.unarchive", {"team_id": team["id"]}))
+    assert _piece(server, team)["status"] == "done"
+    assert _routine(server, team)["enabled"] is True
 
 
 def test_a_flow_routine_starts_the_flow_with_no_model(server, turns) -> None:

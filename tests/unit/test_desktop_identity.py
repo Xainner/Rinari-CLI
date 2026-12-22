@@ -17,12 +17,12 @@ def clear_overrides(monkeypatch):
 
 
 def test_prefers_new_binary(monkeypatch):
-    monkeypatch.setattr(code.shutil, "which", lambda name: name)
+    monkeypatch.setattr(code, "find_program", lambda name: name)
     assert code._resolve_binary(None) == "rinari-agent"
 
 
 def test_accepts_legacy_binary(monkeypatch):
-    monkeypatch.setattr(code.shutil, "which", lambda name: name if name == "rinari-code" else None)
+    monkeypatch.setattr(code, "find_program", lambda name: name if name == "rinari-code" else None)
     assert code._resolve_binary(None) == "rinari-code"
 
 
@@ -36,7 +36,7 @@ def test_new_override_precedes_legacy(tmp_path, monkeypatch):
 
 def test_invalid_override_does_not_fall_back(monkeypatch):
     monkeypatch.setenv("RINARI_AGENT_BIN", "missing")
-    monkeypatch.setattr(code.shutil, "which", lambda name: name)
+    monkeypatch.setattr(code, "find_program", lambda name: name)
     with pytest.raises(InvalidUsageError):
         code._resolve_binary(None)
 

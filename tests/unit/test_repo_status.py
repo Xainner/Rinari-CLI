@@ -179,7 +179,7 @@ def test_gh_output_gives_the_url_and_number(project, tmp_path, monkeypatch):
             stdout="Creating...\nhttps://github.com/acme/app/pull/34\n", returncode=0
         )
 
-    monkeypatch.setattr(repo.shutil, "which", lambda name: "gh")
+    monkeypatch.setattr(repo, "find_program", lambda name: "gh")
     monkeypatch.setattr(repo, "run_process", fake_run)
     assert repo.pr_create(status, "T", "main", "") == {
         "url": "https://github.com/acme/app/pull/34",

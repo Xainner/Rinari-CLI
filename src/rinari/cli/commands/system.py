@@ -18,6 +18,7 @@ from rinari.cli.serializers import provider_dict
 from rinari.providers.registry import PROVIDER_TYPES
 from rinari.runtime.identity import IdentityAsset, load_constitution, load_soul
 from rinari.shared.errors import InvalidUsageError, RinariError
+from rinari.shared.programs import own_program
 
 system_app = typer.Typer(help="System commands (registered on the root app).")
 
@@ -210,8 +211,8 @@ def doctor_cmd(ctx: typer.Context) -> None:
         checks.append(
             _check(
                 "git",
-                shutil.which("git") is not None,
-                "available" if shutil.which("git") else "git not found",
+                shutil.which(own_program("git")) is not None,
+                "available" if shutil.which(own_program("git")) else "git not found",
             )
         )
 

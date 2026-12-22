@@ -7,6 +7,7 @@ import subprocess
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -65,6 +66,16 @@ def test_builtin_agents_six():
     for name in ("explore", "reviewer", "verifier"):
         assert BUILTIN_AGENTS[name].profile == "inherit"
     assert BUILTIN_AGENTS["implementer"].profile == "inherit"
+
+
+def test_an_agent_that_only_looks_is_asked_to_and_is_not_said_to_be_limited():
+    """`verifier` said "Read-only" with the session's permissions: it could write."""
+    for name in ("explore", "reviewer", "verifier"):
+        agent = BUILTIN_AGENTS[name]
+        words = f"{agent.description} {agent.objective}".lower()
+        assert "do not change" in words, name
+        assert agent.profile == "inherit" and not agent.tool_allowlist
+        assert "read-only" not in words, name
 
 
 def test_registry_lists_builtins_without_project():
@@ -402,8 +413,137 @@ def test_synthesize_duplicates_contradictions_and_task_join():
     b1 = orch2.spawn("implementer", "do it", task_id="t2")
     b2 = orch2.spawn("explore", "look", task_id="t2")
     report2 = orch2.synthesize([b1, b2])
-    assert report2["all_ok"] is True if False else True  # contradictions: none
+    assert report2["all_ok"] is True
     assert any(tid == "t2" and fields.get("status") == "done" for tid, fields in updated)
+
+
+def _reports(**reports) -> FakeRunner:
+    """Runs that finished, by agent, with the report each one ended with."""
+    return FakeRunner(
+        {
+            agent: AgentResult(
+                agent=agent,
+                objective="task",
+                status="completed",
+                summary=text,
+                validation=parse_validation_block(text),
+            )
+            for agent, text in reports.items()
+        }
+    )
+
+
+def test_a_run_that_finished_with_a_failed_check_is_not_ok():
+    """It had finished, so its red tests were «all_ok» for the main agent."""
+    import json
+
+    from rinari.agents.tools import AgentToolHost, agent_tools
+
+    updated = []
+
+    class Tasks:
+        def update(self, path, task_id, **fields):
+            updated.append(task_id)
+
+    runner = _reports(
+        implementer='Done.\n```json\n{"tests": "failed (2 of 10)", "lint": "passed"}\n```',
+        verifier='Checked.\n```json\n{"tests": "passed"}\n```',
+        explore="It starts in app.py:1.",
+    )
+    orch = _orchestrator(runner, task_service=Tasks())
+    red, green, silent = (
+        orch.spawn(agent, "task", task_id=agent) for agent in ("implementer", "verifier", "explore")
+    )
+    for agent_id in (red, green, silent):
+        orch.wait(agent_id)
+
+    notices = {line.split("Subagent ")[1].split()[0]: line for line in orch.completion_notices()}
+    assert "has finished: completed, but its validation failed (tests)." in notices[red]
+    assert "has finished: completed." in notices[green]
+    collected = json.loads(orch.collect_for_final(CancellationToken()))
+    assert [row["validation_result"] for row in collected] == ["failed", "passed", "not_reported"]
+    wait = next(t for t in agent_tools(AgentToolHost(orch)) if t.name == "agent.wait").handler
+    ctx = SimpleNamespace(deadline_at=None, cancellation=None, turn_state=None)
+    read = wait({"agent_id": red}, ctx).data
+    assert (read["status"], read["validation_result"], read["ok"]) == ("completed", "failed", False)
+
+    report = orch.synthesize([red, green, silent])
+    # How each run ended and what its validation said are two facts.
+    assert [(row["agent_id"], row["status"]) for row in report["agents"]] == [
+        (red, "completed"),
+        (green, "completed"),
+        (silent, "completed"),
+    ]
+    assert [(row["validation_result"], row["ok"]) for row in report["agents"]] == [
+        ("failed", False),
+        ("passed", True),
+        ("not_reported", True),
+    ]
+    assert report["all_ok"] is False
+    assert report["note"] == (
+        f"The validation of {red} (implementer) failed: tests. "
+        f"No passed validation reported by {silent} (explore)."
+    )
+    # Nor is a task done with a check in red.
+    assert updated == ["verifier", "explore"]
+    # One that reported nothing does not fail the rest, nor passes for checked.
+    report = orch.synthesize([green, silent])
+    assert report["all_ok"] is True and "explore" in report["note"]
+    assert "note" not in orch.synthesize([green])
+
+
+@pytest.mark.parametrize(
+    ("said", "result"),
+    [
+        ("passed", "passed"),
+        ("FAILED", "failed"),
+        ("failed: test_login", "failed"),
+        ("2 failed, 8 passed", "failed"),
+        ("8 passed, 0 failed", "passed"),
+        ("passed: 8, failed: 0", "passed"),
+        ({"passed": 8, "failed": 2}, "failed"),
+        ({"passed": 8, "failed": 0}, "passed"),
+        (False, "failed"),
+        (True, "passed"),
+        ("skipped", "not_reported"),
+        ("not run", "not_reported"),
+        ("3 failures", "failed"),
+        ("3 failing", "failed"),
+        ("2 errors", "failed"),
+        ("error: exit 1", "failed"),
+        ("FAILED (failures=2)", "failed"),
+        ("passed, no failed tests", "passed"),
+        ("all tests passed; none failed", "passed"),
+        ("passed without failures", "passed"),
+        ("passed: none of the 8 tests failed", "passed"),
+        ("none of the tests failed", "not_reported"),
+        ("8 passed, 0 errors", "passed"),
+        ("error handling tests passed", "passed"),
+        ("errors: 0, passed: 8", "passed"),
+        ("0 failures", "not_reported"),
+        ("not passed", "not_reported"),
+        ("didn't pass", "not_reported"),
+        ("should pass", "not_reported"),
+        ("OK", "not_reported"),
+    ],
+)
+def test_a_check_is_read_with_its_details(said, result):
+    import json
+
+    text = f"Done.\n```json\n{json.dumps({'tests': said})}\n```"
+    read = AgentResult(
+        "explore", "task", "completed", text, validation=parse_validation_block(text)
+    )
+    assert read.validation_result == result
+
+
+def test_the_validation_is_the_block_the_report_ends_with():
+    text = (
+        'The server answers:\n```json\n{"status": "passed", "rows": 3}\n```\n'
+        'So:\n```json\n{"tests": "passed", "e2e": "Failed (1)", "note": "Failed to log in"}\n```'
+    )
+    assert parse_validation_block(text) == {"tests": "passed", "e2e": "Failed (1)"}
+    assert parse_validation_block(text + '\n```json\n{"rows": 3}\n```')["e2e"] == "Failed (1)"
 
 
 def test_result_none_before_terminal():
@@ -1498,6 +1638,48 @@ def test_a_message_to_a_finished_agent_runs_it_again_on_the_follow_up():
     assert events.count("SubagentStart") == 2 and events.count("SubagentStop") == 2
 
 
+def test_a_slow_hook_delays_its_run_and_nobody_else():
+    told: list[tuple[str, str]] = []
+    release = {"SubagentStart": threading.Event(), "SubagentStop": threading.Event()}
+
+    def hook(event, payload):
+        told.append((event, "begins"))
+        assert release[event].wait(10)
+        told.append((event, "ends"))
+
+    runner = FakeRunner()
+    orch = _orchestrator(runner, hook_sink=hook)
+    # Whoever starts it goes on, and the run waits for its hook.
+    agent_id = orch.spawn("explore", "map the auth module")
+    time.sleep(0.2)
+    assert runner.seen == []
+    release["SubagentStart"].set()
+    # Its result is there while the hook for its end runs.
+    assert orch.wait(agent_id, timeout_s=10).summary == "done: map the auth module"
+    assert orch.synthesize([agent_id])["all_ok"] is True
+    assert ("SubagentStop", "ends") not in told
+    # The hooks of an agent that goes on come in the order of its runs.
+    assert orch.deliver(agent_id, "now list its tests") == "resumed"
+    time.sleep(0.2)
+    release["SubagentStop"].set()
+    orch.wait(agent_id, timeout_s=10)
+    orch.let_hooks_end()
+    one_run = [
+        (event, moment)
+        for event in ("SubagentStart", "SubagentStop")
+        for moment in ("begins", "ends")
+    ]
+    assert told == one_run * 2
+
+
+def test_a_hook_that_fails_does_not_touch_the_run():
+    def hook(event, payload):
+        raise RuntimeError("a hook of the owner")
+
+    orch = _orchestrator(hook_sink=hook)
+    assert orch.wait(orch.spawn("explore", "map it"), timeout_s=10).ok
+
+
 def test_a_message_to_a_running_agent_is_queued_for_its_next_step():
     started, release = threading.Event(), threading.Event()
 
@@ -1799,3 +1981,31 @@ def test_a_subagent_hears_which_tools_its_guidelines_name_that_it_lacks(tmp_path
     for name in ("followup.suggest", "memory.propose", "capability.search"):
         assert name in named
     assert "fs.read," not in named and "turn.finish" not in named
+
+
+def test_a_session_that_ends_waits_for_the_end_hooks_of_cancelled_runs(monkeypatch):
+    from rinari.agents import orchestrator
+
+    started, release = threading.Event(), threading.Event()
+    told: list[str] = []
+
+    class SlowToStop(FakeRunner):
+        def run(self, spec):
+            started.set()
+            release.wait(10)
+            return super().run(spec)
+
+    orch = _orchestrator(SlowToStop(), hook_sink=lambda event, _payload: told.append(event))
+    agent_id = orch.spawn("explore", "task")
+    assert started.wait(5)
+    orch.cancel(agent_id, reason="session-end")
+
+    # One that does not stop holds the end only for so long.
+    monkeypatch.setattr(orchestrator, "CANCEL_GRACE_S", 0.1, raising=False)
+    orch.let_hooks_end()
+    assert "SubagentStop" not in told
+    monkeypatch.setattr(orchestrator, "CANCEL_GRACE_S", 10.0, raising=False)
+    threading.Timer(0.3, release.set).start()
+    orch.let_hooks_end()
+
+    assert told == ["SubagentStart", "SubagentStop"]

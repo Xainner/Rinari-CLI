@@ -17,6 +17,7 @@ from typing import Any
 
 from rinari.documents.contracts import DocumentError, DocumentErrorCode
 from rinari.shared.output_text import program_text
+from rinari.shared.programs import own_program
 
 OWNED = "owned.pids"
 
@@ -75,7 +76,7 @@ def update(source: Path, out_dir: Path, *, timeout_s: float = 300.0) -> Path:
     kwargs: dict[str, Any] = {"creationflags": subprocess.CREATE_NO_WINDOW}
     process = subprocess.Popen(
         [
-            "powershell.exe",
+            own_program("powershell"),
             "-NoProfile",
             "-NonInteractive",
             "-ExecutionPolicy",

@@ -395,6 +395,15 @@ CAPABILITIES: dict[str, bool] = {
     # (workspace), and agency.agent.update moves the posts' mode only when the
     # card's mode changes.
     "agency_team_builder_v1": True,
+    # A piece of a team's «To get started» list is done when its connector works
+    # (signed in if it needs it, connected, its tools listed), not when it is
+    # added. The Engine settles it by itself when it sees that, and says so with
+    # agency.team.changed. `connector` in a piece is the one chosen for it:
+    # assigned with agency.team.setup.resolve (the piece stays pending until that
+    # one works), or an installed one the plan uses that misses its sign-in (also
+    # in `pending` of agency.team_draft.ready and agency.team.check). The account
+    # of another agent or team is refused.
+    "agency_setup_ready_v1": True,
     # Plan «Entornos» (E1). The hello's `environment` {id, name, name_set,
     # public_key}: the random id of <home>/home-id (home_id stays the digest of
     # the path), a name (environment.update, environment.changed) and the public

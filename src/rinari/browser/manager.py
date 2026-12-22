@@ -44,6 +44,7 @@ from rinari.browser.cdp import CdpError, CdpSession
 from rinari.browser.discovery import CANDIDATES, find_browser
 from rinari.browser.keys import enter, key_events
 from rinari.browser.page_input import input_expression, input_function
+from rinari.shared.programs import own_program
 
 ENV_ENDPOINT = "RINARI_BROWSER_CDP"
 ENV_COMMAND = "RINARI_BROWSER_COMMAND"
@@ -522,7 +523,7 @@ class BrowserManager:
             # profile lock behind and make the next launch immediately exit.
             with contextlib.suppress(OSError, subprocess.TimeoutExpired):
                 subprocess.run(
-                    ["taskkill.exe", "/PID", str(process.pid), "/T", "/F"],
+                    [own_program("taskkill"), "/PID", str(process.pid), "/T", "/F"],
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,

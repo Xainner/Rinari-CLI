@@ -64,7 +64,7 @@ class PlanError(ValueError):
 class Inventory:
     """What the owner has, for the prompt and to check the proposal against."""
 
-    #: Installed connectors: name -> {status, about, tools}
+    #: Installed connectors: name -> {status, about, tools, signed_in, catalog_id, title}
     connectors: dict[str, dict[str, Any]] = field(default_factory=dict)
     #: Catalog entries not added yet: id -> {name, description}
     catalog: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -570,12 +570,30 @@ def validate_plan(raw: Any, inventory: Inventory) -> tuple[dict[str, Any], list[
     return plan, notes
 
 
-def pending_pieces(plan: dict[str, Any]) -> list[dict[str, Any]]:
+def pending_pieces(
+    plan: dict[str, Any], inventory: Inventory | None = None
+) -> list[dict[str, Any]]:
     """What the team will still need once created: per agent, the catalog connectors
-    to connect and the needs with no connector yet."""
+    to connect, the owner's own that miss their sign-in (`connector` names it) and the
+    needs with no connector yet."""
+    owned = inventory.connectors if inventory is not None else {}
     out = []
     for agent in plan.get("agents") or []:
         for use in agent.get("uses") or []:
+            if use["kind"] == "connector":
+                has = owned.get(use["name"]) or {}
+                if has.get("signed_in", True):
+                    continue
+                entry = {"catalog_id": has["catalog_id"]} if has.get("catalog_id") else {}
+                out.append(
+                    {
+                        "agent": agent["key"],
+                        "kind": "catalog",
+                        **entry,
+                        "name": has.get("title") or use["name"],
+                        "connector": use["name"],
+                    }
+                )
             if use["kind"] == "catalog":
                 out.append(
                     {

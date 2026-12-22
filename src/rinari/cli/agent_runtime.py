@@ -1834,6 +1834,7 @@ def build_agent_session(
         activity_sink,
         parent_runtime=lambda: parent_runtime[0],
         parent_base=lambda: parent_base[0]() if parent_base else None,
+        hook_engine=hook_engine,
     )
     preparing("agents")
     tools = _build_tools(
@@ -1991,6 +1992,8 @@ def build_agent_session(
                 orchestrator.cancel(item["id"], reason="session-end")
         if hook_engine is None:
             return
+        # `rinari run` leaves after this: a SubagentStop hook would be cut short.
+        orchestrator.let_hooks_end()
         hook_engine.emit(
             "SessionEnd",
             {
@@ -2032,6 +2035,7 @@ def _build_orchestrator(
     activity_sink=None,
     parent_runtime=None,
     parent_base=None,
+    hook_engine=None,
 ):
     """Per-session orchestrator with the production scoped-loop runner."""
     from rinari.agents.orchestrator import AgentOrchestrator
@@ -2114,6 +2118,9 @@ def _build_orchestrator(
         max_total=limits.max_total,
         clock=services.ctx.clock,
         event_sink=orchestrator_event,
+        hook_sink=lambda event, payload: (
+            hook_engine.emit(event, payload, project=root) if hook_engine is not None else None
+        ),
     )
     orchestrator.bind_session(record.id)
     # The orchestrator is built per turn: nicknames of earlier turns stay taken (#73).

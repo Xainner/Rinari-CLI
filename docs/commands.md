@@ -1244,6 +1244,21 @@ run's `flow`, `steps` and `step_name` stay those it started with; runs in
 progress when the Engine updates keep the flow they had then. A step saved
 with no `approval` is the chief's to approve (`chief`); a saved flow keeps
 the approvals it stored.
+A team made from a description keeps what it still needs in `setup` (its «To
+get started» list; `agency.team.setup.get {team_id}` looks at it again and
+`agency.team.setup.resolve {team_id, item_id, action: "assign" | "manual",
+connector?}` settles a piece): `{id, agent_id, kind: "catalog" | "missing",
+catalog_id?, name?, need?, connector?, status: "pending" | "done",
+resolution?}`. With `agency_setup_ready_v1` (0.4.6) a piece is done when its
+connector works, not when it is added: signed in if it needs it, connected
+and with its tools listed. Until then it is `pending`, and so is one whose
+state is not known yet; the Engine settles it by itself when it sees it, with
+`agency.team.changed`. `connector` is the one chosen for the piece: assigned
+(it stays pending until that one works; the account of another agent or team
+is refused), or an installed one of the plan that misses its sign-in (also in
+`pending` of `agency.team_draft.ready` and `agency.team.check`). The routines
+that waited (`paused_by: "setup"`) start with the last piece; in a team
+stopped or archived meanwhile they take that pause and start when it ends.
 `agency.agent.archive` → `{agent, left_teams, paused_rules}`: it leaves every
 team (as `agency.team.leave`: turn cut, errands to the chief, next member as
 chief), its rules are paused (`paused_by: "agent_archived"`) and its running
@@ -5632,13 +5647,19 @@ standing order of the owner's asks for it. Without an order she never acts.
   event, title and detail hold all the words (case and accents aside). When
   the owner set an auxiliary model, it confirms with YES/NO that the events
   meet the order's text: it reads what each category means and judges only
-  how the order narrows it. When there is none, or it fails, the categories
-  and words decide.
+  how the order narrows it. Only a clear YES counts: with an answer that is
+  empty, cut or anything else the event is kept for the owner, as with a NO.
+  When there is no auxiliary model, or it fails, the categories and words
+  decide.
 - **Waking.** Events that meet an active order start a turn in her
   conversation, all at once (up to 20), with `origin {kind: automation,
   source: autonomy, action_id, order_id, trigger: order, events: [inbox
   ids]}` and `autonomy.note` loaded. The message tells her that her autonomy
   is on, because a pause she remembers may have been lifted from the app.
+  - An event that meets several orders goes to each of them once, a turn for
+    each. An order paused or removed before its turn is skipped. The item is
+    one: `matched` until the last of them, and its `order_id` and `action_id`
+    are those of the last one that took it.
   - If she is busy they wait (`matched`): she never cuts into another turn.
   - At most 10 wakes an hour.
   - Paused, with the mode off or with the day's cap reached, they are kept
@@ -5681,7 +5702,9 @@ standing order of the owner's asks for it. Without an order she never acts.
   - No caps by default.
 - **Pulse.** `pulse_minutes` (0, 15, 30, 60, 120, 240; 0 by default) wakes
   her every so often with what was kept for the owner (`now` or `later`)
-  since the last pulse, and only if there is something (`trigger: pulse`).
+  while it is on and she has not seen yet, oldest first, and only if there is
+  something (`trigger: pulse`). Up to 20 at a time: the message tells her how
+  many are left, and those come in the next one, also after a restart.
 
 Methods:
 

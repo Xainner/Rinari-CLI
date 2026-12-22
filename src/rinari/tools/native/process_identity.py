@@ -13,6 +13,8 @@ import os
 import subprocess
 import sys
 
+from rinari.shared.programs import own_program
+
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _PROCESS_TERMINATE = 0x0001
 _STILL_ACTIVE = 259
@@ -78,7 +80,7 @@ def kill_tree(pid: int, timeout_s: float = 5.0) -> None:
     if sys.platform == "win32":
         with contextlib.suppress(OSError, subprocess.SubprocessError):
             subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(pid)],
+                [own_program("taskkill"), "/F", "/T", "/PID", str(pid)],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,

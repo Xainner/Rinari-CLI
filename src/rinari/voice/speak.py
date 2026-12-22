@@ -20,7 +20,6 @@ import base64
 import contextlib
 import io
 import json
-import shutil
 import subprocess
 import tempfile
 import time
@@ -30,6 +29,7 @@ from typing import Any
 
 import httpx
 
+from rinari.shared.programs import find_program
 from rinari.voice.layers import ELEVENLABS, LiveSocket, http_failure, proxy_for
 
 MAX_TEXT = 4000
@@ -80,7 +80,7 @@ def pcm_to_wav(pcm: bytes, rate: int = 24_000) -> bytes:
 
 def to_ogg_opus(data: bytes, suffix: str, *, ffmpeg: str | None = None) -> bytes | None:
     """`data` as OGG/Opus with ffmpeg, or None when ffmpeg is missing or fails."""
-    binary = ffmpeg or shutil.which("ffmpeg")
+    binary = ffmpeg or find_program("ffmpeg")
     if not binary:
         return None
     with tempfile.TemporaryDirectory(prefix="rinari-speak-") as folder:

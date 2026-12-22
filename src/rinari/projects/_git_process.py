@@ -13,6 +13,7 @@ from pathlib import Path
 
 from rinari.runtime.cancellation import CancellationToken
 from rinari.shared.output_text import decode_output
+from rinari.shared.programs import own_program
 
 _CONFIG = ("-c", "core.fsmonitor=false", "-c", "core.quotepath=false")
 
@@ -37,7 +38,7 @@ def _terminate_tree(proc: subprocess.Popen[bytes]) -> None:
         # leave a helper alive, which in turn can strand a caller indefinitely.
         with suppress(OSError, subprocess.SubprocessError):
             subprocess.run(
-                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                [own_program("taskkill"), "/PID", str(pid), "/T", "/F"],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -66,7 +67,7 @@ def run_git(
     a `--stat`). A list of files to read back asks for `-z` (`shared.git_names`).
     """
     return run_process(
-        ["git", "--no-pager", *_CONFIG, *args],
+        [own_program("git"), "--no-pager", *_CONFIG, *args],
         cwd,
         timeout_s=timeout_s,
         cancellation=cancellation,

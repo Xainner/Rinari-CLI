@@ -6,6 +6,8 @@ import functools
 import os
 import shutil
 
+from rinari.shared.programs import own_program
+
 HOSTS = {
     "browser": "browser",
     "memory": "memory",
@@ -49,7 +51,7 @@ def availability(name: str, ctx=None) -> dict:
             "requires": ["POSIX"],
         }
     binary = {"git": "git", "ssh": "ssh"}.get(family)
-    if binary and not shutil.which(binary):
+    if binary and not shutil.which(own_program(binary)):
         return {
             "available": False,
             "reason": f"Install {binary} and add it to PATH.",

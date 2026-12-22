@@ -13,7 +13,6 @@ import hashlib
 import io
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -23,6 +22,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from rinari.shared.programs import find_program
 from rinari.speech.catalog import DEFAULT_MODEL, LANGUAGES, MODELS, SpeechModel
 
 ENV_BINARY = "RINARI_WHISPER_BIN"
@@ -329,7 +329,7 @@ class SpeechService:
         with tempfile.TemporaryDirectory(prefix="rinari-listen-") as work:
             source = path
             if path.suffix.lower() not in NATIVE_FORMATS:
-                ffmpeg = shutil.which("ffmpeg", path=self._env.get("PATH"))
+                ffmpeg = find_program("ffmpeg", path=self._env.get("PATH"))
                 if ffmpeg is None:
                     raise SpeechError(
                         "UNSUPPORTED_FORMAT",

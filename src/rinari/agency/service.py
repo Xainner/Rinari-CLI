@@ -111,6 +111,8 @@ class AgencyService:
         # its session id, and announces a change (agency.agent.changed).
         self.open_chat: Callable[[dict[str, Any]], str] | None = None
         self.on_changed: Callable[[str, str], None] | None = None
+        # Set with the teams: refuses a name that a teammate of the agent has.
+        self.check_name: Callable[[str, str], None] | None = None
 
     # -- validation --------------------------------------------------------
 
@@ -232,6 +234,8 @@ class AgencyService:
         if not isinstance(raw, dict):
             raise AgencyError("The changes must be an object.")
         agent = self._normalize(raw, current)
+        if self.check_name is not None and agent["name"].lower() != current["name"].lower():
+            self.check_name(current["id"], agent["name"])
         saved = self._repo.save(
             current["id"], {**current, **agent, "updated_at": self._clock.now()}
         )

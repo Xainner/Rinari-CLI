@@ -9,7 +9,6 @@ args so a running single-instance window can route them.
 from __future__ import annotations
 
 import os
-import shutil
 import subprocess
 from pathlib import Path
 
@@ -17,6 +16,7 @@ import typer
 
 from rinari.cli.deps import with_error_handling
 from rinari.shared.errors import InvalidUsageError
+from rinari.shared.programs import find_program
 
 
 def _resolve_binary(explicit: str | None) -> str:
@@ -31,7 +31,7 @@ def _resolve_binary(explicit: str | None) -> str:
     from_env = os.environ.get("RINARI_AGENT_BIN") or os.environ.get("RINARI_CODE_BIN")
     if from_env:
         return _resolve_binary(from_env)
-    found = shutil.which("rinari-agent") or shutil.which("rinari-code")
+    found = find_program("rinari-agent") or find_program("rinari-code")
     if found:
         return found
     raise InvalidUsageError(
