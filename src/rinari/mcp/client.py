@@ -63,6 +63,7 @@ class McpError(Exception):
         http_status: int | None = None,
         hint: str | None = None,
         uncertain: bool = False,
+        unsent: bool = False,
     ) -> None:
         super().__init__(message)
         # MCP_NOT_CONNECTED | MCP_PROTOCOL | MCP_TIMEOUT | MCP_DEPENDENCY
@@ -81,6 +82,9 @@ class McpError(Exception):
         # knows whether the call only reads decides if it may be repeated
         # (mcp.adapter, tools.outcome).
         self.uncertain = uncertain
+        # It never left: the connection had been closed by then (another
+        # conversation reconnected it), so it can go on the one there is now.
+        self.unsent = unsent
 
     @staticmethod
     def from_transport(exc: TransportError, *, after_request: bool = False) -> McpError:
@@ -90,6 +94,7 @@ class McpError(Exception):
             retryable=exc.code in _RETRYABLE,
             http_status=exc.http_status,
             hint=exc.hint or _DEFAULT_HINTS.get(exc.code),
+            unsent=after_request and exc.sent is False,
             uncertain=(
                 after_request
                 and exc.code in _UNANSWERED
@@ -145,6 +150,9 @@ class McpClient:
         self._transport = transport
         self._timeout_s = timeout_s
         self._started = False
+        # Requests waiting for their answer (`retire`).
+        self._waiting = 0
+        self._count = threading.Lock()
         self._server_info: dict[str, Any] | None = None
         self._capabilities: dict[str, Any] = {}
         self._protocol_version: str | None = None
@@ -195,10 +203,23 @@ class McpClient:
         return self._server_info
 
     def close(self) -> None:
+        """Close the connection now, under whoever waits for an answer on it."""
         if not self._started:
             return
         self._started = False
         self._transport.close()
+
+    def retire(self) -> None:
+        """Take no more requests, and close once the ones in flight have ended.
+
+        Conversations share this connection, and over HTTP each request has
+        one of its own: what one of them met is no reason to cut the others.
+        """
+        with self._count:
+            self._started = False
+            idle = not self._waiting
+        if idle:
+            self._transport.close()
 
     @property
     def connected(self) -> bool:
@@ -240,8 +261,20 @@ class McpClient:
     # -- methods ---------------------------------------------------------------
 
     def _call(self, method: str, params: dict[str, Any] | None, cancellation: Any = None) -> Any:
-        if not self._started:
-            raise McpError("MCP_NOT_CONNECTED", "client is not connected")
+        with self._count:
+            if not self._started:
+                raise McpError("MCP_NOT_CONNECTED", "client is not connected", unsent=True)
+            self._waiting += 1
+        try:
+            return self._exchange(method, params, cancellation)
+        finally:
+            with self._count:
+                self._waiting -= 1
+                last = not (self._started or self._waiting)
+            if last:  # retired meanwhile, by this request or by another
+                self._transport.close()
+
+    def _exchange(self, method: str, params: dict[str, Any] | None, cancellation: Any) -> Any:
         if is_cancelled(cancellation):
             raise _call_cancelled(method, sent=False)
         request_id = next_id()
@@ -256,7 +289,7 @@ class McpClient:
             if exc.code in ("TRANSPORT_SESSION_EXPIRED", "TRANSPORT_CLOSED", "TRANSPORT_IO"):
                 # The session or the process is gone: the next use reconnects
                 # (the service drops clients that are no longer connected).
-                self.close()
+                self.retire()
             raise McpError.from_transport(exc, after_request=True) from exc
         if message.has_error:
             error = message.error or {}

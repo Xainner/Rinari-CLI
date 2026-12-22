@@ -228,6 +228,14 @@ def _plain(exc: McpError, name: str) -> McpError:
     )
 
 
+def _with_resources(client: McpClient, name: str) -> McpClient:
+    if "resources" not in (client.capabilities or {}):
+        raise McpError(
+            "MCP_NOT_FOUND", f"server {name} does not offer resources", hint="no_resources"
+        )
+    return client
+
+
 def _about(client: McpClient) -> dict[str, str]:
     """`serverInfo.description`/`title` and `instructions`, as the server sent them."""
     info = client.server_info or {}
@@ -1608,7 +1616,7 @@ class McpService:
                 self._dropped(name, state, exc)
         if reauth:
             with contextlib.suppress(Exception):
-                client.close()  # out of the registry: nothing else would close it
+                client.retire()  # out of the registry: nothing else would close it
         self._flush()
 
     def invoke(
@@ -1625,12 +1633,12 @@ class McpService:
         `MCP_CANCELLED` and tells the server (`notifications/cancelled`).
         `keep(data, mime, label)` stores the bytes of an image, audio or file
         the result carries and returns where (see `_content_summary`)."""
-        client = self._client(name, project, cancellation=cancellation)
-        try:
-            result = client.call_tool(tool, arguments, cancellation=cancellation)
-        except McpError as exc:
-            self._failed_call(name, client, exc)
-            raise _plain(exc, name)  # noqa: B904 - the same error, or said plainly
+        result = self._ask(
+            name,
+            project,
+            cancellation,
+            lambda client: client.call_tool(tool, arguments, cancellation=cancellation),
+        )
         payload: dict = {"content": _content_summary(result.get("content"), keep)}
         # Structured output is any JSON value the negotiated version allows;
         # never restrict it artificially to dict/list (§7).
@@ -1638,35 +1646,51 @@ class McpService:
             payload["structuredContent"] = result["structuredContent"]
         return payload
 
-    def _resources_client(
-        self, name: str, project: Path | None, cancellation: Any = None
-    ) -> McpClient:
+    def _ask(
+        self,
+        name: str,
+        project: Path | None,
+        cancellation: Any,
+        ask: Callable[[McpClient], Any],
+        *,
+        again: bool = True,
+    ) -> Any:
+        """What a server answers on the connection its conversations share.
+
+        When one of them reconnects it, or fails to renew its sign-in, just
+        before a request of another leaves, that request was never sent: it
+        goes on the connection there is now, or fails with why there is none.
+        """
         client = self._client(name, project, cancellation=cancellation)
-        if "resources" not in (client.capabilities or {}):
-            raise McpError(
-                "MCP_NOT_FOUND", f"server {name} does not offer resources", hint="no_resources"
-            )
-        return client
+        try:
+            return ask(client)
+        except McpError as exc:
+            self._failed_call(name, client, exc)
+            if again and exc.unsent:
+                return self._ask(name, project, cancellation, ask, again=False)
+            raise _plain(exc, name)  # noqa: B904 - the same error, or said plainly
 
     def list_resources(
         self, name: str, project: Path | None = None, *, cancellation: Any = None
     ) -> list[dict]:
-        client = self._resources_client(name, project, cancellation)
-        try:
-            return client.list_resources(cancellation=cancellation)
-        except McpError as exc:
-            self._failed_call(name, client, exc)
-            raise _plain(exc, name)  # noqa: B904 - the same error, or said plainly
+        return self._ask(
+            name,
+            project,
+            cancellation,
+            lambda client: _with_resources(client, name).list_resources(cancellation=cancellation),
+        )
 
     def read_resource(
         self, name: str, uri: str, project: Path | None = None, *, cancellation: Any = None
     ) -> dict:
-        client = self._resources_client(name, project, cancellation)
-        try:
-            return client.read_resource(uri, cancellation=cancellation)
-        except McpError as exc:
-            self._failed_call(name, client, exc)
-            raise _plain(exc, name)  # noqa: B904 - the same error, or said plainly
+        return self._ask(
+            name,
+            project,
+            cancellation,
+            lambda client: _with_resources(client, name).read_resource(
+                uri, cancellation=cancellation
+            ),
+        )
 
     def logs(self, name: str | None = None, limit: int = 50) -> list[dict]:
         """The last `limit` entries, the newest first."""

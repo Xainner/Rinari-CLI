@@ -65,6 +65,7 @@ from .transport import (
     McpTransport,
     TransportError,
     cancelled_error,
+    closed_error,
     is_cancelled,
 )
 
@@ -177,7 +178,8 @@ class StreamableHttpTransport(McpTransport):
         self._url = url
         self._headers = dict(headers or {})
         self._auth = auth
-        # The `Authorization` value of the last request (from `auth`).
+        # The `Authorization` value of the last request (from `auth`), for
+        # what is not a request of its own: notifications, replies, the close.
         self._auth_header: str | None = None
         self._timeout_s = timeout_s
         # None: the certificates of the owner's network settings (network.json).
@@ -187,7 +189,6 @@ class StreamableHttpTransport(McpTransport):
         self._owns_client = client is None
         self._session_id: str | None = None
         self._protocol_version: str | None = None
-        self._lock = threading.Lock()
         self._closed = False
         if client is not None:
             client.event_hooks = {
@@ -255,14 +256,15 @@ class StreamableHttpTransport(McpTransport):
 
     # -- wire -----------------------------------------------------------------
 
-    def _request_headers(self) -> dict[str, str]:
+    def _request_headers(self, authorization: str | None = None) -> dict[str, str]:
         headers = {
             **self._headers,
             "Accept": _ACCEPT,
             "Content-Type": "application/json",
         }
-        if self._auth_header is not None:
-            headers["Authorization"] = self._auth_header
+        authorization = authorization or self._auth_header
+        if authorization is not None:
+            headers["Authorization"] = authorization
         if self._session_id is not None:
             headers[SESSION_HEADER] = self._session_id
         if self._protocol_version is not None:
@@ -271,7 +273,7 @@ class StreamableHttpTransport(McpTransport):
 
     def send(self, payload: str, timeout_s: float, cancellation: Any = None) -> McpMessage:
         if self._closed:
-            raise TransportError("TRANSPORT_CLOSED", "transport is closed")
+            raise closed_error()
         if self._client is None:
             self.start()
         try:
@@ -281,8 +283,7 @@ class StreamableHttpTransport(McpTransport):
         expected = sent.get("id") if isinstance(sent, dict) else None
         method = sent.get("method") if isinstance(sent, dict) else None
         if cancellation is None:
-            with self._lock:
-                message = self._post_authorized(payload, expected, timeout_s)
+            message = self._post_authorized(payload, expected, timeout_s)
         else:
             message = self._send_cancellable(payload, expected, timeout_s, cancellation)
         if method == "initialize" and isinstance(message.result, dict):
@@ -318,26 +319,25 @@ class StreamableHttpTransport(McpTransport):
             else:
                 outcome.put((True, answer))
 
-        with self._lock:
-            on_cancel = getattr(cancellation, "on_cancel", None)
-            unlink = on_cancel(inflight.abort) if callable(on_cancel) else None
-            try:
-                threading.Thread(target=work, name="mcp-http-request", daemon=True).start()
-                while True:
-                    try:
-                        ok, value = outcome.get(timeout=CANCEL_POLL_S)
-                    except queue.Empty:
-                        if is_cancelled(cancellation):
-                            inflight.abort()
-                            raise cancelled_error() from None
-                        continue
-                    if not ok and inflight.aborted:
-                        # The stream failed because the cancel closed it.
+        on_cancel = getattr(cancellation, "on_cancel", None)
+        unlink = on_cancel(inflight.abort) if callable(on_cancel) else None
+        try:
+            threading.Thread(target=work, name="mcp-http-request", daemon=True).start()
+            while True:
+                try:
+                    ok, value = outcome.get(timeout=CANCEL_POLL_S)
+                except queue.Empty:
+                    if is_cancelled(cancellation):
+                        inflight.abort()
                         raise cancelled_error() from None
-                    break
-            finally:
-                if callable(unlink):
-                    unlink()
+                    continue
+                if not ok and inflight.aborted:
+                    # The stream failed because the cancel closed it.
+                    raise cancelled_error() from None
+                break
+        finally:
+            if callable(unlink):
+                unlink()
         if ok:
             return value
         raise value
@@ -348,13 +348,13 @@ class StreamableHttpTransport(McpTransport):
         """One request; with OAuth, a 401 refreshes the token and retries once."""
         if self._auth is None:
             return self._post_request(payload, expected, timeout_s, inflight)
-        self._auth_header = self._auth.authorization()
+        sent = self._auth_header = self._auth.authorization()
         try:
-            return self._post_request(payload, expected, timeout_s, inflight)
+            return self._post_request(payload, expected, timeout_s, inflight, sent)
         except TransportError as exc:
             if exc.http_status != 401:
                 raise
-            if not self._auth.recover(self._auth_header):
+            if not self._auth.recover(sent):
                 raise TransportError(
                     "TRANSPORT_AUTH",
                     "the server needs you to sign in again (HTTP 401)"
@@ -363,9 +363,9 @@ class StreamableHttpTransport(McpTransport):
                     http_status=401,
                     hint=self._auth.failure_hint(),
                 ) from exc
-        self._auth_header = self._auth.authorization()
+        sent = self._auth_header = self._auth.authorization()
         try:
-            return self._post_request(payload, expected, timeout_s, inflight)
+            return self._post_request(payload, expected, timeout_s, inflight, sent)
         except TransportError as exc:
             if exc.http_status != 401:
                 raise
@@ -381,33 +381,40 @@ class StreamableHttpTransport(McpTransport):
             return
         if self._client is None:
             self.start()
-        assert self._client is not None
-        with self._lock:
-            try:
-                response = self._client.post(
-                    self._url,
-                    content=payload.encode("utf-8"),
-                    headers=self._request_headers(),
-                    timeout=min(self._timeout_s, 10.0),
-                )
-                response.close()
-            except (httpx.HTTPError, TransportError):
-                pass  # Notifications are fire-and-forget.
+        client = self._client
+        # Fire-and-forget; RuntimeError is httpx on a connection closed meanwhile.
+        with contextlib.suppress(httpx.HTTPError, TransportError, RuntimeError):
+            client.post(
+                self._url,
+                content=payload.encode("utf-8"),
+                headers=self._request_headers(),
+                timeout=min(self._timeout_s, 10.0),
+            ).close()
 
     def _post_request(
-        self, payload: str, expected: Any, timeout_s: float, inflight: _InFlight | None = None
+        self,
+        payload: str,
+        expected: Any,
+        timeout_s: float,
+        inflight: _InFlight | None = None,
+        authorization: str | None = None,
     ) -> McpMessage:
-        assert self._client is not None
+        """One POST and its answer. Conversations share this connection and
+        their requests run at the same time, so what each one was sent with is
+        its own (`authorization`), never the connection's."""
+        client = self._client
+        if client is None:  # closed since `send` looked (another thread reconnects)
+            raise closed_error()
         if inflight is not None and inflight.aborted:
             raise cancelled_error()
         deadline = time.monotonic() + timeout_s
         timeout = httpx.Timeout(timeout_s, connect=min(timeout_s, _CONNECT_TIMEOUT_CAP_S))
         try:
-            with self._client.stream(
+            with client.stream(
                 "POST",
                 self._url,
                 content=payload.encode("utf-8"),
-                headers=self._request_headers(),
+                headers=self._request_headers(authorization),
                 timeout=timeout,
             ) as response:
                 if inflight is not None:
@@ -441,6 +448,14 @@ class StreamableHttpTransport(McpTransport):
                 )
         except TransportError:
             raise
+        except httpx.StreamError as exc:
+            raise TransportError(
+                "TRANSPORT_IO", "the connection closed while the server answered"
+            ) from exc
+        except RuntimeError as exc:  # what httpx says of a client that is closed
+            if not client.is_closed:
+                raise
+            raise closed_error() from exc
         except httpx.ConnectTimeout as exc:
             # No answer to the connection itself: the host is not reachable
             # (firewall, wrong host/port), not a slow MCP server.
@@ -487,9 +502,7 @@ class StreamableHttpTransport(McpTransport):
             return
         if status in (401, 403):
             challenge = response.headers.get("www-authenticate", "")
-            sent_auth = self._auth_header is not None or any(
-                k.lower() == "authorization" for k in self._headers
-            )
+            sent_auth = "authorization" in response.request.headers
             hint = (
                 "oauth_required"
                 if "resource_metadata" in challenge and not sent_auth
@@ -502,7 +515,7 @@ class StreamableHttpTransport(McpTransport):
                 hint=hint,
             )
         if status == 404:
-            if self._session_id is not None:
+            if SESSION_HEADER in response.request.headers:
                 # Spec: the session ended; the client must initialize again.
                 self._session_id = None
                 self._protocol_version = None
@@ -610,9 +623,11 @@ class StreamableHttpTransport(McpTransport):
                 "id": message.id,
                 "error": {"code": -32601, "message": "method not supported by client"},
             }
-        assert self._client is not None
-        with contextlib.suppress(httpx.HTTPError):
-            self._client.post(
+        client = self._client
+        if client is None:
+            return
+        with contextlib.suppress(httpx.HTTPError, RuntimeError):
+            client.post(
                 self._url,
                 content=json.dumps(reply).encode("utf-8"),
                 headers=self._request_headers(),

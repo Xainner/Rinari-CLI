@@ -1339,10 +1339,13 @@ trusted project builds its runtime. No turn waits for any server: a server
 that arrives later joins the running turn's registry (`capability.search`,
 `tool.call`) and the turn note's index of what is connected, never the
 model's tool list (F42). The connection, its client and its `tools/list`
-live in the Engine process and are shared by every session; `tools/list` is
-read again only when the server sends `notifications/tools/list_changed`
-(over Streamable HTTP, only when it arrives on a POST's event stream: the
-standalone GET stream is not opened). Views add `status` (`idle` before any
+live in the Engine process and are shared by every session. Their requests
+run at the same time: one that is long, or fails, holds or cuts no other, and
+one that had not left when the connection was closed goes on the next one.
+`tools/list` is read again only when the server sends
+`notifications/tools/list_changed` (over Streamable HTTP, only when it arrives
+on a POST's event stream: the standalone GET stream is not opened). Views add
+`status` (`idle` before any
 attempt, `connecting`, `connected`, `reauth_required`, `error`, `disabled`)
 and `connection {code, hint, message, tools, catalog, resources, attempts,
 retry_in_s, retries_stopped, changed_at}`; `mcp.status.changed {name, status, connection}`
