@@ -3,24 +3,29 @@
 Regression contract: resuming a session re-verifies the durable facts it
 assumes — project identity, git branch, working tree, permission profile,
 provider/model existence, trust, recorded cwd — and surfaces every miss as a
-warning. The only automatic fix is re-registering a missing project identity
-row. A branch switch or external worktree change must be detected, not
-silently absorbed.
+warning. The only automatic fixes are re-registering a missing project identity
+row and, from a terminal, working in its folder once the recorded one is gone.
+A branch switch or external worktree change must be detected, not silently
+absorbed.
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
 import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
+from typer.testing import CliRunner
 
 from rinari.application.provider_service import AddProviderInput
 from rinari.application.reconcile import OK, ResumeReconciler
 from rinari.application.services import build_services
+from rinari.cli import deps as cli_deps
 from rinari.cli.agent_runtime import build_agent_session
+from rinari.cli.main import app
 from rinari.projects.git import git_state
 from rinari.shared.clock import now_iso
 from rinari.storage.records import SessionRecord, WorktreeBaselineRecord
@@ -158,6 +163,65 @@ def test_resume_detects_external_worktree_change(env, repo) -> None:
     assert finding.state == "changed"
     assert "external.txt" in finding.detail
     assert "untracked.txt" not in finding.detail
+
+
+@pytest.mark.parametrize("kind", ["CHAT", "PROJECT"])
+def test_a_conversation_resumed_by_its_id_goes_on_in_its_own_folder(
+    kind, env, repo, tmp_path, monkeypatch
+) -> None:
+    """It took the folder of whatever terminal it was opened from, and what it
+    wrote next went there."""
+    s = env[2]
+    own = (repo / "docs") if kind == "PROJECT" else (tmp_path / "notes")
+    own.mkdir()
+    record = s.sessions.start(own).session
+    assert (record.kind, record.current_cwd) == (kind, str(own))
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+
+    started = s.sessions.resume(record.id, cwd=elsewhere)
+    assert started.session.current_cwd == str(own)
+    assert _finding(started, "assumptions").state == OK
+
+    monkeypatch.chdir(elsewhere)
+    monkeypatch.setattr(cli_deps, "_global_json", True)
+    result = CliRunner().invoke(app, ["resume", record.id], catch_exceptions=False)
+    data = json.loads(result.output)["data"]
+    assert data["cwd"] == str(own)
+    assert data["project_root"] == record.project_root_snapshot
+    assert s.sessions.show(record.id).current_cwd == str(own)
+
+    # Without naming one it is the conversation of the folder, as always.
+    monkeypatch.chdir(repo if kind == "PROJECT" else elsewhere)
+    opened = s.sessions.resume(None, cwd=Path.cwd()).session
+    assert (opened.id, opened.current_cwd) == (record.id, str(Path.cwd()))
+
+
+def test_a_conversation_whose_folder_is_gone_works_where_it_is_resumed_and_says_so(
+    env, tmp_path
+) -> None:
+    s = env[2]
+    own, here, there = (tmp_path / name for name in ("notes", "here", "there"))
+    for folder in (own, here, there):
+        folder.mkdir()
+    record = s.sessions.start(own).session
+    own.rmdir()
+
+    # A desktop offers no folder: it stays as it was, and it is told.
+    opened = s.sessions.resume(record.id)
+    assert opened.session.current_cwd == str(own)
+    assert _finding(opened, "assumptions").state == "missing"
+
+    resumed = s.sessions.resume(record.id, cwd=here)
+    assert resumed.session.current_cwd == str(here)
+    finding = _finding(resumed, "assumptions")
+    assert finding.state == "fixed"
+    assert str(own) in finding.detail and str(here) in finding.detail
+    assert resumed.warnings == (f"[assumptions] {finding.detail}",)
+
+    again = s.sessions.resume(record.id, cwd=there)
+    assert again.session.current_cwd == str(here)
+    assert again.warnings == ()
 
 
 def test_resume_missing_project_root_warns(env, repo, tmp_path) -> None:

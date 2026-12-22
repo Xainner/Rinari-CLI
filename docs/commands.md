@@ -791,6 +791,10 @@ rinari resume ses_123
 
 If no ID is given, resume the most recent compatible session for the current project.
 
+A session resumed by its ID goes on in its own folder and project, whatever folder the
+terminal is in. If that folder no longer exists it works in the terminal's from then on, and
+the `assumptions` finding says so (`fixed`, naming both).
+
 ---
 
 ## `stop`

@@ -359,6 +359,11 @@ class SessionService:
         )
 
     def resume(self, ref: str | None = None, cwd: Path | None = None) -> StartedSession:
+        """Continue the conversation `ref`, or the one of the folder `cwd`.
+
+        One named by its reference goes on in its own folder, wherever it is
+        opened from: `cwd` is only where it works once that folder is gone.
+        """
         record: SessionRecord | None = None
         resumed = False
         if ref is not None:
@@ -369,10 +374,9 @@ class SessionService:
         else:
             return self.start(cwd or Path.cwd())
 
-        record, report = self._reconciler().reconcile(record)
-        # A child conversation works in its own copy, wherever it is opened from.
-        if cwd is not None and own_copy(record.project_root_snapshot, record.current_cwd) is None:
-            record.current_cwd = str(Path(cwd).expanduser().resolve())
+        record, report = self._reconciler().reconcile(
+            record, fallback_cwd=Path(cwd).expanduser().resolve() if cwd is not None else None
+        )
         now = self._now()
         record.updated_at = now
         # Only a real resume counts as activity. Desktops call session.open
