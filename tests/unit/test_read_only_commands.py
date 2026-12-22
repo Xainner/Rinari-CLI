@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from rinari.policy import command_line
 from rinari.policy.read_only_commands import reads_only
 
 
@@ -118,7 +119,10 @@ def test_anything_that_could_write_or_run_is_asked(command: str) -> None:
         ("ls `\n-la", ("powershell",), ("sh", "cmd")),
     ],
 )
-def test_the_same_text_is_read_as_its_shell_reads_it(command, readers, not_readers) -> None:
+def test_the_same_text_is_read_as_its_shell_reads_it(
+    command, readers, not_readers, monkeypatch
+) -> None:
+    monkeypatch.setattr(command_line, "MAY_BE_CMD", True)
     for shell in readers:
         assert reads_only(command, shell), shell
     for shell in not_readers:

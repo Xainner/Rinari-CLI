@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from rinari.policy import command_line
 from rinari.policy.approvals import (
     ApprovalEngine,
     ApprovalRequest,
@@ -590,9 +591,10 @@ _RUN = (
 
 
 @pytest.mark.parametrize("known", [True, False], ids=["shell-known", "shell-unknown"])
-def test_naming_a_catastrophic_command_is_not_running_it(known) -> None:
+def test_naming_a_catastrophic_command_is_not_running_it(known, monkeypatch) -> None:
     """The list matched its words anywhere: `rg diskpart docs`, a commit message
     or a test's name were refused in every mode, with no way to allow them."""
+    monkeypatch.setattr(command_line, "MAY_BE_CMD", True)
     for profile in ("workspace", "full-access"):
         for shell, command in _ONLY_NAMED:
             scope = _replace(_scope(profile=profile), command_shell=shell if known else None)
@@ -929,12 +931,12 @@ def test_the_runtime_judges_a_command_as_its_shell_reads_it(tmp_path) -> None:
         ("sh", "cat <<'EOF'\nhi\nEOF\ncp a /srv/x", "shell_external_mutation"),
         ("sh", "timeout 30 /bin/rm -rf /srv/x", "delete_outside_root"),
         ("sh", "npm test > /srv/log 2>&1", "shell_external_mutation"),
-        ("cmd", "if exist C:\\out\\x rmdir /s /q C:\\out\\x", "delete_outside_root"),
+        ("cmd", "if exist ../../out/x rmdir /s /q ../../out/x", "delete_outside_root"),
         ("cmd", "if exist dist rmdir /s /q dist", "delete_recursive"),
-        ("cmd", "xcopy src C:\\out\\src /e /i /exclude:C:\\a.txt", "shell_external_mutation"),
-        ("cmd", "robocopy src C:\\out\\src /mir /r:3", "shell_external_mutation"),
-        ("powershell", "if ($x) { Remove-Item C:\\out\\x }", "delete_outside_root"),
-        ("powershell", "Get-Date | Tee-Object C:\\out\\x", "shell_external_mutation"),
+        ("cmd", "xcopy src ../../out/src /e /i /exclude:C:\\a.txt", "shell_external_mutation"),
+        ("cmd", "robocopy src ../../out/src /mir /r:3", "shell_external_mutation"),
+        ("powershell", "if ($x) { Remove-Item ../../out/x }", "delete_outside_root"),
+        ("powershell", "Get-Date | Tee-Object ../../out/x", "shell_external_mutation"),
         ("argv", 'bash -c "rm -rf /srv/x"', "delete_outside_root"),
         # ...and what is only text in it does not.
         ("sh", 'git commit -m "docs: tidy; move /api/users to /v2/users"', "default"),
@@ -943,8 +945,8 @@ def test_the_runtime_judges_a_command_as_its_shell_reads_it(tmp_path) -> None:
         ("sh", "grep -nE \"cp /a|x | rm /b\" src/x.py | sed -E 's/^.*> //'", "default"),
         ("sh", "npm test # then: cp a /srv/x; rm -rf /srv/y", "default"),
         ("sh", 'python -c "import os; rm = 2 / 3; print(rm > /x/)"', "default"),
-        ("powershell", "git commit -m @'\nfix; rm C:\\out\n'@", "default"),
-        ("cmd", 'git commit -m "docs & move C:\\a to C:\\b"', "default"),
+        ("powershell", "git commit -m @'\nfix; rm ../../out\n'@", "default"),
+        ("cmd", 'git commit -m "docs & move ../../a to ../../b"', "default"),
         ("argv", 'git commit -m "a; rm -rf /srv/x"', "default"),
         # A key is found in any word, a pattern is not the name of one.
         ("sh", 'grep "a|b" "$HOME/.ssh/id_rsa"', "system_secret"),
