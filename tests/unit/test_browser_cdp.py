@@ -1653,3 +1653,16 @@ def test_a_transient_capture_failure_is_retryable_and_reports_its_code(
     assert result.data["browser_error"] == "CAPTURE_TRANSIENT"
     assert result.data["outcome"] == "failed"
     manager.close()
+
+
+def test_a_file_rinari_wrote_is_not_taken_for_a_download(tmp_path, fake_cdp, monkeypatch) -> None:
+    manager = _connected_manager(tmp_path, fake_cdp, monkeypatch)
+    runtime = _runtime(tmp_path, manager=manager, network_mode="allow", answer="s")
+    ctx = _ctx(tmp_path, manager=manager, network=NetworkGuard(NetworkPolicy(mode="allow")))
+    runtime.execute("browser.download", {"wait_s": 1.5}, ctx)  # downloads are on
+    assert runtime.execute("browser.screenshot", {}, ctx).ok
+    assert list((ctx.artifact_root / ctx.session_id).glob("screenshot-*"))
+
+    result = runtime.execute("browser.download", {"wait_s": 1.5}, ctx)
+    assert not result.ok and result.error.code.value == "TIMEOUT"
+    manager.close()

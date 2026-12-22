@@ -797,7 +797,8 @@ def browser_download(input: dict, ctx: ToolContext) -> ToolResult:
     if error is not None:
         return error
     try:
-        directory = manager.begin_download(_artifact_dir(ctx))
+        # Their own folder: a snapshot or screenshot written here is no download.
+        directory = manager.begin_download(_artifact_dir(ctx) / "downloads")
         ref = manager.poll_download(
             timeout_s=float(input.get("wait_s") or 15.0), cancelled=_cancelled_fn(ctx)
         )
