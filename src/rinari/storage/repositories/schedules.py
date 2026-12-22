@@ -330,13 +330,13 @@ class ScheduleRepository:
         )
         return _run(row) if row else None
 
-    def completed_since(self, task_id: str, start: float) -> int:
+    def completed_since(self, task_id: str, start: float, now: float) -> int:
         """How many of the task's own runs ended well from `start` on. One started by hand
-        is not one of them."""
+        is not one of them, nor one dated after `now` by a clock that was ahead."""
         row = self._db.query_one(
-            "SELECT COUNT(*) AS n FROM scheduled_runs WHERE task_id = ? AND started_at >= ? "
-            "AND status = 'completed' AND trigger = 'schedule'",
-            (task_id, start),
+            "SELECT COUNT(*) AS n FROM scheduled_runs WHERE task_id = ? "
+            "AND started_at BETWEEN ? AND ? AND status = 'completed' AND trigger = 'schedule'",
+            (task_id, start, now),
         )
         return row["n"] if row else 0
 

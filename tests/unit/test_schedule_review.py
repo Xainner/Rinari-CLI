@@ -63,8 +63,7 @@ def test_a_run_cut_by_closing_the_app_is_told_on_the_next_start(
     run_stdio(server, io.StringIO(""), io.StringIO(), io.StringIO())  # the app closed
     server.drain_events()
 
-    server._turns.leaving = False  # the next start
-    server._schedule._recovered = False
+    server._schedule._recovered = False  # the next start
     server._schedule._live.clear()
     server._schedule.tick(due + 30)
 
@@ -75,6 +74,29 @@ def test_a_run_cut_by_closing_the_app_is_told_on_the_next_start(
         engine.ENGINE_RESTARTED,
         True,
     )
+
+
+def test_a_run_the_owner_stopped_just_before_closing_is_not_told_as_cut(
+    server, monkeypatch
+) -> None:
+    from rinari.engine_protocol.transports.stdio import run_stdio
+
+    fake = _Cut([], gate=threading.Event())
+    monkeypatch.setattr(agent_runtime, "_caller_for", lambda s, r: fake)
+    once = {"kind": "once", "after": {"minutes": 5}}
+    task = _ok(_call(server, "schedule.create", {"task": _task(schedule=once)}))["task"]
+    [run_id] = server._schedule.tick(task["next_run_at"])
+    _wait(lambda: fake.requests)
+    repo = server._services.ctx.schedule_repo
+    [turn] = [turn for turn in server._turns._turns.values() if not turn.done.is_set()]
+    turn.cancel_requested.set()  # the owner's Stop, which the turn has not come to yet
+    threading.Timer(0.3, fake.gate.set).start()
+    run_stdio(server, io.StringIO(""), io.StringIO(), io.StringIO())
+    server.drain_events()
+
+    server._schedule._recovered = False  # the next start
+    server._schedule.tick(task["next_run_at"] + 30)
+    assert repo.run(run_id)["status"] == "cancelled" and _ends(server) == []
 
 
 def test_nothing_is_told_as_soon_as_the_engine_starts(server, monkeypatch) -> None:

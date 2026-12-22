@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+
 from tests.unit.test_agency_team_builder import _plan, _with_pieces
 from tests.unit.test_agency_team_work import _studio
 from tests.unit.test_agency_teams import (  # noqa: F401  (fixtures)
@@ -68,6 +70,27 @@ def test_a_routine_held_for_the_setup_counts_from_when_it_is_switched_on(server,
 
     task = schedules.get(routine["id"])
     assert task["enabled"] and task["next_run_at"] > later
+
+
+def test_a_one_time_routine_whose_time_came_during_the_setup_is_not_lost(server, turns) -> None:
+    plan = _with_pieces()
+    at = datetime.fromtimestamp(server._services.ctx.clock.now() + 3600).isoformat()
+    plan["routines"][0]["schedule"] = {"kind": "once", "at": at}
+    result = _ok(_call(server, "agency.team.apply", {"plan": plan}))
+    team = result["team"]
+    [routine] = _ok(_call(server, "agency.routine.list", {"team_id": team["id"]}))["routines"]
+    schedules = server._services.schedules
+    planned = schedules._repo.get(routine["id"])["next_run_at"]
+    _at(server, planned + 3600)
+
+    for piece in result["setup"]:
+        params = {"team_id": team["id"], "item_id": piece["id"], "action": "manual"}
+        _ok(_call(server, "agency.team.setup.resolve", params))
+
+    # As if the app had been closed at its time: it runs now, late.
+    assert schedules.get(routine["id"])["enabled"] is True
+    [run_id] = server._schedule.tick(planned + 3600)
+    assert schedules._repo.run(run_id)["scheduled_for"] == planned
 
 
 def test_an_agent_is_not_told_that_a_paused_routine_is_active(server) -> None:

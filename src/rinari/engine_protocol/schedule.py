@@ -954,7 +954,7 @@ class ScheduleRunner:
         return payload_text(payload)
 
     def _completed_today(self, task: dict[str, Any]) -> int:
-        return self._repo.completed_since(task["id"], self._today())
+        return self._repo.completed_since(task["id"], self._today(), self._clock.now())
 
     def _today(self) -> float:
         # The Engine's clock, as the runs' started_at, never the wall clock.
@@ -1520,7 +1520,7 @@ class ScheduleRunner:
             return
         if name not in _FOLLOWED:
             return
-        if name == "turn.cancelled" and self._turns.leaving:
+        if name == "turn.cancelled" and payload.get("turn_id") in self._turns.cut:
             # The app closed or is updating: nobody cancelled this run. It stays open,
             # and the next start tells it as cut by a restart (`_recover`).
             return

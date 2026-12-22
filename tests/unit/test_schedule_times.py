@@ -218,6 +218,12 @@ def test_a_run_by_hand_neither_waits_for_the_limit_of_the_day_nor_uses_it_up(
                 f"run_{index}", task_id=task["id"], status="skipped", scheduled_for=now + index
             )
     assert its_own()["reason"] == "daily limit reached"
+    # One a clock that was ahead dated in another year is not of this day either.
+    server._services.ctx.db.execute(
+        "UPDATE scheduled_runs SET started_at = started_at + 31536000 WHERE status = 'completed' "
+        "AND trigger = 'schedule'"
+    )
+    assert its_own()["status"] == "completed"
 
 
 def test_a_one_time_task_waits_for_the_run_in_progress_and_is_not_lost(server, monkeypatch) -> None:

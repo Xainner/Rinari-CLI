@@ -548,8 +548,14 @@ class AgencyPlanner:
                     # From now, not from the date it had while it was held.
                     try:
                         self._services.schedules.update(task["id"], {"enabled": True})
-                    except (ScheduledTaskError, KeyError):
-                        continue  # its one time passed, or it no longer validates: stays off
+                    except KeyError:
+                        continue  # removed meanwhile
+                    except ScheduledTaskError:
+                        # Its one time came while it was held, or it no longer validates. As
+                        # with the app closed: it runs late, or it is told that it did not.
+                        self._services.ctx.schedule_repo.set_enabled(
+                            task["id"], True, board._clock.now()
+                        )
                     self._turns.emit_external(
                         event("schedule.changed", {"task_id": task["id"], "change": "updated"})
                     )
