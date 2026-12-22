@@ -1135,7 +1135,8 @@ delete/runs/run_now/grant`, events `schedule.changed`,
 (project or chat, mode, model, skills) on a local-time schedule (`once`,
 `interval` in minutes or seconds, from 5 s, `daily`, `weekly`). The serving
 Engine checks every 5 s; a run due while it was down still runs within 12 h and is
-recorded `skipped` after that, as is one whose previous run is still active.
+recorded `skipped` after that, as is one whose previous run is still active (a
+one-time task waits for it instead: it has no other time).
 Of the times a gap missed only the last one counts: how late it is, and the one
 run for all of them. A reminder is only a message: it is always delivered, and
 more than 5 minutes late its text starts with the time it was for (`[YYYY-MM-DD
@@ -1257,6 +1258,23 @@ owner). It is null while the task is on. An interval counts from the time each
 run was planned for, not from when it was seen some seconds later, so it does
 not drift; after a long gap the task runs once and waits for its next time
 ahead.
+The Engine works its times out where they will run: a task gives `next_runs`,
+its next three (`{at, local}`, `local` by the clock of the Engine's machine with
+its distance from UTC then), the first of them `next_run_at`; both are empty while
+it is off. `schedule.list/get` give the `timezone {name, utc_offset}` every
+schedule is in, and `schedule.preview {schedule}` → `{schedule, description,
+next_runs, timezone}` does it for one that is being written, or refuses it with the
+reason that saving it would. Beside `last_run` (the newest, a skipped one too) a
+task gives its `active_run` (`queued`, `running` or `needs_you`, however many were
+skipped since) and its `last_result_run`, the last that did something and ended.
+`schedule.run_now {task_id}` is «Test now» for a saved task: it runs, for real and
+now, with what the task has (its permissions, its destinations), also when it is
+off, its folder has not changed, its rule reached `max_per_day` or Presencia is
+off. It moves nothing: `next_run_at` stays, and it does not count for `max_per_day`.
+It answers the run as it is by then: `running`, `queued` (its conversation is
+busy), `completed` (a reminder) or `failed` with its `reason`; with one in progress
+it is refused (`SCHEDULE_RUN_ACTIVE`). `schedule.rehearse` is not a run: it reads
+with the first tool of a rule and sends nothing.
 Rinari Agency audit (`agency_audit_v1`, 2026-10-21). A chain of work stops
 at 8 hops (D-31; 5 mentions per message, 20 deliveries per chain). Whatever
 stops it (`too_many_hops`, `too_many_mentions`, `too_many_deliveries`,
@@ -3286,8 +3304,10 @@ rinari schedule enable|disable|remove ID
 rinari schedule runs ID [--limit N]
 ```
 
-`list` says why a task that is off does not run when nobody paused it (its time
-passed, or its schedule has no date), and `enable` refuses those. `runs` says
+`list` says whether a task has a run in progress or how its last one ended (one
+that was skipped only when there was no other), and why a task that is off does
+not run when nobody paused it (its time passed, or its schedule has no date);
+`enable` refuses those. `runs` says
 beside each run when its result did not get where it had to go (`delivery
 failed`) or it is not known (`delivery unknown`).
 Tasks run in the desktop app's Engine (open or in the system tray), not in

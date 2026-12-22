@@ -130,9 +130,9 @@ def test_the_service_validates_and_schedules(services) -> None:
         with pytest.raises(ScheduledTaskError):
             schedules.create(_task(**bad))
 
-    # Switching it off keeps the next run; back on, it counts from now.
+    # Off, it has no next run; back on, it counts from now.
     off = schedules.update(task["id"], {"enabled": False})
-    assert off["enabled"] is False and off["next_run_at"] == task["next_run_at"]
+    assert off["enabled"] is False and off["next_run_at"] is None
     grown = schedules.add_grant(task["id"], "fs.write", "notes.md")
     assert {"capability": "fs.write", "target": "notes.md"} in grown["grants"]
     assert schedules.add_grant(task["id"], "fs.write", "notes.md")["grants"] == grown["grants"]

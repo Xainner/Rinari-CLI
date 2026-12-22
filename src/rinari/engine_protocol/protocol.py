@@ -549,7 +549,11 @@ CAPABILITIES: dict[str, bool] = {
     "schedule_continuity_v1": True,
     # When a task runs, whole: one that cannot run by itself is never `enabled`
     # and `off_reason` says why (paused | time_passed | never_runs, a cron for a
-    # day that does not exist: refused when created or edited).
+    # day that does not exist: refused when created or edited). A task gives its
+    # `next_runs` (three, in the clock of the Engine's machine, whose `timezone`
+    # comes with schedule.list/get), its `active_run` and its `last_result_run`;
+    # schedule.preview gives the times of a schedule before it is saved.
+    # schedule.run_now always runs and moves nothing.
     "schedule_times_v1": True,
 }
 

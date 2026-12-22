@@ -488,6 +488,7 @@ class EngineServer:
         self._dispatcher.register("schedule.run_now", self._schedule.run)
         self._dispatcher.register("schedule.grant", self._schedule.grant)
         self._dispatcher.register("schedule.rehearse", self._schedule.rehearse)
+        self._dispatcher.register("schedule.preview", self._schedule.preview)
         self._dispatcher.register("schedule.run.get", self._schedule.run_get)
         self._dispatcher.register("schedule.delivery.retry", self._schedule.retry_delivery)
         self._dispatcher.register("schedule.delivery.confirm", self._schedule.confirm_delivery)

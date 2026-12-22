@@ -70,8 +70,10 @@ def schedule_list(ctx: typer.Context) -> None:
             return
         for task in tasks:
             state = "on " if task["enabled"] else _OFF.get(task["off_reason"], "off")
-            last = task["last_run"]
+            last = task["last_result_run"] or task["last_run"]
             last_text = f"last {last['status']}" if last else "never ran"
+            if task["active_run"]:
+                last_text = f"{task['active_run']['status']} now"
             typer.echo(
                 f"{task['id']}  [{state}] {task['name']} · {task['description']} · "
                 f"next {_when(task['next_run_at'])} · {last_text}"

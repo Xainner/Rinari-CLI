@@ -23,6 +23,9 @@ from rinari.schedule.rules import (
     next_run,
     parse_schedule,
     resolve_after,
+    time_zone,
+    upcoming,
+    wall_clock,
 )
 
 KINDS = ("agent", "reminder", "command", "tool", "flow")
@@ -49,6 +52,8 @@ MAX_NAME = 80
 MAX_PROMPT = 8000
 MAX_GRANTS = 50
 MAX_SKILLS = 10
+#: How many of its next times a task is given with.
+NEXT_RUNS = 3
 RUN_STATUSES = (
     "queued",
     "running",
@@ -446,14 +451,51 @@ class ScheduleService:
 
     def view(self, task: dict[str, Any]) -> dict[str, Any]:
         schedule = self._schedule(task)
-        # Without a next date it is off, whoever saved it: it cannot run by itself.
-        enabled = bool(task["enabled"]) and task.get("next_run_at") is not None
+        # Without a next date it is off, whoever saved it: it cannot run by itself. And off,
+        # the date it was going to run is not its next one.
+        upcoming_at = task.get("next_run_at") if task["enabled"] else None
+        enabled = upcoming_at is not None
+        runs = {
+            "last_run": self._repo.last_run(task["id"]),
+            # Both may be far behind the last one: a run that waits for a permission is
+            # followed by a skip each time its task is due.
+            "active_run": self._repo.active_run(task["id"]),
+            "last_result_run": self._repo.last_result_run(task["id"]),
+        }
+        told = {run["id"]: run for run in self._runs(task, [run for run in runs.values() if run])}
         return {
             **task,
             "enabled": enabled,
             "off_reason": None if enabled else self._off_reason(schedule),
             "description": describe(schedule),
-            "last_run": next(iter(self._runs(task, self._repo.runs(task["id"], limit=1))), None),
+            "next_run_at": upcoming_at,
+            "next_runs": self._next_runs(schedule, upcoming_at),
+            **{name: told[run["id"]] if run else None for name, run in runs.items()},
+        }
+
+    def _next_runs(self, schedule: Schedule, first: float | None) -> list[dict[str, Any]]:
+        if first is None:
+            return []
+        times = upcoming(schedule, first, self._clock.now(), NEXT_RUNS)
+        return [{"at": at, "local": wall_clock(at)} for at in times]
+
+    def time_zone(self) -> dict[str, str]:
+        """The one every schedule is in: this machine's."""
+        return time_zone(self._clock.now())
+
+    def preview(self, raw: Any) -> dict[str, Any]:
+        """When a schedule would run if it were saved now."""
+        now = self._clock.now()
+        try:
+            schedule = parse_schedule(resolve_after(raw, now))
+        except ScheduleError as exc:
+            raise ScheduledTaskError(str(exc)) from None
+        first = next_run(schedule, now)
+        self._refuse_never({"enabled": True, "schedule": schedule.to_dict(), "next_run_at": first})
+        return {
+            "schedule": schedule.to_dict(),
+            "description": describe(schedule),
+            "next_runs": self._next_runs(schedule, first),
         }
 
     def runs(self, task_id: str, limit: int = 50) -> list[dict[str, Any]]:

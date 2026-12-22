@@ -39,6 +39,8 @@
     "messageOrigin",
     "queuedPromptEntry",
     "scheduledTask",
+    "scheduledTime",
+    "scheduleTimeZone",
     "scheduledRun",
     "scheduledPhase",
     "scheduledFile",
@@ -703,6 +705,7 @@
         "schedule.run_now",
         "schedule.grant",
         "schedule.rehearse",
+        "schedule.preview",
         "schedule.run.get",
         "schedule.delivery.retry",
         "schedule.delivery.confirm",
@@ -3026,7 +3029,15 @@
           "type": [
             "number",
             "null"
-          ]
+          ],
+          "description": "When it runs next by itself. Null while it is off (0.4.6; an older Engine gave the date it had been going to run)."
+        },
+        "next_runs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/scheduledTime"
+          },
+          "description": "schedule_times_v1: its next three times, next_run_at first. Fewer when it has no more; empty while it is off."
         },
         "prompt": {
           "type": [
@@ -3139,7 +3150,30 @@
             {
               "type": "null"
             }
-          ]
+          ],
+          "description": "The newest, whatever it is: a skipped one too."
+        },
+        "active_run": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/scheduledRun"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "schedule_times_v1: the one in progress (queued, running or needs_you), however many were skipped since. Null when there is none."
+        },
+        "last_result_run": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/scheduledRun"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "schedule_times_v1: the last one that did something and ended (completed, failed, blocked or cancelled). It may be last_run."
         },
         "created_at": {
           "type": [
@@ -3152,6 +3186,42 @@
             "number",
             "null"
           ]
+        }
+      }
+    },
+    "scheduledTime": {
+      "type": "object",
+      "description": "schedule_times_v1: a time of a schedule, worked out by the Engine that will run it.",
+      "required": [
+        "at",
+        "local"
+      ],
+      "properties": {
+        "at": {
+          "type": "number",
+          "description": "Epoch seconds."
+        },
+        "local": {
+          "type": "string",
+          "description": "The same moment by the clock of the Engine's machine, with its distance from UTC then: 2026-12-23T08:30:00-06:00."
+        }
+      }
+    },
+    "scheduleTimeZone": {
+      "type": "object",
+      "description": "schedule_times_v1: the time zone every schedule of this Engine is in (schedule.list/get/preview, as timezone).",
+      "required": [
+        "name",
+        "utc_offset"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "As the system of its machine names it: not an IANA name."
+        },
+        "utc_offset": {
+          "type": "string",
+          "description": "Now, as -06:00."
         }
       }
     },

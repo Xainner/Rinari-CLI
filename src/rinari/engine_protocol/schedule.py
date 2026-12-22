@@ -41,7 +41,7 @@ from rinari.policy.approvals import ApprovalGrant, GrantScope
 from rinari.schedule import record as records
 from rinari.schedule.record import NOT_DELIVERED, POSTED
 from rinari.schedule.rules import CATCH_UP_WINDOW_S, SCHEDULER_TICK_S
-from rinari.schedule.service import MAX_PER_DAY, RESULT_PLACEHOLDER, ScheduledTaskError
+from rinari.schedule.service import RESULT_PLACEHOLDER, ScheduledTaskError
 from rinari.shared.copies import COPIES_DIR
 from rinari.shared.errors import NotFoundError
 from rinari.shared.redaction import redact_text
@@ -198,7 +198,11 @@ class ScheduleRunner:
                 # A reminder is only a message: it is never too late to say it.
                 if now - due_at > CATCH_UP_WINDOW_S and task["kind"] != "reminder":
                     created.append(self._record_skipped(task, due_at, MISSED))
-                elif self._has_active_run(task["id"]):
+                elif self._repo.active_run(task["id"]) is not None:
+                    if task["schedule"]["kind"] == "once":
+                        # It has no other time: it waits for the one in progress (the
+                        # owner's own, by hand) and runs after it.
+                        continue
                     created.append(self._record_skipped(task, due_at, "previous_run_active"))
                 else:
                     late = now - due_at > LATE_S
@@ -357,9 +361,6 @@ class ScheduleRunner:
         run = self._repo.run(run_id) if run_id else None
         return run is not None and run.get("trigger") == "manual"
 
-    def _has_active_run(self, task_id: str) -> bool:
-        return self._repo.has_active_run(task_id)
-
     def _record_skipped(self, task: dict[str, Any], due_at: float, reason: str) -> str:
         run_id = self._services.ctx.ids.new("run")
         problem = reason == MISSED
@@ -393,7 +394,7 @@ class ScheduleRunner:
                 # Before this one is there: it would be taken for one cut by a restart.
                 self._recover(self._clock.now())
             task = self._task(task_id)
-            if self._has_active_run(task_id):
+            if self._repo.active_run(task_id) is not None:
                 raise EngineProtocolError(
                     "SCHEDULE_RUN_ACTIVE", "This task already has a run in progress."
                 )
@@ -511,7 +512,7 @@ class ScheduleRunner:
         if task["kind"] == "tool":
             threading.Thread(
                 target=self._run_tool,
-                args=(task, run_id, started),
+                args=(task, run_id, started, trigger),
                 name="rinari-scheduled-tool",
                 daemon=True,
             ).start()
@@ -748,21 +749,22 @@ class ScheduleRunner:
             task, run_id, "completed", summary=f"Started the flow «{flow}» (run {run['id']})."
         )
 
-    def _run_tool(self, task: dict[str, Any], run_id: str, started: float) -> None:
+    def _run_tool(self, task: dict[str, Any], run_id: str, started: float, trigger: str) -> None:
         """A «tool» task (Rinari Agency): a connector tool, fixed arguments, no model.
 
         Creating the rule was the owner's approval of these calls (§14.3), so
         a tool set to Ask does not ask again; one set to Block never runs.
         Nothing the tool returns changes what is called or where it goes:
         the result only fills the delivery's `{result}`. An empty result is
-        «nothing new» (skipped, quiet); past `max_per_day`, it waits.
+        «nothing new» (skipped, quiet); past `max_per_day`, it waits. The owner's own
+        run («Ejecutar ahora») is not the rule's: it neither waits nor counts.
         """
         spec = task.get("tool") or {}
         self._phase(run_id, "connector", server=spec.get("server"), tool=spec.get("tool"))
         try:
             allowed, agent_id = self._rule_scope(task)
             limit = spec.get("max_per_day")
-            if limit and self._completed_today(task) >= limit:
+            if limit and trigger != "manual" and self._completed_today(task) >= limit:
                 self._finish(task, run_id, "skipped", reason=DAILY_LIMIT, quiet=True)
                 return
             text = self._call_rule_tool(spec, allowed, agent_id)
@@ -912,11 +914,7 @@ class ScheduleRunner:
         # The Engine's clock, as the runs' started_at, never the wall clock.
         now = datetime.fromtimestamp(self._clock.now())
         start = now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
-        return sum(
-            1
-            for run in self._repo.runs(task["id"], limit=MAX_PER_DAY)
-            if run["status"] == "completed" and (run.get("started_at") or 0) >= start
-        )
+        return self._repo.completed_since(task["id"], start)
 
     def _command_cwd(self, task: dict[str, Any], spec: dict[str, Any]) -> str:
         if spec.get("cwd"):
@@ -1605,11 +1603,29 @@ class ScheduleRunner:
         self._turns.emit_external(event("schedule.changed", {"task_id": task_id, "change": change}))
 
     def list(self, params: dict[str, Any]) -> dict[str, Any]:
-        return {"tasks": self.tasks.list(), "now": self._clock.now()}
+        return {
+            "tasks": self.tasks.list(),
+            "now": self._clock.now(),
+            "timezone": self.tasks.time_zone(),
+        }
 
     def get(self, params: dict[str, Any]) -> dict[str, Any]:
         task = self._task(params.get("task_id"))
-        return {"task": self.tasks.view(task), "runs": self.tasks.runs(task["id"], limit=20)}
+        return {
+            "task": self.tasks.view(task),
+            "runs": self.tasks.runs(task["id"], limit=20),
+            "timezone": self.tasks.time_zone(),
+        }
+
+    def preview(self, params: dict[str, Any]) -> dict[str, Any]:
+        """When a schedule that is being written would run: worked out here, where it will."""
+        try:
+            return {
+                **self.tasks.preview(params.get("schedule")),
+                "timezone": self.tasks.time_zone(),
+            }
+        except ScheduledTaskError as exc:
+            raise EngineProtocolError(INVALID_PARAMS, str(exc)) from None
 
     def create(self, params: dict[str, Any]) -> dict[str, Any]:
         raw = params.get("task")

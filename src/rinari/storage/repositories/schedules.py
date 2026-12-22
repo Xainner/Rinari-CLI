@@ -53,6 +53,10 @@ _RUN_COLUMNS = (
     "problem",
     "record_json",
 )
+#: Where a run goes in its task's history: when it began, or was to begin. One started by
+#: hand that waits for its conversation has neither yet: it is the newest.
+_WHEN = "COALESCE(started_at, scheduled_for, finished_at, 9e15)"
+_ACTIVE = "status IN ('queued', 'running', 'needs_you')"
 _DELIVERY_COLUMNS = (
     "status",
     "attempts",
@@ -246,8 +250,8 @@ class ScheduleRepository:
 
     def runs(self, task_id: str, limit: int = 50) -> list[dict[str, Any]]:
         rows = self._db.query(
-            "SELECT * FROM scheduled_runs WHERE task_id = ? "
-            "ORDER BY COALESCE(started_at, scheduled_for) DESC LIMIT ?",
+            f"SELECT * FROM scheduled_runs WHERE task_id = ? ORDER BY {_WHEN} DESC, rowid DESC "
+            "LIMIT ?",
             (task_id, limit),
         )
         return [_run(row) for row in rows]
@@ -259,14 +263,33 @@ class ScheduleRepository:
         )
         return _run(row) if row else None
 
-    def has_active_run(self, task_id: str) -> bool:
-        """A run of the task still waiting, running or asking, however old it is."""
+    def active_run(self, task_id: str) -> dict[str, Any] | None:
+        """The run of the task still waiting, running or asking, however old it is."""
         row = self._db.query_one(
-            "SELECT 1 FROM scheduled_runs WHERE task_id = ? "
-            "AND status IN ('queued', 'running', 'needs_you') LIMIT 1",
+            f"SELECT * FROM scheduled_runs WHERE task_id = ? AND {_ACTIVE} "
+            "ORDER BY rowid DESC LIMIT 1",
             (task_id,),
         )
-        return row is not None
+        return _run(row) if row else None
+
+    def last_result_run(self, task_id: str) -> dict[str, Any] | None:
+        """The last run of the task that did something and ended: not one that was skipped."""
+        row = self._db.query_one(
+            f"SELECT * FROM scheduled_runs WHERE task_id = ? AND NOT {_ACTIVE} "
+            f"AND status != 'skipped' ORDER BY {_WHEN} DESC, rowid DESC LIMIT 1",
+            (task_id,),
+        )
+        return _run(row) if row else None
+
+    def completed_since(self, task_id: str, start: float) -> int:
+        """How many of the task's own runs ended well from `start` on. One started by hand
+        is not one of them."""
+        row = self._db.query_one(
+            "SELECT COUNT(*) AS n FROM scheduled_runs WHERE task_id = ? AND started_at >= ? "
+            "AND status = 'completed' AND trigger = 'schedule'",
+            (task_id, start),
+        )
+        return row["n"] if row else 0
 
     def completed_runs(self, task_id: str, limit: int) -> list[dict[str, Any]]:
         """A task's runs that ended well and said something, the newest first."""
@@ -289,9 +312,7 @@ class ScheduleRepository:
         return [_run(row) for row in rows]
 
     def unfinished_runs(self) -> list[dict[str, Any]]:
-        rows = self._db.query(
-            "SELECT * FROM scheduled_runs WHERE status IN ('queued', 'running', 'needs_you')"
-        )
+        rows = self._db.query(f"SELECT * FROM scheduled_runs WHERE {_ACTIVE}")
         return [_run(row) for row in rows]
 
     def queued_runs(self, session_id: str) -> list[dict[str, Any]]:

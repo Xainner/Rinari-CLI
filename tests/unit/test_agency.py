@@ -328,12 +328,15 @@ def _connector(server, name, owner=""):
 
 
 def _run(server, task_id):
+    return _ended(server, _ok(_call(server, "schedule.run_now", {"task_id": task_id}))["run"]["id"])
+
+
+def _ended(server, run_id):
     import time
 
-    run = _ok(_call(server, "schedule.run_now", {"task_id": task_id}))["run"]
     deadline = time.time() + 20
     while time.time() < deadline:
-        current = server._services.ctx.schedule_repo.run(run["id"])
+        current = server._services.ctx.schedule_repo.run(run_id)
         if current["status"] not in ("running", "needs_you"):
             return current
         time.sleep(0.02)
@@ -468,8 +471,14 @@ def test_a_rule_stops_at_a_blocked_tool_or_out_of_its_agents_reach(
 def test_a_rule_respects_its_daily_limit(server, calls) -> None:
     _connector(server, "gmail")
     task = _ok(_call(server, "schedule.create", {"task": _rule(max_per_day=1)}))["task"]
-    assert _run(server, task["id"])["status"] == "completed"
-    second = _run(server, task["id"])
+
+    def its_own():  # the limit is of the rule's checks, not of the owner trying it
+        due = server._services.schedules.get(task["id"])["next_run_at"] + 1
+        [run_id] = server._schedule.tick(due)
+        return _ended(server, run_id)
+
+    assert its_own()["status"] == "completed"
+    second = its_own()
     assert second["status"] == "skipped" and second["reason"] == "daily limit reached"
 
 

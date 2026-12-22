@@ -211,6 +211,28 @@ def next_run(schedule: Schedule, after: float, planned: float | None = None) -> 
     return None  # unreachable for valid daily/weekly schedules
 
 
+def upcoming(schedule: Schedule, first: float, now: float, count: int) -> list[float]:
+    """A task's next `count` times: `first`, the one it waits for (it may have passed, if
+    nothing was open to run it), and the ones after it that are still ahead."""
+    times, due = [first], next_run(schedule, max(first, now), first)
+    while due is not None and len(times) < count:
+        times.append(due)
+        due = next_run(schedule, due, due)
+    return times
+
+
+def wall_clock(epoch: float) -> str:
+    """A moment as this machine's clock says it, with how far that is from UTC then
+    (`2026-12-23T08:30:00-06:00`): a client elsewhere cannot work it out."""
+    return datetime.fromtimestamp(epoch).astimezone().isoformat(timespec="seconds")
+
+
+def time_zone(epoch: float) -> dict[str, str]:
+    """This machine's time zone at one moment, named as its system does."""
+    here = datetime.fromtimestamp(epoch).astimezone()
+    return {"name": here.tzname() or "", "utc_offset": here.isoformat()[-6:]}
+
+
 def last_due(schedule: Schedule, planned: float, now: float) -> float:
     """The last time a task was due, from `planned` (the first it missed) to `now`.
 
