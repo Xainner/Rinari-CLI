@@ -4451,7 +4451,8 @@ relevant project instructions
 task-specific context
 ```
 
-Read-only agents:
+Agents asked not to change anything (they have the permissions of their
+conversation; the role only asks):
 
 ```text
 Explore

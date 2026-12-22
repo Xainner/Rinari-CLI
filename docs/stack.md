@@ -1284,13 +1284,13 @@ Recommended built-ins:
 
 ```text
 Explore
-read-only repository search and architecture mapping
+repository search and architecture mapping; asked not to change anything
 
 Plan
-read-only context gathering for complex plans
+context gathering for complex plans; asked not to change anything
 
 Reviewer
-read-only defect and regression analysis
+defect and regression analysis; asked not to change anything
 
 Debugger
 diagnosis + tests; writes optional based on task
@@ -1316,8 +1316,7 @@ Each subagent receives:
 ```text
 bounded objective
 minimum necessary context
-specific tool allowlist
-specific permission profile
+the tools and permissions of its conversation
 budget
 deadline
 expected output schema
@@ -1325,14 +1324,15 @@ expected output schema
 
 Do not duplicate the entire main context unless a fork is explicitly useful.
 
-Default:
+No role narrows what a subagent can do: every one has the permissions of its
+conversation, and its instructions ask it to stay inside its job.
 
 ```text
-Explore     read-only
-Reviewer    read-only
-Researcher  no local writes
+Explore     asked not to change anything
+Reviewer    asked not to change anything
+Researcher  asked not to write files
 Implementer isolated worktree when parallel writes are possible
-Verifier    read-only or test execution only
+Verifier    asked to check and run tests, not to change the work
 ```
 
 ---
