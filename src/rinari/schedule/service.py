@@ -572,7 +572,14 @@ class ScheduleService:
             # Still off, and not by the owner's hand now: who paused it stays known
             # («Detener a todos» switches back on only what it switched off).
             task["paused_by"] = current.get("paused_by")
-        saved = self.view(self._repo.save(task_id, task))
+        keep: tuple[str, ...] = ()
+        if not rescheduled:
+            # It may be firing right now: the clock moves its date, and an edit about
+            # something else does not put back the one it read.
+            keep = ("next_run_at",)
+            if "enabled" not in patch:
+                keep += ("enabled", "paused_by")
+        saved = self.view(self._repo.save(task_id, task, keep))
         if "enabled" in patch and not saved["enabled"]:
             # Switched off is stopped: a run that waits for its conversation does
             # not start later. Also when it was already off (a one-time task

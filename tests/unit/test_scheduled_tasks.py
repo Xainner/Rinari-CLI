@@ -562,6 +562,39 @@ def test_what_the_owner_does_to_a_task_as_it_fires_stays_done(server, monkeypatc
     assert datetime.fromtimestamp(kept["next_run_at"]).strftime("%H:%M") == "12:00"
 
 
+@pytest.mark.parametrize("meanwhile", ["fires", "fires for the last time", "is paused"])
+def test_an_edit_puts_back_nothing_that_changed_while_it_was_checked(
+    server, monkeypatch, meanwhile
+) -> None:
+    """It wrote the whole task as it had read it: one that had just fired fired again."""
+    raw = _task(kind="reminder", schedule={"kind": "interval", "minutes": 30})
+    if meanwhile == "fires for the last time":
+        raw["schedule"] = {"kind": "once", "after": {"hours": 1}}
+    task = _ok(_call(server, "schedule.create", {"task": raw}))["task"]
+    schedules = server._services.schedules
+    due = _due(server, task["id"])
+    check = schedules._normalize
+
+    def at_that_moment(*args):
+        checked = check(*args)
+        if meanwhile == "is paused":
+            repo = server._services.ctx.schedule_repo
+            repo.set_enabled(task["id"], False, due, paused_by="office")
+        else:
+            server._schedule.tick(due)
+        return checked
+
+    monkeypatch.setattr(schedules, "_normalize", at_that_moment)
+    patch = {"task_id": task["id"], "patch": {"name": "Otro"}}
+    renamed = _ok(_call(server, "schedule.update", patch))["task"]
+    monkeypatch.undo()
+    assert (renamed["name"], renamed["enabled"]) == ("Otro", meanwhile == "fires")
+    assert renamed["paused_by"] == ("office" if meanwhile == "is paused" else None)
+    server._schedule.tick(due + 5)
+    ran = [run["status"] for run in schedules.runs(task["id"])]
+    assert ran == ([] if meanwhile == "is paused" else ["completed"])
+
+
 def test_in_an_hour_the_clock_repeats_a_cron_never_answers_a_time_that_passed(monkeypatch) -> None:
     """Asked in the second 01:20 it said the first 01:30, and ran at every check."""
     from rinari.schedule import rules

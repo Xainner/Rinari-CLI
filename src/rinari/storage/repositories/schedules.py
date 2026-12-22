@@ -152,7 +152,10 @@ class ScheduleRepository:
         )
         return [_task(row) for row in rows]
 
-    def save(self, task_id: str, task: dict[str, Any]) -> dict[str, Any]:
+    def save(
+        self, task_id: str, task: dict[str, Any], keep: tuple[str, ...] = ()
+    ) -> dict[str, Any]:
+        """Write a task. The columns in `keep` stay as they are now in one that exists."""
         row = {
             "name": task["name"],
             "kind": task["kind"],
@@ -187,12 +190,13 @@ class ScheduleRepository:
             "created_at": task["created_at"],
             "updated_at": task["updated_at"],
         }
+        written = [column for column in _TASK_COLUMNS if column not in keep]
         self._db.execute(
             f"""
             INSERT INTO scheduled_tasks (id, {", ".join(_TASK_COLUMNS)})
             VALUES (?, {", ".join("?" for _ in _TASK_COLUMNS)})
             ON CONFLICT(id) DO UPDATE SET
-                {", ".join(f"{column} = excluded.{column}" for column in _TASK_COLUMNS)}
+                {", ".join(f"{column} = excluded.{column}" for column in written)}
             """,
             (task_id, *(row[column] for column in _TASK_COLUMNS)),
         )
