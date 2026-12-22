@@ -42,7 +42,7 @@ from rinari.trust import TrustService
 from . import oauth
 from . import permissions as tool_permissions
 from .adapter import mcp_tool_definitions, server_groups, with_permissions
-from .client import TOOLS_LIST_CHANGED, McpClient, McpError, McpToolInfo
+from .client import TOOLS_LIST_CHANGED, McpClient, McpError, McpToolInfo, missing_note
 from .config import (
     AUTH_BEARER,
     AUTH_OAUTH,
@@ -151,6 +151,8 @@ class _ServerState:
     changed_at: str | None = None
     # ToolDefinitions of the last `tools/list`; kept while it reconnects.
     tools: list | None = None
+    # What that list was: `connection.catalog` of the views (`_read_tools`).
+    catalog: dict[str, Any] | None = None
     resources: bool = False
     scope: str = "global"
     # The project folder a project-scope server belongs to ("" = any trusted one).
@@ -790,6 +792,7 @@ class McpService:
                 "hint": (error.hint or _HINTS.get(error.code)) if error is not None else None,
                 "message": error.message if error is not None else None,
                 "tools": len(state.tools or ()),
+                "catalog": state.catalog,
                 "resources": state.resources,
                 "attempts": state.attempts,
                 "retry_in_s": retry_in,
@@ -838,7 +841,9 @@ class McpService:
             daemon=True,
         ).start()
 
-    def _open(self, name: str, project: Path | None) -> tuple[McpClient, list, bool, str]:
+    def _open(
+        self, name: str, project: Path | None
+    ) -> tuple[McpClient, tuple[list, dict], bool, tuple[str, str, str]]:
         """Connect and list the tools (no lock held: this is the slow part)."""
         row = self._find_row(name)
         if row is None:
@@ -867,7 +872,7 @@ class McpService:
         client = McpClient(transport, timeout_s=timeout)
         try:
             client.connect()
-            infos = client.list_tools()
+            listed = self._read_tools(name, client)
         except McpError as exc:
             self._log_entry(name, "error", f"connect failed: {exc.message}")
             with contextlib.suppress(Exception):
@@ -875,7 +880,16 @@ class McpService:
             raise
         self._log_entry(name, "info", f"connected ({row['transport']})")
         resources = "resources" in (client.capabilities or {})
-        return client, self._definitions(name, client, infos), resources, (scope, root, owner)
+        return client, listed, resources, (scope, root, owner)
+
+    def _read_tools(self, name: str, client: McpClient) -> tuple[list, dict[str, Any]]:
+        """The server's tools as it lists them now, and what that list was."""
+        infos = client.list_tools()
+        definitions = self._definitions(name, client, infos)
+        note = missing_note("tools", infos.partial)
+        if note is not None:
+            self._log_entry(name, "warning", note)
+        return definitions, {"partial": infos.partial}
 
     def _attempt(
         self, name: str, project: Path | None, generation: int, done: threading.Event
@@ -885,7 +899,7 @@ class McpService:
         failure: McpError | None = None
         try:
             try:
-                client, definitions, resources, scope = self._open(name, project)
+                client, listed, resources, scope = self._open(name, project)
             except McpError as exc:
                 failure = exc
             except Exception as exc:  # a connect thread never dies silently
@@ -907,7 +921,7 @@ class McpService:
                 else:
                     stale = self._clients.get(name)
                     self._clients[name] = client
-                    state.tools = definitions
+                    state.tools, state.catalog = listed
                     state.resources = resources
                     state.scope, state.root, state.owner = scope
                     state.about = _about(client)
@@ -1200,6 +1214,7 @@ class McpService:
                     state.timer = None
                 state.attempt = None
                 state.tools = None
+                state.catalog = None
                 state.resources = False
                 state.attempts = 0
                 state.retry_at = None
@@ -1262,7 +1277,7 @@ class McpService:
             if state is None or client is None or state.generation != generation:
                 return
         try:
-            infos = client.list_tools()
+            definitions, catalog = self._read_tools(name, client)
         except McpError as exc:
             self._log_entry(name, "error", f"tools refresh failed: {exc.message}")
             with self._lock:
@@ -1270,11 +1285,10 @@ class McpService:
                     self._dropped(name, state, exc)
             self._flush()
             return
-        definitions = self._definitions(name, client, infos)
         with self._lock:
             if state.generation != generation:
                 return
-            state.tools = definitions
+            state.tools, state.catalog = definitions, catalog
             self._outbox.append(name)
             self._sync(name)
         self._log_entry(name, "info", f"tools refreshed ({len(definitions)})")
@@ -1373,11 +1387,12 @@ class McpService:
     ) -> list[dict[str, Any]]:
         """The servers a session in `project` can see, with their state now (C6).
 
-        `{name, group, status, hint, stopped}` (`group`: what its tools are
-        called by; `stopped`: it failed and nothing tries it again on its
-        own) plus what the server said it is for at its last connection
-        (`description`, `title`, `instructions`), sorted by name and never a
-        secret. For the model's index of what is connected.
+        `{name, group, status, hint, stopped, partial}` (`group`: what its
+        tools are called by; `stopped`: it failed and nothing tries it again
+        on its own; `partial`: why its list of tools is not whole) plus what
+        the server said it is for at its last connection (`description`,
+        `title`, `instructions`), sorted by name and never a secret. For the
+        model's index of what is connected.
         An agent's conversation (by `session_id`, or `allowed`/`agent` given)
         sees only its connectors (Rinari Agency).
         """
@@ -1397,6 +1412,7 @@ class McpService:
                         else None
                     ),
                     "stopped": self._stopped(state),
+                    "partial": (state.catalog or {}).get("partial"),
                     **(state.about or {}),
                 }
                 for name, state in sorted(self._states.items())
@@ -1785,8 +1801,9 @@ def _diagnose(
         tools = client.list_tools()
         latency = int((time.monotonic() - started) * 1000)
         capabilities = client.capabilities
-        resources = _optional_count(client, "resources", capabilities)
-        prompts = _optional_count(client, "prompts", capabilities)
+        partial = {"tools": tools.partial}
+        resources = _optional_count(client, "resources", capabilities, partial)
+        prompts = _optional_count(client, "prompts", capabilities, partial)
     except McpError as exc:
         return _failure(name, transport_name, exc, started)
     finally:
@@ -1810,10 +1827,14 @@ def _diagnose(
         "names": [t.name for t in tools],
         "resources": resources,
         "prompts": prompts,
+        # The lists that may lack some, with why: their count is «at least».
+        "partial": {kind: why for kind, why in partial.items() if why is not None},
     }
 
 
-def _optional_count(client: McpClient, kind: str, capabilities: dict) -> int | None:
+def _optional_count(
+    client: McpClient, kind: str, capabilities: dict, partial: dict[str, str | None]
+) -> int | None:
     """Count resources/prompts when the server advertises them; None otherwise."""
     if kind not in capabilities:
         return None
@@ -1821,6 +1842,7 @@ def _optional_count(client: McpClient, kind: str, capabilities: dict) -> int | N
         items = client.list_resources() if kind == "resources" else client.list_prompts()
     except McpError:
         return None
+    partial[kind] = items.partial
     return len(items)
 
 

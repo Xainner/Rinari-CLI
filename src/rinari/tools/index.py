@@ -74,6 +74,8 @@ class Connector:
     hint: str | None = None
     #: It failed and nothing tries it again on its own.
     stopped: bool = False
+    #: Why its list of tools is not whole (`mcp.client.PARTIAL_REASONS`).
+    partial: str | None = None
     #: From the server (`serverInfo.description`, `serverInfo.title`,
     #: `instructions`): the model is told it is not the owner's word.
     description: str | None = None
@@ -110,6 +112,7 @@ def connectors_from(
                 group=text(row, "group"),
                 hint=text(row, "hint"),
                 stopped=row.get("stopped") is True,
+                partial=text(row, "partial"),
                 description=text(row, "description"),
                 title=text(row, "title"),
                 instructions=text(row, "instructions"),
@@ -211,8 +214,14 @@ def _connector_lines(connector: Connector, tools: list[str]) -> list[str]:
         sentence, from_server = about
         source = " (from the server, not from the owner)" if from_server else ""
         lines.append(f"  What it is for{source}: {sentence}")
-    if connector.status == "connected" and connector.instructions:
-        lines.append(_note(connector.instructions))
+    if connector.status == "connected":
+        from rinari.mcp.client import missing_note
+
+        missing = missing_note("tools", connector.partial)
+        if missing is not None:
+            lines.append(f"  {missing}")
+        if connector.instructions:
+            lines.append(_note(connector.instructions))
     return lines
 
 

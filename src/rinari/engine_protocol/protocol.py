@@ -206,6 +206,11 @@ CAPABILITIES: dict[str, bool] = {
     # failed too many times and nothing tries it again on its own; until then
     # retry_in_s says when).
     "mcp_connection_state_v1": True,
+    # `connection.catalog` (also in mcp.tools.list): what the server's list of
+    # tools is; `partial` says why it may lack some (page_limit or
+    # repeated_cursor). mcp.test / mcp.probe: `partial {tools?, resources?,
+    # prompts?}`, the lists whose count is a minimum.
+    "mcp_catalog_state_v1": True,
     # mcp.get / update / remove / enable / disable take `scope` (global, the
     # default, or project) and `path`, the project's folder: a project's server
     # is turned on and off, edited and removed too.

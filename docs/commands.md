@@ -1314,8 +1314,9 @@ turns is untouched; a disabled server can be tested) and `mcp.probe {name?,
 fields patch that saved server, so an edit form tests a new URL without
 re-typing a stored token. Both return `{test}` and never raise for connection
 problems: `{ok, server, transport, latency_ms, server_info {name, version},
-protocol_version, tools, names, resources, prompts}` (`resources`/`prompts`
-are null when the server does not advertise them) or `{ok: false, code,
+protocol_version, tools, names, resources, prompts, partial}` (`resources`/`prompts`
+are null when the server does not advertise them; `partial` names the lists
+that may lack some, below) or `{ok: false, code,
 message, http_status, hint, retryable, latency_ms}`. Codes:
 `MCP_AUTH_REJECTED` (401/403), `MCP_NOT_FOUND` (404, or an unregistered
 name), `MCP_UNREACHABLE`, `MCP_TLS`, `MCP_TIMEOUT`, `MCP_PROTOCOL`,
@@ -1343,7 +1344,7 @@ read again only when the server sends `notifications/tools/list_changed`
 (over Streamable HTTP, only when it arrives on a POST's event stream: the
 standalone GET stream is not opened). Views add `status` (`idle` before any
 attempt, `connecting`, `connected`, `reauth_required`, `error`, `disabled`)
-and `connection {code, hint, message, tools, resources, attempts,
+and `connection {code, hint, message, tools, catalog, resources, attempts,
 retry_in_s, retries_stopped, changed_at}`; `mcp.status.changed {name, status, connection}`
 is emitted on every change, and `engine.diagnostics` carries the same per
 server. A failed server is retried with a growing wait (2 s, 4 s, 8 s… up to
@@ -1355,7 +1356,13 @@ sixth nothing is scheduled: `retry_in_s` is null and `retries_stopped`
 inside the wait fails at once with the stored reason instead of waiting for
 a timeout. `reauth_required` (renewing a sign-in failed) and failures the
 owner must fix (`check_credentials`, `secret_missing`, …) are never retried
-on a timer. Connected servers that offer resources add two on-demand reads
+on a timer. A list the server gives page by page is read until its last page, a page it
+repeats or the fiftieth. Cut short, it is not taken for whole
+(`mcp_catalog_state_v1`): `connection.catalog.partial` is `repeated_cursor` or
+`page_limit` instead of null (also in `mcp.tools.list`), `mcp.test` and
+`mcp.probe` say it by list in `partial {tools?, resources?, prompts?}`, and the
+model reads it in the index of what is connected and in `mcp.resources.list`.
+Connected servers that offer resources add two on-demand reads
 for the model, `mcp.resources.list {server?}` and `mcp.resources.read
 {server, uri}` (`mcp.read`); binary contents are described, not inlined.
 Cancelling a turn cancels its MCP calls (`tools/call` and the resource
@@ -1451,8 +1458,8 @@ this guard. Settings live in the server's `config_json` (`permissions
 {default?, tools {<tool> {decision?, annotations?}}}`), survive `mcp.update`
 and never hold a secret; changing them re-classifies the live tools without
 reconnecting.
-- `mcp.tools.list {name, scope?}` → `{server {name, scope, status, default,
-  tools[]}}` from the server's last `tools/list` (nothing connects). Each
+- `mcp.tools.list {name, scope?}` → `{server {name, scope, status, catalog,
+  default, tools[]}}` from the server's last `tools/list` (nothing connects). Each
   tool: `{name, tool, title, description, listed, annotations {server, owner,
   effective}, kind (read | write | destructive), sends_out, setting, decision,
   decision_source (tool | server | mode), by_mode {read-only, workspace,

@@ -40,8 +40,13 @@ from .transport import McpTransport, TransportError, is_cancelled
 
 #: Server notification that its tool list changed (MCP `tools.listChanged`).
 TOOLS_LIST_CHANGED = "notifications/tools/list_changed"
-#: Pages read from one paginated list before giving up (a broken cursor loop).
+#: Pages read from one paginated list before giving up.
 MAX_LIST_PAGES = 50
+#: Why a list the server gives page by page may lack some of its items.
+PARTIAL_REASONS = {
+    "page_limit": f"it has more than the {MAX_LIST_PAGES} pages Rinari reads",
+    "repeated_cursor": "the server repeats a page instead of giving the next one",
+}
 #: `reason` of the `notifications/cancelled` sent when a turn is cancelled.
 CANCEL_REASON = "The user cancelled the turn"
 
@@ -119,6 +124,20 @@ class McpToolInfo:
             annotations=annotations,
             output_schema=output_schema,
         )
+
+
+class Listing(list):
+    """What a paginated list gave, with why it may not be whole (a key of
+    `PARTIAL_REASONS`), or None."""
+
+    partial: str | None = None
+
+
+def missing_note(what: str, partial: str | None) -> str | None:
+    """How a list that is not whole says so, to the model and to people."""
+    if partial is None:
+        return None
+    return f"Some of its {what} may be missing here: {PARTIAL_REASONS.get(partial, partial)}."
 
 
 class McpClient:
@@ -256,23 +275,44 @@ class McpClient:
 
         threading.Thread(target=send, name="mcp-cancelled", daemon=True).start()
 
-    def _list_all(self, method: str, key: str, cancellation: Any = None) -> list[Any]:
-        """Every page of a paginated list (`nextCursor`), in order."""
-        items: list[Any] = []
+    def _list_all(
+        self,
+        method: str,
+        key: str,
+        cancellation: Any = None,
+        *,
+        read: Callable[[dict[str, Any]], Any] = lambda item: item,
+    ) -> Listing:
+        """Every page of a paginated list (`nextCursor`), in order.
+
+        A cursor already seen means the server goes in circles; there, and
+        past the last page read, the list says it is not whole. `read` turns
+        each item into what is kept of it, or None.
+        """
+        items = Listing()
         cursor: str | None = None
+        seen: set[str] = set()
         for _page in range(MAX_LIST_PAGES):
             params = {"cursor": cursor} if cursor else None
             result = self._call(method, params, cancellation)
-            items.extend(_as_list(result, key))
-            following = result.get("nextCursor") if isinstance(result, dict) else None
-            if not isinstance(following, str) or not following or following == cursor:
-                break
-            cursor = following
+            kept = (read(item) for item in _as_list(result, key) if isinstance(item, dict))
+            items.extend(item for item in kept if item is not None)
+            cursor = result.get("nextCursor") if isinstance(result, dict) else None
+            if not isinstance(cursor, str) or not cursor:
+                return items
+            if cursor in seen:
+                items.partial = "repeated_cursor"
+                return items
+            seen.add(cursor)
+        items.partial = "page_limit"
         return items
 
-    def list_tools(self) -> list[McpToolInfo]:
-        tools = self._list_all(METHOD_TOOLS_LIST, "tools")
-        return [McpToolInfo.from_raw(t) for t in tools if isinstance(t, dict) and t.get("name")]
+    def list_tools(self) -> Listing:
+        return self._list_all(
+            METHOD_TOOLS_LIST,
+            "tools",
+            read=lambda tool: McpToolInfo.from_raw(tool) if tool.get("name") else None,
+        )
 
     def call_tool(
         self,
@@ -297,17 +337,15 @@ class McpClient:
             raise McpError("MCP_TOOL_FAILED", text or "MCP tool returned an error")
         return result
 
-    def list_resources(self, *, cancellation: Any = None) -> list[dict[str, Any]]:
-        resources = self._list_all(METHOD_RESOURCES_LIST, "resources", cancellation)
-        return [r for r in resources if isinstance(r, dict)]
+    def list_resources(self, *, cancellation: Any = None) -> Listing:
+        return self._list_all(METHOD_RESOURCES_LIST, "resources", cancellation)
 
     def read_resource(self, uri: str, *, cancellation: Any = None) -> dict[str, Any]:
         result = self._call(METHOD_RESOURCES_READ, {"uri": uri}, cancellation)
         return result if isinstance(result, dict) else {"raw": result}
 
-    def list_prompts(self) -> list[dict[str, Any]]:
-        result = self._call(METHOD_PROMPTS_LIST, None)
-        return [p for p in _as_list(result, "prompts") if isinstance(p, dict)]
+    def list_prompts(self) -> Listing:
+        return self._list_all(METHOD_PROMPTS_LIST, "prompts")
 
     def get_prompt(self, name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
         result = self._call(METHOD_PROMPTS_GET, {"name": name, "arguments": arguments or {}})
@@ -372,4 +410,11 @@ def _content_text(content: Any) -> str:
     return "\n".join(parts)
 
 
-__all__ = ["TOOLS_LIST_CHANGED", "McpClient", "McpError", "McpToolInfo"]
+__all__ = [
+    "TOOLS_LIST_CHANGED",
+    "Listing",
+    "McpClient",
+    "McpError",
+    "McpToolInfo",
+    "missing_note",
+]

@@ -155,9 +155,16 @@ def _list_handler(arguments: dict, ctx) -> ToolResult:
                 "server": name,
                 "resources": [_resource_entry(item) for item in items[:MAX_LISTED]],
                 **({"more": len(items) - MAX_LISTED} if len(items) > MAX_LISTED else {}),
+                **({"incomplete": note} if (note := _missing(items)) is not None else {}),
             }
         )
     return ToolResult(ok=True, data={"servers": servers}, origin="mcp")
+
+
+def _missing(items: Any) -> str | None:
+    from rinari.mcp.client import missing_note
+
+    return missing_note("resources", getattr(items, "partial", None))
 
 
 def _resource_entry(item: dict[str, Any]) -> dict[str, Any]:

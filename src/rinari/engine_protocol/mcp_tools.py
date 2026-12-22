@@ -142,6 +142,7 @@ class McpToolMethods:
             "name": name,
             "scope": row.get("scope") or "global",
             "status": status.get("status"),
+            "catalog": status["connection"]["catalog"],
             "default": permissions.get("default"),
             "tools": tools,
         }

@@ -104,7 +104,8 @@ def mcp_tool_definitions(
     definitions: list[ToolDefinition] = []
     group = group or f"mcp.{_safe_tool_name(server)}"
     parts = _tool_parts(info.name for info in tools)
-    for info in tools:
+    # One the server lists twice (a page it repeats) is one tool: the last wins.
+    for info in {info.name: info for info in tools}.values():
         if not info.name:
             continue
         definition = ToolDefinition(

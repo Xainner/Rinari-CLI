@@ -48,6 +48,14 @@ def _saved(services_ctx, name: str, scope: str | None, project: str | None) -> d
     return row
 
 
+def _say_missing(what: str, partial: str | None) -> None:
+    from rinari.mcp.client import missing_note
+
+    note = missing_note(what, partial)
+    if note is not None:
+        typer.echo(note, err=True)
+
+
 def _row(services_ctx, name: str, scope: str = "global") -> dict | None:
     row = services_ctx.mcp.show(name, scope)
     if row is None and scope == "global":
@@ -460,6 +468,9 @@ def mcp_tools(ctx: typer.Context, name: str = typer.Argument(...)) -> None:
     """List the tools the server exposes (connected, normalized)."""
     with services(ctx) as s:
         rows = s.mcp.tools(name, _project())
+        row = _row(s, name)
+        catalog = s.mcp.status(row)["connection"]["catalog"] if row is not None else None
+        partial = (catalog or {}).get("partial")
         if is_json(ctx):
             emit_json(
                 success_envelope(
@@ -475,12 +486,14 @@ def mcp_tools(ctx: typer.Context, name: str = typer.Argument(...)) -> None:
                             }
                             for d in rows
                         ],
+                        "partial": partial,
                     },
                 )
             )
             return
         for d in rows:
             typer.echo(f"{d.name}  [{','.join(d.capabilities)}] {d.description[:80]}")
+        _say_missing("tools", partial)
 
 
 @app.command("resources")
@@ -491,10 +504,12 @@ def mcp_resources(ctx: typer.Context, name: str = typer.Argument(...)) -> None:
         client = s.mcp.client(name, _project())
         rows = client.list_resources()
         if is_json(ctx):
-            emit_json(success_envelope("mcp.resources", {"name": name, "resources": rows}))
+            data = {"name": name, "resources": rows, "partial": rows.partial}
+            emit_json(success_envelope("mcp.resources", data))
             return
         for r in rows:
             typer.echo(f"{r.get('uri')}  {r.get('name') or ''}  {r.get('description') or ''}")
+        _say_missing("resources", rows.partial)
 
 
 @app.command("prompts")
@@ -505,10 +520,12 @@ def mcp_prompts(ctx: typer.Context, name: str = typer.Argument(...)) -> None:
         client = s.mcp.client(name, _project())
         rows = client.list_prompts()
         if is_json(ctx):
-            emit_json(success_envelope("mcp.prompts", {"name": name, "prompts": rows}))
+            data = {"name": name, "prompts": rows, "partial": rows.partial}
+            emit_json(success_envelope("mcp.prompts", data))
             return
         for p in rows:
             typer.echo(f"{p.get('name')}  {p.get('description') or ''}")
+        _say_missing("prompts", rows.partial)
 
 
 @app.command("test")
@@ -522,6 +539,8 @@ def mcp_test(ctx: typer.Context, name: str = typer.Argument(...)) -> None:
             return
         if data.get("ok"):
             typer.echo(f"OK: {data['tools']} tool(s) available ({data.get('latency_ms')} ms)")
+            for what, why in data["partial"].items():
+                _say_missing(what, why)
         else:
             status = f" HTTP {data['http_status']}" if data.get("http_status") else ""
             typer.echo(f"FAIL [{data.get('code')}{status}]: {data.get('message')}")

@@ -63,6 +63,7 @@
     "mcpSecretState",
     "mcpServer",
     "mcpConnectionStatus",
+    "mcpCatalog",
     "mcpConnection",
     "mcpTestResult",
     "mcpAuthError",
@@ -4491,6 +4492,30 @@
         "disabled"
       ]
     },
+    "mcpCatalog": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "mcp_catalog_state_v1. What the server's list of tools is, from its last tools/list. null: none read yet.",
+      "properties": {
+        "partial": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "page_limit",
+            "repeated_cursor",
+            null
+          ],
+          "description": "Why the list may lack some tools: the server has more pages than Rinari reads, or repeats one. null: it is whole."
+        }
+      },
+      "required": [
+        "partial"
+      ]
+    },
     "mcpConnection": {
       "type": "object",
       "description": "Why a server is in its state. Also the payload of mcp.status.changed, with `name` and `status`. `message` never carries a secret.",
@@ -4515,6 +4540,9 @@
         },
         "tools": {
           "type": "integer"
+        },
+        "catalog": {
+          "$ref": "#/$defs/mcpCatalog"
         },
         "resources": {
           "type": "boolean"
@@ -4613,6 +4641,13 @@
             "integer",
             "null"
           ]
+        },
+        "partial": {
+          "type": "object",
+          "description": "mcp_catalog_state_v1. The lists that may lack some (tools, resources, prompts) with why (page_limit, repeated_cursor): their count is a minimum. Empty: all whole.",
+          "additionalProperties": {
+            "type": "string"
+          }
         },
         "code": {
           "type": "string",
@@ -6694,6 +6729,9 @@
         },
         "status": {
           "$ref": "#/$defs/mcpConnectionStatus"
+        },
+        "catalog": {
+          "$ref": "#/$defs/mcpCatalog"
         },
         "default": {
           "type": [
