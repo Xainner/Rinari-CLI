@@ -11,7 +11,9 @@ from __future__ import annotations
 import contextlib
 import os
 import sys
+import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -301,6 +303,112 @@ def test_shutdown_all_closes_clients(proj) -> None:
     assert client.closed
     process.wait(timeout=10)
     assert manager.server_for("python") is None  # already torn down
+
+
+@pytest.fixture
+def received(tmp_path, monkeypatch):
+    """What the server has read; with a line, waits for it."""
+    log = tmp_path / "received.txt"
+    monkeypatch.setenv("FAKE_LSP_LOG", str(log))
+
+    def read(until: str | None = None) -> list[str]:
+        deadline = time.monotonic() + 10
+        while True:
+            lines = log.read_text(encoding="utf-8").splitlines()
+            if until is None or until in lines:
+                return lines
+            assert time.monotonic() < deadline, f"{until!r} never arrived: {lines}"
+            time.sleep(0.01)
+
+    return read
+
+
+def test_a_server_is_asked_to_leave_and_leaves_by_itself(proj, received) -> None:
+    """It was marked closed first, so `shutdown` never left and it was always killed."""
+    client = _client(_spec(), proj)
+    client.close()
+    # As the protocol has them: an answer to `shutdown`, then `exit`, and no params.
+    assert received()[-2:] == ["shutdown", "exit"]
+    assert client._proc.returncode == 0  # not the code of a kill
+    assert client.closed and not client.alive
+
+
+@pytest.mark.parametrize("mode", ["stays", "deaf"])
+def test_a_server_that_does_not_leave_is_killed(proj, monkeypatch, mode) -> None:
+    monkeypatch.setattr("rinari.lsp.client.LEAVE_TIMEOUT", 0.5)
+    client = _client(_spec(mode), proj)
+    failed = []
+
+    def write() -> None:
+        try:  # more than fits in the pipe: with a server that does not read, it waits
+            client.notify("textDocument/unanswered", {"text": "x" * 1_000_000})
+        except LspServerCrashed as exc:
+            failed.append(exc)
+
+    writer = threading.Thread(target=write, daemon=True)
+    writer.start()
+    writer.join(0.5)
+    assert writer.is_alive() == (mode == "deaf")
+    started = time.monotonic()
+    client.close()
+    assert client._proc.poll() is not None
+    assert time.monotonic() - started < 10
+    writer.join(10)
+    assert not writer.is_alive() and bool(failed) == (mode == "deaf")
+
+
+def test_other_calls_fail_while_a_server_is_leaving(proj, received) -> None:
+    client = _client(_spec("slow"), proj)
+    ended: dict[str, tuple[type, bool]] = {}
+
+    def call(name: str, ask) -> None:
+        try:
+            ask()
+        except Exception as exc:
+            ended[name] = (type(exc), client._proc.poll() is None)
+
+    def ask():
+        return client.request("textDocument/unanswered")
+
+    waiting = threading.Thread(target=call, args=("waiting", ask))
+    waiting.start()
+    received(until="textDocument/unanswered with params")
+    closing = threading.Thread(target=client.close)
+    closing.start()
+    received(until="shutdown")
+    call("asked", ask)
+    call("told", lambda: client.open_document(proj / "src" / "mod.py", "x", "python"))
+    waiting.join(10)
+    closing.join(10)
+    # At once, while it was still there, and none of it reached the server.
+    assert ended == dict.fromkeys(("waiting", "asked", "told"), (LspServerCrashed, True))
+    assert received()[-2:] == ["shutdown", "exit"]
+    assert client._proc.returncode == 0
+
+
+def test_a_server_is_asked_to_leave_when_the_engine_ends(proj, received) -> None:
+    """Most are closed here, where Python makes no new thread."""
+    import subprocess
+
+    code = (
+        "import sys; from pathlib import Path\n"
+        "from rinari.lsp import LspManager, LspServerSpec\n"
+        "spec = LspServerSpec('fake', ('python',), (sys.executable, sys.argv[1]))\n"
+        "manager = LspManager(Path(sys.argv[2]), specs=[spec])\n"
+        "assert manager.server_for('python').alive\n"
+    )
+    command = [sys.executable, "-c", code, str(FIXTURE), str(proj)]
+    ended = subprocess.run(command, capture_output=True, text=True, timeout=60)
+    assert (ended.returncode, ended.stderr) == (0, "")
+    assert received()[-2:] == ["shutdown", "exit"]
+
+
+def test_a_server_that_does_not_start_is_not_left_running(proj, monkeypatch) -> None:
+    monkeypatch.setattr("rinari.lsp.client.LEAVE_TIMEOUT", 0.2)
+    client = LspClient(replace(_spec("mute"), startup_timeout=0.5), proj)
+    with pytest.raises(LspRequestTimeout):
+        client.start()
+    assert client._proc.poll() is not None
 
 
 # -- tool boundary ---------------------------------------------------------------

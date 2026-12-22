@@ -18,6 +18,7 @@ import queue
 import subprocess
 import sys
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -27,6 +28,9 @@ _CRASHED = object()
 DEFAULT_STARTUP_TIMEOUT = 30.0
 DEFAULT_REQUEST_TIMEOUT = 30.0
 SHUTDOWN_TIMEOUT = 5.0
+#: What a server gets to answer `shutdown` and leave before it is killed. Short:
+#: most are closed as the Engine ends, and the desktop does not wait long for that.
+LEAVE_TIMEOUT = 1.0
 
 
 class LspError(Exception):
@@ -135,6 +139,7 @@ class LspClient:
         self._diagnostic_versions: dict[str, int | None] = {}
         self._doc_versions: dict[str, int] = {}
         self._alive = threading.Event()
+        self._leaving = threading.Event()
         self._inbox: queue.Queue = queue.Queue(maxsize=64)
 
     # -- lifecycle ------------------------------------------------------
@@ -157,64 +162,84 @@ class LspClient:
         assert self._proc.stdout is not None
         self._reader = _Reader(self, self._proc.stdout)
         self._reader.start()
+        threading.Thread(target=self._ask_to_leave, name="lsp-closer", daemon=True).start()
         self._alive.set()
         self.started = True  # RPC is usable; the server is unverified until initialize answers
-        result = self.request(
-            "initialize",
-            {
-                "processId": os.getpid(),
-                "rootUri": self.root.as_uri(),
-                "workspaceFolders": [{"uri": self.root.as_uri(), "name": self.root.name}],
-                "capabilities": {
-                    "workspace": {"workspaceFolders": True},
-                    "textDocument": {
-                        "publishDiagnostics": {},
-                        "synchronization": {"didSave": True},
+        try:
+            result = self.request(
+                "initialize",
+                {
+                    "processId": os.getpid(),
+                    "rootUri": self.root.as_uri(),
+                    "workspaceFolders": [{"uri": self.root.as_uri(), "name": self.root.name}],
+                    "capabilities": {
+                        "workspace": {"workspaceFolders": True},
+                        "textDocument": {
+                            "publishDiagnostics": {},
+                            "synchronization": {"didSave": True},
+                        },
                     },
                 },
-            },
-            timeout=self.spec.startup_timeout,
-        )
-        if not isinstance(result, dict):
-            self.close()
-            raise LspProtocolError("initialize did not return an object")
+                timeout=self.spec.startup_timeout,
+            )
+            if not isinstance(result, dict):
+                raise LspProtocolError("initialize did not return an object")
+        except BaseException:
+            self.close()  # nobody keeps a client that did not start, nor its server
+            raise
         self.server_info = result.get("serverInfo") or {}
         self.capabilities = result.get("capabilities") or {}
         self.notify("initialized", {})
 
     def close(self) -> None:
-        if self.closed:
-            return
-        self.closed = True
-        self._alive.clear()
+        """End the server: ask it to leave, and kill it only if it does not."""
+        with self._lock:
+            if self.closed:
+                return
+            self.closed = True  # from here on every call fails, and so do those waiting
         self._fail_pending()
         if self._proc is None:
             return
+        self._leaving.set()
         try:
-            self.request("shutdown", {}, timeout=SHUTDOWN_TIMEOUT)
-            self.notify("exit", {})
-        except LspError:
-            pass
-        try:
-            if sys.platform == "win32":
-                from rinari.tools.native.shell import _kill_tree
-
-                _kill_tree(self._proc)  # a `.cmd` runs the server as its child
-            else:
-                self._proc.terminate()
-            try:
-                self._proc.wait(timeout=SHUTDOWN_TIMEOUT)
-            except subprocess.TimeoutExpired:
-                self._proc.kill()
-        except OSError:
-            pass
+            self._proc.wait(timeout=LEAVE_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(OSError):
+                self._kill()
+        self._alive.clear()
         if self._reader is not None:
             self._reader.join(timeout=SHUTDOWN_TIMEOUT)
 
+    def _ask_to_leave(self) -> None:
+        """`shutdown`, its answer and then `exit`, once `close` says so.
+
+        On a thread of its own, made with the server: writing to one that reads
+        nothing never returns, and Python makes no thread while it exits, which
+        is when most are closed.
+        """
+        self._leaving.wait()
+        with contextlib.suppress(LspError):
+            with contextlib.suppress(LspServerError):
+                self._ask("shutdown", None, LEAVE_TIMEOUT)
+            self._send({"jsonrpc": "2.0", "method": "exit"})
+
+    def _kill(self) -> None:
+        assert self._proc is not None
+        if sys.platform == "win32":
+            from rinari.tools.native.shell import _kill_tree
+
+            _kill_tree(self._proc)  # a `.cmd` runs the server as its child
+        else:
+            self._proc.terminate()
+        try:
+            self._proc.wait(timeout=SHUTDOWN_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            self._proc.kill()
+
     def _fail_pending(self) -> None:
-        pending = list(self._pending.values())
-        for item in pending:
-            item.put(_CRASHED)
+        for item in list(self._pending.values()):
+            with contextlib.suppress(queue.Full):  # it has its answer, or was told already
+                item.put_nowait(_CRASHED)
 
     # -- wire -----------------------------------------------------------
 
@@ -266,28 +291,30 @@ class LspClient:
         if not self.alive:
             raise LspServerCrashed(f"server {self.spec.name} is not running")
         deadline = timeout if timeout is not None else self.spec.request_timeout
-        import time
-
         from rinari.shared.execution_scope import execution_context
 
         context = execution_context.get()
         if context and context.deadline_at is not None:
             deadline = min(deadline, max(0, context.deadline_at - time.time()))
+        return self._ask(method, params or {}, deadline, context)
+
+    def _ask(self, method: str, params: dict | None, deadline: float, context: Any = None) -> Any:
         with self._lock:
             self._next_id += 1
             request_id = self._next_id
         waiter = queue.Queue(maxsize=1)
         self._pending[request_id] = waiter
+        message = {"jsonrpc": "2.0", "id": request_id, "method": method}
         try:
-            self._send(
-                {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params or {}}
-            )
+            # `shutdown` takes no params, and some servers refuse even empty ones.
+            self._send(message if params is None else {**message, "params": params})
             try:
                 end = time.monotonic() + deadline
                 while True:
                     if context and context.cancellation:
                         if context.cancellation.cancelled:
-                            self.notify("$/cancelRequest", {"id": request_id})
+                            with contextlib.suppress(LspError):
+                                self.notify("$/cancelRequest", {"id": request_id})
                         context.cancellation.throw_if_cancelled()
                     remaining = end - time.monotonic()
                     if remaining <= 0:
@@ -313,6 +340,8 @@ class LspClient:
     def notify(self, method: str, params: dict | None = None) -> None:
         if not self.started:
             raise LspNotStarted(f"{self.spec.name} is not started")
+        if not self.alive:
+            raise LspServerCrashed(f"server {self.spec.name} is not running")
         self._send({"jsonrpc": "2.0", "method": method, "params": params or {}})
 
     # -- documents --------------------------------------------------------
