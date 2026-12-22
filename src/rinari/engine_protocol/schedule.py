@@ -1301,6 +1301,7 @@ def run_scheduled_command(spec: dict[str, Any], cwd: str) -> dict[str, Any]:
     import sys
     import time
 
+    from rinari.shared.output_text import decode_output
     from rinari.tools.native.jobs import popen_in_job
     from rinari.tools.native.shell import resolve_argv, shell_argv
 
@@ -1321,16 +1322,17 @@ def run_scheduled_command(spec: dict[str, Any], cwd: str) -> dict[str, Any]:
     started = time.monotonic()
     process, job = popen_in_job(resolve_argv(command, env), **kwargs)
     chunks: list[bytes] = []
-    size = 0
+    size, cut = 0, False
 
     def pump() -> None:
-        nonlocal size
+        nonlocal size, cut
         assert process.stdout is not None
         for chunk in iter(lambda: process.stdout.read1(65536), b""):  # type: ignore[union-attr]
             chunks.append(chunk)
             size += len(chunk)
             while size > COMMAND_OUTPUT_CHARS * 4 and len(chunks) > 1:
                 size -= len(chunks.pop(0))
+                cut = True
 
     reader = threading.Thread(target=pump, daemon=True)
     reader.start()
@@ -1345,7 +1347,7 @@ def run_scheduled_command(spec: dict[str, Any], cwd: str) -> dict[str, Any]:
     reader.join(timeout=5)
     if job is not None:
         job.close()
-    output = b"".join(chunks).decode("utf-8", errors="replace")[-COMMAND_OUTPUT_CHARS:]
+    output = decode_output(b"".join(chunks), cut_start=cut)[-COMMAND_OUTPUT_CHARS:]
     return {
         "exit_code": None if error else process.returncode,
         "output": output,

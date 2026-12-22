@@ -7,7 +7,6 @@ bounded and spilled by the runtime when it exceeds the threshold.
 
 from __future__ import annotations
 
-import codecs
 import contextlib
 import errno
 import os
@@ -18,6 +17,7 @@ import threading
 import time
 from typing import Any
 
+from rinari.shared.output_text import OutputDecoder, decode_output
 from rinari.tools import normalize
 from rinari.tools.definition import (
     RISK_HIGH,
@@ -299,7 +299,7 @@ def _fail(
 
 
 def _drain(stream, buffer: _BoundedBuffer, name: str, sink=None, capture=None) -> None:
-    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    decoder = OutputDecoder()
     try:
         while True:
             # BufferedReader.read(n) may wait for n bytes or EOF.  A process
@@ -314,7 +314,7 @@ def _drain(stream, buffer: _BoundedBuffer, name: str, sink=None, capture=None) -
             buffer.write(admitted)
             if sink is not None and admitted:
                 with contextlib.suppress(Exception):  # display never breaks the drain
-                    text = decoder.decode(admitted, final=False)
+                    text = decoder.decode(admitted)
                     if text:
                         sink(name, text)
         if sink is not None:
@@ -324,6 +324,8 @@ def _drain(stream, buffer: _BoundedBuffer, name: str, sink=None, capture=None) -
                     sink(name, tail)
     except (OSError, ValueError):
         pass
+    finally:
+        buffer.ended = True
 
 
 def _terminate(process: subprocess.Popen, job: Any) -> None:
@@ -377,7 +379,7 @@ class _ExecutionCapture:
     def result(self) -> dict:
         return {
             **{
-                name: b"".join(chunks).decode("utf-8", errors="replace")
+                name: decode_output(b"".join(chunks), cut_end=self.truncated)
                 for name, chunks in self.streams.items()
             },
             "truncated": self.truncated,
@@ -390,6 +392,8 @@ class _BoundedBuffer:
         self.chunks: list[bytes] = []
         self.size = 0
         self.truncated = False
+        #: Nothing more is coming: what looks like half a character is all of it.
+        self.ended = False
 
     def write(self, data: bytes) -> int:
         if self.size < self._max:
@@ -403,9 +407,7 @@ class _BoundedBuffer:
         return len(data)
 
     def text(self) -> str:
-        return codecs.getincrementaldecoder("utf-8")(errors="replace").decode(
-            b"".join(self.chunks), final=False
-        )
+        return decode_output(b"".join(self.chunks), cut_end=self.truncated or not self.ended)
 
 
 def effective_timeout(requested: Any, default: float, ctx: ToolContext) -> dict[str, Any]:

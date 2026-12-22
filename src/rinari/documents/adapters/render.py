@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from rinari.documents.contracts import DocumentError, DocumentErrorCode
+from rinari.shared.output_text import program_text
 
 OWNED = "owned.pids"
 _PROGIDS = {
@@ -229,7 +230,7 @@ def _office(source: Path, kind: str, out_dir: Path, timeout_s: float) -> bytes:
         owner=out_dir.parent,
     )
     if result.returncode != 0 or not target.is_file():
-        detail = (result.stderr or result.stdout or b"").decode("utf-8", "replace").strip()
+        detail = program_text(result.stderr or result.stdout).strip()
         raise DocumentError(
             DocumentErrorCode.RENDER_FAILED,
             f"Office could not export the file: {detail[-300:] or result.returncode}",
@@ -261,7 +262,7 @@ def _libreoffice(source: Path, out_dir: Path, timeout_s: float) -> bytes:
         )
     target = out_dir / f"{source.stem}.pdf"
     if result.returncode != 0 or not target.is_file():
-        detail = (result.stderr or b"").decode("utf-8", "replace").strip()
+        detail = program_text(result.stderr).strip()
         raise DocumentError(
             DocumentErrorCode.RENDER_FAILED, f"LibreOffice could not convert: {detail[-300:]}"
         )

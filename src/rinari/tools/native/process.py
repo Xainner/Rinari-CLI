@@ -25,6 +25,7 @@ import threading
 import time
 from typing import Any
 
+from rinari.shared.output_text import decode_output, program_text
 from rinari.tools import normalize
 from rinari.tools.definition import (
     RISK_HIGH,
@@ -84,6 +85,7 @@ class _ProcessBuffer(_BoundedBuffer):
         self._tail = bytearray()
         self._lock = threading.RLock()
         self.tail_truncated = False
+        self._read: tuple[int, bool, str] = (0, False, "")
 
     def write(self, data: bytes) -> int:
         with self._lock:
@@ -96,12 +98,19 @@ class _ProcessBuffer(_BoundedBuffer):
 
     def text(self) -> str:
         with self._lock:
-            return super().text()
+            # `wait.for` asks many times a second, mostly with nothing new to read.
+            if self._read[:2] != (self.size, self.ended):
+                self._read = (self.size, self.ended, super().text())
+            return self._read[2]
 
     def tail_text(self, max_bytes: int = 64000) -> str:
         """The last `max_bytes` of output (the desktop panel polls this; keep it small)."""
         with self._lock:
-            return self._tail[-max_bytes:].decode("utf-8", errors="replace")
+            return decode_output(
+                self._tail[-max_bytes:],
+                cut_start=self.tail_truncated or len(self._tail) > max_bytes,
+                cut_end=not self.ended,
+            )
 
 
 def _ok(data) -> ToolResult:
@@ -593,27 +602,19 @@ def _port_owner(port: int) -> str | None:
     if sys.platform != "win32":
         return None
     with contextlib.suppress(Exception):
-        out = subprocess.run(
-            ["netstat", "-ano", "-p", "TCP"], capture_output=True, text=True, timeout=3
-        ).stdout
-        for line in out.splitlines():
+        listing = subprocess.run(["netstat", "-ano", "-p", "TCP"], capture_output=True, timeout=3)
+        for line in program_text(listing.stdout).splitlines():
             parts = line.split()
-            if (
-                len(parts) >= 5
-                and parts[3].upper() == "LISTENING"
-                and parts[1].endswith(f":{port}")
-            ):
-                pid = parts[4]
-                image = (
-                    subprocess.run(
-                        ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
-                        capture_output=True,
-                        text=True,
-                        timeout=3,
-                    )
-                    .stdout.split(",")[0]
-                    .strip('"')
+            # Whoever listens has nobody at the other end: the state is a word in
+            # the language of Windows.
+            if len(parts) >= 5 and parts[2].endswith(":0") and parts[1].endswith(f":{port}"):
+                pid = parts[-1]
+                task = subprocess.run(
+                    ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+                    capture_output=True,
+                    timeout=3,
                 )
+                image = program_text(task.stdout).split(",")[0].strip('"')
                 return f"pid {pid}" + (f" ({image})" if image else "")
     return None
 

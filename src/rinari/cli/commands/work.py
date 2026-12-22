@@ -283,20 +283,22 @@ def verify(
                 "No verification command given and none detected",
                 hint="Pass a command: rinari verify pytest -q",
             )
+        from rinari.shared.output_text import program_text
         from rinari.tools.native.shell import resolve_argv
         from rinari.tools.native.verify import command_meta
 
         env = dict(os.environ)
         result = subprocess.run(
-            resolve_argv(cmd, env), cwd=root, env=env, capture_output=True, text=True, timeout=600
+            resolve_argv(cmd, env), cwd=root, env=env, capture_output=True, timeout=600
         )
+        stdout, stderr = program_text(result.stdout), program_text(result.stderr)
         record = s.verification.record(
             root,
             kind="test",
             result="passed" if result.returncode == 0 else "failed",
             command=" ".join(cmd),
             summary=f"exit {result.returncode}",
-            detail=(result.stdout or "")[-4000:],
+            detail=stdout[-4000:],
             # The same run as shell.exec `verifies`: only a later pass of this
             # command in this folder, or of a broader run of it, resolves its
             # failure (2026-12 review).
@@ -306,19 +308,17 @@ def verify(
             "command": " ".join(cmd),
             "result": "passed" if result.returncode == 0 else "failed",
             "exit": result.returncode,
-            "stdout": (result.stdout or "")[-4000:],
-            "stderr": (result.stderr or "")[-4000:],
+            "stdout": stdout[-4000:],
+            "stderr": stderr[-4000:],
             "record": record,
         }
         if is_json(ctx):
             emit_json(success_envelope("verify", data))
             return
-        stdout = (result.stdout or "").rstrip()
-        if stdout:
-            typer.echo(stdout)
-        stderr = (result.stderr or "").rstrip()
-        if stderr:
-            typer.echo(stderr, err=True)
+        if stdout.rstrip():
+            typer.echo(stdout.rstrip())
+        if stderr.rstrip():
+            typer.echo(stderr.rstrip(), err=True)
         status = "PASS" if result.returncode == 0 else "FAIL"
         typer.echo(f"[{status}] {' '.join(cmd)} (exit {result.returncode})")
         if result.returncode != 0:

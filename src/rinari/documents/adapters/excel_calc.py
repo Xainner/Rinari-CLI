@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from rinari.documents.contracts import DocumentError, DocumentErrorCode
+from rinari.shared.output_text import program_text
 
 OWNED = "owned.pids"
 
@@ -102,7 +103,7 @@ def calculate(source: Path, out_dir: Path, *, timeout_s: float = 300.0) -> Path:
                 DocumentErrorCode.CALCULATION_BACKEND_UNAVAILABLE, "Excel did not finish in time"
             )
         time.sleep(0.2)
-    stderr = (process.stderr.read() if process.stderr else b"").decode("utf-8", "replace")
+    stderr = program_text(process.stderr.read() if process.stderr else b"")
     if "SHARED_INSTANCE" in stderr:
         raise DocumentError(
             DocumentErrorCode.CALCULATION_BACKEND_UNAVAILABLE,
@@ -133,7 +134,6 @@ def automation_pids() -> set[int]:
     result = subprocess.run(
         ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", _AUTOMATION_QUERY],
         capture_output=True,
-        text=True,
         check=False,
         timeout=30,
         creationflags=subprocess.CREATE_NO_WINDOW,

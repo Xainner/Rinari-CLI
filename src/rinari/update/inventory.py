@@ -119,13 +119,12 @@ def _desktop_running() -> bool:
         result = subprocess.run(
             ["tasklist", "/FI", f"IMAGENAME eq {DESKTOP_EXECUTABLE}", "/FO", "CSV", "/NH"],
             capture_output=True,
-            text=True,
             timeout=10,
             creationflags=subprocess.CREATE_NO_WINDOW,
         )
     except (OSError, subprocess.SubprocessError):
         return False
-    return DESKTOP_EXECUTABLE in result.stdout.lower()
+    return DESKTOP_EXECUTABLE.encode() in result.stdout.lower()
 
 
 def detect_desktop(
