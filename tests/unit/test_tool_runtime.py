@@ -775,6 +775,49 @@ def test_cmd_gets_the_quotes_of_its_command(project) -> None:
         assert (result.data["exit_code"], result.data["stdout"]) == (0, "hello"), shell
 
 
+def test_a_file_named_like_a_command_of_cmd_does_not_stand_in_for_it(project, monkeypatch) -> None:
+    if not sys_platform_is_windows():
+        pytest.skip("cmd is Windows'")
+    monkeypatch.delenv("NoDefaultCurrentDirectoryInExePath", raising=False)
+    tmp_path, root, _ = project
+    (root / "mkdir out.bat").write_text("@echo THE FILE\r\n", "utf-8")
+    ctx = _ctx(tmp_path, root)
+    runtime, _ = _runtime(ctx, tmp_path)
+    for shell in ("cmd", "default"):
+        # A `2>` at the start is no program either.
+        for command in ("mkdir out", "2>nul mkdir out"):
+            result = runtime.execute("shell.exec", {"command": command, "shell": shell}, ctx)
+            assert (result.data["exit_code"], result.data["stdout"]) == (0, ""), (shell, command)
+            (root / "out").rmdir()
+
+
+def test_bash_checks_and_traces_the_script_and_nothing_else(project) -> None:
+    """`bash -nc` found every script right on Windows: it did not run the line
+    that reads it. `bash -xc` showed that line."""
+    from rinari.tools.native.shell import _bash
+
+    if _bash() is None:
+        pytest.skip("no bash here")
+    tmp_path, root, _ = project
+    ctx = _ctx(tmp_path, root)
+    runtime, _ = _runtime(ctx, tmp_path)
+
+    def run(*argv: str) -> tuple[int, str, str]:
+        said = runtime.execute("shell.exec", {"argv": [_bash(), *argv]}, ctx).data
+        return said["exit_code"], said["stdout"].strip(), said["stderr"].strip()
+
+    long = "echo a\n" * 5000
+    for options in (("-nc",), ("-n", "-c"), ("-o", "noexec", "-c"), ("-euo", "pipefail", "-nc")):
+        assert run(*options, "echo a; echo b") == (0, "", ""), options
+        for script in ("if then", long + "if then"):
+            code, said, error = run(*options, script)
+            assert (code, said) == (2, "") and "syntax error" in error, options
+    for options in (("-xc",), ("-x", "-c"), ("-o", "xtrace", "-c")):
+        said = run(*options, 'echo "$1" "$0"', "me", "a b", "c")
+        assert said == (0, "a b me", "+ echo 'a b' me"), options
+    assert run("-vc", "echo a") == (0, "a", "echo a")
+
+
 def test_only_the_bash_of_windows_gets_its_script_in_a_variable(monkeypatch, tmp_path) -> None:
     from rinari.tools.native import shell
 

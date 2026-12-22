@@ -84,7 +84,9 @@ def _waits_for_a_person(command: Any) -> bool:
 
 
 def resolve_argv(command: Any, env: dict[str, str]) -> Any:
-    """Find argv[0] on PATH the way a Windows shell would.
+    """What to start for a command: a text for the shell, or a program's words.
+
+    Find argv[0] on PATH the way a Windows shell would.
 
     Without a shell, CreateProcess only finds `.exe` files: `npm`, `npx` or
     `yarn` are `.cmd` scripts, so `argv: ["npm", "test"]` failed with
@@ -98,8 +100,12 @@ def resolve_argv(command: Any, env: dict[str, str]) -> Any:
     script in `env`, which is changed for that. Raises `CannotStart` for words
     that a `.cmd` cannot be given.
     """
-    if sys.platform != "win32" or not isinstance(command, list) or not command:
+    if sys.platform != "win32" or not command:
         return command
+    if isinstance(command, str):
+        # Without the `@`, cmd takes `git status` for a `git status.bat` there,
+        # and next to it the `2` of `2>nul dir` for a program.
+        return "@ " + command
     program = command[0]
     if not os.path.dirname(program):
         system = os.environ.get("SYSTEMROOT") or r"C:\Windows"
@@ -123,7 +129,12 @@ def resolve_argv(command: Any, env: dict[str, str]) -> Any:
         at, asked, _ = sh_operand(given)
         if asked and at < len(given):
             env[_SCRIPT] = given[at]
-            given[at] = f'export -n {_SCRIPT}; eval "${_SCRIPT}"'
+            if any(map(_SHOWS_ITS_LINES.fullmatch, given[:at])):
+                again = f'"$BASH" "${{@:1:$0}}" "${_SCRIPT}" "${{@:$0+1}}"'
+                rest = [*given[:at], *given[at + 1 :]]
+                given = ["-c", f"export -n {_SCRIPT}; exec {again}", str(at), *rest]
+            else:
+                given[at] = f'export -n {_SCRIPT}; eval "${_SCRIPT}"'
     return [program, *given]
 
 
@@ -198,6 +209,9 @@ def _batch_line(script: str, given: list[str]) -> str:
 # two `\\`, expands `{a,b}` and cuts a script after some 8 000 characters, with
 # exit code 0 when that is in the middle of a document. A variable arrives whole.
 _SCRIPT = "RINARI_SCRIPT"
+# With these it would show the line that runs the variable, or not run it: a
+# second bash is given them, as only the first one is started by Windows.
+_SHOWS_ITS_LINES = re.compile(r"-[A-Za-z]*[nvx].*|--verbose|noexec|verbose|xtrace")
 
 
 def _is_msys_shell(program: str) -> bool:

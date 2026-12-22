@@ -2291,7 +2291,9 @@ the last 256 requests and are not durable exactly-once guarantees across restart
   The program that `shell` names gets the text of `command` as it is, or it does not
   start and says that the text is too long. On Windows, Git's bash finds it in the
   variable `RINARI_SCRIPT`, which none of its commands gets: on its command line it
-  lost a `\` of each two and what came after some 8 000 characters.
+  lost a `\` of each two and what came after some 8 000 characters. `bash -n`,
+  `-x` and `-v` check or show that text and nothing else. cmd takes `git status`
+  for the command it is, also in a folder that has a file `git status.bat`.
   A `.cmd` or `.bat` (npm, npx, yarn) gets the words of `argv` as they are too, but
   for a line break, which cmd cannot give it: the call says so and runs nothing.
   stdio MCP servers, language servers, `rinari verify` and `rinari sandbox exec`

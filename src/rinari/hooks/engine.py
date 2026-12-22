@@ -322,9 +322,11 @@ def _run_python(handler_ref: str, payload: dict, timeout_s: float) -> str:
 
 
 def _run_shell(command: str, payload: dict, timeout_s: float) -> str:
+    from rinari.tools.native.shell import resolve_argv
+
     try:
         completed = subprocess.run(
-            command,
+            resolve_argv(command, {}),
             shell=True,
             input=json.dumps(payload, default=str),
             capture_output=True,
