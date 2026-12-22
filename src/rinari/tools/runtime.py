@@ -43,6 +43,7 @@ from rinari.shared.errors import (
 )
 from rinari.shared.redaction import Redactor, redact_value
 from rinari.tools.definition import (
+    SIDE_EFFECT_NONE,
     ArtifactRef,
     ToolContext,
     ToolDefinition,
@@ -944,8 +945,9 @@ class ToolRuntime:
         For MCP the schema describes `structuredContent` (the spec), not the
         whole payload. A result that breaks its schema but carries readable
         text still reaches the model, with a warning (plan 0.4.0 #48): the
-        text was what mattered, and refusing it cost a retry. Only a result
-        with nothing usable fails.
+        text was what mattered, and refusing it cost a retry. So does one of a
+        tool with side effects: it ran, and a failure would be read as a reason
+        to run it again. Only a read with nothing usable fails.
         """
         is_mcp = tool.manifest.get("source") == "mcp"
         data = result.data if isinstance(result.data, dict) else {}
@@ -966,11 +968,10 @@ class ToolRuntime:
             for item in (data.get("content") or [])
             if isinstance(item, dict) and isinstance(item.get("text"), str) and item["text"].strip()
         ]
-        if is_mcp and texts:
-            return dataclasses.replace(
-                result,
-                data={**data, "schema_warning": f"the output does not match its schema: {summary}"},
-            )
+        if (is_mcp and texts) or tool.side_effects != SIDE_EFFECT_NONE:
+            shaped = result.data if isinstance(result.data, dict) else {"result": result.data}
+            warning = f"the output does not match its schema: {summary[:300]}"
+            return dataclasses.replace(result, data={**shaped, "schema_warning": warning})
         return self._error(
             ctx,
             ToolErrorCode.VALIDATION_FAILED,
