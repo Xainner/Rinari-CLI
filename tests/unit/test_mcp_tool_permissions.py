@@ -299,7 +299,7 @@ def test_what_nobody_answered_stays_so_until_that_same_tool_is_answered(tmp_path
     runtime, ctx, asked, service = _runtime(tmp_path, answers, permissions=permissions)
 
     def unanswered():
-        return [target for (_, target), still in ctx.turn_state.lapsed.items() if still]
+        return [told.split(": ")[1] for told in ctx.turn_state.lapsed.values() if told]
 
     for tool in ("send", "search"):
         result = runtime.execute(f"mcp.alpha.{tool}", {}, ctx)
@@ -309,6 +309,26 @@ def test_what_nobody_answered_stays_so_until_that_same_tool_is_answered(tmp_path
     assert unanswered() == ["alpha/search"]
     assert runtime.execute("mcp.alpha.search", {}, ctx).ok  # asked again
     assert unanswered() == [] and len(asked) == 3
+
+
+def test_a_message_to_somebody_else_does_not_answer_for_the_first(tmp_path) -> None:
+    """Both cards say `alpha/send`: who it goes to tells them apart. Asked again
+    with its text written another way, it is the same message."""
+    permissions = {"tools": {"send": {"decision": "ask"}}}
+    answers = ["expired", "y", "y"]
+    runtime, ctx, _asked, service = _runtime(tmp_path, answers, permissions=permissions)
+
+    def send(to, text):
+        return runtime.execute("mcp.alpha.send", {"to": to, "text": text}, ctx).ok
+
+    def unanswered():
+        return [told for told in ctx.turn_state.lapsed.values() if told]
+
+    assert not send("ana@example.com", "Hola, Ana:\nel resumen de hoy.")
+    assert send("beto@example.com", "Hola, Beto:\nel resumen de hoy.")
+    assert unanswered() == ["mcp.call: alpha/send"]
+    assert send("ana@example.com", "Ana, buenos días:\neste es el resumen.")
+    assert unanswered() == [] and len(service.calls) == 2
 
 
 def test_always_on_a_tool_card_saves_allow_for_that_tool(tmp_path) -> None:

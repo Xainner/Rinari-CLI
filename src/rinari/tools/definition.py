@@ -377,10 +377,13 @@ class TurnState:
         # step it paused on, and the turn ends after that round.
         self.attended = False
         self.unanswered: dict[str, Any] | None = None
-        # What an approval of the turn (or of a subagent) asked for and nobody
-        # answered in time, by capability and target. False once it was answered
-        # after all, or let through by what the owner allowed since.
-        self.lapsed: dict[tuple[str, str], bool] = {}
+        # The steps an approval of the turn (or of a subagent) asked for and
+        # nobody answered in time, each with how it is told. None once that same
+        # step was answered after all, or let through by what the owner allowed
+        # since. `asking` is how many cards are open for each step.
+        self.lapsed: dict[tuple[str, ...], str | None] = {}
+        self.asking: dict[tuple[str, ...], int] = {}
+        self._settled: set[tuple[str, ...]] = set()
         # What the turn wrote and looked at, in order (2026-12 review): a
         # manual check counts as observed only when what the turn delivered
         # was looked at after its last write (`looked_since_last_write`).
@@ -410,12 +413,33 @@ class TurnState:
         while a message of the owner waits to be read: they are there."""
         return self.attended and session_id == self.owner_session and not self.owner_wrote.is_set()
 
-    def note_lapse(self, capability: str, target: str | None, lapsed: bool) -> None:
-        """An approval nobody answered in time (`lapsed`), or one that was answered
-        or needed no answer: that one no longer lapses."""
-        key = (capability, target or "")
-        if lapsed or key in self.lapsed:
-            self.lapsed[key] = lapsed
+    def note_asked(self, step: tuple[str, ...]) -> None:
+        """A card opens for `step`; `note_closed` when it is gone."""
+        with self._lock:
+            self.asking[step] = self.asking.get(step, 0) + 1
+
+    def note_closed(self, step: tuple[str, ...]) -> None:
+        with self._lock:
+            left = self.asking.get(step, 0) - 1
+            if left > 0:
+                self.asking[step] = left
+            else:
+                self.asking.pop(step, None)
+                self._settled.discard(step)
+
+    def note_answered(self, step: tuple[str, ...]) -> None:
+        """The owner answered `step`, or it needed no answer: it no longer lapses,
+        nor does another card open for it (two agents asked for the same)."""
+        with self._lock:
+            if step in self.asking:
+                self._settled.add(step)
+            if step in self.lapsed:
+                self.lapsed[step] = None
+
+    def note_lapse(self, step: tuple[str, ...], told: str) -> None:
+        """Nobody answered `step` in time."""
+        with self._lock:
+            self.lapsed[step] = None if step in self._settled else told
 
     def for_agent(self) -> AgentTurnState:
         """The turn's state as a subagent sees it (`AgentTurnState`)."""

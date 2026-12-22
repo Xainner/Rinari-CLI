@@ -26,6 +26,7 @@ from typing import Any
 from rinari.policy.approvals import ApprovalEngine, ApprovalRequest
 from rinari.policy.engine import (
     CAPABILITY_NETWORK,
+    CAPABILITY_SHELL,
     PolicyAction,
     PolicyEngine,
     SessionScope,
@@ -48,6 +49,7 @@ from rinari.tools.definition import (
     ToolErrorCode,
     ToolErrorInfo,
     ToolResult,
+    TurnState,
     work_path,
 )
 from rinari.tools.registry import ToolRegistry
@@ -139,18 +141,54 @@ def scope_from_context(ctx: ToolContext) -> SessionScope:
     )
 
 
-def _note_lapse(ctx: ToolContext, decision, action, lapsed: bool) -> None:
-    """Tell the turn whether what this decision is about is left unanswered.
+# A longer text, or one of several lines, is what a call carries (a message, a
+# page) and not what names it.
+_NAMES_CHARS = 200
 
-    Named the same whether it asks or lets it through: one that lets it through
-    may name no target.
+
+def _names(value: Any) -> Any:
+    """What the arguments of a call name: without its long texts, nor how long
+    it may take."""
+    if isinstance(value, dict):
+        return {k: _names(v) for k, v in value.items() if not str(k).startswith("timeout")}
+    if isinstance(value, list):
+        return [_names(item) for item in value]
+    if isinstance(value, str) and (len(value) > _NAMES_CHARS or "\n" in value):
+        return "…"
+    return value
+
+
+def _place(path: str | None, base: Path | str | None) -> str:
+    """A path to compare. It does not look at the disk: nobody allowed it yet, and
+    it may be on another machine."""
+    return os.path.normcase(os.path.abspath(Path(base or ".") / os.path.expanduser(path or "")))
+
+
+def _asked_step(tool, action, arguments: dict, ctx: ToolContext) -> tuple[str, ...]:
+    """Which step an approval is about: the same one when it is asked again, and
+    not another with the same target (one command in two folders, two messages
+    through one connector). A file is its path, a command its text, folder and
+    variables, and what is done on a screen the app or site it is done in, since
+    its controls are named anew at each look. Anything else is what it names.
     """
-    note = getattr(ctx.turn_state, "note_lapse", None)
-    if note is None:
-        return
+    capability, target = action.capability, str(action.target or "")
+    if capability.startswith("fs."):
+        return capability, _place(target, ctx.cwd)
+    if capability == CAPABILITY_SHELL:
+        return capability, target, _place(action.cwd, ctx.cwd), *action.env
+    if capability.startswith(("desktop.", "browser.")):
+        return capability, str(action.grant_key or target)
+    return capability, tool.name, json.dumps(_names(arguments), sort_keys=True, default=str)
+
+
+def _told_step(decision, action) -> str:
+    """How a step nobody answered is told, with its folder when the call names one."""
     facts = getattr(action, "mcp", None)
     target = decision.target or (facts.name if facts is not None else action.target)
-    note(decision.capability, target, lapsed)
+    if not target:
+        return decision.capability
+    where = f" ({action.cwd})" if action.capability == CAPABILITY_SHELL and action.cwd else ""
+    return f"{decision.capability}: {target}{where}"
 
 
 def _external_source(action, tool, ctx=None) -> tuple[str, str] | None:
@@ -719,13 +757,16 @@ class ToolRuntime:
                         decision.action.value,
                         decision.reason,
                     )
-            if decision.action is not PolicyAction.ASK:
+            turn = ctx.turn_state if hasattr(ctx.turn_state, "note_lapse") else TurnState()
+            if decision.action is not PolicyAction.ASK and (turn.lapsed or turn.asking):
                 # Judged without asking by now (the owner changed the permissions).
-                _note_lapse(ctx, decision, action, False)
+                turn.note_answered(_asked_step(tool, action, arguments, ctx))
             if decision.action is PolicyAction.DENY:
                 return self._error(ctx, ToolErrorCode.POLICY_DENIED, decision.reason)
             if decision.action is PolicyAction.ASK:
                 recheck = self._recheck(tool, action, ctx)
+                step = _asked_step(tool, action, arguments, ctx)
+                turn.note_asked(step)
                 try:
                     granted, ctx = self._request_approval(
                         tool,
@@ -741,9 +782,15 @@ class ToolRuntime:
                     # its step is one nobody answered. Cut by somebody, nobody needs the
                     # answer.
                     if getattr(ctx.cancellation, "reason", "") == "timeout":
-                        _note_lapse(ctx, decision, action, True)
+                        turn.note_lapse(step, _told_step(decision, action))
                     raise
-                _note_lapse(ctx, decision, action, granted is None)
+                else:
+                    if granted is None:
+                        turn.note_lapse(step, _told_step(decision, action))
+                    else:
+                        turn.note_answered(step)
+                finally:
+                    turn.note_closed(step)
                 if granted is None:
                     paused = getattr(ctx.turn_state, "unanswered", None) is not None
                     return self._error(

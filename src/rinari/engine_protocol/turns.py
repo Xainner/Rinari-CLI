@@ -3085,11 +3085,9 @@ class TurnManager:
                     # were answered later (empty: all of them). A credential in a
                     # command is hidden before the cut, which could break its shape.
                     payload["unanswered"] = [
-                        redact_value(f"{capability}: {target}" if target else capability)[
-                            :UNANSWERED_CHARS
-                        ]
-                        for (capability, target), still in list(lapsed.items())
-                        if still
+                        redact_value(told)[:UNANSWERED_CHARS]
+                        for told in list(lapsed.values())
+                        if told
                     ]
                 with self._lock:
                     pending_visual = [

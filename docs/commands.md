@@ -6264,12 +6264,14 @@ another PC. Conversations live in one; devices and chats are only windows.
   Presencia on her own, a subagent) goes on without that step and says so: no
   `paused` there. The end of that turn (`turn.completed`, `turn.failed`,
   `turn.stopped`) carries `unanswered: ["<capability>: <target>", …]`: what
-  nobody answered and is still so. That includes what a subagent stopped at its
-  own limit was asking (its approval closes with `reason: "turn_cancelled"`),
-  and not what was asked again and answered, yes or no, what the owner's later
-  permissions let through, nor what a subagent another agent cancelled was
-  asking; with nothing left it is an empty list, and a turn where no approval
-  lapsed has no such field. A scheduled run with something in it ends `blocked`
+  nobody answered and is still so (a command with its folder, when the call
+  names one). That includes what a subagent stopped at its own limit was asking
+  (its approval closes with `reason: "turn_cancelled"`), and not the same step
+  answered on another card, yes or no, what the owner's later permissions let
+  through, nor what a subagent another agent cancelled was asking. The same
+  command in another folder, or a message to somebody else, is another step.
+  With nothing left it is an empty list, and a turn where no approval lapsed has
+  no such field. A scheduled run with something in it ends `blocked`
   with the reason `nobody answered in time: <what it wanted>` (several,
   separated by `; `). A run whose turn fails says its error instead, and a
   cancelled one says neither.
