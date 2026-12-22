@@ -219,6 +219,35 @@ def test_a_due_reminder_completes_and_notifies(server) -> None:
     assert server._schedule.tick(_due(server, task["id"]) - 3600) == []
 
 
+def test_a_run_that_stopped_on_its_own_failed_and_says_why(server, monkeypatch, tmp_path) -> None:
+    """Nobody cancelled it (0.4.6): the owner hears that it is not done. It spent
+    a whole turn, so the same change of a watched folder does not run it again."""
+    silent = ModelResponse(content="", stop_reason=StopReason.END_TURN)
+    fake = FakeModel([silent] * 4)
+    monkeypatch.setattr(agent_runtime, "_caller_for", lambda services, rec: fake)
+    folder = tmp_path / "entrada"
+    folder.mkdir()
+    task = _ok(_call(server, "schedule.create", {"task": _task(watch={"path": str(folder)})}))[
+        "task"
+    ]
+
+    def run() -> dict:
+        [run_id] = server._schedule.tick(_due(server, task["id"]))
+        _events(server, {"schedule.run.completed"}, lambda seen: seen)
+        return server._services.ctx.schedule_repo.run(run_id)
+
+    assert run()["status"] == "skipped"  # it watches the folder from now
+    (folder / "a.txt").write_text("uno", encoding="utf-8")
+    [run_id] = server._schedule.tick(_due(server, task["id"]))
+    [done] = _events(server, {"schedule.run.completed"}, lambda seen: seen)
+    assert done["payload"]["status"] == "failed"
+    assert done["payload"]["reason"] == "empty_response" and not done["payload"].get("quiet")
+    kept = server._services.ctx.schedule_repo.run(run_id)
+    assert kept["status"] == "failed" and kept["reason"] == "empty_response"
+    calls = len(fake.requests)
+    assert run()["status"] == "skipped" and len(fake.requests) == calls
+
+
 def test_an_agent_run_is_a_turn_in_its_own_session(server, monkeypatch) -> None:
     fake = FakeModel([ModelResponse(content="Todo en orden.", stop_reason=StopReason.END_TURN)])
     monkeypatch.setattr(agent_runtime, "_caller_for", lambda services, rec: fake)

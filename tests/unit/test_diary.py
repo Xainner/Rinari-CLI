@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from datetime import UTC, datetime
 
 import pytest
 
@@ -51,6 +51,51 @@ def _diary(services, **arguments):
         t for t in rinari_state_tools(RinariStateHost(services)) if t.name == "rinari.diary"
     )
     return tool.handler(arguments, None)
+
+
+def test_a_turn_that_stopped_on_its_own_says_why_in_the_diary(
+    server, services, monkeypatch
+) -> None:
+    """A loop, a limit or no reply: it ended, not finished. What came later is
+    told apart, never as its answer."""
+    from rinari.storage.records import SessionEventRecord
+
+    _at(services, TUESDAY_NOON)
+    chat = _chat(server, "Informe")
+    silent = FakeModel(scripted=[ModelResponse(content="", stop_reason=StopReason.END_TURN)] * 2)
+    monkeypatch.setattr(agent_runtime, "_caller_for", lambda *args: silent)
+    started = server.handle_line(
+        _req("silent", "session.turn.start", {"session_id": chat, "message": "haz el informe"})
+    )
+    assert started["ok"], started
+    assert "turn.stopped" in [evt["event"] for evt in _collect_until(server, chat)]
+    _turn(server, chat, "¿y ahora?", monkeypatch, "Ahora sí.")
+
+    def event(kind, **payload):
+        services.ctx.event_repo.insert(
+            SessionEventRecord(
+                id=f"evt_{kind}",
+                session_id=chat,
+                seq=0,
+                type=kind,
+                payload={"turn_id": "turn_wait", **payload},
+                created_at=datetime.fromtimestamp(TUESDAY_NOON + 7200, UTC).isoformat(),
+                turn_id="turn_wait",
+            )
+        )
+
+    said = "Paused: nobody answered in time the approval for «npm publish»."
+    event("turn.started", message="publícalo")
+    event("turn.stopped", reason="approval_expired", details={"content": said})
+
+    [day] = _diary(services, day="today").data["days"]
+    [told] = [c for c in day["chats"] if c["session_id"] == chat]
+    first, second, third = told["moments"]
+    assert first["asked"] == "haz el informe" and first["ended"] == "unfinished"
+    assert "without a reply" in first["why"] and "answer" not in first
+    assert second["ended"] == "answered" and second["answer"] == "Ahora sí."
+    assert "why" not in second
+    assert third["ended"] == "paused" and third["why"] == said
 
 
 def test_a_day_says_what_each_chat_was_asked_and_how_it_ended(

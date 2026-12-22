@@ -60,7 +60,8 @@ _TERMINAL = {
     "turn.completed": "completed",
     "turn.failed": "failed",
     "turn.cancelled": "cancelled",
-    "turn.stopped": "cancelled",
+    # It stopped on its own: nobody cancelled it, and it is not done.
+    "turn.stopped": "failed",
 }
 #: A run's row already says how it ended: a turn that starts for it must not run.
 _ENDED = ("completed", "failed", "cancelled", "blocked", "skipped")
@@ -362,17 +363,21 @@ class ScheduleRunner:
         pending: tuple[str, str],
         status: str,
         fields: dict[str, Any],
+        *,
+        again: bool = True,
     ) -> tuple[str, dict[str, Any]]:
         """Whether a run used up the folder's change: every end but a failure does.
 
         A failure is retried at the next check, up to MAX_CHANGE_FAILURES
         times on the same change; then the change is taken and the run says
         blocked, so the owner hears of it and the rule stops spending (#75).
+        One that spent a whole turn and stopped on its own (`again` False) is
+        not: the same change would most likely spend it again.
         """
         task_id, fingerprint = pending
         if status == "skipped" and fields.get("reason") == DAILY_LIMIT:
             return status, fields  # past the day's limit it waits: the change too (#75)
-        if status != "failed":
+        if status != "failed" or not again:
             self._change_failures.pop(task_id, None)
             self._keep_fingerprint(task_id, fingerprint)
             return status, fields
@@ -920,11 +925,12 @@ class ScheduleRunner:
         quiet: bool | None = None,
         deliver_text: str | None = None,
         deliver_external: bool = False,
+        again: bool = True,
         **fields: Any,
     ) -> None:
         pending = self._pending_fingerprints.pop(run_id, None)
         if pending is not None:
-            status, fields = self._take_change(task, pending, status, fields)
+            status, fields = self._take_change(task, pending, status, fields, again=again)
         if status == "completed" and task.get("deliver_to"):
             # Rinari Agency: the result also goes to an office or a teammate.
             text = deliver_text if deliver_text is not None else fields.get("summary")
@@ -1016,6 +1022,8 @@ class ScheduleRunner:
             elif name == "turn.failed":
                 error = payload.get("error") or {}
                 blocked = blocked or (error.get("message") if isinstance(error, dict) else None)
+            elif name == "turn.stopped":
+                blocked = blocked or payload.get("reason")
             if blocked and status == "completed":
                 status = "blocked"
             self._finish(
@@ -1026,6 +1034,7 @@ class ScheduleRunner:
                 reason=blocked,
                 deliver_text=content if isinstance(content, str) else None,
                 deliver_external=self._turns.last_turn_external(session_id),
+                again=name != "turn.stopped",
             )
 
     def _queued_run_started(self, session_id: str, payload: dict[str, Any]) -> None:

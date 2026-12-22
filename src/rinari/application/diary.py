@@ -17,6 +17,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from rinari.runtime.agent import APPROVAL_STOP
 from rinari.shared.clock import iso_utc
 
 #: Longest span read at once, and the default span of a search.
@@ -26,7 +27,14 @@ ASK_CHARS = 200
 ANSWER_CHARS = 280
 TURNS_PER_CHAT = 8
 MAX_CHATS = 40
-TERMINAL = {"turn.completed": "answered", "turn.failed": "failed", "turn.cancelled": "stopped"}
+#: How a turn ended. `unfinished`: it stopped on its own (a loop, a limit, no
+#: reply), with `why`; `paused` when it waits on an approval nobody answered.
+TERMINAL = {
+    "turn.completed": "answered",
+    "turn.failed": "failed",
+    "turn.cancelled": "stopped",
+    "turn.stopped": "unfinished",
+}
 _DAY = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
@@ -96,7 +104,8 @@ def build(ctx: Any, day: date) -> dict[str, Any]:
         "s.lineage_kind, p.canonical_root FROM session_events e "
         "JOIN sessions s ON s.id = e.session_id "
         "LEFT JOIN projects p ON p.id = s.project_id "
-        "WHERE e.type IN ('turn.started', 'turn.completed', 'turn.failed', 'turn.cancelled') "
+        "WHERE e.type IN ('turn.started', 'turn.completed', 'turn.failed', 'turn.cancelled', "
+        "'turn.stopped') "
         "AND e.created_at >= ? AND e.created_at < ? AND s.parent_session_id IS NULL "
         "ORDER BY e.created_at, e.seq",
         [start, end],
@@ -135,6 +144,12 @@ def build(ctx: Any, day: date) -> dict[str, Any]:
         open_moment = next((m for m in reversed(chat["moments"]) if "ended" not in m), None)
         if open_moment is not None:
             open_moment["ended"] = TERMINAL[row["type"]]
+            if row["type"] == "turn.stopped":
+                if payload.get("reason") == APPROVAL_STOP:
+                    open_moment["ended"] = "paused"
+                details = payload.get("details")
+                said = details.get("content") if isinstance(details, dict) else None
+                open_moment["why"] = _short(said or payload.get("reason"), ANSWER_CHARS)
             answer = _short(payload.get("content"), ANSWER_CHARS)
             if answer:
                 open_moment["answer"] = answer

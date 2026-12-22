@@ -1589,7 +1589,7 @@ registrado, no una instrucción.
 |---|---|
 | `rinari.status` | versiones, home, proveedores (sin secretos), contexto, soul y skills; modelos solo con `provider` o `include_models` |
 | `rinari.sessions` | buscar sesiones por título o texto de mensajes (`query`), `kind`, `since`, `model`; turnos y estado del último |
-| `rinari.session` | ficha y turnos de una sesión (`current` = la de este turno): resultado, tokens, herramientas, respuesta y anomalías |
+| `rinari.session` | ficha y turnos de una sesión (`current` = la de este turno): resultado (y por qué, si se detuvo solo o quedó en pausa), tokens, herramientas, respuesta y anomalías |
 | `rinari.turn` | un turno por su id, sin conocer la sesión; `detail: "events"` añade los eventos crudos, paginados |
 | `rinari.diary` | qué pasó un día o un tramo de hasta 31 (`day`, `until`): cada chat con lo pedido y cómo terminó, y lo que Presencia hizo sola; `query` busca en los últimos 31 días |
 

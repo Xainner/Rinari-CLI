@@ -177,7 +177,8 @@ def rinari_state_tools(host: RinariStateHost) -> list[ToolDefinition]:
             "One of your conversations by id (or 'current'): model, mode, workspace, "
             "active skills and "
             "a summary of its latest turns: outcome (answered, empty, tools_only, failed, "
-            "cancelled, interrupted), models, tokens, tools used, errors and anomalies.",
+            "stopped: on its own, paused: on an approval nobody answered in time, cancelled, "
+            "interrupted), why it stopped, models, tokens, tools used, errors and anomalies.",
             {
                 "session_id": {"type": "string", "description": "ses_… or 'current'."},
                 "turns_limit": {"type": "integer", "minimum": 1, "maximum": 20},

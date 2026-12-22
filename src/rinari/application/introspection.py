@@ -22,6 +22,7 @@ from datetime import datetime
 from typing import Any
 
 from rinari.memory.forgotten import readable, starts_turn
+from rinari.runtime.agent import APPROVAL_STOP, OWN_STOPS
 from rinari.shared.redaction import redact_text
 
 PREVIEW = 240
@@ -62,6 +63,7 @@ OTHER_EVENTS = (
     "governor.stop",
     "approval.requested",
     "approval.resolved",
+    "approval.expired",
     "question.requested",
     "LoopDetected",
     "turn.changes.completed",
@@ -133,10 +135,14 @@ class _Turn:
     ended_at: str | None = None
     end_kind: str | None = None
     end_error: str | None = None
+    #: Why it stopped on its own (`turn.stopped`), and the sentence it said of it.
+    stop_reason: str | None = None
+    stop_said: str | None = None
     wall_time_s: float | None = None
     compactions: list[dict] = field(default_factory=list)
     approvals_requested: int = 0
     approvals_resolved: int = 0
+    approvals_expired: int = 0
     loop_detected: bool = False
     changes: dict | None = None
     events: list[Any] = field(default_factory=list)
@@ -541,6 +547,10 @@ class Introspection:
         errors = [e for e in (turn.end_error, *turn.model_errors) if e]
         if errors:
             view["errors"] = list(dict.fromkeys(errors))[:5]
+        if turn.ended == "stopped":
+            view["stopped"] = _compact(
+                {"reason": turn.stop_reason, "why": _clip(turn.stop_said, ANSWER_PREVIEW)}
+            )
         anomalies = _anomalies(turn, outcome, failed_tools)
         if anomalies:
             view["anomalies"] = anomalies
@@ -617,6 +627,8 @@ def _apply(turn: _Turn, kind: str, payload: dict, created_at: str) -> None:
                 turn.wall_time_s = float(budget["wall_time_s"])
         if turn.ended is None:
             turn.ended, turn.ended_at = "completed", at
+            if payload.get("kind") in OWN_STOPS:
+                turn.ended, turn.stop_reason = "stopped", _stop_reason(payload)
     elif kind == "turn.completed":
         turn.ended, turn.ended_at, turn.end_kind = "completed", at, payload.get("kind")
         if payload.get("content") and not turn.answer:
@@ -628,7 +640,11 @@ def _apply(turn: _Turn, kind: str, payload: dict, created_at: str) -> None:
         # The terminal persists why its turn failed; older rows only a reason.
         turn.ended, turn.ended_at = "failed", at
         turn.end_error = _error_text(payload.get("message") or payload.get("code"))
-    elif kind in ("turn.cancelled", "turn.stopped", "TurnInterrupted"):
+    elif kind == "turn.stopped":
+        turn.ended, turn.ended_at, turn.stop_reason = "stopped", at, _stop_reason(payload)
+        details = payload.get("details")
+        turn.stop_said = details.get("content") if isinstance(details, dict) else None
+    elif kind in ("turn.cancelled", "TurnInterrupted"):
         turn.ended, turn.ended_at = "cancelled", at
     elif kind == "governor.compact":
         if payload.get("status") in ("completed", "failed", "skipped", "cancelled"):
@@ -643,6 +659,8 @@ def _apply(turn: _Turn, kind: str, payload: dict, created_at: str) -> None:
         turn.approvals_requested += 1
     elif kind == "approval.resolved":
         turn.approvals_resolved += 1
+    elif kind == "approval.expired":
+        turn.approvals_expired += 1
     elif kind == "LoopDetected":
         turn.loop_detected = True
     elif kind == "turn.changes.completed":
@@ -655,7 +673,20 @@ def _apply(turn: _Turn, kind: str, payload: dict, created_at: str) -> None:
         }
 
 
+def _stop_reason(payload: dict) -> str | None:
+    """Why a turn stopped on its own, whichever layer says it (`turn.stopped`'s names)."""
+    reason = payload.get("reason") or payload.get("kind")
+    return "emergency_limit" if reason == "budget" else reason
+
+
+def _stopped_as(reason: str | None) -> str:
+    """`paused`: it waits for the owner, on an approval nobody answered in time."""
+    return "paused" if reason == APPROVAL_STOP else "stopped"
+
+
 def _outcome(turn: _Turn, *, last: bool) -> str:
+    if turn.ended == "stopped":
+        return _stopped_as(turn.stop_reason)
     if turn.ended == "failed" or (turn.model_errors and not turn.answer and not turn.tools):
         return "failed"
     if turn.ended == "cancelled":
@@ -682,8 +713,10 @@ def _anomalies(turn: _Turn, outcome: str, failed_tools: int) -> list[str]:
         found.append("The turn has no end event: the engine stopped or crashed mid-turn.")
     if failed_tools:
         found.append(f"{failed_tools} tool call(s) failed.")
-    if turn.approvals_requested > turn.approvals_resolved:
+    if turn.approvals_requested > turn.approvals_resolved + turn.approvals_expired:
         found.append("An approval was requested and never resolved.")
+    if turn.approvals_expired and outcome != "paused":
+        found.append("Nobody answered an approval in time: that step was not done.")
     if turn.loop_detected:
         found.append("The loop detector intervened.")
     if any(c.get("status") == "failed" for c in turn.compactions):
@@ -696,7 +729,11 @@ def _end_status(kind: str, payload: dict) -> str:
         return "failed"
     if kind == "TurnInterrupted" and (payload.get("code") or payload.get("message")):
         return "failed"
-    if kind in ("turn.cancelled", "turn.stopped", "TurnInterrupted"):
+    if kind == "turn.stopped" or (
+        kind == "AgentTurnCompleted" and payload.get("kind") in OWN_STOPS
+    ):
+        return _stopped_as(_stop_reason(payload))
+    if kind in ("turn.cancelled", "TurnInterrupted"):
         return "cancelled"
     if kind == "turn.completed" and payload.get("kind") == "truncated":
         # G-1: cut by the model's output limit, not a finished answer.

@@ -1163,7 +1163,10 @@ is used as it is and stays archived; a deleted one fails the run
 (`conversation_deleted`) and switches the task off. A conversation left out
 of memory still runs. In Presencia's conversation while she is turned off
 (`presence_off_v1`) the run does not start: it ends `blocked` with reason
-`presence_off`, announced like any other problem.
+`presence_off`, announced like any other problem. A run whose turn stopped on
+its own (`turn.stopped`) ends `failed`, not `cancelled`, with the stop's
+`reason` (`loop`, `stagnation`, `emergency_limit`, `empty_response`); it takes
+the change of a watched folder, so the same change does not start it again.
 Rinari Agency audit (`agency_audit_v1`, 2026-10-21). A chain of work stops
 at 8 hops (D-31; 5 mentions per message, 20 deliveries per chain). Whatever
 stops it (`too_many_hops`, `too_many_mentions`, `too_many_deliveries`,
@@ -6192,7 +6195,9 @@ another PC. Conversations live in one; devices and chats are only windows.
 - **The diary** (plan 0.4.6 §11.1): `rinari.diary {day?, until?, query?}` (on
   demand) gives what happened on a day, or on a span of up to 31 days: each chat
   with what was asked, by whom and how it ended, and what Presencia did on her
-  own. `query` finds a word across the last 31 days. It is built from the
+  own. A turn that stopped on its own ends `unfinished`, or `paused` on an
+  approval nobody answered, with `why`; `stopped` is one somebody stopped.
+  `query` finds a word across the last 31 days. It is built from the
   recorded turns, with no model call. A past day is kept in `presence_diary`
   once read, and Presencia's first turn of a day keeps yesterday, so the entry
   outlives the chats it names.

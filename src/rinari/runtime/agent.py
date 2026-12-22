@@ -89,6 +89,8 @@ EMPTY_RESPONSE_STOP = "empty_response"
 # Nobody answered an approval in time in a turn the owner's conversation
 # waits for (audit A7): the turn pauses there and goes on when they continue.
 APPROVAL_STOP = "approval_expired"
+#: The kinds of `AgentTurnCompleted` of a turn that stopped on its own, unfinished.
+OWN_STOPS = ("budget", "loop", "stagnation", EMPTY_RESPONSE_STOP, APPROVAL_STOP)
 # Sent when an answer was cut by the output limit: the model goes on from
 # where it stopped, up to MAX_CUT_CONTINUATIONS times, and the parts are
 # joined into one answer (audit 2026-11 A4).
@@ -2139,8 +2141,7 @@ class AgentLoop:
             budget=budget.snapshot() if budget is not None else None,
             governor=governor.snapshot() if governor is not None else None,
             stop_reason=("emergency_limit" if kind == "budget" else kind),
-            recoverable=kind
-            in ("budget", "loop", "stagnation", EMPTY_RESPONSE_STOP, APPROVAL_STOP),
+            recoverable=kind in OWN_STOPS,
             stop_detail=stop_detail,
         )
 

@@ -17,7 +17,7 @@
 ## Sessions and turns
 - Kinds: **CHAT** (general; workspace under `workspaces/`) and **PROJECT** (bound to a repository root). A CHAT can be promoted or moved to a project.
 - Modes: **plan** and **review** run read-only; **build** may edit within the permission profile (`read-only`, `workspace`, `full-access`).
-- A turn = one user message and everything until the answer: model calls, tool calls, approvals, compactions. Its outcome is one of answered, tools_only, empty, failed, cancelled or interrupted.
+- A turn = one user message and everything until the answer: model calls, tool calls, approvals, compactions. Its outcome is one of answered, tools_only, empty, failed, stopped (on its own: a loop, a safety limit, a model that replied nothing), paused (on an approval nobody answered in time; it goes on when the user writes there), cancelled (someone stopped it) or interrupted (the Engine closed).
 - Events: the desktop layer (`turn.*`, `model.*`, `tool.*`, `usage.updated`, `approval.*`, `governor.*`) carries a turn id; the harness layer (`AgentTurnStarted`, `ModelInvoked`, `ToolRequested`, `ToolCompleted`, `AgentTurnCompleted`) is shared with the CLI. `rinari.turn` merges both.
 - File changes per turn are recorded as a changeset (undoable). A file the session created or edited stays openable from any of its turns.
 
