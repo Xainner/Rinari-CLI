@@ -8,10 +8,13 @@ from __future__ import annotations
 
 import contextlib
 import json
+import re
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
+from typer.main import get_command
 from typer.testing import CliRunner
 
 from rinari.application.context import build_app_context
@@ -231,6 +234,20 @@ def test_session_export_import_roundtrip(env):
     assert res.exit_code == 0
     assert session_id in res.output
     assert imported in res.output
+
+
+def test_the_docs_name_the_session_commands_that_exist():
+    """They listed a `session resume`: going on with one is `rinari resume`."""
+    root = get_command(app)
+    docs = (Path(__file__).parents[2] / "docs" / "commands.md").read_text("utf-8")
+    listed = docs.split("\n# 30. `session`\n")[1].split("```")[1]
+    assert set(re.findall(r"^session (\S+)$", listed, re.M)) == set(
+        root.commands["session"].commands
+    )
+    assert set(re.findall(r"rinari session ([a-z]+)", docs)) <= set(
+        root.commands["session"].commands
+    )
+    assert "resume" in root.commands
 
 
 def test_session_rename_and_stop(env):

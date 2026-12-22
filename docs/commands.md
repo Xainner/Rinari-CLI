@@ -36,7 +36,7 @@ rinari provider use openai-personal
 rinari models list
 rinari model use gpt-main
 rinari skills activate fix-ci
-rinari session resume ses_123
+rinari session show ses_123
 ```
 
 ---
@@ -782,7 +782,7 @@ rinari run "review this branch" --json --non-interactive
 
 ## `resume`
 
-Shortcut for session resume.
+Goes on with a session. It is a command of its own: `session` has none for it.
 
 ```bash
 rinari resume
@@ -2745,7 +2745,6 @@ session current
 session list
 session show
 session new
-session resume
 session rename
 session pin
 session unpin
@@ -2762,8 +2761,8 @@ Examples:
 
 ```bash
 rinari session new --name auth-refactor
-rinari session resume ses_123
 rinari session fork ses_123 --name alternate-approach
+rinari resume ses_123
 ```
 
 `session delete <ref> [--cascade] [--yes]` leaves what the protocol's `session.delete`
@@ -2790,7 +2789,7 @@ its posts. Its children can still start from a copy of it (`child.create` with
 escritorio). Es estado del Engine: el CLI y el escritorio ven la misma lista, y
 `session list` antepone `[pin]` al título.
 
-Resume must reconcile:
+`rinari resume` must reconcile:
 
 ```text
 project identity
