@@ -2634,9 +2634,10 @@ class MemoryService:
         ranked = rank_by_terms(rows, query, _EPISODE_FIELDS, limit=len(rows))
         found = islice(filter(self._episode_filter(reader_id), ranked), max(1, min(limit, 100)))
         place, _ = self.place_for("general", reader_id)
-        whose = {"agent": "the owner's and this agent's"}.get(place, "the owner's")
-        if place == "team":
-            whose = "the owner's, this agent's and this team's"
+        whose = {
+            "agent": "the owner's and this agent's",
+            "team": "the owner's, this agent's and this team's",
+        }.get(place, "the owner's")
         if everywhere:
             where = "with or without a project"
         elif project_root:
