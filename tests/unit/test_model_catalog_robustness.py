@@ -45,12 +45,18 @@ def test_every_list_request_has_a_time_limit(services, lists) -> None:
     assert limits and all(value is not None for value in limits.values())
 
 
-@pytest.mark.parametrize("method", ["model.refresh", "model.discover", "context.status"])
+@pytest.mark.parametrize(
+    "method", ["model.refresh", "model.discover", "model.test", "provider.test", "context.status"]
+)
 def test_a_silent_provider_holds_no_other_request(services, server, lists, method) -> None:
     model = _offer(services, lists, "mx-a")["mx-a"]
     services.models.use("mx-a")
     windows.forget(services.ctx)
-    params = {"model_id": model.id} if method == "context.status" else {}
+    params = {
+        "context.status": {"model_id": model.id},
+        "model.test": {"ref": model.id},
+        "provider.test": {"ref": "main"},
+    }.get(method, {})
     server.answer_slow_requests_later()
     release = threading.Event()
     lists.meanwhile.append(lambda: release.wait(10))

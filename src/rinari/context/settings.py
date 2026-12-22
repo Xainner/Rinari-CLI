@@ -69,26 +69,30 @@ def save(services, value):
     data = set_dotted(data, "runtime.safeguards.context_compaction", value["enabled"])
     data = set_dotted(data, "context.compact_at_percent", value["compact_at_percent"])
     write_user_data(ctx.layout, data)
-    path = ctx.home / "context-policy.json"
-    fd, temp = tempfile.mkstemp(dir=ctx.home, suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump(
-                {
-                    "model_id": model_id,
-                    "model_windows": windows,
-                    "compact_at_tokens": limit,
-                    "model_compact_at": per_model,
-                },
-                stream,
-            )
-        os.replace(temp, path)
-    finally:
-        if os.path.exists(temp):
-            os.unlink(temp)
+    _write(
+        ctx,
+        {
+            "model_id": model_id,
+            "model_windows": windows,
+            "compact_at_tokens": limit,
+            "model_compact_at": per_model,
+        },
+    )
     project_layers = [layer for layer in ctx.config.layers if layer.name == "project"]
     ctx.config = EffectiveConfig([*load_effective_config(ctx.layout).layers, *project_layers])
     return load(ctx)
+
+
+def _write(ctx, values):
+    """Whole or not at all: a file cut half way would fail every turn that reads it."""
+    fd, temp = tempfile.mkstemp(dir=ctx.home, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(values, stream)
+        os.replace(temp, ctx.home / "context-policy.json")
+    finally:
+        if os.path.exists(temp):
+            os.unlink(temp)
 
 
 # Below this a compaction would leave almost nothing to work with.
@@ -216,7 +220,7 @@ def forget_deleted_summarizer(ctx) -> bool:
         ref = stored.get("model_id")
         if not ref or ctx.model_repo.get(ref) is not None:
             return False
-        path.write_text(json.dumps({**stored, "model_id": None}), encoding="utf-8")
+        _write(ctx, {**stored, "model_id": None})
     except (OSError, ValueError, AttributeError):
         return False
     return True

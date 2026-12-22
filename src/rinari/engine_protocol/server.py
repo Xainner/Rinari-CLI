@@ -889,6 +889,9 @@ class EngineServer:
             (
                 "model.discover",
                 "model.refresh",
+                "model.test",
+                "provider.discover",
+                "provider.test",
                 "context.status",
                 "context.models",
                 "usage.report",
