@@ -722,6 +722,8 @@ class ScheduleRunner:
             # The run's own summary will be what Rinari made of it.
             summary=summary if asks else None,
         )
+        if self._gone(run_id):
+            return
         if asks:
             prompt = command_agent_prompt(task, spec, outcome)
             # Before its turn starts: one that ends at once writes its own summary.
@@ -800,6 +802,8 @@ class ScheduleRunner:
                 self._finish(task, run_id, "skipped", reason=DAILY_LIMIT, quiet=True)
                 return
             text = self._call_rule_tool(spec, allowed, agent_id)
+            if self._gone(run_id):
+                return
             on_result = spec.get("on_result") or "notify"
             summary = redact_text(text)[-SUMMARY_CHARS * 4 :]
             self._phase(
@@ -1088,6 +1092,10 @@ class ScheduleRunner:
             raise RuleBlockedError("Its agent was archived.")
         return agent
 
+    def _gone(self, run_id: str) -> bool:
+        """Deleted with its task while it worked: nothing more of it is done, sent or kept."""
+        return self._repo.run(run_id) is None
+
     def _phase(self, run_id: str, kind: str, status: str = "running", **facts: Any) -> None:
         """A step of a run began (or ended, saying how): kept as it happens."""
         at = self._clock.now()
@@ -1108,6 +1116,8 @@ class ScheduleRunner:
         says; how that went is told beside it, and never makes the work run again.
 
         `result` is the whole of what it made, when `summary` is only a part."""
+        if self._gone(run_id):
+            return
         at = self._clock.now()
         made = result if result is not None else fields.get("summary") or ""
         # What stays in the database keeps no credential, whoever said it.
@@ -1161,6 +1171,8 @@ class ScheduleRunner:
         **fields: Any,
     ) -> None:
         """End a run whose work is over and whose deliveries were tried, and tell it."""
+        if self._gone(run_id):
+            return
         sent = self._repo.deliveries(run_id)
         status, reason, problem = self._told(work, sent, refused)
         # A result that did not get where it had to is told also by a task that says
@@ -1248,6 +1260,8 @@ class ScheduleRunner:
         The try is written before it goes out: cut halfway, it is not one never made."""
         refused = set()
         for row in rows:
+            if self._gone(run_id):
+                break
             where = row["destination"]
             self._repo.save_delivery(
                 run_id,
@@ -1328,8 +1342,10 @@ class ScheduleRunner:
         An office is in this same database: the message is there or it was never
         posted. What a connector was sending may have got there: it is not known, and
         it is not sent again."""
-        run = self._repo.run(run_id) or {}
-        record = run.get("record") or {}
+        run = self._repo.run(run_id)
+        if run is None:
+            return
+        record = run["record"] or {}
         kept = self._kept(run)
         text, external = (kept["text"], kept["external"]) if kept else ("", False)
         todo = []
@@ -1350,7 +1366,7 @@ class ScheduleRunner:
             else:
                 self._repo.save_delivery(run_id, where, status="failed", reason=ENGINE_RESTARTED)
         refused = self._send_all(task, run_id, todo, text, text, external)
-        if run.get("status") in _ENDED:
+        if run["status"] in _ENDED:
             self._redelivered(task, run_id, refused)
             return
         work = record["work"]
@@ -1370,7 +1386,9 @@ class ScheduleRunner:
 
     def _redelivered(self, task: dict[str, Any], run_id: str, refused: set[str]) -> None:
         """A run that had ended was delivered again (or could not be): what it says now."""
-        run = self._repo.run(run_id) or {}
+        run = self._repo.run(run_id)
+        if run is None:
+            return
         sent = self._repo.deliveries(run_id)
         status, reason, problem = self._told(run["record"]["work"], sent, refused)
         run = self._repo.save_run(run_id, status=status, reason=reason, problem=problem)

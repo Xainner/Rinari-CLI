@@ -7,6 +7,7 @@ result that did not arrive is sent again without doing the work again (0.4.6).""
 from __future__ import annotations
 
 import sys
+import threading
 import time
 
 import pytest
@@ -488,3 +489,69 @@ def test_a_kept_result_has_no_credentials_and_goes_with_its_task(server, connect
     _ok(_call(server, "schedule.delete", {"task_id": task["id"]}))
     for table in ("scheduled_runs", "scheduled_results", "scheduled_deliveries"):
         assert server._services.ctx.db.query(f"SELECT * FROM {table}") == []
+
+
+def _worked(server, task):
+    """Run a task now until its own thread is over; what broke in it, if anything."""
+    broken: list = []
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(threading, "excepthook", broken.append)
+        _ok(_call(server, "schedule.run_now", {"task_id": task["id"]}))
+        for thread in threading.enumerate():
+            if thread.name.startswith("rinari-scheduled-"):
+                thread.join(timeout=20)
+    return broken
+
+
+@pytest.mark.parametrize("when", ["search", "send"])
+def test_a_rule_deleted_while_it_works_sends_nothing_more_and_leaves_nothing(
+    server, connector, monkeypatch, when
+) -> None:
+    ana = _agent(server, "Ana", connectors=["mail", "chat"])
+    team = _team(server, "Mesa", [ana, _agent(server, "Beto")])
+    task = _digest(server, agent_id=ana["id"], deliver_to={"kind": "office", "team": "Mesa"})
+    ask = connector.invoke
+
+    def invoke(name, tool, arguments, project=None):
+        answer = ask(name, tool, arguments, project)
+        if tool == when:
+            _ok(_call(server, "schedule.delete", {"task_id": task["id"]}))
+        return answer
+
+    monkeypatch.setattr(server._services.mcp, "invoke", invoke)
+    assert _worked(server, task) == []
+    assert len(connector.sent()) == (when == "send")
+    assert server._services.ctx.team_repo.messages(team["id"]) == []
+    for table in ("scheduled_runs", "scheduled_results", "scheduled_deliveries"):
+        assert server._services.ctx.db.query(f"SELECT * FROM {table}") == []
+
+
+@pytest.mark.parametrize("kind", ["command", "tool"])
+def test_a_task_deleted_before_its_turn_begins_starts_none(
+    server, connector, monkeypatch, kind
+) -> None:
+    what = {
+        "command": {"command": {"command": "echo hola", "on_result": "agent"}},
+        "tool": {"tool": {"server": "mail", "tool": "search", "on_result": "agent"}},
+    }
+    task = _digest(server, kind=kind, prompt="¿Qué pasó?", **{"tool": None, **what[kind]})
+
+    def works(*_args, **_named):
+        _ok(_call(server, "schedule.delete", {"task_id": task["id"]}))
+        text = {"content": [{"type": "text", "text": "hola"}]}
+        return {**text, "exit_code": 0, "output": "hola", "duration_s": 0.1}
+
+    monkeypatch.setattr("rinari.engine_protocol.schedule.run_scheduled_command", works)
+    monkeypatch.setattr(server._services.mcp, "invoke", works)
+    sessions = server._services.ctx.session_repo
+    before = len(sessions.list())
+    assert _worked(server, task) == []
+    assert len(sessions.list()) == before
+
+
+def test_what_a_deleted_run_still_says_does_not_bring_it_back(server) -> None:
+    repo = server._services.ctx.schedule_repo
+    repo.save_run("run_1", task_id="sch_1", status="running")
+    repo.delete("sch_1")
+    assert repo.save_run("run_1", status="completed", summary="Hecho") == {}
+    assert repo.run("run_1") is None

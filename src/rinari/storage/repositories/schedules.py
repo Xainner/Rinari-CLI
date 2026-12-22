@@ -380,6 +380,8 @@ class ScheduleRepository:
         # own thread, while the one that started it still writes where it runs.
         with self._db.transaction():
             found = self._db.query_one("SELECT * FROM scheduled_runs WHERE id = ?", (run_id,))
+            if found is None and "task_id" not in fields:
+                return {}  # deleted with its task: what it still says does not bring it back
             current = dict(found) if found else {}
             row = {column: fields.get(column, current.get(column)) for column in _RUN_COLUMNS}
             for column, default in _RUN_DEFAULTS.items():
