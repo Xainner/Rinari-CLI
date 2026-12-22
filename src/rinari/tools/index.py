@@ -55,6 +55,12 @@ _NOT_CONNECTED = {
         "Settings → Connectors.",
     ),
 }
+#: A server that failed too many times in a row: nothing connects it by itself.
+_STOPPED = "not available now, and Rinari stopped trying to connect it on its own. "
+_STOPPED_CALL = "Calling one of its tools tries once more. "
+_STOPPED_OWNER = (
+    "If the task needs it, say so; the owner can reconnect it in Settings → Connectors."
+)
 
 
 @dataclass(frozen=True)
@@ -64,6 +70,8 @@ class Connector:
     name: str
     status: str
     hint: str | None = None
+    #: It failed and nothing tries it again on its own.
+    stopped: bool = False
     #: From the server (`serverInfo.description`, `serverInfo.title`,
     #: `instructions`): the model is told it is not the owner's word.
     description: str | None = None
@@ -98,6 +106,7 @@ def connectors_from(
                 name=str(row["name"]),
                 status=str(row.get("status") or "idle"),
                 hint=text(row, "hint"),
+                stopped=row.get("stopped") is True,
                 description=text(row, "description"),
                 title=text(row, "title"),
                 instructions=text(row, "instructions"),
@@ -186,6 +195,9 @@ def _connector_lines(connector: Connector, tools: list[str]) -> list[str]:
         label, said = _NOT_CONNECTED[connector.status]
         if connector.status == "error" and connector.hint:
             label = f"error: {connector.hint}"
+        if connector.stopped:
+            # Its tools stay known while it is away, unless it never connected.
+            said = _STOPPED + (_STOPPED_CALL if tools else "") + _STOPPED_OWNER
         lines = [f"- {group} ({label}): {said}"]
         about = purpose(connector)
     else:  # idle (not tried, or its project is not trusted) or disabled

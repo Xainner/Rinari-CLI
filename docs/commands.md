@@ -1338,12 +1338,14 @@ read again only when the server sends `notifications/tools/list_changed`
 standalone GET stream is not opened). Views add `status` (`idle` before any
 attempt, `connecting`, `connected`, `reauth_required`, `error`, `disabled`)
 and `connection {code, hint, message, tools, resources, attempts,
-retry_in_s, changed_at}`; `mcp.status.changed {name, status, connection}`
+retry_in_s, retries_stopped, changed_at}`; `mcp.status.changed {name, status, connection}`
 is emitted on every change, and `engine.diagnostics` carries the same per
 server. A failed server is retried with a growing wait (2 s, 4 s, 8 s… up to
 5 min; six timer retries in a serving Engine), by a call to one of its tools
 once the wait is over, or at once with `mcp.reconnect {name}` (returns
-`{server}`, usually `connecting`; the outcome arrives as the event). A call
+`{server}`, usually `connecting`; the outcome arrives as the event). After the
+sixth nothing is scheduled: `retry_in_s` is null and `retries_stopped`
+(`mcp_connection_state_v1`) true, until such a call or `mcp.reconnect`. A call
 inside the wait fails at once with the stored reason instead of waiting for
 a timeout. `reauth_required` (renewing a sign-in failed) and failures the
 owner must fix (`check_credentials`, `secret_missing`, …) are never retried

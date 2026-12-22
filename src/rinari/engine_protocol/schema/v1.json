@@ -4528,6 +4528,10 @@
             "null"
           ]
         },
+        "retries_stopped": {
+          "type": "boolean",
+          "description": "mcp_connection_state_v1. true: the server failed too many times in a row and nothing tries it again on its own (retry_in_s is null). A call to one of its tools does, and mcp.reconnect."
+        },
         "changed_at": {
           "type": [
             "string",

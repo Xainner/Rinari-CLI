@@ -202,6 +202,10 @@ CAPABILITIES: dict[str, bool] = {
     # mcp.status.changed event, mcp.reconnect, tools refreshed on the
     # server's list_changed, and mcp.resources.list/read for the model.
     "mcp_background_connect_v1": True,
+    # What a server's state says beyond that: connection.retries_stopped (it
+    # failed too many times and nothing tries it again on its own; until then
+    # retry_in_s says when).
+    "mcp_connection_state_v1": True,
     # OAuth for remote MCP servers (plan de conectores C1): auth.kind "oauth",
     # mcp.auth.start/status/cancel/signout, mcp.auth.progress/finished, the
     # `oauth` support block in mcp.test/mcp.probe, hints oauth_required and

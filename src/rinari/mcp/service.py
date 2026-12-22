@@ -192,15 +192,21 @@ class _Follower:
         self.agent = agent
 
 
-def _unavailable(name: str, state: _ServerState, now: float) -> McpError:
+def _unavailable(name: str, state: _ServerState, now: float, *, stopped: bool) -> McpError:
     """The stored failure, said without waiting for another timeout."""
     error = state.error
     wait = max(0, round((state.retry_at or now) - now))
     reason = error.message if error is not None else "not connected"
+    again = (
+        f"Rinari stopped trying to connect it after {state.attempts} attempts. The owner can "
+        "reconnect it in Settings → Connectors, and a call to one of its tools tries again "
+        f"after {wait}s"
+        if stopped
+        else f"it is retried in {wait}s or when the owner reconnects it"
+    )
     return McpError(
         error.code if error is not None else "MCP_NOT_CONNECTED",
-        f"MCP server {name} is unavailable ({reason}); it is retried in {wait}s "
-        "or when the owner reconnects it",
+        f"MCP server {name} is unavailable ({reason}); {again}",
         retryable=True,
         http_status=error.http_status if error is not None else None,
         hint=(error.hint or _HINTS.get(error.code)) if error is not None else None,
@@ -746,10 +752,21 @@ class McpService:
             with contextlib.suppress(Exception):  # a client never breaks a server
                 listener(payload)
 
+    def _stopped(self, state: _ServerState) -> bool:
+        """Whether no timer will try a failed server again: a call to one of its
+        tools does, once the wait is over, or the owner."""
+        return (
+            self._autoconnect
+            and state.status == STATUS_ERROR
+            and state.retry_at is not None
+            and state.attempts > MAX_AUTO_RETRIES
+        )
+
     def _state_view(self, state: _ServerState) -> dict[str, Any]:
         error = state.error
         retry_in = None
-        if state.retry_at is not None and state.status == STATUS_ERROR:
+        stopped = self._stopped(state)
+        if state.retry_at is not None and state.status == STATUS_ERROR and not stopped:
             retry_in = max(0, round(state.retry_at - self._monotonic()))
         return {
             "status": state.status,
@@ -761,6 +778,7 @@ class McpService:
                 "resources": state.resources,
                 "attempts": state.attempts,
                 "retry_in_s": retry_in,
+                "retries_stopped": stopped,
                 "changed_at": state.changed_at,
             },
         }
@@ -993,7 +1011,7 @@ class McpService:
                     and state.retry_at is not None
                     and self._monotonic() < state.retry_at
                 ):
-                    raise _unavailable(name, state, self._monotonic())
+                    raise _unavailable(name, state, self._monotonic(), stopped=self._stopped(state))
                 claimed = self._begin(name, project)
         self._flush()
         failure: McpError | None = None
@@ -1331,7 +1349,8 @@ class McpService:
     ) -> list[dict[str, Any]]:
         """The servers a session in `project` can see, with their state now (C6).
 
-        `{name, status, hint}` plus what the server said it is for at its
+        `{name, status, hint, stopped}` (`stopped`: it failed and nothing tries
+        it again on its own) plus what the server said it is for at its
         last connection (`description`, `title`, `instructions`), sorted by
         name and never a secret. For the model's index of what is connected.
         An agent's conversation (by `session_id`, or `allowed`/`agent` given)
@@ -1350,6 +1369,7 @@ class McpService:
                         if state.error is not None
                         else None
                     ),
+                    "stopped": self._stopped(state),
                     **(state.about or {}),
                 }
                 for name, state in sorted(self._states.items())
