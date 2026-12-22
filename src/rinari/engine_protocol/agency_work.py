@@ -193,9 +193,10 @@ class TeamWork:
         ]
         schedules = self._services.schedules
         if same:
-            task = schedules.update(
-                same[0]["id"], {"schedule": raw["schedule"], "prompt": raw["prompt"]}
-            )
+            patch = {"schedule": raw["schedule"], "prompt": raw["prompt"]}
+            if self._ran_out(same[0]["id"]):
+                patch["enabled"] = True
+            task = schedules.update(same[0]["id"], patch)
             change = "updated"
         elif by_session:
             task = schedules.propose(raw, session_id=by_session, create=True)["task"]
@@ -208,6 +209,14 @@ class TeamWork:
         )
         self._board._changed(team["id"], "routine")
         return task
+
+    def _ran_out(self, task_id: str) -> bool:
+        """Off because its one time came, not because anybody paused it: asked for
+        again, it is on again."""
+        task = self._services.ctx.schedule_repo.get(task_id)
+        return bool(
+            task and not task["enabled"] and not task["paused_by"] and task["next_run_at"] is None
+        )
 
     def create_flow_routine(
         self,
@@ -250,6 +259,8 @@ class TeamWork:
         schedules = self._services.schedules
         if same:
             patch = {key: raw[key] for key in ("schedule", "flow")}
+            if enabled and self._ran_out(same[0]["id"]):
+                patch["enabled"] = True
             task = schedules.update(same[0]["id"], patch)
             change = "updated"
         else:

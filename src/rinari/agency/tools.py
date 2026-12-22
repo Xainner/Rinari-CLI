@@ -483,7 +483,10 @@ def team_tools(host: TeamToolHost):
                 "agent": board._author(target),
                 "next_run_at": task.get("next_run_at"),
                 "note": "Active. It runs in that agent's post, with its history; the owner "
-                "sees it in the team's panel.",
+                "sees it in the team's panel."
+                if task.get("enabled")
+                else "Saved, but it is paused and will not run until it is switched on. "
+                "The owner does that in the team's panel.",
                 **_already_here(host.services.schedules, task),
             }
         )

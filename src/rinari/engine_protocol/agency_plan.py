@@ -40,6 +40,7 @@ from rinari.agency.plan import (
 )
 from rinari.engine_protocol.errors import INVALID_PARAMS, EngineProtocolError
 from rinari.engine_protocol.messages import event
+from rinari.schedule.service import ScheduledTaskError
 from rinari.shared.errors import NotFoundError
 
 if TYPE_CHECKING:
@@ -542,10 +543,13 @@ class AgencyPlanner:
             board.teams.update(team["id"], {"connectors": connectors})
         team = board.teams.set_setup(team["id"], setup)
         if not any(item.get("status") == "pending" for item in setup):
-            now = board._clock.now()
             for task in board._team_rules(team["id"]):
                 if not task.get("enabled") and task.get("paused_by") == PAUSED_FOR_SETUP:
-                    self._services.ctx.schedule_repo.set_enabled(task["id"], True, now)
+                    # From now, not from the date it had while it was held.
+                    try:
+                        self._services.schedules.update(task["id"], {"enabled": True})
+                    except (ScheduledTaskError, KeyError):
+                        continue  # its one time passed, or it no longer validates: stays off
                     self._turns.emit_external(
                         event("schedule.changed", {"task_id": task["id"], "change": "updated"})
                     )
