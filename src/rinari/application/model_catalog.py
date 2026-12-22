@@ -12,7 +12,7 @@ from __future__ import annotations
 import contextlib
 import json
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
@@ -273,13 +273,21 @@ class ModelCatalog:
                 del self._flights[key]
 
     def _confirmed(self, provider: ProviderRecord, listing: ModelListing) -> ModelListing:
+        """An empty list is never complete: a server with nothing loaded yet
+        answers with one, and it says nothing of the saved models."""
+        listing = self._asked_twice(provider, listing)
+        if listing.coverage == COMPLETE and not listing.models:
+            return replace(listing, coverage=PARTIAL, detail="it listed no model")
+        return listing
+
+    def _asked_twice(self, provider: ProviderRecord, listing: ModelListing) -> ModelListing:
         """A whole list that drops every model at once is asked for again before
-        it is believed: a server that is starting up answers with an empty one."""
+        it is believed: a server that is starting up may not name them yet."""
         if listing.coverage != COMPLETE:
             return listing
-        named = {m.provider_model_id for m in listing.models}
+        named = {m.provider_model_id.casefold() for m in listing.models}
         offered = [m for m in self._ctx.model_repo.list(provider.id) if was_offered(m)]
-        if not offered or any(m.provider_model_id in named for m in offered):
+        if not offered or any(m.provider_model_id.casefold() in named for m in offered):
             return listing
         try:
             again = self._read(provider)
@@ -312,15 +320,21 @@ class ModelCatalog:
             idle = listing.coverage == ESTIMATED and state.complete_at is not None
             changes: dict[str, list[str]] = {"unlisted": [], "recovered": [], "changed": []}
             named = {m.provider_model_id: m for m in listing.models}
+            recased = {} if idle else _recased(saved, named)
             still = gone = 0
             news = False
             for model in saved:
                 was = standing(ctx, model, provider)
+                renamed = model.id in recased
+                if renamed:
+                    model.provider_model_id = recased[model.id]
                 if model.provider_model_id in named:
                     still += 1
                     if idle:
                         continue
                     kind, moved = _named(model, named[model.provider_model_id], listing, now)
+                    if renamed:
+                        kind, moved, model.updated_at = kind or "changed", True, now
                 elif listing.coverage == COMPLETE:
                     gone += 1
                     if model.listed is False:
@@ -364,6 +378,10 @@ class ModelCatalog:
     ) -> list[ModelRecord]:
         ctx = self._ctx
         skip = {m.provider_model_id for m in saved} | set(hidden_models(ctx, provider.id))
+        # Taken out by the owner under another casing of the same ID.
+        once = _once_by_case(item.provider_model_id for item in listing.models)
+        hidden = {i.casefold() for i in hidden_models(ctx, provider.id)}
+        skip |= {once[i] for i in hidden if i in once}
         said = listing.coverage != ESTIMATED
         added = []
         for item in listing.models:
@@ -396,6 +414,28 @@ class ModelCatalog:
                 provider.updated_at = now
                 ctx.provider_repo.update(provider)
         return added
+
+
+def _once_by_case(ids: Iterable[str]) -> dict[str, str]:
+    """The IDs no other one differs from only by case, by their folded form."""
+    groups: dict[str, list[str]] = {}
+    for model_id in ids:
+        groups.setdefault(model_id.casefold(), []).append(model_id)
+    return {key: same[0] for key, same in groups.items() if len(same) == 1}
+
+
+def _recased(saved: list[ModelRecord], named: dict[str, DiscoveredModel]) -> dict[str, str]:
+    """Saved models whose ID the list now writes in another case, and how.
+
+    Only one to one: where two IDs differ by case alone they are two models."""
+    ours, theirs = _once_by_case(m.provider_model_id for m in saved), _once_by_case(named)
+    return {
+        model.id: theirs[key]
+        for model in saved
+        if (key := model.provider_model_id.casefold()) in ours
+        and key in theirs
+        and theirs[key] != model.provider_model_id
+    }
 
 
 def _named(

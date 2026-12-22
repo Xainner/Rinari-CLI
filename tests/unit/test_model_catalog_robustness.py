@@ -92,3 +92,37 @@ def test_a_turn_does_not_wait_for_a_query_in_progress(services, lists) -> None:
     query.join(5)
     assert not waited
     assert out[0]["limits"]["max_context_tokens"] == 32000
+
+
+# -- an empty list ------------------------------------------------------------------
+
+
+def test_an_empty_list_marks_nothing_however_often_it_is_said(services, lists) -> None:
+    _offer(services, lists, "mx-a", "mx-b")
+    lists.offer([])
+    for _ in range(2):
+        update = services.models.discover("main")
+        assert update.listing.coverage == "partial" and not update.news
+    assert {m.availability for m in _saved(services).values()} == {"available"}
+
+
+# -- the same model in another case ---------------------------------------------------
+
+
+def test_a_list_that_changes_the_case_of_an_id_keeps_the_model(services, lists) -> None:
+    model = _offer(services, lists, "Team/MX-Big", "mx-b")["Team/MX-Big"]
+    services.models.use("Team/MX-Big")
+    lists.offer(["team/mx-big", "mx-b"])
+    update = services.models.discover("main")
+    assert update.changes.unlisted == () and update.changes.new == ()
+    assert update.changes.changed == (model.id,)
+    assert _saved(services)["team/mx-big"].id == model.id
+    assert _active(services) == "team/mx-big"
+
+
+def test_ids_that_differ_only_by_case_stay_two_models(services, lists) -> None:
+    before = _offer(services, lists, "mx-a", "MX-A")
+    after = _offer(services, lists, "mx-a", "MX-A")
+    assert {k: m.id for k, m in after.items()} == {k: m.id for k, m in before.items()}
+    after = _offer(services, lists, "mx-a")
+    assert after["MX-A"].listed is False and after["mx-a"].listed is True

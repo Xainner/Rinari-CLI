@@ -98,11 +98,12 @@ class ModelRepository:
         self._db.execute(
             """
             UPDATE models SET
-                settings_json = ?, availability = ?, updated_at = ?,
+                provider_model_id = ?, settings_json = ?, availability = ?, updated_at = ?,
                 listed = ?, listed_at = ?, unlisted_at = ?
             WHERE id = ?
             """,
             (
+                rec.provider_model_id,
                 json.dumps(rec.settings, sort_keys=True),
                 rec.availability,
                 rec.updated_at,

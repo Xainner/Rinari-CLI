@@ -246,13 +246,11 @@ def test_a_list_that_drops_every_model_is_asked_for_again(services, lists) -> No
     assert "every model at once" in update.listing.detail
     assert {m.availability for m in _saved(services).values()} == {"available"}
 
+    # Said twice it is still no proof: a server with nothing loaded answers so.
     lists.offer([])
     update = services.models.discover("main")
-    assert len(update.changes.unlisted) == 2
-    # Settled: from here on an empty list is what it was.
-    asked = len(lists.asked)
-    assert not services.models.discover("main").news
-    assert len(lists.asked) == asked + 1
+    assert update.listing.coverage == "partial" and update.changes.unlisted == ()
+    assert {m.availability for m in _saved(services).values()} == {"available"}
 
 
 def test_a_provider_that_fails_keeps_its_last_list(services, server, lists) -> None:
