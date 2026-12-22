@@ -93,6 +93,8 @@ def test_readers_are_recognised_in_any_shell(command: str) -> None:
         "tree -o x.txt",
         "tree -ao x.txt",
         "file -C -m rules",
+        "fd . -0x rm",
+        "tree -R -L 1 -H .",
         # Written so that only the shell puts it together.
         "rg --p\\re rm x",
         "rg {--pre,rm} x",
@@ -129,6 +131,14 @@ def test_anything_that_could_write_or_run_is_asked(command: str) -> None:
         ("git diff --ou\\tput=a.py", (), ("sh", "bash")),
         ("sort --co=./tool.sh big.txt", (), ("sh", "bash", "powershell", "cmd")),
         ("file --com -m rules", (), ("sh", "bash", "powershell", "cmd")),
+        # Git's own programs take `'...'` for a quote, and `{a,b}` for two words.
+        ("find . '-delete'", (), ("sh", "bash", "powershell", "cmd", "argv")),
+        ("find . {-delete,-print}", (), ("sh", "bash", "cmd")),
+        ("sort '-oout' a", (), ("sh", "bash", "powershell", "cmd", "argv")),
+        # A comment that is none, and a `'` that dash takes for a character.
+        ("dir & rem/x & del x", (), ("cmd",)),
+        ("dir & rem x & del x", ("cmd",), ("sh", "bash")),
+        ('echo "${x:-\'}"; python evil.py; echo "\'}"', (), ("sh",)),
         # Only PowerShell has a `$null`; quoted in bash it is a file.
         ("cat a.txt > $null", ("powershell",), ("cmd",)),
         ("cat a.txt > '$null'", (), ("sh", "bash")),

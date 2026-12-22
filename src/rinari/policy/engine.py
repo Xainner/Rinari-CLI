@@ -56,6 +56,7 @@ from rinari.policy.command_line import (
     ASSIGNMENT,
     Command,
     CommandLine,
+    pieces,
     program_name,
     read_line,
     readings,
@@ -71,7 +72,7 @@ from rinari.policy.mcp_tools import (
     McpToolFacts,
 )
 from rinari.policy.read_only_commands import is_reader, reads_only
-from rinari.policy.shell_text import ListItem
+from rinari.policy.shell_text import NOT_A_FILE, ListItem
 
 if TYPE_CHECKING:
     from rinari.policy.network import NetworkPolicy
@@ -263,10 +264,10 @@ _IN_A_TEXT = (
 _FORMAT_THIS = re.compile(
     r"[A-Z]:(?:[\\/]?|(?:/(?:[qlcxrd]|(?:[aifnpstv]|fs|l|dax|txf):[^\\/]*))+)", re.IGNORECASE
 )
-# A quote that opens inside a path: `~/"My files"` is not the home folder.
-_OPENS_IN_A_PATH = re.compile(r"(?<=[\\/])[\"'](?=[^\s\"'])")
+# What goes on with a path: `~/"My files"`, `~/{a,b}` are not the home folder.
+_OPENS_IN_A_PATH = re.compile(r"(?<=[\\/])(?:[\"'`](?=[^\s\"'`])|\{(?=\w)|\\\n(?=\S))")
 _APART = re.compile(r"(?:[;&|\n(){}`\"'!]|::)+")
-_JOINED_TEXT = re.compile(r"\A-[A-Za-z](?=[^-])")
+_JOINED_TEXT = re.compile(r"\A(?:-[A-Za-z](?=[^-])|--[\w-]+=)")
 
 
 def _wipes(given: Sequence[str]) -> str | None:
@@ -292,6 +293,8 @@ def _named(text: str) -> list[str]:
     found = [why for pattern, why in _IN_A_TEXT for _ in pattern.finditer(text)]
 
     def opens(quote: re.Match[str]) -> str:
+        if len(quote[0]) > 1 or quote[0] == "{":
+            return ""
         line = text.rfind("\n", 0, quote.start()) + 1
         return quote[0] if text.count(quote[0], line, quote.start()) % 2 else ""
 
@@ -530,6 +533,49 @@ def _read(command: str, shell: str | None) -> CommandLine:
     return read_line(*_as_read(command, shell))
 
 
+# Those that take code of their own, and the options they take it in.
+_INTERPRETER = re.compile(r"python[\d.]*|py|node|tsx|deno|bun|perl|ruby|php|lua")
+_CODE = re.compile(r"-[A-Za-z]{0,3}[cepr]|--(?:eval|print)")
+_JOINED_CODE = re.compile(r"-[cepr].|--(?:eval|print)=")
+# And those that run what they are given on another machine.
+_ELSEWHERE = frozenset({"ssh", "docker", "podman", "nerdctl", "kubectl", "lxc", "vagrant", "adb"})
+
+
+def _may_run(command: Command) -> list[str]:
+    """The texts that a command is given and may run, for all this knows."""
+    if not command.program:
+        return []
+    values = [word.partition("=")[2] for word in command.words[: command.at]]
+    given, reads = list(command.given), command.reads
+    if _takes_text(command) or command.program in _ELSEWHERE:
+        given, reads = [], ()
+    elif any(_INTERPRETER.fullmatch(program_name(word)) for word in (command.program, *given)):
+        after = zip(("", *given), given, strict=False)
+        given = [
+            word
+            for before, word in after
+            if not (_CODE.fullmatch(before) or _JOINED_CODE.match(word))
+        ]
+        reads = ()
+    return [
+        *(_JOINED_TEXT.sub("", text) for text in (*values, *given) if " " in text.strip()),
+        *reads,
+    ]
+
+
+def _all_it_may_run(command: str, shell: str | None) -> CommandLine:
+    """The commands of a line, with those in the texts that a program is given
+    and may run: `git rebase --exec "..."`, `hyperfine "..."`, `make -f - <<EOF`."""
+    line = _read(command, shell)
+    texts = dict.fromkeys(text for each in line.commands for text in _may_run(each))
+    found = [pieces(text) for text in texts]
+    return replace(
+        line,
+        commands=(*line.commands, *(command for each in found for command in each.commands)),
+        outputs=(*line.outputs, *(name for each in found for name in each.outputs)),
+    )
+
+
 # Choices: hard-list asks never offer a lasting grant.
 CHOICES_HARD = ("deny", "allow_once")
 CHOICES_SESSION = ("deny", "allow_once", "allow_session")
@@ -716,7 +762,7 @@ def classify_git_remote(command: str, shell: str | None = None) -> str | None:
     message).
     """
     found = None
-    for each in _read(command, shell).commands:
+    for each in _all_it_may_run(command or "", shell).commands:
         asked = _git_words(each.given) if each.program == "git" else ()
         if asked[:1] != ("push",):
             continue
@@ -741,7 +787,7 @@ _WRITE_VERBS = (
 _CONTENT_VERBS = frozenset({"set-content", "add-content", "ac", "out-file", "new-item", "ni"})
 _NO_PATHS = (
     " credential delimiter encoding erroraction exclude filter include inputobject itemtype name"
-    " stream type value width"
+    " stream target type value width"
 )
 # PowerShell takes `-Path:C:\x` too.
 _JOINED_VALUE = re.compile(r"(-[A-Za-z]+):(.+)", re.DOTALL)
@@ -778,6 +824,8 @@ def _paths(command: Command) -> tuple[list[str], list[str]]:
     ]
     if program not in _COPY_VERBS:
         return arguments, []
+    if program == "robocopy" and any(token.lower() == "/l" for token in given):
+        return [], arguments  # it only lists them
     if command.shell == "powershell" and program in ("cp", "copy", "cpi"):
         program = "copy-item"
     written = _copy_destination(program, given, arguments)
@@ -968,7 +1016,7 @@ def remote_actions(command: str, shell: str | None = None) -> list[RemoteAction]
     if shell == REMOTE_SCRIPT:
         start, _, script = command.partition("'")
         return [RemoteAction("exec", start.removeprefix("ssh").strip() or "?", script)]
-    line = read_line(command, shell)
+    line = _all_it_may_run(command or "", shell)
     if not line.closed:
         if re.search(r"(?:^|[\s;&|\\/])(?:ssh|scp|rsync)(?:\.exe)?\s", command or "", re.I):
             return [RemoteAction("exec", "?", command)]
@@ -1065,9 +1113,9 @@ def classify_shell_risk(command: str, scope: SessionScope) -> ShellRisk:
     shell = scope.command_shell
     remote = classify_git_remote(command, shell)
     # Each command of the line: `a && cp x C:\out`, a second line, what a
-    # shell is given to run. Never what is only text in it, nor what runs on
-    # another machine.
-    line = CommandLine() if shell == REMOTE_SCRIPT else read_line(command, shell)
+    # shell or a program that may run it is given. Never what is only text in
+    # it, nor what runs on another machine.
+    line = CommandLine() if shell == REMOTE_SCRIPT else _all_it_may_run(command or "", shell)
     mutation = bool(line.outputs)
     destructive = recursive = False
     # In order, each once: what it writes, and what it only reads.
@@ -1133,7 +1181,7 @@ def classify_shell_risk(command: str, scope: SessionScope) -> ShellRisk:
         *((item, False) for item in reads if item not in candidates),
     ]:
         value = _home_expanded(raw.strip().rstrip(",)"), scope)
-        if not value or value in {"-", "/dev/null"} or value.upper() in {"NUL", "NUL:"}:
+        if value in ("", "-") or NOT_A_FILE.fullmatch(value):
             continue
         if writes and _UNREADABLE_TARGET.search(value):
             unbound = True

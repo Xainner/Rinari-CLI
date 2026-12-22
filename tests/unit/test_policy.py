@@ -643,6 +643,21 @@ _RUN = (
     ("sh", "mkfs.hfsplus /dev/sda1"),
     ("sh", 'rm -rf ~/""'),
     ("sh", "python -c \"import subprocess; subprocess.run('rm -rf /'.split())\""),
+    ("sh", "x='rm -rf /'; eval \"$x\""),
+    ("sh", "f() { eval \"$1\"; }; f 'rm -rf /'"),
+    ("sh", "trap -- 'rm -rf /' EXIT"),
+    ("sh", "echo \"${x:-'$(rm -rf / )'}\""),
+    ("powershell", "'rm -Recurse C:\\' > X.ps1; iex (gc x.ps1 -Raw)"),
+    ("cmd", "echo rd /s /q C:\\ > x.bat & x"),
+    ("cmd", "> x.bat (echo rd /s /q C:\\ ) & x.bat"),
+    ("cmd", "echo rd /s /q C:\\> x.txt & ren x.txt x.bat & x.bat"),
+    ("sh", "echo rm -rf /> x.txt; mv x.txt x.sh; sh x.sh"),
+    ("cmd", "dir & rem /? & rd /s /q C:\\ "),
+    ("cmd", "if 1==1,rd /s /q C:\\ "),
+    ("cmd", 'for /f delims^=^ eol^= %i in ("x") do rd /s /q C:\\ '),
+    # Git's own programs take `'...'` for a quote.
+    ("cmd", "rm -rf '/'"),
+    ("argv", "dd if=a 'of=/dev/sda'"),
 )
 
 
@@ -673,7 +688,10 @@ def test_a_text_that_only_names_a_catastrophic_command_stays_text() -> None:
         # Not the home folder: one in it.
         ("sh", 'rm -rf ~/"My files"'),
         ("sh", "cd a; rm -rf ~/'.cache/x y'"),
+        ("sh", "rm -rf ~/`basename x`"),
+        ("sh", "rm -rf ~/{a,b} ~/\\\nx"),
         ("powershell", 'Remove-Item -Recurse C:\\"Program Files"\\x'),
+        ("cmd", "dir & rem rd /s /q C:\\ & del x"),
     ):
         scope = _replace(_scope(profile="full-access"), command_shell=shell)
         d = PolicyEngine().decide(CAPABILITY_SHELL, scope, command=command)
@@ -1097,7 +1115,19 @@ def test_the_runtime_judges_a_command_as_its_shell_reads_it(tmp_path) -> None:
         ("cmd", 'powershell /c "cd a; rm ../../out/x"', "delete_outside_root"),
         ("cmd", "cmd /c cd a ^& rd /s /q ../../out/x", "delete_outside_root"),
         ("cmd", '%COMSPEC% /c "cd a & rd /s /q ../../out/x"', "delete_outside_root"),
-        # ...and what is only text in it does not.
+        ("cmd", "rm '../../out/x'", "delete_outside_root"),
+        # ...what a program that is given it may run...
+        ("sh", "git rebase --exec='cd a && git push -f' main", "git_force_push"),
+        ("sh", "git rebase -x'git push -f' main", "git_force_push"),
+        ("sh", "GIT_EDITOR='cd a && git push -f' git commit", "git_force_push"),
+        ("sh", "hyperfine 'cd a; rm -rf /srv/x'", "delete_outside_root"),
+        ("sh", "npm pkg set scripts.x='a && cp b /srv/x'", "shell_external_mutation"),
+        ("sh", "vim -c '!git push -f' -c q", "git_force_push"),
+        ("sh", "make -f - <<'EOF'\na:\n\t@rm -rf /srv/x\nEOF", "delete_outside_root"),
+        ("sh", "npx nodemon --exec 'cd a && ssh host ls'", "shell_remote"),
+        ("powershell", "npx concurrently 'cd a; rm ../../out/x' 'ls'", "delete_outside_root"),
+        ("cmd", 'npx nodemon --exec "cd a & rd /s /q ../../out/x"', "delete_outside_root"),
+        # ...and what is only text in it does not...
         ("sh", "git commit -m $'fix: don\\'t crash; move /api to /v2'", "default"),
         ("sh", "cat > a.md <<'END OF FILE'\nrm -rf /srv/x\nEND OF FILE", "default"),
         ("sh", "names=(rm cp /srv/x)", "default"),
@@ -1113,6 +1143,15 @@ def test_the_runtime_judges_a_command_as_its_shell_reads_it(tmp_path) -> None:
         ("powershell", "git commit -m @'\nfix; rm ../../out\n'@", "default"),
         ("cmd", 'git commit -m "docs & move ../../a to ../../b"', "default"),
         ("argv", 'git commit -m "a; rm -rf /srv/x"', "default"),
+        # ...nor some code, nor what runs in a container.
+        ("sh", "node ui.mjs eval \"all('a').find(e=>/^x/.test(e.id))\"", "default"),
+        ("sh", "node -e \"run('a; git push -f')\"", "default"),
+        ("sh", "uv run python - <<'EOF'\nprint('a')\nrm -rf /srv/x\nEOF", "default"),
+        ("sh", "docker run --rm web sh -c 'cd a; rm -rf /srv/x'", "default"),
+        # These write nothing there.
+        ("sh", "ls | tee /dev/stderr", "default"),
+        ("cmd", "robocopy src ../../out/src /L /S", "default"),
+        ("powershell", "New-Item -ItemType Junction x -Target ../../out/x", "default"),
         # A key is found in any word, a pattern is not the name of one.
         ("sh", 'grep "a|b" "$HOME/.ssh/id_rsa"', "system_secret"),
         ("sh", "python -c \"import os; open('/home/x/.ssh/id_rsa')\"", "system_secret"),

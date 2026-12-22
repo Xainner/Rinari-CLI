@@ -101,12 +101,13 @@ _GIT_READS = frozenset(
 # Options that make a reader write a file or run a program.
 _WRITING_OPTIONS = {
     "find": re.compile(r"^-(?:exec|execdir|ok|okdir|delete|fprint|fprint0|fprintf|fls)$"),
-    "fd": re.compile(r"^(?:-[a-zA-Z]*[xX].*|--exec.*)$"),
+    "fd": re.compile(r"^(?:-[a-zA-Z0-9]*[xX].*|--exec.*)$"),
     # Programs ripgrep runs on each file, or to know the machine's name.
     "rg": re.compile(r"^--(?:pre|hostname-bin)(?:=.*)?$"),
     # GNU `sort -o` and Windows `sort /o` write the sorted file.
     "sort": re.compile(r"^(?:-[bcdfghimnrsuvz]*o.*|--(?:o|co).*|/o.*)$", re.IGNORECASE),
-    "tree": re.compile(r"^-[a-z]*o", re.IGNORECASE),
+    # `-R` writes a page in each folder.
+    "tree": re.compile(r"^-[a-zA-Z]*[oOR]"),
     # `file -C` writes its compiled rules.
     "file": re.compile(r"^(?:-[a-zA-Z]*C.*|--co.*)$"),
     "git": re.compile(r"^--(?:out|ext-|textc).*$", re.IGNORECASE),

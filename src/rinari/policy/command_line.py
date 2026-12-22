@@ -14,7 +14,9 @@ them would, and what any of them takes as a command is one.
 
 What a shell is given to run is read too, as far as the line itself says it:
 `bash -c "..."`, `eval`, `iex`, `echo "..." | sh`, `bash <<EOF`, or a script
-that the same line writes and then runs.
+that the same line writes and then runs. When it is a variable or a file that
+the line may have filled in some other way (`x="..."; eval "$x"`), any text of
+the line may be it, and each is looked at as commands.
 
 It is no sandbox: it only sees what the text says, not what a script or a
 variable holds.
@@ -32,6 +34,10 @@ from functools import lru_cache
 
 from rinari.policy.shell_text import (
     ASSIGNMENT,
+    ELSEWHERE,
+    MSYS_TOOLS,
+    ONLY_BASH,
+    OTHER_SH,
     READERS,
     Reader,
     Run,
@@ -45,7 +51,9 @@ from rinari.policy.shell_text import (
 MAY_BE_CMD = sys.platform == "win32"
 
 _FAMILY = {
-    **dict.fromkeys(("sh", "bash", "zsh", "dash", "ksh", "ash", "fish"), "sh"),
+    **dict.fromkeys(
+        ("sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "fish", "$shell", "$bash"), "sh"
+    ),
     **dict.fromkeys(("powershell", "pwsh"), "powershell"),
     **dict.fromkeys(("cmd", "%comspec%", "$comspec", "$env:comspec"), "cmd"),
 }
@@ -53,6 +61,8 @@ _FAMILY = {
 SHELLS = frozenset(_FAMILY)
 #: What a call says when it starts the program itself: no shell reads it.
 NO_SHELL = "argv"
+# Those that may not be bash, whatever it is that they read.
+_MAY_NOT_BE_BASH = frozenset({"sh", "dash", "ash"})
 
 # Options of PowerShell that take a value, next to the command itself.
 _POWERSHELL_VALUES = (
@@ -71,7 +81,8 @@ _SCRIPT_AFTER = {
     "git": re.compile("-c|-x|--exec|foreach|--recursive"),
 }
 # Programs that run the commands they read.
-_READ_COMMANDS = frozenset({"su", "runuser", "at", "batch"})
+_READ_COMMANDS = frozenset({"su", "runuser", "at", "batch", "parallel"})
+_INPUT = re.compile(r"-|/dev/stdin|/dev/fd/0|/proc/self/fd/0")
 # Those of PowerShell that start a program, with its words as one text.
 _JOIN_WORDS = frozenset({"start-process", "saps", "start"})
 _LISTED = re.compile(r"-a\w*", re.IGNORECASE)  # `-ArgumentList`, `-Args`
@@ -87,9 +98,14 @@ _RUN_NO_SHELL = re.compile(
 _BY_NAME = {".ps1": "powershell", ".bat": "cmd", ".cmd": "cmd"}
 # A line that is not understood, taken apart.
 _PIECES = (re.compile(r"[;&|\n]+"), re.compile(r"[;&|\n(){}`\"']+"))
+_BEFORE = re.compile(
+    r"\s*(?:(?:do|then|else|elif|if|while|until)\s+|[+:\\]*!\s*|[@-]+(?=[a-z]))*", re.IGNORECASE
+)
 _WRITTEN = re.compile(r">>?[ \t]*((?:\"[^\"]*\"|'[^']*'|[^\s;&|()<>`\"'])+)")
+# A command that is only a variable, what another gives or what `xargs` puts.
+_NOT_SAID = re.compile(r"[$`].*|%%?\w.*|\{\}|%", re.DOTALL)
 # What a batch file does nothing with.
-_NO_COMMAND = re.compile(r"\s*(?:$|:|@?\s*rem\b)", re.IGNORECASE)
+_NO_COMMAND = re.compile(r"\s*(?:$|:|@?\s*rem(?:[\s,;=(][^&|<>]*)?$)", re.IGNORECASE)
 _MAX_DEPTH = 5
 # The texts of a file, or of a pipe, that are kept apart.
 _APART = 20
@@ -141,7 +157,10 @@ class CommandLine:
 
 def read_line(command: str, shell: str | None = None) -> CommandLine:
     """The commands of a line, as `shell` reads it (see the module's own words)."""
-    lines = readings(command, shell)
+    return _merged(readings(command, shell))
+
+
+def _merged(lines: tuple[CommandLine, ...]) -> CommandLine:
     if len(lines) == 1:
         return lines[0]
     return CommandLine(
@@ -155,6 +174,18 @@ def read_line(command: str, shell: str | None = None) -> CommandLine:
     )
 
 
+def pieces(text: str) -> CommandLine:
+    """The same for a text that some program may run: each piece may be one."""
+    return _in_pieces(text, MAY_BE_CMD)
+
+
+@lru_cache(maxsize=32)
+def _in_pieces(text: str, may_be_cmd: bool) -> CommandLine:
+    reader = Reader(re.sub("[=-]>", " ", text))  # `=>` in some code writes no file
+    reader.closed = False
+    return _Found(reader, "sh", None, 0, (), _Whole(may_be_cmd)).line()
+
+
 def readings(command: str, shell: str | None = None) -> tuple[CommandLine, ...]:
     """The same, apart for each shell that may be the one that reads it."""
     return _readings(command or "", shell, MAY_BE_CMD)
@@ -163,13 +194,13 @@ def readings(command: str, shell: str | None = None) -> tuple[CommandLine, ...]:
 @lru_cache(maxsize=32)
 def _readings(text: str, shell: str | None, may_be_cmd: bool) -> tuple[CommandLine, ...]:
     if shell == NO_SHELL or shell in _FAMILY:
-        return (_read(text, shell, 0, (), _Whole()),)
+        return _read(text, shell, 0, (), _Whole(may_be_cmd))
     readers = {
         family: READERS[family](text).read()
         for family in (("sh", "powershell", "cmd") if may_be_cmd else ("sh", "powershell"))
     }
     return tuple(
-        _Found(reader, family, None, 0, (), _Whole()).line()
+        _Found(reader, family, None, 0, (), _Whole(may_be_cmd)).line()
         for family, reader in readers.items()
         if not reader.refused  # `<<EOF`: it runs nothing of such a line
     )
@@ -179,22 +210,39 @@ def _readings(text: str, shell: str | None, may_be_cmd: bool) -> tuple[CommandLi
 class _Whole:
     """What the scripts in a line have in common."""
 
+    windows: bool
     # What it leaves in a file, by the file's name.
     files: dict[str, list[str]] = field(default_factory=dict)
+    # The names it gives to its commands: `x.sh` in `mv a x.sh; sh x.sh`.
+    names: set[str] = field(default_factory=set)
+    # Something runs that may be of the line, and is not known.
+    unseen: bool = False
     # The scripts already read: `echo bash | bash` would never end.
     read: set[tuple] = field(default_factory=set)
     left: int = _MOST
 
 
-def _read(text: str, shell: str, depth: int, stdin: tuple[str, ...], whole: _Whole) -> CommandLine:
-    """`stdin`: the texts that what it runs may read."""
+def _read(
+    text: str, shell: str, depth: int, stdin: tuple[str, ...], whole: _Whole
+) -> tuple[CommandLine, ...]:
+    """The line as `shell` reads it, or as each one that it may be does.
+    `stdin`: the texts that what it runs may read."""
     if shell == NO_SHELL or depth > _MAX_DEPTH:
         reader = Reader(text)
         reader.closed = depth <= _MAX_DEPTH
-        reader.end(Run(words=c_words(text)))
-        return _Found(reader, NO_SHELL, NO_SHELL, depth, stdin, whole).line()
+        given = c_words(text)
+        if whole.windows and given and program_name(given[0]) in MSYS_TOOLS:
+            given = c_words(text, given[0])
+        reader.end(Run(words=given))
+        return (_Found(reader, NO_SHELL, NO_SHELL, depth, stdin, whole).line(),)
     family = _FAMILY[shell]
-    return _Found(READERS[family](text).read(), family, family, depth, stdin, whole).line()
+    found = [READERS[family](text).read()]
+    if shell in _MAY_NOT_BE_BASH and ONLY_BASH.search(text):
+        other = OTHER_SH(text).read()
+        found += [other] if other.closed else []  # it runs nothing of one that does not close
+    return tuple(
+        _Found(reader, family, family, depth, stdin, whole, shell).line() for reader in found
+    )
 
 
 def _once(commands: Iterable[Command]) -> tuple[Command, ...]:
@@ -217,24 +265,28 @@ class _Found:
         depth: int,
         stdin: tuple[str, ...],
         whole: _Whole,
+        name: str = "",
     ) -> None:
         self._commands: list[Command] = []
         self._reader, self._family, self._shell = reader, family, shell
+        self._name = name or {"sh": "bash"}.get(family, family)
         self._depth, self._stdin, self._whole = depth, stdin, whole
-        # What each pipe has said so far, and up to which of its commands.
-        self._said: dict[tuple[int, int], tuple[int, list[str]]] = {}
+        # What each pipe has said so far, up to which of its commands, and
+        # whether that is all they said.
+        self._said: dict[tuple[int, int], tuple[int, list[str], bool]] = {}
         whole.files.update((_file(text), [text]) for text in reader.pipes)
 
     def line(self) -> CommandLine:
         reader = self._reader
         for inner, run in reader.sinks:  # `a > >(b)`: b reads what a prints
             for each in inner:
-                each.stdin += run.says()
-        if not reader.closed:
+                each.stdin += run.says() or self._texts(run)
+        apart = not reader.closed
+        if apart:
             self._pieces()
         for run in reader.runs:
             self._add(run)
-        if reader.closed and not self._depth and self._whole.left <= 0:
+        if not (apart or self._depth) and (self._whole.unseen or self._whole.left <= 0):
             self._pieces()
         return CommandLine(
             _once(self._commands),
@@ -248,17 +300,20 @@ class _Found:
 
     def _pieces(self) -> None:
         """Its shell runs nothing of the line, or this does not read it well, or
-        not all of it: each piece may be a command."""
+        not all that it runs: each piece may be a command."""
         reader = self._reader
         reader.closed = reader.plain = False
         reader.outputs += [words(name)[0] for name in _WRITTEN.findall(reader.text)]
         for apart in _PIECES:
             for piece in dict.fromkeys(apart.split(reader.text)):
-                run = Run(words=words(piece))
-                self._add(run)
-                if self._whole.left <= 0:  # a script that was not read
-                    for text in run.says():
-                        self._add(Run(words=words(text)))
+                piece = piece[_BEFORE.match(piece).end() :]
+                for text in dict.fromkeys((piece, _WRITTEN.sub(" ", piece))):
+                    run = Run(words=words(text))
+                    self._add(run)
+                    if self._whole.unseen or self._whole.left <= 0:
+                        # `echo rm x> a; mv a b.sh; sh b.sh`: it may run that.
+                        for said in run.says():
+                            self._add(Run(words=words(said)))
 
     def _add(self, run: Run) -> None:
         while run.assigned < len(run.words) and ASSIGNMENT.match(run.words[run.assigned]):
@@ -271,11 +326,14 @@ class _Found:
         if program == "ssh":
             command = replace(command, reads=self._texts(run))
         texts: tuple[str, ...] = ()
-        if not run.value and self._depth <= _MAX_DEPTH and self._whole.left > 0:
+        whole = self._whole
+        if not run.value and self._depth <= _MAX_DEPTH and whole.left > 0:
             shell, texts, alone = self._runs(run, command)
+            if len(run.words) == at + 1 and _NOT_SAID.fullmatch(run.words[at]):
+                whole.unseen = whole.unseen or program != "%" or self._family == "sh"
         if texts:
             self._reader.plain = False
-            stdin, whole = self._texts(run), self._whole
+            stdin = self._texts(run)
             these = (shell, texts, stdin, len(whole.files))
             for text in () if these in whole.read else texts:
                 script = (shell, text, stdin, len(whole.files))
@@ -286,14 +344,15 @@ class _Found:
                     break
                 whole.read.add(script)
                 whole.left -= len(text) + _EACH
-                line = _read(text, shell, self._depth + 1, stdin, whole)
+                line = _merged(_read(text, shell, self._depth + 1, stdin, whole))
                 self._add_line(line)
-                # `iex $script` runs what the line does not say.
-                alone = alone and bool(line.commands)
+                if not line.commands or text.startswith(ELSEWHERE):  # `iex $script`
+                    whole.unseen, alone = True, False
             whole.read.add(these)
         if run.words and not (texts and alone):
             self._commands.append(command)
         self._keep(run, command)
+        whole.names.update(_file(word) for word in command.given if " " not in word)
 
     def _add_line(self, line: CommandLine) -> None:
         reader = self._reader
@@ -321,14 +380,38 @@ class _Found:
         if run.feed is None:
             return self._stdin
         runs, first, last = run.feed
-        at, said = self._said.get((id(runs), first), (first, []))
+        at, said, known = self._said.get((id(runs), first), (first, [], True))
         for each in runs[at:last]:
-            _put(said, each.says() or each.stdin)
-        self._said[id(runs), first] = max(at, last), said
+            texts = each.says() or each.stdin
+            known = known and bool(texts)
+            _put(said, texts)
+        self._said[id(runs), first] = max(at, last), said, known
         return tuple(said)
 
     def _file_texts(self, name: str) -> tuple[str, ...]:
-        return tuple(self._whole.files.get(_file(name), ()))
+        """What the line leaves in a file. `x` may be `x.bat`."""
+        files, name = self._whole.files, _file(name)
+        kinds = ("",) if self._family == "sh" else ("", *_BY_NAME)
+        return tuple(next((files[name + kind] for kind in kinds if files.get(name + kind)), ()))
+
+    def _script_texts(self, name: str | None, run: Run) -> tuple[str, ...]:
+        """What a shell reads to run it: that of a file, or what it is given."""
+        name = run.reads if not name or _INPUT.fullmatch(name) else name
+        texts = self._file_texts(name) if name else self._texts(run)
+        if name:
+            unseen = not texts and self._made(name)
+        else:
+            runs, first, _ = run.feed or (None, 0, 0)
+            unseen = not texts or not self._said.get((id(runs), first), (0, [], True))[2]
+        self._whole.unseen = self._whole.unseen or unseen
+        return texts
+
+    def _made(self, name: str) -> bool:
+        """Whether a file may be one that the line has made or named."""
+        files, names, name = self._whole.files, self._whole.names, _file(name)
+        if re.search(r"[*?\[$%()]", name):
+            return bool(files)
+        return any(name + kind in made for kind in ("", *_BY_NAME) for made in (files, names))
 
     def _runs(self, run: Run, command: Command) -> tuple[str, tuple[str, ...], bool]:
         """What a command runs of what the line gives it: the shell that reads
@@ -337,27 +420,28 @@ class _Found:
         if not program:  # `sudo -i <<EOF`
             return "sh", self._texts(run), False
         if program in _FAMILY:
-            shell = _FAMILY[program]
+            shell = program if _FAMILY[program] == "sh" else _FAMILY[program]
             script, file = _script(program, given, "" if command.at else run.rest)
             if script is not None:
                 return shell, (script,), True
-            texts = self._file_texts(file) if file else self._texts(run)
-            return shell, _as_read(shell, texts), True
-        if program == "eval" and self._family == "sh":
-            return "sh", (" ".join(given[1:] if given[:1] == ["--"] else given),), True
+            return shell, _as_read(shell, self._script_texts(file, run)), True
+        if program in ("eval", "trap") and self._family == "sh":
+            given = given[1:] if given[:1] == ["--"] else given
+            script = " ".join(given) if program == "eval" else "".join(given[:1])
+            return self._name, () if script.startswith("-") else (script,), True
         if program in ("iex", "invoke-expression"):
             script = " ".join(word for word in given if not re.fullmatch(r"-c\w*", word, re.I))
-            return "powershell", (script,) if script else self._texts(run), True
-        if program in ("source", ".") and given:
-            stdin = given[0] == "/dev/stdin"
-            return "sh", self._texts(run) if stdin else self._file_texts(given[0]), True
-        if program == "trap" and given and not given[0].startswith("-"):
-            return "sh", (given[0],), True
-        if program.startswith("$"):  # `while read -r line; do $line; done <<EOF`
-            return self._family, self._texts(run) if run.stdin or run.feed else (), False
-        if known := self._file_texts(command.words[command.at]):
-            shell = _BY_NAME.get(program[-4:], "sh")
+            return "powershell", (script,) if script else self._script_texts(None, run), True
+        if program in ("source", ".", "import-module", "ipmo") and given:
+            return self._name, self._script_texts(given[0], run), True
+        name = command.words[command.at]
+        if known := self._file_texts(name):
+            shell = _BY_NAME.get(program[-4:], self._name)
             return shell, _as_read(shell, known), True
+        if program.startswith("$"):  # `while read -r line; do $line; done <<EOF`
+            return self._name, self._texts(run) if run.stdin or run.feed else (), False
+        if (self._family != "sh" or re.search(r"[\\/.]", name)) and self._made(name):
+            self._whole.unseen = True  # `mv a x.sh; ./x.sh`
         if after := _SCRIPT_AFTER.get(program):
             scripts = tuple(
                 word.rpartition("=!")[2]  # git's `alias.x=!...`
@@ -380,14 +464,16 @@ class _Found:
                 if program in _JOIN_WORDS:
                     listed = (at for at, word in enumerate(given) if _LISTED.fullmatch(word))
                     rest = c_words(" ".join(given[next(listed, index) + 1 :]), names[index])
-                script, _ = _script(names[index], rest, "")
-                if script is not None:
-                    return _FAMILY[names[index]], (script,), False
+                script, file = _script(names[index], rest, "")
+                texts = self._file_texts(file) if file else ()
+                if script is not None or texts:
+                    return _FAMILY[names[index]], texts or (script,), False
         return "", (), False
 
 
 def _file(name: str) -> str:
-    return re.split(r"[\\/]", name)[-1]
+    """Its name alone: `of=out/X.sh` is `x.sh`."""
+    return re.split(r"[\\/:=]", name)[-1].lower()
 
 
 def _put(texts: list[str], said: Iterable[str]) -> None:
@@ -427,7 +513,7 @@ def _script(program: str, given: list[str], rest: str) -> tuple[str | None, str 
     name = given[at] if at < len(given) else ""
     if asked:
         return name, None
-    return None, None if reads or name == "/dev/stdin" else name
+    return None, None if reads else name
 
 
 def sh_operand(given: list[str]) -> tuple[int, bool, bool]:
@@ -453,6 +539,8 @@ def _powershell_script(program: str, given: list[str]) -> tuple[str | None, str 
     at = 0
     while at < len(given):
         option = re.fullmatch(r"(?:--?|[/\u2013\u2014\u2015])(\w+)", given[at])
+        if given[at] == "-":
+            break
         if option is None:
             # `powershell "Get-Item x"` is the same without the option.
             return (" ".join(given[at:]), None) if program == "powershell" else (None, given[at])

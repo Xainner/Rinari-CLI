@@ -98,6 +98,39 @@ _RUNS = [
     ("cmd", "for /f %i in ('rm /x') do echo a"),
     ("cmd", "set A=x & rm /x"),
     ("cmd", "(echo a) & (rm /x)"),
+    # In a condition, a loop and after a comment of cmd; in a `${...}`.
+    ("cmd", "dir & rem /? & rm /x"),
+    ("cmd", "dir & rem/x & rm /x"),
+    ("cmd", "dir & rem^ x & rm /x"),
+    ("cmd", "if 1==1,rm /x"),
+    ("cmd", "if exist .;rm /x"),
+    ("cmd", "if,1==1 rm /x"),
+    ("cmd", "if (1)==(1) rm /x"),
+    ("cmd", "if a^ b==a^ b rm /x"),
+    ("cmd", "if not 1==2 if 1 equ,1 rm /x"),
+    ("cmd", "if 1==2 (echo a) else,rm /x"),
+    ("cmd", "for /d /r . %d in (x) do rm /x"),
+    ("cmd", 'for /f delims^=^ eol^= %i in ("x") do rm /x'),
+    ("cmd", 'for %i in ("a) do echo") do rm /x'),
+    ("cmd", "for,%i in,(a),do,rm /x"),
+    ("cmd", "for /f %i in ('\"echo a & rm /x\"') do echo %i"),
+    # In a pipe, and with `start`, another cmd reads it again.
+    ("cmd", "echo a ^& rm /x | more"),
+    ("cmd", "more < nul | echo a ^& rm /x"),
+    ("cmd", "(echo a ^& rm /x) | more"),
+    ("cmd", "echo a | (echo b ^& rm /x)"),
+    ("cmd", "npm --version ^& rm /x | more"),
+    ("cmd", 'echo a | set "x="^""&rm /x&echo "a\\"'),
+    ("cmd", 'ver | if 1==1 echo a & echo ^"a" & rm /x "'),
+    ("cmd", 'ver | for %i in (a) do echo a & echo ^"a" & rm /x "'),
+    ("cmd", 'npm --version ^"a" & rm /x "'),
+    ("cmd", "start /b echo a ^& rm /x ^& exit"),
+    ("bash", "echo \"${x:-'$(rm /x)'}\""),
+    ("bash", "echo ${x:-\"'$(rm /x)'\"}"),
+    ("bash", "echo ${x:-<(rm /x)}"),
+    ("bash", "cat <<E\n${x:-'$(rm /x)'}\nE"),
+    ("bash", "echo ${x['$(rm /x)']}"),
+    ("bash", "echo $[ ']' ]\nrm /x # '"),
     # After a document, which ends where the shell says.
     ("bash", "cat <<EOF+\na\nEOF+\nrm /x\nEOF"),
     ("bash", "cat <<'EOF'x\na\nEOFx\nrm /x\nEOF"),
@@ -168,7 +201,40 @@ _RUNS = [
     ("powershell", "echo 'rm /x' | iex"),
     ("cmd", "echo rm /x | cmd"),
     ("cmd", "echo @rm /x> a.cmd & cmd /c .\\a.cmd"),
-    # ...and in a file of many lines.
+    # ... or in what the line does not say: a variable, another file.
+    ("bash", "x='rm /x'; eval \"$x\""),
+    ("bash", "x='rm /x'; bash -c \"$x\""),
+    ("bash", "x='rm /x'; echo \"$x\" | sh"),
+    ("bash", "x='rm /x'; $x"),
+    ("bash", "f() { eval \"$1\"; }; f 'rm /x'"),
+    ("bash", "for c in 'rm /x'; do eval \"$c\"; done"),
+    ("bash", "while read -r l; do eval \"$l\"; done <<'E'\nrm /x\nE"),
+    ("bash", "echo 'rm /x' > x.sh; sh -c \"$(cat x.sh)\""),
+    ("bash", "echo 'rm /x' > x.sh; mv x.sh y.sh; sh y.sh"),
+    ("bash", "echo 'rm /x' > x.sh; bash *.sh"),
+    ("bash", "echo 'rm /x' > x.sh; ls x.sh | xargs bash"),
+    ("bash", "echo 'rm /x' | dd of=x.sh; sh x.sh"),
+    ("bash", "bash --rcfile <(echo 'rm /x') -i"),
+    ("bash", "bash /dev/fd/0 <<< 'rm /x'"),
+    ("bash", "echo 'rm /x' | tee >(sh)"),
+    ("bash", "echo 'rm /x' | xargs -I{} sh -c '{}'"),
+    ("bash", "trap -- 'rm /x' EXIT"),
+    ("bash", "$BASH -c 'rm /x'"),
+    ("powershell", "$c = 'rm /x'; iex $c"),
+    ("powershell", "'rm /x' | % { iex $_ }"),
+    ("powershell", "'rm /x' | powershell -"),
+    ("powershell", "'rm /x' > x.ps1; iex (gc x.ps1 -Raw)"),
+    ("powershell", "'rm /x' > X.ps1; ./x.ps1"),
+    ("powershell", "'rm /x' > x.txt; mv x.txt x.ps1; ./x.ps1"),
+    ("powershell", "Set-Content x.psm1 'rm /x'; Import-Module ./x.psm1"),
+    ("powershell", "Set-Content function:f 'rm /x'; f"),
+    ("powershell", "function f($c) { iex $c }; f 'rm /x'"),
+    ("cmd", "echo rm /x> x.bat & x"),
+    ("cmd", "echo rm /x> X.BAT & call x.bat"),
+    ("cmd", "echo rm /x> x.txt & ren x.txt x.bat & x.bat"),
+    ("cmd", "> x.bat (echo rm /x) & x.bat"),
+    ("cmd", 'echo rm /x> x.txt & for /f "delims=" %i in (x.txt) do cmd /c %i'),
+    # ... and in a file of many lines.
     ("bash", "cat > a.cmd <<E\n@echo off\nrem a\nrm ^\n/x\nE\n./a.cmd"),
     ("bash", "cat > a.cmd <<E\n@echo off\nrm /x\nE\ncmd //c a.cmd"),
     ("powershell", "@'\n@echo off\nrm /x\n'@ | Set-Content a.cmd; ./a.cmd"),
@@ -207,6 +273,16 @@ _ONLY_TEXT = [
     ("cmd", "echo 'rm /x' | bash"),
     ("cmd", 'echo a \\" & rm /x & rem "'),
     ("cmd", 'echo "a & rm /x'),
+    ("cmd", "echo a ^& rm /x & echo a | more"),
+    ("cmd", "echo a ^^^& rm /x | more"),
+    ("cmd", 'echo "a ^& rm /x" | more'),
+    ("cmd", "rem a /? & rm /x"),
+    ("cmd", 'rem "/?" & rm /x'),
+    ("cmd", "if 1==2 echo a else rm /x"),
+    ("bash", 'echo "${x:-\'}"; rm /x; echo "\'}"'),
+    ("bash", "x='rm /x'; echo \"$x\" > a; cat a"),
+    ("bash", "x='rm /x'; sh -c 'echo a'"),
+    ("powershell", "$c = 'rm /x'; iex 'echo a'; echo $c"),
 ]
 
 
@@ -495,11 +571,26 @@ def test_what_does_not_close_is_looked_at(anywhere, shell, line) -> None:
     assert any(command.startswith("rm /x") for command in _said(read)), read
 
 
+def test_sh_may_not_be_bash() -> None:
+    """It is dash in many systems, which knows no `$'...'`, `$[...]` nor `[[`."""
+    for line in (
+        'echo "${x:-\'}"; rm /x; echo "\'}"',
+        "echo $'a\\'; rm /x #'",
+        "echo $[1; rm /x ]",
+        "[[ a || rm /x ]]",
+    ):
+        assert _runs_it(line, "sh") and not _runs_it(line, "bash"), line
+    # One that only bash can read is what bash reads.
+    line = "echo $'it\\'s; rm /x'"
+    assert _commands(line, "sh") == _commands(line, "bash") == ["echo it's; rm /x"]
+
+
 def test_the_program_is_after_what_starts_it() -> None:
     for line in (
         "rm /x",
         "sudo -u web rm /x",
         "sudo -- rm /x",
+        "env -iS 'rm /x'",
         "env -i A=1 B='2 3' rm /x",
         "A=1 nohup nice -n 5 rm /x",
         "timeout -k 5 30s rm /x",

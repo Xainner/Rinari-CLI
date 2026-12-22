@@ -4,7 +4,7 @@
 leaves a `Run` for each command in it, in the order they start: its words as
 its program gets them, what it reads as far as the text says it, and whether
 what it prints goes on. What each shell does was checked against the real ones
-(bash 5.2, PowerShell 5.1 and 7, Windows 11's cmd).
+(bash 5.2, dash 0.5, PowerShell 5.1 and 7, Windows 11's cmd).
 """
 
 from __future__ import annotations
@@ -16,9 +16,10 @@ from collections.abc import Sequence
 ELSEWHERE = "$(...)"
 # Places inside places. A line with more is taken for one that never closes.
 _MAX_NESTED = 40
-_NOT_A_FILE = frozenset(
-    {"/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty", "nul", "nul:", "\\\\.\\nul"}
-)
+#: Names that a command writes to without writing any file.
+NOT_A_FILE = re.compile(r"/dev/(?:null|stdout|stderr|tty|fd/\d+)|nul:?|\\\\\.\\nul", re.IGNORECASE)
+#: What the `sh` of many systems, dash, reads in another way than bash.
+ONLY_BASH = re.compile(r"\$['\[]|\$\{[^}]*'|(?:^|[\s;&|(!])\[\[\s|(?<!\$)\(\(")
 
 # What may come before a program: the letters of its options that take a value,
 # and its long options that do.
@@ -81,7 +82,7 @@ def program_at(given: list[str], at: int = 0) -> int:
             at += 1
             if option == "--":
                 break
-            if name == "env" and (split := re.match(r"-S|--split-string=?", option)):
+            if name == "env" and (split := re.match(r"-[0iv]*S|--split-string=?", option)):
                 # `env -S "rm -rf x"`: the words to run, in one.
                 apart = split.end() == len(option)
                 text = "".join(given[at : at + 1]) if apart else option[split.end() :]
@@ -111,6 +112,7 @@ class Run:
     """A command while its line is read, or a group of them: `(a; b) > c`."""
 
     __slots__ = (
+        "again",
         "assigned",
         "feed",
         "files",
@@ -134,6 +136,7 @@ class Run:
         self.files: list[str] = []  # those its output goes to
         self.passes = False  # its output goes to one, a pipe or a command
         self.rest = ""  # what follows its program, as cmd gives it
+        self.again = False  # one more cmd would find other commands in it
 
     def says(self) -> list[str]:
         """What it prints, when the line says it."""
@@ -169,15 +172,23 @@ def _printed(given: list[str]) -> str:
 
 _C_PIECE = re.compile(r"(\\*)\"|[ \t]+|\\+|[^\\\" \t]+")
 _MSYS_SHELL = frozenset({"bash", "sh", "dash", "zsh", "ksh"})
+#: Others of Git's own on Windows; it has a `find` and a `sort` of its own too.
+MSYS_TOOLS = frozenset(
+    {"cp", "dd", "file", "find", "install", "ln", "mv", "rm", "shred", "sort", "tee", "touch"}
+)
 _MSYS_WORD = re.compile(r"(?:\"(?:[^\"\\]|\\[\s\S])*\"?|'[^']*'?|[^\s\"'])+")
 _MSYS_QUOTED = re.compile(r"\"((?:[^\"\\]|\\[\s\S])*)\"?|'([^']*)'?")
 
 
 def c_words(text: str, program: str = "") -> list[str]:
     """The words that a program makes of its command line on Windows."""
-    if program_name(program) in _MSYS_SHELL:
+    name = program_name(program)
+    if name in _MSYS_SHELL:
         return _msys_words(text)
-    found: list[str] = []
+    if name in MSYS_TOOLS and re.search("['{]", text):
+        found = [each for word in _msys_words(text) for each in _in_braces(word)]
+        return found + c_words(text) if name in ("find", "sort") else found
+    found = []
     word: list[str] | None = None
     quoted = False
     for piece in _C_PIECE.finditer(text):
@@ -206,6 +217,20 @@ def _msys_words(text: str) -> list[str]:
         return quoted[2] if quoted[1] is None else re.sub(r"\\([\"\\])", r"\1", quoted[1])
 
     return [_MSYS_QUOTED.sub(said, word) for word in _MSYS_WORD.findall(text)]
+
+
+def _in_braces(word: str) -> list[str]:
+    """`x{a,b}`, which is `xa` and `xb`."""
+    found: list[str] = []
+    left = [word]
+    while left and len(found) < 100:
+        word = left.pop(0)
+        if braces := _BRACES.search(word):
+            before, after = word[: braces.start()], word[braces.end() :]
+            left[:0] = [before + each + after for each in braces[0][1:-1].split(",")]
+        else:
+            found.append(word)
+    return found + left
 
 
 class Reader:
@@ -245,7 +270,7 @@ class Reader:
 
     def write(self, name: str, runs: Sequence[Run] = ()) -> None:
         """A redirection to a file, of the output of `runs`."""
-        if name and name.lower() not in _NOT_A_FILE:
+        if name and not NOT_A_FILE.fullmatch(name):
             self.outputs.append(name)
             for each in runs:
                 each.files.append(name)
@@ -343,9 +368,12 @@ class _Text:
 
 
 class _Posix(Reader):
+    bash = True
+
     def __init__(self, text: str, nested: int = 0) -> None:
         super().__init__(text.replace("\r", ""), nested)
-        self.closed = _IN_TWO_LINES.search(self.text) is None
+        # Git's bash does not see a `\r`; any other ends the line there.
+        self.closed = "\\\r" not in text and _IN_TWO_LINES.search(self.text) is None
         # The `<<EOF` whose text is still to come: the tag, whether it has
         # quotes, whether it is `<<-`, and what reads it.
         self._waiting: list[tuple[str, bool, bool, list[Run]]] = []
@@ -416,7 +444,8 @@ class _Posix(Reader):
                     self.at = empty.end()  # `name() { ...`
                     run.words.clear()
                 elif (
-                    run.words in ([], ["for"])
+                    self.bash
+                    and run.words in ([], ["for"])
                     and text.startswith("((", self.at)
                     and (end := self._arithmetic(self.at + 2))
                 ):
@@ -454,7 +483,7 @@ class _Posix(Reader):
                     self.plain = False
                     run.words.clear()
                     continue
-                if word == "[[":
+                if word == "[[" and self.bash:
                     self._test(run)
                     continue
                 if word in _OPENS or word in _BETWEEN:
@@ -709,7 +738,7 @@ class _Posix(Reader):
         text, start = self.text, self.at
         after = text[start + 1 : start + 2]
         self.at += 2
-        if after == "'" and not quoted:
+        if after == "'" and not quoted and self.bash:
             found = _ANSI_QUOTE.match(text, self.at)
             self.closed = self.closed and found is not None
             said = found[1] if found else text[self.at :]
@@ -727,16 +756,16 @@ class _Posix(Reader):
             word.add(text[start:end])
         elif after == "(" or (after == "{" and re.match(r"[\s|]", text[self.at : self.at + 1])):
             word.add(self._given(self._place(")" if after == "(" else "}")))
-        elif after and after in "{[":
+        elif after == "{" or (after == "[" and self.bash):
             if self._enter():
-                self._parameter("}" if after == "{" else "]")
+                self._parameter("}" if after == "{" else "]", quoted)
                 self.nested -= 1
             word.add(text[start : self.at])
         else:
             self.at = start + 1
             word.add("$")
 
-    def _parameter(self, closes: str) -> None:
+    def _parameter(self, closes: str, quoted: bool) -> None:
         """`${name#...}`, where quotes count even inside `"..."`; `$[...]`."""
         text, unused, depth = self.text, _Text(), 0
         while self.at < len(text):
@@ -744,10 +773,12 @@ class _Posix(Reader):
             if char == closes and not depth:
                 self.at += 1
                 return
-            if char == "'" and closes == "}":
+            if char == "'" and (self.bash or not quoted):
                 end = text.find("'", self.at + 1)
                 if end < 0:
                     break
+                # No `}` ends it there, but `$(...)` runs: `"${x:-'$(a)'}"`.
+                self._expanded(text[self.at + 1 : end])
                 self.at = end + 1
             elif char == '"':
                 self.at += 1
@@ -756,6 +787,9 @@ class _Posix(Reader):
                 self._backticks()
             elif char == "$":
                 self._dollar(unused)
+            elif char in "<>" and not quoted and text.startswith("(", self.at + 1):
+                self.at += 2
+                self._process(char, Run())
             else:
                 if closes == "]":
                     depth += (char == "[") - (char == "]")
@@ -830,6 +864,10 @@ class _Posix(Reader):
             else:
                 self._word(run)
         self.closed = False
+
+
+class _Dash(_Posix):
+    bash = False
 
 
 def _unquoted(quoted: re.Match[str]) -> str:
@@ -1177,28 +1215,38 @@ class _PowerShell(Reader):
 
 # -- cmd ---------------------------------------------------------------------
 
-_CMD_VALUE = r"(?:\"[^\"]*\"|[^\s\"=])+"
+# What it takes for a blank between two words, and a value.
+_CMD_GAP = r"[\s,;=]"
+_CMD_VALUE = r"(?:\"[^\"]*\"|\^.|[^\s\",;=^&|<>])+"
 _CMD_IF = re.compile(
-    rf"if\s*(?:/i\s*)?(?:not\s+)?(?:(?:exist|defined|errorlevel|cmdextversion)\s+{_CMD_VALUE}"
+    rf"if(?=[\s,;=/]){_CMD_GAP}*(?:/i{_CMD_GAP}+)?(?:not{_CMD_GAP}+)?"
+    rf"(?:(?:exist|defined|errorlevel|cmdextversion){_CMD_GAP}+{_CMD_VALUE}"
     rf"|{_CMD_VALUE}\s*==\s*{_CMD_VALUE}"
-    rf"|{_CMD_VALUE}\s+(?:equ|neq|lss|leq|gtr|geq)\s+{_CMD_VALUE})(?=[\s(])",
+    rf"|{_CMD_VALUE}{_CMD_GAP}+(?:equ|neq|lss|leq|gtr|geq){_CMD_GAP}+{_CMD_VALUE})(?=[\s(,;])",
     re.IGNORECASE,
 )
 _CMD_FOR = re.compile(
-    r"for\s+(?P<how>/[a-z]\s*)?(?:\"[^\"]*\"\s*|[^\s%\"(]+\s+)?%%?\S\s+in\s*\(", re.IGNORECASE
+    rf"for(?=[\s,;=/])(?P<how>(?:\"[^\"]*\"|[^\"&|<>])*?){_CMD_GAP}\^?%%?\S"
+    rf"{_CMD_GAP}+in{_CMD_GAP}*\(",
+    re.IGNORECASE,
 )
-_CMD_DO = re.compile(r"\)\s*do\b", re.IGNORECASE)
-_CMD_COMMENT = re.compile(r":|rem(?![\w.])", re.IGNORECASE)
-_CMD_ELSE = re.compile(r"else(?=[\s(])", re.IGNORECASE)
+_CMD_ITEMS = re.compile(
+    rf"((?:\"[^\"]*\"|\^.|[^)\"^])*)\){_CMD_GAP}*do(?=[\s,;=@(]|$)", re.IGNORECASE
+)
+_CMD_ELSE = re.compile(r"else(?=[\s,;=@(]|$)", re.IGNORECASE)
+# `rem /? & a` runs `a`, and `rem/x & a` too.
+_CMD_COMMENT = re.compile(r":|rem(?=[\s,;=(&|<>]|$)(?![\s,;=]*[^\s\"]*(?:/\?|\^))", re.IGNORECASE)
 _CMD_REDIRECT = re.compile(r"(?P<stream>\d)?(?P<how><<|<|>>?)(?P<merged>&\d)?")
 _CMD_TARGET = re.compile(r"[ \t;,=]*((?:\"[^\"]*\"?|\^[\s\S]|[^\s&|<>;,=()\"^])+)")
 _CMD_PLAIN = re.compile(r"[^\"^&|<>)]+")
+# What `^&` leaves is an `&` like any other.
+_CMD_ACTIVE = re.compile(r"(?:\"[^\"]*\"|\^[\s\S]|[^\"&|<>^])*[&|<>]")
 # `%x:"=%` takes the quotes off a value: what is quoted is not known then.
 _CMD_EXPANDS = re.compile(r"%[^%\s\"]+:[^%\"]*\"[^%]*%")
 # Its own verbs, whose name ends where a program's would go on.
 _CMD_OWN = re.compile(
     r"(?:assoc|break|call|cd|chdir|cls|color|copy|date|del|dir|echo|endlocal|erase|exit|ftype|goto"
-    r"|md|mkdir|mklink|move|path|pause|popd|prompt|pushd|rd|ren|rename|rmdir|set|setlocal|shift"
+    r"|md|mkdir|mklink|move|path|pause|popd|prompt|pushd|rd|rem|ren|rename|rmdir|set|setlocal|shift"
     r"|start|time|title|type|ver|verify|vol)(?=$|[\s,;=/\\:.(+\[\]\"])(?!\.(?:exe|com|bat|cmd)\b)",
     re.IGNORECASE,
 )
@@ -1242,6 +1290,8 @@ class _Cmd(Reader):
                 self.at += 1 + double
                 piped = char == "|" and not double
                 self.end(run, passes=piped)
+                if piped and run.first is not None:
+                    self._read_again(self.runs[run.first :])
                 if not piped:
                     first = len(self.runs)
                 run = Run((self.runs, first, len(self.runs)) if piped else feed)
@@ -1254,8 +1304,8 @@ class _Cmd(Reader):
                 self.closed = False
                 self.end(run)
                 run = Run(run.feed)
-            elif comment := _CMD_COMMENT.match(text, self.at):
-                self.comments.append(text[comment.start() :])
+            elif _CMD_COMMENT.match(text, self.at):
+                self.comments.append(text[self.at :])
                 self.at = len(text)
             elif char == "(":
                 self.at += 1
@@ -1264,11 +1314,16 @@ class _Cmd(Reader):
                 if self._enter():
                     self._commands(True, run.feed)
                     self.nested -= 1
+                for each in self.runs[run.first :]:  # `> x (echo a)`
+                    each.files += run.files
+                    each.passes = each.passes or run.passes
+                    each.reads = each.reads or run.reads
             elif condition := _CMD_IF.match(text, self.at):
                 self.at = condition.end()
-                self.plain = False
+                self.plain, feed = False, run.feed  # all that follows is in it
             elif loop := _CMD_FOR.match(text, self.at):
                 self._loop(loop)
+                feed = run.feed
             else:
                 self._simple(run, group)
         self.end(run)
@@ -1276,17 +1331,16 @@ class _Cmd(Reader):
 
     def _loop(self, loop: re.Match[str]) -> None:
         """`for %i in (...) do`: a list of words, or with `/f` a command."""
-        text = self.text
         self.plain = False
-        do = _CMD_DO.search(text, loop.end())
-        if do is None:
+        listed = _CMD_ITEMS.match(self.text, loop.end())
+        if listed is None:
             self.closed = False
-            self.at = len(text)
+            self.at = len(self.text)
             return
-        items = text[loop.end() : do.start()].strip()
-        self.at = do.end()
-        ran = re.fullmatch(r"'([^\n]*)'|`([^\n]*)`", items) if loop["how"] else None
-        inner = self._inside(re.sub(r"\^(.)", r"\1", ran[1] or ran[2] or "")) if ran else None
+        items = listed[1].strip()
+        self.at = listed.end()
+        ran = re.fullmatch(r"(['`])(\"?)([^\n]*)\2\1", items) if "/" in loop["how"] else None
+        inner = self._inside(re.sub(r"\^(.)", r"\1", ran[3])) if ran else None
         if inner is None:
             self.end(Run(words=["for", *c_words(items)]))
         else:
@@ -1343,20 +1397,29 @@ class _Cmd(Reader):
             self.at += 1
         self._split(run, "".join(given))
 
+    def _read_again(self, runs: Sequence[Run]) -> None:
+        """Another cmd is given these: in a pipe, with `start` or if it is a
+        batch file, as npm is. So `npm a ^& b` runs b."""
+        self.closed = self.closed and not any(run.again for run in runs)
+
     def _split(self, run: Run, text: str) -> None:
         """The words of one command. cmd's own verbs take them apart in their
         own way; any other program, in its own."""
+        run.again = _CMD_ACTIVE.match(text) is not None
+        apart = run.feed is not None
         while True:
             text = text.lstrip(" \t;,=@")
             own = _CMD_OWN.match(text)
             name = own[0].lower() if own else ""
             rest = text[len(name) :]
             if name == "start":  # in a window of its own
-                self.plain = False
+                self.plain, apart = False, True
                 rest = rest[_CMD_START.match(rest).end() :]
             if name not in ("call", "start") or not rest.strip():
                 break
             text = rest
+        if apart or not name:
+            self._read_again([run])
         if _CMD_ON_FILES.fullmatch(name):
             run.words = [name, *_cmd_arguments(rest)]
         elif name:
@@ -1366,6 +1429,8 @@ class _Cmd(Reader):
             name, rest = program[0].replace('"', ""), text[program.end() :]
             run.words = [name, *c_words(rest, name)]
             run.rest = rest
+            # `f^or`, or one written in a way that this does not know.
+            self.closed = self.closed and name.lower() not in ("if", "for", "else")
 
 
 def _cmd_arguments(text: str) -> list[str]:
@@ -1386,3 +1451,5 @@ def _cmd_arguments(text: str) -> list[str]:
 
 #: What reads a line, by the family its shell is of.
 READERS: dict[str, type[Reader]] = {"sh": _Posix, "powershell": _PowerShell, "cmd": _Cmd}
+#: And how a `sh` that is not bash does.
+OTHER_SH: type[Reader] = _Dash
