@@ -255,6 +255,9 @@ def test_the_history_is_bounded_and_keeps_what_may_still_be_needed(server, monke
     _row(server, task, "run_asks", "needs_you", finished_at=None)
     _row(server, task, "run_unseen", "failed", problem=True, result="Por qué falló")
     _row(server, task, "run_seen", "failed", problem=True, unseen=False, result="Ya visto")
+    _row(server, task, "run_before", "failed", problem=True)
+    db = server._services.ctx.db
+    db.execute("UPDATE scheduled_runs SET unseen = NULL WHERE id = 'run_before'")
     for run_id, state in (("run_going", "pending"), ("run_there", "delivered")):
         _row(server, task, run_id, "cancelled", result="Informe entero")
         _sent(server, task, run_id, status=state)
@@ -269,9 +272,10 @@ def test_the_history_is_bounded_and_keeps_what_may_still_be_needed(server, monke
     # The end of any of its runs is when a task's history is looked at.
     [skip] = server._schedule.tick(_due(server, task))
     kept = {"run_asks", "run_unseen", "run_going", "run_good", "run_last", "run_18", "run_19"}
-    assert _kept(server, task) == {skip, *kept}
+    # From before 0.4.6: whether it was seen is not known, and is not said.
+    assert _kept(server, task) == {skip, "run_before", *kept}
+    assert _found(server, task)["task"]["unseen_problems"] == 1
     # What stays has what it made and where it went, and what is gone left nothing behind.
-    db = server._services.ctx.db
     results = {row["run_id"] for row in db.query("SELECT run_id FROM scheduled_results")}
     assert results == {"run_other", "run_unseen", "run_going"}
     sent = [row["run_id"] for row in db.query("SELECT run_id FROM scheduled_deliveries")]

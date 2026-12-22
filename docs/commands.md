@@ -1288,7 +1288,8 @@ with the result they kept. Reading the runs is not seeing them: `schedule.seen
 {task_id}` (or `{run_id}`, for one) → `{task}` is a client saying that the owner was
 shown how they ended. Until then the task counts them in `unseen_problems`, and
 `schedule.changed` with `change: "seen"` tells the other clients. A run from before
-0.4.6 reads `unseen: false`. `schedule.runs {task_id, limit?, cursor?}` → `{runs,
+0.4.6 reads `unseen: false`: whether it was seen is not known, so one that ended in a
+problem is kept too, until then. `schedule.runs {task_id, limit?, cursor?}` → `{runs,
 next_cursor}` goes back to the first one there is (`next_cursor` null at the end). A
 result kept beside its run goes when the conversation it was made in is deleted.
 `schedule.get` gives in `stats` how the last 200 went, in numbers only: how each
@@ -5402,6 +5403,9 @@ card per turn (`checklist:{turn_id}`). The engine keeps it true:
   stays as it is (0.4.6: no longer made active again) until the model updates
   it with `checklist.update`, which makes it that turn's list, so a turn about
   something else neither takes it nor closes it;
+- a turn a scheduled task started keeps an open list as it was: it may mark the
+  steps it did, and a list of its own lasts only while it runs
+  (`schedule_continuity_v1`);
 - compaction keeps the items in the compact state's task lists.
 
 `session.checklist.get {session_id}` → `{checklist|null}` (null once cleared).

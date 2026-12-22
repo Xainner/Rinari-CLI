@@ -436,12 +436,14 @@ class ScheduleRepository:
     def prune(self, task_id: str, counted_from: float | None = None) -> None:
         """Drop the runs of a task past its last `KEEP_RUNS`, with what they made.
 
-        Never one in progress, one whose problem the owner has not seen, one whose result is
-        still on its way, the last that did something, the last ones that went well (the
-        next may go on from them) or, from `counted_from` on, the ones that count for the
-        limit of a day. The last as they were made: a clock set back changes nothing."""
+        Never one in progress, one whose problem the owner has not seen (of one from before
+        0.4.6 it is not known), one whose result is still on its way, the last that did
+        something, the last ones that went well (the next may go on from them) or, from
+        `counted_from` on, the ones that count for the limit of a day. The last as they were
+        made: a clock set back changes nothing."""
         rows = self._db.query(
-            f"SELECT id FROM scheduled_runs WHERE task_id = ? AND NOT {_ACTIVE} AND unseen = 0 "
+            f"SELECT id FROM scheduled_runs WHERE task_id = ? AND NOT {_ACTIVE} "
+            "AND COALESCE(unseen, problem) = 0 "
             "AND NOT (status = 'completed' AND trigger = 'schedule' "
             "AND COALESCE(started_at, 0) >= ?) "
             "AND NOT EXISTS (SELECT 1 FROM scheduled_deliveries "
@@ -479,7 +481,9 @@ class ScheduleRepository:
         one = " AND id = ?" if run_id else ""
         params = (task_id, run_id) if run_id else (task_id,)
         found = self._db.execute(
-            f"UPDATE scheduled_runs SET unseen = 0 WHERE task_id = ? AND unseen = 1{one}", params
+            "UPDATE scheduled_runs SET unseen = 0 "
+            f"WHERE task_id = ? AND COALESCE(unseen, problem) = 1{one}",
+            params,
         )
         return found.rowcount > 0
 

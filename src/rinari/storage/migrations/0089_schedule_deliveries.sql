@@ -47,12 +47,13 @@ ALTER TABLE scheduled_tasks ADD COLUMN use_last_result INTEGER NOT NULL DEFAULT 
 -- passed with nothing open to run them. waits and waited_s: how often and how long it
 -- waited for a permission. unseen: it ended in a problem the owner was not shown yet,
 -- so it is not dropped. A run from before says none of it, but for one that was skipped
--- as missed: that one time was.
+-- as missed: that one time was. Its unseen is NULL: whether the owner saw it is not
+-- known, so it is not told as unseen, and if it was a problem it is not dropped.
 ALTER TABLE scheduled_runs ADD COLUMN times INTEGER NOT NULL DEFAULT 1;
 ALTER TABLE scheduled_runs ADD COLUMN since REAL;
 ALTER TABLE scheduled_runs ADD COLUMN missed INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE scheduled_runs ADD COLUMN waits INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE scheduled_runs ADD COLUMN waited_s REAL NOT NULL DEFAULT 0;
-ALTER TABLE scheduled_runs ADD COLUMN unseen INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE scheduled_runs ADD COLUMN unseen INTEGER;
 
 UPDATE scheduled_runs SET missed = 1 WHERE status = 'skipped' AND reason = 'missed';
