@@ -160,7 +160,7 @@ class ChildSessions:
             worktree, same_folder_reason = self._worktree_for(root, isolation, title, working)
             if worktree is not None:
                 record = sessions.show(record.id)
-                record.current_cwd = str(worktree["path"])
+                record.current_cwd = str(worktree["cwd"])
                 repo.update(record)
             if record.project_root_snapshot == parent.project_root_snapshot:
                 # What her mother edited in that project is not the owner's
@@ -221,12 +221,7 @@ class ChildSessions:
         """
         if root is None or isolation == "same":
             return None, None
-        from rinari.agents.worktree_manager import (
-            TIMED_OUT,
-            WORKTREE_PARENT,
-            WorktreeError,
-            WorktreeManager,
-        )
+        from rinari.agents.worktree_manager import TIMED_OUT, WorktreeError, WorktreeManager
 
         code, inside = _git(root, "rev-parse", "--is-inside-work-tree")
         if code != 0 or inside != "true":
@@ -252,9 +247,16 @@ class ChildSessions:
                 raise ConflictError(exc.message) from exc
             logger.warning("child worktree unavailable: %s", exc.message)
             return None, "git_timeout" if exc.code == "GIT_TIMEOUT" else "worktree_failed"
-        self._exclude(root, f"{WORKTREE_PARENT}/")
         _code, base = _git(info.path, "rev-parse", "HEAD")
-        return {"path": info.path, "branch": info.branch, "base": base or None}, None
+        # A project that is a subfolder of its repository: the same one there.
+        code, prefix = _git(root, "rev-parse", "--show-prefix")
+        cwd = info.path / prefix if code == 0 else info.path
+        return {
+            "path": info.path,
+            "cwd": cwd if cwd.is_dir() else info.path,
+            "branch": info.branch,
+            "base": base or None,
+        }, None
 
     def _project_prefers_same(self, root: Path) -> bool:
         with contextlib.suppress(Exception):
@@ -277,28 +279,6 @@ class ChildSessions:
             )
         )
 
-    @staticmethod
-    def _exclude(root: Path, pattern: str) -> None:
-        """Worktrees live inside the project: git must not list them as new files."""
-        code, git_dir = _git(root, "rev-parse", "--git-common-dir")
-        if code != 0 or not git_dir:
-            return
-        path = Path(git_dir)
-        if not path.is_absolute():
-            path = root / path
-        exclude = path / "info" / "exclude"
-        with contextlib.suppress(OSError):
-            current = exclude.read_text(encoding="utf-8") if exclude.exists() else ""
-            if pattern not in current.splitlines():
-                exclude.parent.mkdir(parents=True, exist_ok=True)
-                exclude.write_text(
-                    current
-                    + ("" if current.endswith("\n") or not current else "\n")
-                    + pattern
-                    + "\n",
-                    encoding="utf-8",
-                )
-
     def _inherit_grants(
         self, parent_id: str, child_id: str, root: Path | None, worktree: dict | None
     ) -> None:
@@ -315,7 +295,7 @@ class ChildSessions:
                 # A folder of the mother is the same folder in the worktree.
                 with contextlib.suppress(ValueError, OSError):
                     relative = Path(target).resolve().relative_to(root.resolve())
-                    target = str(Path(worktree["path"]) / relative)
+                    target = str(Path(worktree["cwd"]) / relative)
             db.execute(
                 "INSERT INTO session_approval_grants "
                 "(session_id, capability, rule_id, target, project_id, granted_at) "
@@ -345,7 +325,7 @@ class ChildSessions:
         if worktree is not None:
             parts += [
                 "",
-                f"You work in your own git worktree at {worktree['path']} on branch "
+                f"You work in your own git worktree at {worktree['cwd']} on branch "
                 f"{worktree['branch']}, made from the last commit: uncommitted changes of the "
                 "main folder are not here. Work and run commands only inside it. Do not merge "
                 "the branch: the user decides that.",

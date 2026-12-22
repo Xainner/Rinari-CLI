@@ -993,11 +993,13 @@ PTY (Windows) `pty.start` devuelve `DEPENDENCY_ERROR` señalando `process.*`
 ## 21. Agents & Subagents
 
 ### Lifecycle
-- `agent.spawn`
-- `agent.status`
+- `agent.spawn`: trabaja en la misma carpeta que quien lo abre, o en una copia
+  propia (`use_worktree`) hecha del último commit de esa carpeta
+- `agent.status` y `agent.wait`: si el agente espera un permiso del usuario, el
+  resultado lo dice en `note` (no está atascado)
 - `agent.list`
-- `agent.wait`
-- `agent.cancel`
+- `agent.cancel`: un agente cancelado después de ese aviso deja su paso «sin
+  respuesta», y una ejecución programada termina bloqueada
 - `agent.result`
 
 ### Communication
@@ -1069,7 +1071,10 @@ PTY (Windows) `pty.start` devuelve `DEPENDENCY_ERROR` señalando `process.*`
   `passed` cuenta solo si, después de su última escritura, el turno miró lo
   que entregó (leyó un archivo que escribió, abrió o capturó una página
   local, validó un documento); si no, queda «declarado, no observado» y el
-  resultado trae `counts_as: declared` con el porqué.
+  resultado trae `counts_as: declared` con el porqué. Una comprobación hecha en
+  una copia del proyecto (un subagente con `use_worktree`, un chat hijo) es de
+  esa copia: el resultado trae `counts_as: copy` y no dice nada del proyecto
+  hasta que se fusione su rama.
 - `verify.evaluate` — evalúa el completion gate con la evidencia más
   reciente: `DONE | IMPLEMENTED_UNVERIFIED | PARTIAL | BLOCKED | FAILED`.
   Solo un pase es evidencia (`skipped` no); un fallo de cualquier tipo

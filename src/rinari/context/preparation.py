@@ -415,6 +415,7 @@ def prepare(service, ctx, request, caller, rebuild, emit, cancel):
             service.build_evidence(
                 ctx.session_id,
                 None if detached else record.project_root_snapshot,
+                None if detached else record.current_cwd,
             ),
         ).to_dict()
         reasons = contradictions(summary, CompactState.from_dict(state))

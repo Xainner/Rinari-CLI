@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from rinari.providers.adapters.base import DiscoveredModel
+from rinari.shared.copies import work_tree
 from rinari.storage.records import ModelRecord, ProviderRecord, SessionRecord
 
 
@@ -50,6 +51,7 @@ def model_dict(
 
 
 def session_dict(record: SessionRecord) -> dict[str, Any]:
+    work_root = work_tree(record.project_root_snapshot, record.current_cwd)
     return {
         "id": record.id,
         "kind": record.kind,
@@ -58,6 +60,8 @@ def session_dict(record: SessionRecord) -> dict[str, Any]:
         "project_root": record.project_root_snapshot,
         "created_cwd": record.created_cwd,
         "current_cwd": record.current_cwd,
+        # The tree of its project it works in: the project, or the copy a child has.
+        "work_root": str(work_root) if work_root is not None else None,
         "provider_id": record.provider_id,
         "model_id": record.model_id,
         "profile": record.profile_id,

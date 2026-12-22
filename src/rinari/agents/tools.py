@@ -95,6 +95,23 @@ def _agent_tools(host: AgentToolHost):
             origin="agents",
         )
 
+    # The agents this conversation was told that wait for the owner's approval.
+    told: set[str] = set()
+
+    def waits_for_owner(ctx, agent_ids) -> dict[str, str]:
+        """What a wait that ran out says of the agents whose step waits for the
+        owner's approval (up to an hour): «waiting» alone read as a stuck agent."""
+        asking = _asking(ctx, agent_ids)
+        told.update(asking)
+        if not asking:
+            return {}
+        return {
+            "note": (
+                f"{', '.join(asking)}: not stuck, waiting for the user to approve a step. Wait "
+                "for it again or go on with other work; if you cancel it, that step was not done."
+            )
+        }
+
     def wait(arguments, ctx):
         if "agent_ids" in arguments:
             ids = arguments["agent_ids"]
@@ -130,9 +147,10 @@ def _agent_tools(host: AgentToolHost):
                     for row in rows:
                         if row["result"] is not None:
                             orch.note_result_delivered(row["agent_id"])
-                    return ToolResult(
-                        ok=True, data={"agents": rows, "timed_out": not terminal}, origin="agents"
-                    )
+                    data = {"agents": rows, "timed_out": not terminal}
+                    if not terminal:
+                        data |= waits_for_owner(ctx, ids)
+                    return ToolResult(ok=True, data=data, origin="agents")
                 time.sleep(0.05)
         agent_id = str((arguments or {}).get("agent_id") or "")
         timeout = float((arguments or {}).get("timeout_s", 300) or 300)
@@ -148,7 +166,12 @@ def _agent_tools(host: AgentToolHost):
             if remaining <= 0:
                 return ToolResult(
                     ok=True,
-                    data={"agent_id": agent_id, "status": "waiting", "timed_out": True},
+                    data={
+                        "agent_id": agent_id,
+                        "status": "waiting",
+                        "timed_out": True,
+                        **waits_for_owner(ctx, [agent_id]),
+                    },
                     origin="agents",
                 )
             try:
@@ -163,7 +186,11 @@ def _agent_tools(host: AgentToolHost):
     def status(arguments, ctx):
         agent_id = str((arguments or {}).get("agent_id") or "")
         try:
-            data = orch.status(agent_id) if agent_id else orch.list()
+            data = (
+                {**orch.status(agent_id), **waits_for_owner(ctx, [agent_id])}
+                if agent_id
+                else orch.list()
+            )
         except Exception as exc:
             return _err(getattr(exc, "code", ""), str(exc))
         return ToolResult(ok=True, data=data, origin="agents")
@@ -199,8 +226,11 @@ def _agent_tools(host: AgentToolHost):
         agent_id = str((arguments or {}).get("agent_id") or "")
         if not agent_id:
             return _err(None, "agent_id required")
+        # Given up on while the owner had not answered it: that step stays one
+        # nobody answered. Cancelled for another reason, nobody needs the answer.
+        gave_up = agent_id in told and bool(_asking(ctx, [agent_id]))
         try:
-            cancelled = orch.cancel(agent_id, reason="coordinator")
+            cancelled = orch.cancel(agent_id, reason="unanswered" if gave_up else "coordinator")
         except Exception as exc:
             return _err(getattr(exc, "code", ""), str(exc))
         return ToolResult(
@@ -363,6 +393,16 @@ def _agent_tools(host: AgentToolHost):
             handler=synthesize,
         ),
     ]
+
+
+def _asking(ctx, agent_ids) -> list[str]:
+    """Those of these agents with an approval of theirs open."""
+    from rinari.agents.orchestrator import agent_session
+
+    check = getattr(getattr(ctx, "turn_state", None), "is_asking", None)
+    if not callable(check):
+        return []
+    return [str(i) for i in agent_ids if check(agent_session(ctx.session_id, str(i)))]
 
 
 def _owner_wrote(ctx) -> bool:

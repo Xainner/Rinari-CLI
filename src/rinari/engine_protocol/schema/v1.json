@@ -1192,6 +1192,12 @@
             "null"
           ]
         },
+        "work_root": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "git_branch": {
           "type": [
             "string",

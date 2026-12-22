@@ -382,13 +382,15 @@ class TurnState:
         # step was answered after all, or let through by what the owner allowed
         # since. `asking` is how many cards are open for each step.
         self.lapsed: dict[tuple[str, ...], str | None] = {}
-        self.asking: dict[tuple[str, ...], int] = {}
+        self.asking: dict[tuple[str, ...], list[str]] = {}
         self._settled: set[tuple[str, ...]] = set()
         # What the turn wrote and looked at, in order (2026-12 review): a
         # manual check counts as observed only when what the turn delivered
         # was looked at after its last write (`looked_since_last_write`).
         # Paths are normalized (`work_path`); `page` is the local page the
-        # browser last loaded this turn, None after a page on the web.
+        # browser last loaded this turn, None after a page on the web. A copy
+        # of the project that an agent works in is a tree of its own: what is
+        # done in it says nothing about the project, nor the other way round.
         self.written: set[str] = set()
         self.page: str | None = None
         # The blocker the model last gave verify.evaluate this turn (None once
@@ -397,10 +399,11 @@ class TurnState:
         # Its subagents note theirs here too, each from its own thread.
         self._lock = threading.Lock()
         self._step = 0
-        self._last_write = 0
-        # The last look at each (kind, target): a cap on the log forgot the
-        # look at what was delivered once enough other reads came after it.
-        self._looks: dict[tuple[str, str], int] = {}
+        # The last write in each tree (`copy_of`, "" for the project).
+        self._last_write: dict[str, int] = {}
+        # The last look at each (kind, target, tree): a cap on the log forgot
+        # the look at what was delivered once enough other reads came after it.
+        self._looks: dict[tuple[str, str, str], int] = {}
         # Commands that ended well, by text and folder: their step.
         self._runs: dict[tuple[str, str], int] = {}
 
@@ -413,19 +416,25 @@ class TurnState:
         while a message of the owner waits to be read: they are there."""
         return self.attended and session_id == self.owner_session and not self.owner_wrote.is_set()
 
-    def note_asked(self, step: tuple[str, ...]) -> None:
-        """A card opens for `step`; `note_closed` when it is gone."""
+    def note_asked(self, step: tuple[str, ...], who: str) -> None:
+        """A card opens for `step`, asked by the session `who`; `note_closed`
+        when it is gone."""
         with self._lock:
-            self.asking[step] = self.asking.get(step, 0) + 1
+            self.asking.setdefault(step, []).append(who)
 
-    def note_closed(self, step: tuple[str, ...]) -> None:
+    def note_closed(self, step: tuple[str, ...], who: str) -> None:
         with self._lock:
-            left = self.asking.get(step, 0) - 1
-            if left > 0:
-                self.asking[step] = left
-            else:
+            askers = self.asking.get(step, [])
+            if who in askers:
+                askers.remove(who)
+            if not askers:
                 self.asking.pop(step, None)
                 self._settled.discard(step)
+
+    def is_asking(self, who: str) -> bool:
+        """Whether a card of `who` waits for the owner's answer."""
+        with self._lock:
+            return any(who in askers for askers in self.asking.values())
 
     def note_answered(self, step: tuple[str, ...]) -> None:
         """The owner answered `step`, or it needed no answer: it no longer lapses,
@@ -437,7 +446,7 @@ class TurnState:
                 self.lapsed[step] = None
 
     def note_lapse(self, step: tuple[str, ...], told: str) -> None:
-        """Nobody answered `step` in time."""
+        """Nobody answered `step` in time, or before who asked was given up on."""
         with self._lock:
             self.lapsed[step] = None if step in self._settled else told
 
@@ -446,17 +455,24 @@ class TurnState:
         return AgentTurnState(self)
 
     def note_write(self, paths) -> None:
+        from rinari.shared.copies import copy_of
+
         paths = set(paths)
         with self._lock:
             self._step += 1
-            self._last_write = self._step
+            self._last_write.update(dict.fromkeys(map(copy_of, paths), self._step))
             self.written.update(paths)
 
-    def note_look(self, kind: str, target: str) -> None:
-        """`kind` file (a file read back) or page (a local page the browser showed)."""
+    def note_look(self, kind: str, target: str, folder: str | None = None) -> None:
+        """`kind` file (a file read back) or page (a local page the browser
+        showed). An address says nothing of whose page it is: it is of the tree
+        of `folder`, where who looked works."""
+        from rinari.shared.copies import copy_of
+
+        tree = copy_of(folder if "://" in target else target)
         with self._lock:
             self._step += 1
-            self._looks[(kind, target)] = self._step
+            self._looks[(kind, target, tree)] = self._step
 
     def note_run(self, command: str, cwd: str) -> None:
         """A command that ended well in `cwd`: exit 0, no failure in its output."""
@@ -466,29 +482,40 @@ class TurnState:
 
     def ran_since_last_write(self, command: str, cwd: str = "") -> bool:
         """Whether `command` (run in `cwd`), or a broader run of it, ended well
-        after the turn's last write."""
+        after the turn's last write in that tree."""
         import os
 
+        from rinari.shared.copies import copy_of
         from rinari.verify.gate import broader_command
 
+        tree = copy_of(cwd)
         with self._lock:
-            runs = [run for run, step in self._runs.items() if step > self._last_write]
+            last = self._last_write.get(tree, 0)
+            runs = [run for run, step in self._runs.items() if step > last]
         return any(
-            broader_command(text, folder, command, cwd, os.path.exists) for text, folder in runs
+            copy_of(folder) == tree and broader_command(text, folder, command, cwd, os.path.exists)
+            for text, folder in runs
         )
 
     def looked_since_last_write(self, root: str | None = None) -> bool:
-        """Whether the turn looked at what it delivered after its last write:
-        a file it wrote, read back; a local page (served on this machine, or a
-        page file it wrote or inside `root`). With no write seen, a look at
-        anything inside `root` counts. `root` is normalized as `work_path`."""
+        """Whether the turn looked at what it delivered in the tree of `root`
+        after its last write there: a file it wrote, read back; a local page
+        (served on this machine, or a page file it wrote or inside `root`).
+        With no write seen, a look at anything inside `root` counts. `root` is
+        normalized as `work_path`."""
         import os
 
+        from rinari.shared.copies import copy_of
+
         prefix = root.rstrip(os.sep) + os.sep if root else None
+        tree = copy_of(root)
         with self._lock:
-            looks = [look for look, step in self._looks.items() if step > self._last_write]
-            written = set(self.written)
-        for kind, target in looks:
+            last = self._last_write.get(tree, 0)
+            looks = [look for look, step in self._looks.items() if step > last]
+            written = {path for path in self.written if copy_of(path) == tree}
+        for kind, target, place in looks:
+            if place != tree:
+                continue
             inside = prefix is not None and (target + os.sep).startswith(prefix)
             if target in written or (kind == "page" and (inside or "://" in target)):
                 return True
@@ -509,7 +536,8 @@ class AgentTurnState:
     """The turn's state as one subagent sees it (2026-12 review).
 
     The turn's facts stay shared: what any agent wrote is the turn's writes,
-    and what it read, ran, presented or met from outside counts for the turn.
+    and what it read, ran, presented or met from outside counts for the turn
+    (in a copy of its own, for that copy: `TurnState` keeps each tree apart).
     What is the agent's own is kept here: the blocker it reported to
     verify.evaluate (a child neither sets nor clears its parent's), the page
     its own browser last loaded, the approval its turn pauses on (none: only

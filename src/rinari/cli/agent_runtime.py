@@ -46,6 +46,7 @@ from rinari.runtime.identity import load_active_soul, load_constitution, load_na
 from rinari.runtime.loopdetection import LoopDetector
 from rinari.runtime.model_caller import ModelCaller, SessionModelGateway
 from rinari.shared.clock import now_iso
+from rinari.shared.copies import work_tree
 from rinari.shared.errors import CancelledError, InvalidUsageError, RinariError
 from rinari.shared.redaction import Redactor
 from rinari.storage.records import (
@@ -871,7 +872,7 @@ def build_assembler_context(
         skills=skills_tuple,
         task_state=task_state,
         memory=_memory_text(services, root, record=record),
-        pinned_context=_pinned_context_text(services, record.id, root),
+        pinned_context=_pinned_context_text(services, record.id, root, record.current_cwd),
         environment=environment,
     )
 
@@ -1241,11 +1242,13 @@ def _memory_lines(services: ServiceContainer, record: SessionRecord) -> frozense
 
 
 def _pinned_context_text(
-    services: ServiceContainer, session_id: str, root: Path | None
+    services: ServiceContainer, session_id: str, root: Path | None, cwd: str | None = None
 ) -> str | None:
     """Pinned-context block (session pins); None when there are no pins."""
     try:
-        return services.retrieval.pinned_block(session_id, str(root) if root is not None else None)
+        return services.retrieval.pinned_block(
+            session_id, str(root) if root is not None else None, cwd
+        )
     except Exception:
         return None
 
@@ -1762,7 +1765,9 @@ def build_agent_session(
         ask_new_destinations=_ask_new_destinations(services, record),
         session_id=record.id,
         kind=record.kind,
-        cwd=root if root is not None else cwd,
+        # A child conversation with a copy of its own works there: its relative
+        # paths and its commands went to the project's folder.
+        cwd=_working_tree(record) or cwd,
         project_root=root,
         user_home=home,
         profile=profile,
@@ -2038,7 +2043,7 @@ def _build_orchestrator(
     # worktree is a write, so it never gets one (#5).
     writable = tool_ctx.profile is not PermissionProfile.READ_ONLY
     worktrees = (
-        WorktreeManager(root)
+        WorktreeManager(root, base=work_tree(root, tool_ctx.cwd))
         if (writable and root is not None and (root / ".git").exists())
         else None
     )
@@ -3136,8 +3141,15 @@ def _root_of(record: SessionRecord) -> Path | None:
     return Path(record.project_root_snapshot) if record.project_root_snapshot else None
 
 
+def _working_tree(record: SessionRecord) -> Path | None:
+    """Where this conversation works and what it is judged by: its project, or
+    its own copy of it (a child's)."""
+    root = _root_of(record)
+    return work_tree(root, record.current_cwd) if root is not None else None
+
+
 def _validation_ids(session: AgentSession) -> set[str]:
-    root = _root_of(session.record)
+    root = _working_tree(session.record)
     if root is None:
         return set()
     try:
@@ -3249,7 +3261,7 @@ def _required_evidence(session: AgentSession, turn_index: int) -> tuple[str, ...
 
 
 def _has_test_suite(session: AgentSession) -> bool:
-    root = _root_of(session.record)
+    root = _working_tree(session.record)
     if root is None:
         return True
     try:
@@ -3381,10 +3393,8 @@ def run_turn(
 def _record_branch(session: AgentSession, turn_id: str, source: str) -> None:
     """Remember the branch this work happened on (branch_tracking)."""
     record = session.record
-    if record.kind != "PROJECT" or not record.project_root_snapshot:
-        return
-    root = Path(record.project_root_snapshot)
-    if not root.is_dir():
+    root = _working_tree(record)
+    if record.kind != "PROJECT" or root is None or not root.is_dir():
         return
     from rinari.projects.branch_tracking import BranchTracker
 
@@ -3871,10 +3881,8 @@ def _finalize_turn(
     """
     services = session.services
     record = session.record
-    if record.kind != "PROJECT" or not record.project_root_snapshot:
-        return result
-    root = Path(record.project_root_snapshot)
-    if not root.is_dir():
+    root = _working_tree(record)
+    if record.kind != "PROJECT" or root is None or not root.is_dir():
         return result
     if callable(session.activity_sink):
         session.activity_sink("verification.started", {"record_ids": sorted(validation_ids)})

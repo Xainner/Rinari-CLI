@@ -903,6 +903,18 @@ action, app or folder asks again.
   publication asks. A grant kept «always» from before that names no folder,
   or one as wide as the home folder, asks once again.
 
+A conversation in a project works in one tree: the project's folder or, when it
+is a child with a copy of its own (a git worktree in the project's
+`.rinari-worktrees/`, made from its last commit), that copy. A session's
+`work_root` says which (`null` outside a project; `project_root` is always the
+project). Relative paths, commands, git, `workspace.dir.list`,
+`workspace.file.search`, `workspace.file.read`, `repo.status`, the checks and the
+completion gate of its turns are about that tree, and its subagents work there
+too. A subagent with `use_worktree` has a copy of its own, made from the last
+commit of the tree its mother works in. Opening the project in a terminal does
+not take a child out of its copy. Copies are never listed, searched or counted as
+part of the project.
+
 `workspace.file.resolve` (`session_id`, `path`, `turn_id`) authorizes a file
 exactly like `workspace.file.read` (session root, turn provenance, private
 paths) but never reads it as text: it returns `path`, `name`, `size`, `kind`
@@ -5408,6 +5420,12 @@ test. Until then its result says `counts_as: "declared"` and `why`.
 What `shell.exec` `verifies` and `rinari verify` record keeps counting as it
 does.
 
+A check is about the tree it ran in. One that ran in another copy of the project
+(a subagent's with `use_worktree`, a child's) says `counts_as: "copy"` and `why`:
+it passes or fails nothing of the project, and what is written or looked at there
+is not something the turn did in the project. Once that branch is merged, the
+check has to run there.
+
 A test is required only when the turn edited source code and the project has
 a test suite, the rule `verify.evaluate` applies with no `required_kinds`.
 
@@ -6269,8 +6287,12 @@ another PC. Conversations live in one; devices and chats are only windows.
   names one). That includes what a subagent stopped at its own limit was asking
   (its approval closes with `reason: "turn_cancelled"`), and not the same step
   answered on another card, yes or no, what the owner's later permissions let
-  through, nor what a subagent another agent cancelled was asking. The same
-  command in another folder, or a message to somebody else, is another step.
+  through, nor what a subagent another agent cancelled was asking, unless that
+  agent had been told that it waited for the owner (`agent.wait` and
+  `agent.status` say so in `note`): giving up on it then leaves its step without
+  an answer. The same command in another folder, a message to somebody else or
+  another control of a page (`browser.mutate: browser.click #pay`) is another
+  step.
   With nothing left it is an empty list, and a turn where no approval lapsed has
   no such field. A scheduled run with something in it ends `blocked`
   with the reason `nobody answered in time: <what it wanted>` (several,

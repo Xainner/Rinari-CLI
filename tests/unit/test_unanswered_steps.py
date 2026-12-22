@@ -15,6 +15,7 @@ from dataclasses import replace
 import httpx
 import pytest
 
+from rinari.browser import BrowserManager
 from rinari.policy.approvals import ApprovalEngine
 from rinari.policy.engine import PermissionProfile, PolicyEngine
 from rinari.policy.network import NetworkGuard, NetworkPolicy
@@ -108,6 +109,43 @@ def test_another_step_that_reads_the_same_does_not_stand_for_it(turn, tmp_path, 
     assert result.ok, result.error
     [left] = _unanswered(ctx)
     assert told in left and answers == []
+
+
+class _Page(BrowserManager):
+    """A browser that opens nothing and says it did."""
+
+    def __init__(self):
+        pass
+
+    def status(self):
+        return {"control_state": "user"}  # nobody looks for a human check
+
+    def click(self, target, **more):
+        return {"clicked": {"selector": more.get("selector")}}
+
+    def close_page(self, target):
+        return {"closed": target}
+
+
+@pytest.mark.parametrize("then", ["another", "never-asks", "the-same", "allowed-by-now"])
+def test_a_control_of_a_page_is_answered_by_itself(turn, then) -> None:
+    """Any later step in the browser stood for it, even one that needs no answer."""
+    runtime, ctx, answers = turn
+    ctx = replace(ctx, browser=_Page())
+    answers.append("expired")
+    result = runtime.execute("browser.click", {"selector": "#pay"}, ctx)
+    assert result.error.code is ToolErrorCode.APPROVAL_EXPIRED
+    if then == "never-asks":
+        assert runtime.execute("browser.tabs_close", {"target_id": "t1"}, ctx).ok
+    elif then == "allowed-by-now":
+        full = replace(ctx, profile=FULL, sandbox=FilesystemSandbox(ctx.cwd, unrestricted=True))
+        assert runtime.execute("browser.click", {"selector": "#pay"}, full).ok
+    else:
+        answers.append("y")
+        selector = "#pay" if then == "the-same" else "#close-notice"
+        assert runtime.execute("browser.click", {"selector": selector}, ctx).ok
+    left = [] if then in ("the-same", "allowed-by-now") else ["browser.mutate: browser.click #pay"]
+    assert _unanswered(ctx) == left and answers == []
 
 
 @pytest.mark.parametrize("answer", ["y", "n", "full-access"])

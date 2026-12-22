@@ -168,25 +168,27 @@ def _asked_step(tool, action, arguments: dict, ctx: ToolContext) -> tuple[str, .
     """Which step an approval is about: the same one when it is asked again, and
     not another with the same target (one command in two folders, two messages
     through one connector). A file is its path, a command its text, folder and
-    variables, and what is done on a screen the app or site it is done in, since
-    its controls are named anew at each look. Anything else is what it names.
+    variables, and what is done in an app of this computer that app, since its
+    controls are named anew at each look. Anything else is what it names.
     """
     capability, target = action.capability, str(action.target or "")
     if capability.startswith("fs."):
         return capability, _place(target, ctx.cwd)
     if capability == CAPABILITY_SHELL:
         return capability, target, _place(action.cwd, ctx.cwd), *action.env
-    if capability.startswith(("desktop.", "browser.")):
+    if capability.startswith("desktop."):
         return capability, str(action.grant_key or target)
     return capability, tool.name, json.dumps(_names(arguments), sort_keys=True, default=str)
 
 
-def _told_step(decision, action) -> str:
+def _told_step(tool, decision, action, arguments: dict) -> str:
     """How a step nobody answered is told, with its folder when the call names one."""
     facts = getattr(action, "mcp", None)
     target = decision.target or (facts.name if facts is not None else action.target)
     if not target:
-        return decision.capability
+        # What it does and to which control of a page, never what it writes there.
+        control = _names(str(arguments.get("selector") or ""))
+        target = " ".join(part for part in (tool.name, control) if part)
     where = f" ({action.cwd})" if action.capability == CAPABILITY_SHELL and action.cwd else ""
     return f"{decision.capability}: {target}{where}"
 
@@ -279,9 +281,9 @@ def _note_work(tool_name: str, arguments: dict, ctx: ToolContext, result=None) -
     elif tool_name in _PAGE_LOADS:
         state.page = _local_page(arguments.get("url"), ctx)
         if state.page:
-            state.note_look("page", state.page)
+            state.note_look("page", state.page, work_path(str(ctx.cwd or ""), None))
     elif tool_name in _PAGE_LOOKS and state.page:
-        state.note_look("page", state.page)
+        state.note_look("page", state.page, work_path(str(ctx.cwd or ""), None))
 
 
 def _local_page(url: object, ctx: ToolContext) -> str | None:
@@ -766,7 +768,7 @@ class ToolRuntime:
             if decision.action is PolicyAction.ASK:
                 recheck = self._recheck(tool, action, ctx)
                 step = _asked_step(tool, action, arguments, ctx)
-                turn.note_asked(step)
+                turn.note_asked(step, ctx.session_id)
                 try:
                     granted, ctx = self._request_approval(
                         tool,
@@ -778,19 +780,19 @@ class ToolRuntime:
                         grant_target=getattr(action, "grant_key", None) or decision.grant_target,
                     )
                 except CancelledError:
-                    # A subagent has less time than an approval waits: cut at its limit,
-                    # its step is one nobody answered. Cut by somebody, nobody needs the
-                    # answer.
-                    if getattr(ctx.cancellation, "reason", "") == "timeout":
-                        turn.note_lapse(step, _told_step(decision, action))
+                    # A subagent has less time than an approval waits, and who started
+                    # it may give up on it before: its step is one nobody answered.
+                    # Cut by the owner, nobody needs the answer.
+                    if getattr(ctx.cancellation, "reason", "") in ("timeout", "unanswered"):
+                        turn.note_lapse(step, _told_step(tool, decision, action, arguments))
                     raise
                 else:
                     if granted is None:
-                        turn.note_lapse(step, _told_step(decision, action))
+                        turn.note_lapse(step, _told_step(tool, decision, action, arguments))
                     else:
                         turn.note_answered(step)
                 finally:
-                    turn.note_closed(step)
+                    turn.note_closed(step, ctx.session_id)
                 if granted is None:
                     paused = getattr(ctx.turn_state, "unanswered", None) is not None
                     return self._error(

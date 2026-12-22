@@ -93,6 +93,11 @@ class AgentResult:
         return self.status in _SUCCESS_STATES
 
 
+def agent_session(session_id: str, agent_id: str) -> str:
+    """The id a subagent's own work goes by (its context, its browser, its files)."""
+    return f"{session_id}-{agent_id}"
+
+
 @dataclass
 class SubagentRunSpec:
     agent_id: str
@@ -113,6 +118,10 @@ class SubagentRunSpec:
     parent_budget: Any | None = None
     # The turn that started it (TurnState): the agent works with its facts.
     turn_state: Any | None = None
+
+    @property
+    def agent_session(self) -> str:
+        return agent_session(self.session_id, self.agent_id)
 
 
 class SubagentRunner(Protocol):

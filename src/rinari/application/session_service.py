@@ -22,6 +22,7 @@ from rinari.context.compact_state import remap_compact_state
 from rinari.policy.engine import PermissionProfile, normalize_profile
 from rinari.projects.detector import ProjectDetection, detect_project
 from rinari.shared.clock import now_iso
+from rinari.shared.copies import own_copy
 from rinari.shared.errors import (
     AuthenticationRequiredError,
     ConflictError,
@@ -249,7 +250,10 @@ class SessionService:
                 (
                     s
                     for s in self._ctx.session_repo.list(kind=SESSION_KIND_PROJECT, limit=100)
-                    if s.project_root_snapshot == root_str and s.state == SESSION_STATE_ACTIVE
+                    if s.project_root_snapshot == root_str
+                    and s.state == SESSION_STATE_ACTIVE
+                    # Who opens this folder does not mean a copy a child works in.
+                    and own_copy(root_str, s.current_cwd) is None
                 ),
                 None,
             )
@@ -338,7 +342,8 @@ class SessionService:
             return self.start(cwd or Path.cwd())
 
         record, report = self._reconciler().reconcile(record)
-        if cwd is not None:
+        # A child conversation works in its own copy, wherever it is opened from.
+        if cwd is not None and own_copy(record.project_root_snapshot, record.current_cwd) is None:
             record.current_cwd = str(Path(cwd).expanduser().resolve())
         now = self._now()
         record.updated_at = now

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from rinari.shared.copies import copy_of, work_tree
 from rinari.tools.definition import (
     RISK_LOW,
     SIDE_EFFECT_LOCAL_REVERSIBLE,
@@ -48,6 +49,14 @@ def _root(ctx: ToolContext) -> Path | None:
     return Path(root).resolve()
 
 
+def _tree(ctx: ToolContext, folder: str | Path | None = None) -> Path | None:
+    """The tree a check in `folder` (or where the caller works) is about: the
+    project, or a copy of it. A subagent's checks in its own copy counted for
+    the project, whose tests could be failing (2026-12 review)."""
+    root = _root(ctx)
+    return work_tree(root, ctx.cwd, folder).resolve() if root is not None else None
+
+
 def _classify_evidence(input: dict) -> ClassifiedAction:
     """Validation evidence goes to Rinari's own records, never the workspace:
     a read-only REVIEW records what it ran like any other mode."""
@@ -69,7 +78,7 @@ def _as_str_list(value, *, max_items: int = 200) -> list[str] | None:
 
 def verify_record(input: dict, ctx: ToolContext) -> ToolResult:
     service = _service(ctx)
-    root = _root(ctx)
+    root = _tree(ctx)
     if service is None or root is None:
         return _fail(ToolErrorCode.DEPENDENCY_ERROR, "verification service unavailable")
     kind = input.get("kind")
@@ -184,12 +193,13 @@ def record_command_evidence(
     `unfinished`: it proves nothing either way. The completion gate reads a pass's
     output with the same checks as any other record (`gate.is_false_success`):
     «0 passed» or a FAILED line still counts as a failure. A later change to
-    the workspace makes it stale, as it does any evidence.
+    the workspace makes it stale, as it does any evidence. A run in a copy of
+    the project is evidence about that copy, and says so to who works elsewhere.
     """
     from rinari.verify.gate import detect_failure_markers, detect_zero_run, is_false_success
 
     service = _service(ctx)
-    root = _root(ctx)
+    root = _tree(ctx, cwd)
     if service is None or root is None:
         return {"recorded": False, "why": "this session keeps no validation evidence"}
     out = stdout[-_STDOUT_TAIL:].rstrip()
@@ -238,6 +248,13 @@ def record_command_evidence(
         markers = detect_failure_markers(text) or (["nothing ran"] if detect_zero_run(text) else [])
         evidence["counts_as"] = "failed"
         evidence["why"] = f"the output shows {', '.join(markers[:3])}"
+    if copy_of(root) and root != _tree(ctx):
+        evidence["counts_as"] = "copy"
+        said = f"{evidence['why']}; " if evidence.get("why") else ""
+        evidence["why"] = (
+            f"{said}it ran in a copy of the project, so it says nothing about the project: "
+            "once that branch is merged, run it there"
+        )
     return evidence
 
 
@@ -266,7 +283,7 @@ def verify_plan(input: dict, ctx: ToolContext) -> ToolResult:
 
 def verify_evaluate(input: dict, ctx: ToolContext) -> ToolResult:
     service = _service(ctx)
-    root = _root(ctx)
+    root = _tree(ctx)
     if service is None or root is None:
         return _fail(ToolErrorCode.DEPENDENCY_ERROR, "verification service unavailable")
     kinds = _as_str_list(input.get("required_kinds"), max_items=10)

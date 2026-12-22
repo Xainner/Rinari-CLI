@@ -19,6 +19,7 @@ from pathlib import Path
 
 from rinari.application.context import AppContext
 from rinari.shared.clock import now_iso
+from rinari.shared.copies import work_tree
 
 _PIN_FILE_MAX_CHARS = 4096
 _PIN_FILE_MAX_LINES = 40
@@ -139,8 +140,11 @@ class ContextRetrievalService:
 
     # -- prompt segment ------------------------------------------------------------------
 
-    def pinned_block(self, session_id: str | None, project_root: str | None) -> str | None:
-        """Render pinned items for the `pinned-context` segment (bounded)."""
+    def pinned_block(
+        self, session_id: str | None, project_root: str | None, cwd: str | None = None
+    ) -> str | None:
+        """Render pinned items for the `pinned-context` segment (bounded). Files are
+        those of the tree of the project that who works in `cwd` works in."""
         if not session_id:
             return None
         pins = self.pins.list(session_id)
@@ -148,7 +152,7 @@ class ContextRetrievalService:
             return None
         entries: list[str] = []
         for pin in pins:
-            body = self._render_pin(pin, project_root, session_id)
+            body = self._render_pin(pin, project_root, session_id, cwd)
             if body:
                 label = pin["label"] or pin["pin_ref"]
                 entries.append(f"[{pin['source']}:{label}]\n{body}")
@@ -244,7 +248,9 @@ class ContextRetrievalService:
 
     # -- pin rendering --------------------------------------------------------------------
 
-    def _render_pin(self, pin: dict, project_root: str | None, session_id: str) -> str | None:
+    def _render_pin(
+        self, pin: dict, project_root: str | None, session_id: str, cwd: str | None = None
+    ) -> str | None:
         source, ref = pin["source"], pin["pin_ref"]
         if source == "memory":
             row = None
@@ -277,7 +283,7 @@ class ContextRetrievalService:
         if source in ("file", "symbol"):
             if not project_root:
                 return None
-            root = Path(project_root)
+            root = work_tree(project_root, cwd) or Path(project_root)
             if source == "file":
                 target = root / ref
                 if not target.is_file():

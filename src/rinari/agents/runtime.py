@@ -22,6 +22,7 @@ from rinari.policy.engine import PermissionProfile, PolicyEngine
 from rinari.runtime.agent import AgentContext, AgentLoop
 from rinari.runtime.budget import BudgetMeter, TurnBudgetLimits
 from rinari.runtime.cancellation import CancellationToken
+from rinari.shared.copies import work_tree
 from rinari.shared.errors import CancelledError
 from rinari.tools.native import all_native_tools
 from rinari.tools.registry import ToolRegistry
@@ -260,7 +261,7 @@ class _SubagentRunner:
         )
         base = self._assembler_base(spec, definition, tool_ctx.cwd, registry)
         context = AgentContext(
-            session_id=f"{spec.session_id}-{spec.agent_id}",
+            session_id=spec.agent_session,
             # The model this agent really calls: its measurements carry it, and
             # an empty one made every child measurement unattributable.
             model_ref=str(
@@ -463,7 +464,8 @@ class _SubagentRunner:
 
         definition = spec.definition
         worktree_path: Path | None = spec.worktree.path if spec.worktree else None
-        cwd = worktree_path or (spec.project_root or parent_ctx.cwd)
+        # Of a child conversation with a copy of its own: there, like its parent.
+        cwd = worktree_path or work_tree(spec.project_root, parent_ctx.cwd) or parent_ctx.cwd
         rank = {
             PermissionProfile.READ_ONLY: 0,
             PermissionProfile.WORKSPACE: 1,
@@ -526,7 +528,7 @@ class _SubagentRunner:
         from rinari.tools.activity import activity_output_sink
 
         browser = BrowserManager(
-            session_id=f"{spec.session_id}-{spec.agent_id}",
+            session_id=spec.agent_session,
             home_root=(parent_ctx.user_home or parent_ctx.artifact_root) / ".rinari",
         )
         # The turn that started it: the context the session was built with has none.
@@ -535,7 +537,7 @@ class _SubagentRunner:
             parent_ctx,
             # Tool output spills use this ID as a directory component.
             # Keep it aligned with the browser's portable child namespace.
-            session_id=f"{spec.session_id}-{spec.agent_id}",
+            session_id=spec.agent_session,
             # The turn's facts, with what is only its own (`AgentTurnState`).
             turn_state=parent_state.for_agent()
             if hasattr(parent_state, "for_agent")

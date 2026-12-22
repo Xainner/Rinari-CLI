@@ -38,6 +38,7 @@ from rinari.engine_protocol.messages import event
 from rinari.policy.approvals import ApprovalGrant, GrantScope
 from rinari.schedule.rules import CATCH_UP_WINDOW_S, SCHEDULER_TICK_S
 from rinari.schedule.service import MAX_PER_DAY, RESULT_PLACEHOLDER, ScheduledTaskError
+from rinari.shared.copies import COPIES_DIR
 from rinari.shared.errors import NotFoundError
 
 if TYPE_CHECKING:
@@ -1211,7 +1212,7 @@ class ScheduleRunner:
 
 #: A watched folder is fingerprinted by at most this many entries.
 MAX_WATCHED_FILES = 5000
-_SKIPPED_DIRS = {".git", "node_modules", "__pycache__", ".venv"}
+_SKIPPED_DIRS = {".git", "node_modules", "__pycache__", ".venv", COPIES_DIR}
 
 
 def folder_scan(folder: Path) -> tuple[str, bool]:

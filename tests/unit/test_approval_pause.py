@@ -431,6 +431,40 @@ def test_a_permission_that_lapsed_and_was_answered_later_does_not_block_the_run(
     assert not _read_as_unanswered(services, run)
 
 
+def test_a_mother_that_gives_up_on_an_unanswered_subagent_ends_blocked(
+    server, services, tmp_path, monkeypatch
+) -> None:
+    """Her wait ran out long before the approval would: she is told what the
+    subagent waits for, and cancelling it leaves that step asked and not done."""
+    monkeypatch.setattr(turns_module, "APPROVAL_TIMEOUT_S", 60)
+    outside, asked = _outside(tmp_path), threading.Event()
+
+    def once_it_asks():
+        assert asked.wait(20)
+        return _calls(ToolCall("wait1", "agent.wait", {"agent_id": "agt_001", "timeout_s": 0.3}))
+
+    give_up = _calls(ToolCall("stop1", "agent.cancel", {"agent_id": "agt_001"}))
+    model = _MotherAndChild(
+        [_delegate(), once_it_asks, give_up, _answer(), _answer()],
+        [_calls(_write("c1", outside))],
+    )
+    run = _scheduled(
+        server,
+        monkeypatch,
+        model,
+        lambda evt: asked.set() if evt["event"] == "approval.requested" else None,
+    )
+    assert run["status"] == "blocked" and not outside.exists()
+    assert run["reason"].startswith("nobody answered in time: ") and "note.txt" in run["reason"]
+    assert _read_as_unanswered(services, run)
+    [waited] = [
+        message.content
+        for message in services.ctx.message_repo.list(run["session_id"])
+        if message.tool_call_id == "wait1"
+    ]
+    assert '"waiting"' in waited and "waiting for the user to approve a step" in waited
+
+
 def test_a_subagent_its_mother_cancelled_left_no_permission_unanswered(
     server, services, tmp_path, monkeypatch
 ) -> None:

@@ -5,7 +5,8 @@ AGENTS.md section 19). Each writer runs in `git worktree` under
 `<root>/.rinari-worktrees/<branch>` on branch `rinari/<agent>-<n>`; the
 manager commits the writer's change, extracts the patch + changed files,
 attempts the merge into the main worktree, and reports conflicts. The main
-coordinator integrates; the manager also cleans up when told.
+coordinator integrates; the manager also cleans up when told. What is done in
+one says nothing about the project until then (`shared/copies.py`).
 """
 
 from __future__ import annotations
@@ -17,9 +18,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from rinari.projects._git_process import run_git
+from rinari.shared.copies import COPIES_DIR, COPIES_PREFIX
 
-WORKTREE_PARENT = ".rinari-worktrees"
-BRANCH_PREFIX = "rinari/"
+WORKTREE_PARENT = COPIES_DIR
+BRANCH_PREFIX = f"{COPIES_PREFIX}/"
 
 
 class WorktreeError(Exception):
@@ -68,8 +70,11 @@ def _slugify(text: str) -> str:
 
 
 class WorktreeManager:
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, *, base: Path | None = None) -> None:
+        """`base`: the tree whose last commit a copy starts from, when it is not
+        the project (a child conversation's own copy)."""
         self.root = Path(root)
+        self.base = Path(base) if base is not None else self.root
 
     # -- lifecycle -------------------------------------------------------------
 
@@ -86,14 +91,33 @@ class WorktreeManager:
         parent = wt_path.parent
         parent.mkdir(parents=True, exist_ok=True)
         code, out, err = _run_git(
-            self.root,
-            ["worktree", "add", "-b", branch, str(wt_path)],
+            self.base,
+            ["worktree", "add", "-b", branch, str(wt_path.absolute())],
         )
         if code == TIMED_OUT:
             raise WorktreeError("GIT_TIMEOUT", f"worktree add did not finish: {err}")
         if code != 0:
             raise WorktreeError("WORKTREE_FAILED", f"worktree add failed: {err or out}")
+        self._exclude(f"{WORKTREE_PARENT}/")
         return WorktreeInfo(path=wt_path, branch=branch)
+
+    def _exclude(self, pattern: str) -> None:
+        """The copies live inside the project: git must not list them as new files."""
+        code, out, _ = _run_git(self.root, ["rev-parse", "--git-common-dir"], timeout=15)
+        if code != 0 or not out.strip():
+            return
+        exclude = self.root / out.strip() / "info" / "exclude"
+        with contextlib.suppress(OSError):
+            current = exclude.read_text(encoding="utf-8") if exclude.exists() else ""
+            if pattern not in current.splitlines():
+                exclude.parent.mkdir(parents=True, exist_ok=True)
+                exclude.write_text(
+                    current
+                    + ("" if current.endswith("\n") or not current else "\n")
+                    + pattern
+                    + "\n",
+                    encoding="utf-8",
+                )
 
     def remove(self, info: WorktreeInfo, *, force: bool = False) -> bool:
         args = ["worktree", "remove", str(info.path)]

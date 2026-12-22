@@ -17,6 +17,7 @@ from rinari.context import compact_state, engine, tokens
 from rinari.models.types import ChatMessage
 from rinari.prompts.assembler import PromptAssembler
 from rinari.runtime.agent import AgentContext
+from rinari.shared.copies import own_copy
 from rinari.storage.records import SessionEventRecord
 from rinari.verify.records import VALIDATION_KINDS
 
@@ -36,7 +37,11 @@ class ContextService:
 
     # -- evidence -----------------------------------------------------------
 
-    def build_evidence(self, session_id: str, project_root: str | None) -> dict:
+    def build_evidence(
+        self, session_id: str, project_root: str | None, cwd: str | None = None
+    ) -> dict:
+        """`cwd`: where the conversation works. In a copy of its own, what was
+        validated there is what holds for it."""
         evidence: dict = {}
         if project_root:
             tasks = self._ctx.task_repo.list(project_root)
@@ -51,10 +56,12 @@ class ContextService:
             evidence["tasks_blocked"] = [
                 t["title"] or t["id"] for t in tasks if t.get("status") == "blocked"
             ]
+            copy = own_copy(project_root, cwd)
+            tree = str(copy.resolve()) if copy is not None else project_root
             validations: list[str] = []
             blockers: list[str] = []
             for kind in VALIDATION_KINDS[:MAX_VALIDATION_KINDS]:
-                latest = self._ctx.validation_repo.latest(project_root, kind)
+                latest = self._ctx.validation_repo.latest(tree, kind)
                 if latest is None:
                     continue
                 line = f"{kind}: {latest['result']}"
@@ -140,7 +147,9 @@ class ContextService:
         record = self._ctx.session_repo.get(session_id)
         project_root = record.project_root_snapshot if record is not None else None
         state = compact_state.extract_from_history(tuple(history))
-        evidence = self.build_evidence(session_id, project_root)
+        evidence = self.build_evidence(
+            session_id, project_root, record.current_cwd if record is not None else None
+        )
         if record is not None and record.model_id:
             provider = self._ctx.provider_repo.get(record.provider_id)
             provider_alias = provider.alias if provider is not None else ""

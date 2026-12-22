@@ -29,6 +29,7 @@ from rinari.application.context import AppContext
 from rinari.application.project_service import ProjectService
 from rinari.projects.branch_tracking import BranchTracker
 from rinari.projects.worktree import snapshot_worktree
+from rinari.shared.copies import work_tree
 from rinari.skills.manifest import SkillManifest
 from rinari.skills.service import SkillService
 from rinari.storage.records import SessionRecord
@@ -166,7 +167,8 @@ class ResumeReconciler:
     def _git_branch(self, record: SessionRecord, root: Path | None, root_exists: bool) -> Finding:
         if record.kind != _KIND_PROJECT or root is None or not root_exists:
             return Finding("git-branch", OK, "no project root to compare")
-        change = BranchTracker(self._ctx.db, self._ctx.clock).transition(root)
+        tree = work_tree(root, record.current_cwd)
+        change = BranchTracker(self._ctx.db, self._ctx.clock).transition(tree)
         if change is None:
             return Finding("git-branch", OK, "branch unchanged since the last work here")
         reference = (

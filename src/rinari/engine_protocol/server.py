@@ -62,6 +62,7 @@ from rinari.memory.forgotten import starts_turn
 from rinari.models.router import ModelRouter
 from rinari.projects.detector import is_home_root
 from rinari.projects.git_head import HEADS
+from rinari.shared.copies import COPIES_DIR, work_tree
 from rinari.shared.errors import (
     ConflictError,
     InvalidUsageError,
@@ -3571,15 +3572,26 @@ class EngineServer:
         if not isinstance(query, str) or not isinstance(limit, int) or isinstance(limit, bool):
             raise EngineProtocolError(INVALID_PARAMS, "Invalid query or limit.")
         record = self._services.sessions.show(session_id)
-        root = Path(record.project_root_snapshot or record.current_cwd).resolve()
+        root = work_tree(record.project_root_snapshot, record.current_cwd)
+        root = (root or Path(record.current_cwd)).resolve()
         needle = query.strip().lower()
-        ignored = {".git", "node_modules", "target", "dist", "build", ".venv", "__pycache__"}
+        ignored = {
+            ".git",
+            "node_modules",
+            "target",
+            "dist",
+            "build",
+            ".venv",
+            "__pycache__",
+            COPIES_DIR,
+        }
         matches: list[dict[str, Any]] = []
         try:
             for path in root.rglob("*"):
-                if any(part in ignored for part in path.parts) or not path.is_file():
+                inside = path.relative_to(root)
+                if any(part in ignored for part in inside.parts) or not path.is_file():
                     continue
-                relative = path.relative_to(root).as_posix()
+                relative = inside.as_posix()
                 if needle and needle not in relative.lower():
                     continue
                 if _is_supported_text_file(path):
