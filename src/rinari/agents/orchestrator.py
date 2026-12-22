@@ -79,6 +79,7 @@ CANCEL_GRACE_S = 10.0
 _FAILING = r"(?:fail(?:s|ed|ing|ures?)?|errors?)\b"
 _NONE_OF_THEM = (
     rf"\b(?:0|zero|no|none|nothing|without)\b(?:\s+[\w']+){{0,2}}?\s+{_FAILING}",
+    rf"\bnone\s+of\s+(?:[\w']+\s+){{0,4}}{_FAILING}",
     rf"\b{_FAILING}\W+(?:0|zero|none)\b",
     r"\b0\s+(?:pass|skip)(?:p?ed)?\b",
     r"\b(?:pass|skip)(?:p?ed)?\W+0\b",

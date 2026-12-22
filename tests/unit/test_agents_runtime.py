@@ -515,6 +515,8 @@ def test_a_run_that_finished_with_a_failed_check_is_not_ok():
         ("passed, no failed tests", "passed"),
         ("all tests passed; none failed", "passed"),
         ("passed without failures", "passed"),
+        ("passed: none of the 8 tests failed", "passed"),
+        ("none of the tests failed", "not_reported"),
         ("8 passed, 0 errors", "passed"),
         ("error handling tests passed", "passed"),
         ("errors: 0, passed: 8", "passed"),
