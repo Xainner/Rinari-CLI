@@ -230,6 +230,13 @@ class ScheduleRunner:
         here, once. Their row says so before the event, so a later start finds
         nothing to tell."""
         self._recovered = True
+        # Sent again by the owner when the Engine stopped. Looked for before the runs
+        # below, which may end meanwhile and would pass for one of these.
+        for run_id in {row["run_id"] for row in self._repo.pending_deliveries()}:
+            run = self._repo.run(run_id)
+            task = self._repo.get(run["task_id"]) if run else None
+            if run is not None and task is not None and run["status"] in _ENDED:
+                self._apart(self._resume, task, run_id)
         for run in self._repo.unfinished_runs():
             if run["session_id"] in self._live:
                 continue
@@ -248,12 +255,6 @@ class ScheduleRunner:
                 self._apart(self._resume, task, run["id"])
             else:
                 self._finish(task, run["id"], "failed", reason=ENGINE_RESTARTED)
-        for run_id in {row["run_id"] for row in self._repo.pending_deliveries()}:
-            # Sent again by the owner when the Engine stopped.
-            run = self._repo.run(run_id)
-            task = self._repo.get(run["task_id"]) if run else None
-            if run is not None and task is not None and run["status"] in _ENDED:
-                self._apart(self._resume, task, run_id)
 
     @staticmethod
     def _apart(work: Any, *args: Any) -> None:

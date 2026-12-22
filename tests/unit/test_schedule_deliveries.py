@@ -313,6 +313,39 @@ def test_a_send_cut_by_a_restart_is_unknown_and_told_once(server, connector) -> 
     assert [tool for tool, _ in connector.calls] == ["search", "send"]
 
 
+def test_a_run_that_ends_while_the_next_start_looks_for_more_is_not_told_again(
+    server, connector, monkeypatch
+) -> None:
+    """Its send, cut, was settled apart; found ended by then, it was taken for one the
+    owner had sent again."""
+    task = _digest(server)
+    connector.fails = [SystemExit()]
+    _worked(server, task)
+    [run] = server._services.schedules.runs(task["id"])
+    runner, repo = server._schedule, server._services.ctx.schedule_repo
+    looked = threading.Event()
+    resume, pending = runner._resume, repo.pending_deliveries
+
+    def once_looked(*args):
+        looked.wait(20)
+        resume(*args)
+
+    def then_it_ends():
+        rows = pending()
+        looked.set()
+        for thread in threading.enumerate():
+            if thread.name == "rinari-scheduled-send":
+                thread.join(timeout=20)
+        return rows
+
+    monkeypatch.setattr(runner, "_resume", once_looked)
+    monkeypatch.setattr(repo, "pending_deliveries", then_it_ends)
+    _restart(server)
+    assert _told(server, "schedule.run.completed", run["id"])["delivery"] == "unknown"
+    then_it_ends()
+    assert [frame["event"] for frame in server.drain_events()] == []
+
+
 def test_a_failed_command_and_what_rinari_made_of_it_are_both_kept(server, monkeypatch) -> None:
     """The analysis went well, so the run said nothing of the command that failed."""
     analysis = "Falta el disco de respaldo. " * 60
