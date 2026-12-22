@@ -159,6 +159,7 @@ def build_services(
             row.get("name") == name for row in ctx.mcp_server_repo.list(None)
         ),
     )
+    agency.check_name = teams.check_name
     mcp.scope_of = lambda session_id: _agent_scope(agency, session_id, ctx)
     # An agent's rule may deliver to the office of one of its teams or to a teammate.
     schedules.check_delivery = teams.delivery_target

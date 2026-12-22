@@ -264,6 +264,10 @@ class TeamService:
         """Back from the archive, with its members and posts as they were."""
         current = self.get(team_id)
         if current.get("archived_at") is not None:
+            for post in self._repo.posts(current["id"]):  # they could be renamed meanwhile
+                self._free_name(
+                    current, post["agent_id"], self._agents.get(post["agent_id"])["name"]
+                )
             current = self._repo.save(
                 current["id"], {**current, "archived_at": None, "updated_at": self._clock.now()}
             )
@@ -278,6 +282,21 @@ class TeamService:
         session_id = self.open_post(team, agent)
         self._repo.add_post(team["id"], agent["id"], session_id, self._clock.now())
 
+    def _free_name(self, team: dict[str, Any], agent_id: str, name: str) -> None:
+        """@mentions and errands find an agent of a team by its name, in any case."""
+        for post in self._repo.posts(team["id"]):
+            mate = self._agents.get(post["agent_id"])
+            if mate["id"] != agent_id and mate["name"].lower() == name.lower():
+                raise AgencyError(
+                    "Two agents of a team cannot share a name (@mentions use it): "
+                    f"{team['name']} already has {mate['name']}."
+                )
+
+    def check_name(self, agent_id: str, name: str) -> None:
+        """Refuse a name that is taken in one of the teams the agent works in."""
+        for team in self.teams_of(agent_id):
+            self._free_name(team, agent_id, name)
+
     def join(self, team_id: Any, agent_id: Any) -> dict[str, Any]:
         team = self.get(team_id)
         if team.get("archived_at") is not None:
@@ -286,9 +305,7 @@ class TeamService:
         posts = self._repo.posts(team["id"])
         if any(post["agent_id"] == agent["id"] for post in posts):
             return self.view(team)
-        taken = {self._agents.get(post["agent_id"])["name"].lower() for post in posts}
-        if agent["name"].lower() in taken:
-            raise AgencyError("Two agents of a team cannot share a name (@mentions use it).")
+        self._free_name(team, agent["id"], agent["name"])
         self._add_post(team, agent)
         if team.get("chief_agent_id") is None:
             team = self._repo.save(

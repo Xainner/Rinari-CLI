@@ -180,6 +180,40 @@ def test_a_team_has_any_number_of_agents_with_different_names(server) -> None:
     assert same["ok"] is False and "share a name" in same["error"]["message"]
 
 
+def _rename(server, agent, name):
+    params = {"agent_id": agent["id"], "patch": {"name": name}}
+    return _call(server, "agency.agent.update", params)
+
+
+def test_an_agent_cannot_take_the_name_of_a_teammate(server) -> None:
+    """Once two of a team shared a name, a mention reached only one of them."""
+    ana, beto, carla = (_agent(server, name) for name in ("Ana", "Beto", "Carla"))
+    _team(server, "Taller", [beto])
+    team = _team(server, "Soporte", [ana, beto])
+    refused = _rename(server, beto, "ANA")
+    assert refused["ok"] is False
+    message = refused["error"]["message"]
+    assert "share a name" in message and "Soporte already has Ana" in message
+    assert sorted(server._teams._names(team["id"])) == ["ana", "beto"]
+    # Its own name in another case, a free one, and any for who is in no team of theirs.
+    _ok(_rename(server, ana, "ANA"))
+    _ok(_rename(server, beto, "Berta"))
+    _ok(_rename(server, carla, "Berta"))
+
+
+def test_a_team_does_not_come_back_with_two_agents_of_one_name(server, turns) -> None:
+    """Its agents can be renamed while it is archived."""
+    ana, beto = _agent(server, "Ana"), _agent(server, "Beto")
+    team = _team(server, "Soporte", [ana, beto])
+    _ok(_call(server, "agency.team.archive", {"team_id": team["id"]}))
+    _ok(_rename(server, beto, "Ana"))
+    refused = _call(server, "agency.team.unarchive", {"team_id": team["id"]})
+    assert refused["ok"] is False and "share a name" in refused["error"]["message"]
+    _ok(_rename(server, beto, "Berta"))
+    back = _ok(_call(server, "agency.team.unarchive", {"team_id": team["id"]}))["team"]
+    assert back["members"] == [ana["id"], beto["id"]] and back["archived_at"] is None
+
+
 def test_the_chief_must_be_a_member_and_moves_when_it_leaves(server, turns) -> None:
     writer, video = _agent(server, "Writer"), _agent(server, "Video")
     team = _team(server, "Canal", [writer, video], chief_agent_id=video["id"])
