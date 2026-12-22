@@ -2655,6 +2655,12 @@
             "null"
           ]
         },
+        "outcome": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "suggestion_id": {
           "type": [
             "string",

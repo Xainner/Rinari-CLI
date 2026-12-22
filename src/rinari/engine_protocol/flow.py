@@ -22,6 +22,13 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
+from rinari.verify.gate import (
+    OUTCOME_BLOCKED,
+    OUTCOME_DONE,
+    OUTCOME_FAILED,
+    OUTCOME_PARTIAL,
+)
+
 MAX_STAGE_FILES = 8
 MAX_EXCERPT_CHARS = 160
 #: Cota contractual de etapas por respuesta.
@@ -174,10 +181,10 @@ def turn_facts_from_events(record: Any, events: list[Any]) -> list[TurnFacts]:
                         {"path": item["path"], "kind": str(item.get("kind") or "modified")}
                     )
         elif name == "verification.completed":
-            outcome = str(payload.get("outcome") or "")
-            if outcome == "done":
+            outcome = str(payload.get("outcome") or "").upper()
+            if outcome == OUTCOME_DONE:
                 facts.verification_passed += 1
-            elif outcome in {"failed", "partial", "blocked"}:
+            elif outcome in {OUTCOME_FAILED, OUTCOME_PARTIAL, OUTCOME_BLOCKED}:
                 facts.verification_failed += 1
         elif name == "checklist.updated":
             checklist = payload.get("checklist")

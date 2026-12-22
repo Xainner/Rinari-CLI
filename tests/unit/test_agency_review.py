@@ -528,6 +528,8 @@ def test_an_agency_turn_says_where_it_comes_from(server, turns) -> None:
         origin["properties"]["kind"]["enum"]
     )
     assert {"team_id", "errand_id", "from_label", "external_content"} <= set(origin["properties"])
+    # A job's wake: what it says besides `source` (condition_met, reported_failure).
+    assert "outcome" in origin["properties"]
 
 
 # -- Second review (#75, on 57d7f5d) ---------------------------------------------------------------
