@@ -31,6 +31,8 @@ SHUTDOWN_TIMEOUT = 5.0
 #: What a server gets to answer `shutdown` and leave before it is killed. Short:
 #: most are closed as the Engine ends, and the desktop does not wait long for that.
 LEAVE_TIMEOUT = 1.0
+#: The least a message gets to be written, also with no time left for its answer.
+MIN_WRITE_LIMIT = 0.5
 
 
 class LspError(Exception):
@@ -248,16 +250,42 @@ class LspClient:
 
     # -- wire -----------------------------------------------------------
 
-    def _send(self, payload: dict) -> None:
+    def _send(self, payload: dict, limit: float | None = None) -> None:
+        """Write one message. A server that reads nothing blocks the write for
+        good, so past `limit` seconds it is killed, which ends the write."""
         if self._proc is None or self._proc.stdin is None:
             raise LspServerCrashed("server process is not running")
+        stuck = threading.Event()
+
+        def give_up() -> None:
+            stuck.set()
+            self._alive.clear()
+            with contextlib.suppress(OSError):
+                self._kill()
+
+        watchdog = None
+        # None while closing: `close` kills it, and no thread is made at exit.
+        if limit is not None and not self.closed:
+            watchdog = threading.Timer(max(limit, MIN_WRITE_LIMIT), give_up)
+            watchdog.daemon = True
+            watchdog.start()
+        error: LspError | None = None
         try:
             self._proc.stdin.write(encode_message(payload))
             self._proc.stdin.flush()
         except (OSError, ValueError):
             self._alive.clear()
             self._fail_pending()
-            raise LspServerCrashed("cannot write to LSP server stdio") from None
+            error = LspServerCrashed("cannot write to LSP server stdio")
+        finally:
+            if watchdog is not None:
+                watchdog.cancel()
+        if stuck.is_set():
+            watchdog.join(SHUTDOWN_TIMEOUT)  # the server is gone when this returns
+            self._fail_pending()
+            raise LspRequestTimeout(f"server {self.spec.name} stopped reading: it was killed")
+        if error is not None:
+            raise error
 
     def _on_message(self, message: dict) -> None:
         if "id" in message and "method" not in message:
@@ -311,10 +339,10 @@ class LspClient:
         self._pending[request_id] = waiter
         message = {"jsonrpc": "2.0", "id": request_id, "method": method}
         try:
+            end = time.monotonic() + deadline
             # `shutdown` takes no params, and some servers refuse even empty ones.
-            self._send(message if params is None else {**message, "params": params})
+            self._send(message if params is None else {**message, "params": params}, deadline)
             try:
-                end = time.monotonic() + deadline
                 while True:
                     if context and context.cancellation:
                         if context.cancellation.cancelled:
@@ -347,7 +375,10 @@ class LspClient:
             raise LspNotStarted(f"{self.spec.name} is not started")
         if not self.alive:
             raise LspServerCrashed(f"server {self.spec.name} is not running")
-        self._send({"jsonrpc": "2.0", "method": method, "params": params or {}})
+        self._send(
+            {"jsonrpc": "2.0", "method": method, "params": params or {}},
+            self.spec.request_timeout,
+        )
 
     # -- documents --------------------------------------------------------
 

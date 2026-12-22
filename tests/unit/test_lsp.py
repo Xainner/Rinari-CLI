@@ -485,3 +485,27 @@ def test_diagnostic_versions_reject_stale_notifications(proj, monkeypatch):
     assert client.diagnostics_state(path)["status"] == "waiting"
     publish(2)
     assert client.diagnostics_state(path)["version_verified"]
+
+
+@pytest.mark.parametrize("call", ["request", "notify"])
+def test_a_server_that_reads_nothing_is_killed_at_the_deadline(proj, call) -> None:
+    client = _client(_spec("deaf", request_timeout=0.5), proj)
+    big = {"text": "x" * 1_000_000}
+    ended: list[BaseException] = []
+
+    def send() -> None:
+        try:
+            if call == "request":
+                client.request("textDocument/unanswered", big, timeout=0.5)
+            else:
+                client.notify("textDocument/didOpen", big)
+        except LspError as exc:
+            ended.append(exc)
+
+    sender = threading.Thread(target=send, daemon=True)
+    sender.start()
+    sender.join(8)
+
+    assert not sender.is_alive()
+    assert [type(exc) for exc in ended] == [LspRequestTimeout]
+    assert client._proc.poll() is not None and not client.alive
