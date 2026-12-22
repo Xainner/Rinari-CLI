@@ -531,6 +531,11 @@ CAPABILITIES: dict[str, bool] = {
     # details.stop.approval}. A goal pauses with that reason; a conversation
     # another one opened is `waiting`. Other work goes on without the step.
     "approval_pause_v1": True,
+    # A scheduled run says what it did and where its result went, apart:
+    # schedule.run.completed and a run (scheduledRun) carry `problem`, whether
+    # its end is something to tell a task that tells only problems. `completed`
+    # still means that the work ran: with a failed delivery it is a problem.
+    "schedule_delivery_v1": True,
 }
 
 

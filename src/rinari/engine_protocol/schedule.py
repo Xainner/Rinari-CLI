@@ -59,6 +59,13 @@ UNANSWERED = "nobody answered in time"
 CONVERSATION_DELETED = "conversation_deleted"
 #: Why a run in Presencia's conversation did not run: the owner turned her off.
 PRESENCE_OFF = "presence_off"
+#: The reason of a run that did its work and whose result did not reach its
+#: office or teammate; and what follows when it is there, but woke nobody.
+NOT_DELIVERED = "not delivered: "
+POSTED = "posted, but not woken: "
+#: Ends the owner hears of when a task tells only problems. A run that ended well
+#: and could not deliver its result is one too (`_finish`).
+PROBLEMS = ("failed", "blocked")
 _TERMINAL = {
     "turn.completed": "completed",
     "turn.failed": "failed",
@@ -934,19 +941,27 @@ class ScheduleRunner:
         pending = self._pending_fingerprints.pop(run_id, None)
         if pending is not None:
             status, fields = self._take_change(task, pending, status, fields, again=again)
+        problem = status in PROBLEMS
         if status == "completed" and task.get("deliver_to"):
             # Rinari Agency: the result also goes to an office or a teammate.
             text = deliver_text if deliver_text is not None else fields.get("summary")
             why = self._deliver(task, text or "", deliver_external)
             if why:
-                fields["reason"] = f"not delivered: {why}"[:500]
+                fields["reason"] = f"{NOT_DELIVERED}{why}"[:500]
+                if not why.startswith(POSTED) or task["deliver_to"].get("kind") == "agent":
+                    # It ran, and what it made is not where the owner wanted it (or
+                    # the teammate it was for never heard of it): told also by a
+                    # task that says nothing when it goes well.
+                    problem, quiet = True, None
         if task["id"] in self._truncated:
             note = (
                 f"the folder has more than {MAX_WATCHED_FILES} files: "
                 f"only the first {MAX_WATCHED_FILES} are watched"
             )
             fields["reason"] = f"{fields['reason']} ({note})" if fields.get("reason") else note
-        self._repo.save_run(run_id, status=status, finished_at=self._clock.now(), **fields)
+        self._repo.save_run(
+            run_id, status=status, finished_at=self._clock.now(), problem=problem, **fields
+        )
         run = self._repo.run(run_id) or {}
         self._emit(
             "schedule.run.completed",
@@ -956,6 +971,7 @@ class ScheduleRunner:
             session_id=run.get("session_id"),
             summary=run.get("summary"),
             reason=run.get("reason"),
+            problem=problem,
             # A command task that went well (or never tells) is not announced (#50).
             quiet=quiet,
         )
@@ -1093,6 +1109,8 @@ class ScheduleRunner:
         self._emit("schedule.run.started", task, run_id, session_id=session_id)
 
     def _emit(self, name: str, task: dict[str, Any], run_id: str, **fields: Any) -> None:
+        if name == "schedule.run.completed":
+            fields.setdefault("problem", False)
         self._turns.emit_external(
             event(
                 name,

@@ -1189,6 +1189,14 @@ its own (`turn.stopped`) ends `failed`, not `cancelled`, with the stop's
 `reason` (`loop`, `stagnation`, `emergency_limit`, `empty_response`), or
 `blocked` when an approval nobody answered came first; it takes the change of a
 watched folder, so the same change does not start it again.
+How a run ended and whether to tell it (`schedule_delivery_v1`, 0.4.6). Every
+run and `schedule.run.completed` carry `problem`: its end is something the
+owner has to hear of, also from a task whose `notify` is `problems`. It is
+true for `failed` and `blocked`, and for a `completed` run whose result was
+not delivered: the work ran (`completed` keeps that meaning) and its `reason`
+says why nobody got it (`not delivered: …`), so such a run is never `quiet`.
+A result posted in its office that woke nobody (`not delivered: posted, but
+not woken: …`) is a problem only when it was for one teammate.
 Rinari Agency audit (`agency_audit_v1`, 2026-10-21). A chain of work stops
 at 8 hops (D-31; 5 mentions per message, 20 deliveries per chain). Whatever
 stops it (`too_many_hops`, `too_many_mentions`, `too_many_deliveries`,
@@ -1263,7 +1271,7 @@ team_id}` / `{kind: "agent", agent_id, team_id}`: a completed run's result
 (the final answer, the reminder or the connector's result) is posted in that
 office as the agent, mentioning only the teammate for `agent`; a failed
 delivery is the run's `reason` (`not delivered: …`; of the mentions that woke
-nobody, the first ones and `+N` for the rest). `schedule.propose`
+nobody, the first ones and `+N` for the rest) and a `problem`. `schedule.propose`
 takes `deliver_to` with names. An agent's direct chat has `office.say {team,
 text}` for the offices of its teams, and `teams.list` says which are `yours`.
 `agency.templates.list {language?}` → `{templates: [{id, language,

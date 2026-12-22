@@ -48,6 +48,7 @@ _RUN_COLUMNS = (
     "turn_id",
     "summary",
     "reason",
+    "problem",
 )
 
 
@@ -72,6 +73,12 @@ def _task(row: Any) -> dict[str, Any]:
     item["paused_by"] = item.get("paused_by")
     item["notify"] = item.get("notify") or "all"
     item["enabled"] = bool(item["enabled"])
+    return item
+
+
+def _run(row: Any) -> dict[str, Any]:
+    item = dict(row)
+    item["problem"] = bool(item["problem"])
     return item
 
 
@@ -197,7 +204,7 @@ class ScheduleRepository:
 
     def run(self, run_id: str) -> dict[str, Any] | None:
         row = self._db.query_one("SELECT * FROM scheduled_runs WHERE id = ?", (run_id,))
-        return dict(row) if row else None
+        return _run(row) if row else None
 
     def runs(self, task_id: str, limit: int = 50) -> list[dict[str, Any]]:
         rows = self._db.query(
@@ -205,14 +212,14 @@ class ScheduleRepository:
             "ORDER BY COALESCE(started_at, scheduled_for) DESC LIMIT ?",
             (task_id, limit),
         )
-        return [dict(row) for row in rows]
+        return [_run(row) for row in rows]
 
     def run_for_session(self, session_id: str) -> dict[str, Any] | None:
         row = self._db.query_one(
             "SELECT * FROM scheduled_runs WHERE session_id = ? ORDER BY started_at DESC LIMIT 1",
             (session_id,),
         )
-        return dict(row) if row else None
+        return _run(row) if row else None
 
     def has_active_run(self, task_id: str) -> bool:
         """A run of the task still waiting, running or asking, however old it is."""
@@ -232,13 +239,13 @@ class ScheduleRepository:
                 "SELECT * FROM scheduled_runs WHERE task_id = ? AND status = 'queued'",
                 (task_id,),
             )
-        return [dict(row) for row in rows]
+        return [_run(row) for row in rows]
 
     def unfinished_runs(self) -> list[dict[str, Any]]:
         rows = self._db.query(
             "SELECT * FROM scheduled_runs WHERE status IN ('queued', 'running', 'needs_you')"
         )
-        return [dict(row) for row in rows]
+        return [_run(row) for row in rows]
 
     def queued_runs(self, session_id: str) -> list[dict[str, Any]]:
         """Runs waiting in a conversation's queue («Repetir aquí»), oldest first."""
@@ -247,7 +254,7 @@ class ScheduleRepository:
             "ORDER BY scheduled_for, started_at",
             (session_id,),
         )
-        return [dict(row) for row in rows]
+        return [_run(row) for row in rows]
 
     def save_run(self, run_id: str, **fields: Any) -> dict[str, Any]:
         unknown = set(fields) - set(_RUN_COLUMNS)
@@ -256,6 +263,7 @@ class ScheduleRepository:
         current = self.run(run_id) or {}
         row = {column: fields.get(column, current.get(column)) for column in _RUN_COLUMNS}
         row["trigger"] = row["trigger"] or "schedule"
+        row["problem"] = int(bool(row["problem"]))
         self._db.execute(
             f"""
             INSERT INTO scheduled_runs (id, {", ".join(_RUN_COLUMNS)})

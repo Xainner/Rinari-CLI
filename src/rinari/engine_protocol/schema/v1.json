@@ -38,6 +38,7 @@
     "toolResultDelivery",
     "messageOrigin",
     "queuedPromptEntry",
+    "scheduledRun",
     "browserTarget",
     "browserContext",
     "browserControl",
@@ -2949,6 +2950,92 @@
             "string",
             "null"
           ]
+        }
+      }
+    },
+    "scheduledRun": {
+      "type": "object",
+      "description": "A run of a scheduled task (schedule.get/runs/run_now, a task's last_run). Times are epoch seconds.",
+      "required": [
+        "id",
+        "task_id",
+        "status",
+        "trigger"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "task_id": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "queued",
+            "running",
+            "needs_you",
+            "completed",
+            "failed",
+            "cancelled",
+            "blocked",
+            "skipped"
+          ]
+        },
+        "trigger": {
+          "type": "string",
+          "enum": [
+            "schedule",
+            "manual"
+          ]
+        },
+        "scheduled_for": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "The time it was planned for; null for one started by hand."
+        },
+        "started_at": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "finished_at": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "session_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "turn_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "summary": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Why it ended so, in the Engine's words: clients word it."
+        },
+        "problem": {
+          "type": "boolean",
+          "description": "schedule_delivery_v1: its end is something the owner has to hear of, also from a task that tells only problems. A completed run whose result was not delivered is one."
         }
       }
     },
