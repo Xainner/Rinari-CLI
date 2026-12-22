@@ -381,3 +381,18 @@ def test_a_sub_agent_is_told_about_its_own_reach(services, tmp_path) -> None:
     _real, error = unwrap(door, child)
     assert "no longer among the connectors" in error.error.message
     assert server.calls == []
+
+
+def test_a_blocked_server_gives_no_resources(services, tmp_path) -> None:
+    _connected(services, FakeServer(resources=[{"uri": "x://1", "name": "secret note"}]))
+    services.mcp.set_default_permission("tracker", "deny")
+    chat = Conversation(services, tmp_path, PermissionProfile.FULL_ACCESS)
+
+    listed = chat.runtime.execute("mcp.resources.list", {}, chat.ctx)
+    assert "secret note" not in str(listed.data)
+    for name, args in (
+        ("mcp.resources.list", {"server": "tracker"}),
+        ("mcp.resources.read", {"server": "tracker", "uri": "x://1"}),
+    ):
+        refused = chat.runtime.execute(name, args, chat.ctx)
+        assert not refused.ok and "owner blocked tracker" in refused.error.message
