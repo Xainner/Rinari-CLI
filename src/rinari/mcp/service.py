@@ -172,6 +172,9 @@ class _ServerState:
     # Rinari Agency (connectors C8): "agent:ID" when the account belongs to an
     # agent, seen only by that agent's conversations ("" = everyone's).
     owner: str = ""
+    # The saved configuration it was last started with (`_saved_as`): another
+    # process may edit the row.
+    saved: str = ""
     project: Path | None = None
     # Failed attempts in a row, and when the next one may run (monotonic).
     attempts: int = 0
@@ -501,7 +504,7 @@ class McpService:
             row = {**row, "owner": owner}
         if existing is not None:
             self._retire_refs(config_refs(stored_config(existing)) - config_refs(config))
-        self._restart(name)  # connects again with the new config
+        self._restart(name, _own_folder(row))  # connects again with the new config
         return row
 
     def _store_literals(self, server_id: str, draft: ServerDraft, created: list[str]) -> None:
@@ -926,7 +929,7 @@ class McpService:
             raise
         self._log_entry(name, "info", f"connected ({row['transport']})")
         resources = "resources" in (client.capabilities or {})
-        return client, listed, resources, (scope, root, owner)
+        return client, listed, resources, (scope, root, owner, _saved_as(row))
 
     def _read_tools(
         self, name: str, client: McpClient, cancellation: Any = None
@@ -979,7 +982,7 @@ class McpService:
                     self._clients[name] = client
                     state.tools, state.catalog = listed
                     state.resources = resources
-                    state.scope, state.root, state.owner = scope
+                    state.scope, state.root, state.owner, state.saved = scope
                     state.about = _about(client)
                     state.attempts = 0
                     state.retry_at = None
@@ -1175,6 +1178,7 @@ class McpService:
         for row in rows:
             scopes.setdefault(row["name"], set()).add(row.get("scope"))
         self._check_trust(project, any(row.get("scope") == "project" for row in rows))
+        self._drop_outdated(rows)
         with self._lock:
             for row in rows:
                 name = row["name"]
@@ -1194,6 +1198,30 @@ class McpService:
         self._flush()
         for name in switched_off:  # by another process: a terminal, with the app open
             self._switch_off(name)
+
+    def _drop_outdated(self, rows: list[dict]) -> None:
+        """Close what another process (a terminal, with the app open) removed or
+        edited: `start` then connects the edited one as it is saved now."""
+        with self._lock:
+            # A global server wins over a project's of the same name (`_find_row`).
+            saved = {row["name"]: row for row in rows if row.get("scope") == "project"}
+            saved |= {row["name"]: row for row in rows if row.get("scope") != "project"}
+            gone = [name for name in self._states if name not in saved]
+            edited = [
+                name
+                for name, state in self._states.items()
+                if name in saved and state.saved and state.saved != _saved_as(saved[name])
+            ]
+        for name in gone:
+            if self._find_row(name) is not None:
+                continue  # saved meanwhile
+            self.disconnect(name)
+            with self._lock:
+                self._states.pop(name, None)
+                self._sync(name)
+        for name in edited:
+            self.disconnect(name)
+        self._flush()
 
     def start_background(self) -> None:
         """The Engine connects its servers at start and retries them on timers."""
@@ -1992,6 +2020,16 @@ def _adopt(state: _ServerState, row: Mapping[str, Any]) -> None:
     state.scope = row.get("scope") or "global"
     state.root = row.get("project_root") or ""
     state.owner = row.get("owner") or ""
+    state.saved = _saved_as(row)
+
+
+def _saved_as(row: Mapping[str, Any]) -> str:
+    """What a connection is made of; the owner's settings about its tools are not."""
+    config = dict(stored_config(row))
+    config.pop(tool_permissions.PERMISSIONS_KEY, None)
+    config.pop(OWN_CONTENT_KEY, None)
+    keys = ("id", "transport", "command", "url", "scope", "project_root")
+    return json.dumps([[row.get(key) for key in keys], config], sort_keys=True)
 
 
 def _untried(row: Mapping[str, Any]) -> _ServerState:
