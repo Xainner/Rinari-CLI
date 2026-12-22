@@ -114,16 +114,20 @@ class ModelRepository:
             ),
         )
 
-    def note_check(self, model_id: str, *, kind: str, at: str, error: str | None = None) -> None:
-        """The last test or call that reached the provider, by kind and result."""
+    def note_check(
+        self, model_id: str, *, kind: str, at: str, error: str | None = None, gone: bool = False
+    ) -> None:
+        """The last test or call that reached the provider, by kind and result.
+        `gone`: the provider said it does not offer the model, which cancels
+        that it ever answered."""
         self._db.execute(
             """
             UPDATE models SET
                 check_kind = ?, check_at = ?, check_error = ?,
-                answered_at = CASE WHEN ? IS NULL THEN ? ELSE answered_at END
+                answered_at = CASE WHEN ? IS NULL THEN ? WHEN ? THEN NULL ELSE answered_at END
             WHERE id = ?
             """,
-            (kind, at, error, error, at, model_id),
+            (kind, at, error, error, at, gone, model_id),
         )
 
     def delete(self, model_id: str) -> bool:

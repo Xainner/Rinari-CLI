@@ -727,7 +727,13 @@ class ModelRouter:
         try:
             response = call()
         except (ProviderModelError, NetworkError) as exc:
-            catalog.note_check(model.id, generation, kind=self._check, error=failure_kind(exc))
+            catalog.note_check(
+                model.id,
+                generation,
+                kind=self._check,
+                error=failure_kind(exc),
+                gone=bool(getattr(exc, "details", {}).get("model_missing")),
+            )
             raise
         error = None if answered(response) else "EMPTY_RESPONSE"
         catalog.note_check(model.id, generation, kind=self._check, error=error)

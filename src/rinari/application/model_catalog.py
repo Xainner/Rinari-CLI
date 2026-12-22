@@ -168,7 +168,13 @@ class ModelCatalog:
         return self._ctx.catalog_repo.state(provider_id).generation
 
     def note_check(
-        self, model_id: str, generation: int, *, kind: str, error: str | None = None
+        self,
+        model_id: str,
+        generation: int,
+        *,
+        kind: str,
+        error: str | None = None,
+        gone: bool = False,
     ) -> None:
         """Keep how a real call to a model went, unless its provider was set up
         another way meanwhile. It never raises: the call is what matters.
@@ -183,9 +189,12 @@ class ModelCatalog:
                 model = ctx.model_repo.get(model_id)
                 if model is None or self.generation(model.provider_id) != generation:
                     return
-                ctx.model_repo.note_check(model.id, kind=kind, at=now_iso(ctx.clock), error=error)
+                ctx.model_repo.note_check(
+                    model.id, kind=kind, at=now_iso(ctx.clock), error=error, gone=gone
+                )
                 tested = kind == "test" and (model.check_at is None or model.check_error != error)
-                if not tested and (error is not None or answers(model)):
+                cancels = gone and answers(model)
+                if not (tested or cancels) and (error is not None or answers(model)):
                     return
                 provider = ctx.provider_repo.get(model.provider_id)
                 ctx.catalog_repo.changed()

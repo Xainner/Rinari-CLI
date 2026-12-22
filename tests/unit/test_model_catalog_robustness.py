@@ -163,3 +163,20 @@ def test_ids_that_differ_only_by_case_stay_two_models(services, lists) -> None:
     assert {k: m.id for k, m in after.items()} == {k: m.id for k, m in before.items()}
     after = _offer(services, lists, "mx-a")
     assert after["MX-A"].listed is False and after["mx-a"].listed is True
+
+
+# -- an answer that no longer counts --------------------------------------------------
+
+
+def test_does_not_exist_cancels_that_the_model_answered(services, lists) -> None:
+    _offer(services, lists, "mx-a", "mx-b")
+    _offer(services, lists, "mx-b")
+    assert services.models.test("mx-a").ok
+    lists.says = _GONE
+    assert not services.models.test("mx-a").ok
+    assert selection._choice(services, "mx-a").selectable is False
+    # Another kind of failure afterwards brings nothing back.
+    lists.says = httpx.Response(503, json={"error": {"message": "busy"}})
+    services.models.test("mx-a")
+    with pytest.raises(ModelNotListedError):
+        services.models.use("mx-a")
