@@ -181,14 +181,20 @@ def _epoch(moment: datetime) -> float:
     return moment.timestamp()
 
 
-def next_run(schedule: Schedule, after: float) -> float | None:
-    """The first run strictly after `after`, or None when there is none left."""
+def next_run(schedule: Schedule, after: float, planned: float | None = None) -> float | None:
+    """The first run strictly after `after`, or None when there is none left.
+
+    An interval counts from `planned`, the time its last run was for: every run
+    is seen some seconds late, and counting from there it would drift. Without
+    one it counts from `after`.
+    """
     if schedule.kind == "once":
         assert schedule.at is not None
         due = _epoch(schedule.at)
         return due if due > after else None
     if schedule.kind == "interval":
-        return after + schedule.seconds
+        start = after if planned is None else planned
+        return start + ((after - start) // schedule.seconds + 1) * schedule.seconds
     if schedule.kind == "cron":
         return _cron_next(schedule.expr, after)
     base = _local(after)
@@ -307,7 +313,9 @@ def _cron_next(expr: str, after: float) -> float | None:
                 for hour in sorted(hours):
                     for minute in sorted(minutes):
                         moment = day.replace(hour=hour, minute=minute)
-                        if moment >= start:
-                            return _epoch(moment)
+                        # In an hour the clock repeats, a time still ahead by the
+                        # clock may have passed already.
+                        if moment >= start and (due := _epoch(moment)) > after:
+                            return due
         day = day + timedelta(days=1)
     return None

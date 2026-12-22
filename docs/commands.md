@@ -1203,7 +1203,10 @@ created or edited, as a one-time schedule in the past is, and one saved by an
 older version is off. `off_reason` says why a task does not run by itself:
 `never_runs` (its schedule matches no date), `time_passed` (its only time went
 by) or `paused` (switched off; `paused_by` says by whom when it was not the
-owner). It is null while the task is on.
+owner). It is null while the task is on. An interval counts from the time each
+run was planned for, not from when it was seen some seconds later, so it does
+not drift; after a long gap the task runs once and waits for its next time
+ahead.
 Rinari Agency audit (`agency_audit_v1`, 2026-10-21). A chain of work stops
 at 8 hops (D-31; 5 mentions per message, 20 deliveries per chain). Whatever
 stops it (`too_many_hops`, `too_many_mentions`, `too_many_deliveries`,

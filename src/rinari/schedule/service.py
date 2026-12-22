@@ -540,11 +540,14 @@ class ScheduleService:
     def _schedule(task: dict[str, Any]) -> Schedule:
         return parse_schedule(task["schedule"], stored=True)
 
-    def advance(self, task: dict[str, Any], after: float) -> dict[str, Any]:
-        """Move a task past a run (done, skipped or started by hand)."""
-        upcoming = next_run(self._schedule(task), after)
-        fields = {**task, "next_run_at": upcoming, "updated_at": self._clock.now()}
-        if upcoming is None:
-            # A one-time task that ran is kept (with its history), switched off.
-            fields["enabled"] = False
-        return self._repo.save(task["id"], fields)
+    def advance(self, task: dict[str, Any], after: float) -> dict[str, Any] | None:
+        """Move a task past the time it was due for (its run started or was skipped).
+
+        To the first time ahead: what a long gap missed does not pile up. A
+        one-time task is kept (with its history), switched off. Returns the task
+        as it is now, None when it was removed meanwhile.
+        """
+        planned = task["next_run_at"]
+        upcoming = next_run(self._schedule(task), after, planned)
+        self._repo.move_on(task["id"], planned, upcoming, self._clock.now())
+        return self._repo.get(task["id"])

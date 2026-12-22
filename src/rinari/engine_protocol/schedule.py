@@ -175,9 +175,7 @@ class ScheduleRunner:
                     created.append(self._record_skipped(task, due_at, "previous_run_active"))
                 else:
                     created.append(self._run(task, trigger="schedule", scheduled_for=due_at))
-                # Read again: the run may have stored something on the task
-                # (a watched folder's fingerprint) that the old copy would undo.
-                self.tasks.advance(self._repo.get(task["id"]) or task, now)
+                self.tasks.advance(task, now)
         return created
 
     def _recover(self, now: float) -> None:

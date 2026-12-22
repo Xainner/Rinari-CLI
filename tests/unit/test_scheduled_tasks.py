@@ -7,7 +7,7 @@ import json
 import threading
 import time
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 
 import pytest
 
@@ -504,6 +504,84 @@ def test_an_off_task_says_whether_it_was_paused_or_its_time_passed(server) -> No
     server._schedule.tick(clock.current)
     fired = next(t for t in _ok(_call(server, "schedule.list"))["tasks"] if t["id"] == task["id"])
     assert (fired["enabled"], fired["off_reason"]) == (False, "time_passed")
+
+
+def test_an_interval_counts_from_its_planned_time_not_from_when_it_was_seen(server) -> None:
+    """Every check comes some seconds late: a task «every 30 minutes» drifted with each one."""
+    every = {"kind": "interval", "minutes": 30}
+    task = _ok(_call(server, "schedule.create", {"task": _task(kind="reminder", schedule=every)}))[
+        "task"
+    ]
+    planned = task["next_run_at"]
+    for turn, late in enumerate((4, 1, 5, 3)):
+        [run_id] = server._schedule.tick(planned + turn * 1800 + late)
+        run = server._services.ctx.schedule_repo.run(run_id)
+        assert run["scheduled_for"] == planned + turn * 1800
+    assert server._services.schedules.get(task["id"])["next_run_at"] == planned + 4 * 1800
+
+
+def test_after_a_long_gap_an_interval_runs_once_and_waits_for_its_next_time(server) -> None:
+    every = {"kind": "interval", "minutes": 30}
+    task = _ok(_call(server, "schedule.create", {"task": _task(kind="reminder", schedule=every)}))[
+        "task"
+    ]
+    planned = task["next_run_at"]
+    back = planned + 5 * 1800 + 60  # the machine slept through five of them
+    assert len(server._schedule.tick(back)) == 1
+    assert server._schedule.tick(back + 5) == []
+    assert server._services.schedules.get(task["id"])["next_run_at"] == planned + 6 * 1800
+    # Exactly on time, the next one is a whole interval away.
+    assert len(server._schedule.tick(planned + 6 * 1800)) == 1
+    assert server._services.schedules.get(task["id"])["next_run_at"] == planned + 7 * 1800
+
+
+@pytest.mark.parametrize("change", ["removed", "rescheduled"])
+def test_what_the_owner_does_to_a_task_as_it_fires_stays_done(server, monkeypatch, change) -> None:
+    """Moving it to its next time wrote the whole task back as it was read."""
+    task = _ok(_call(server, "schedule.create", {"task": _task(kind="reminder")}))["task"]
+    schedules = server._services.schedules
+    run = server._schedule._run
+    noon = {"kind": "daily", "time": "12:00"}
+
+    def at_that_moment(*args, **kwargs):
+        run_id = run(*args, **kwargs)
+        if change == "removed":
+            schedules.delete(task["id"])
+        else:
+            schedules.update(task["id"], {"schedule": noon, "name": "Mediodía"})
+        return run_id
+
+    monkeypatch.setattr(server._schedule, "_run", at_that_moment)
+    server._schedule.tick(_due(server, task["id"]))
+    if change == "removed":
+        assert schedules.list() == []
+        return
+    kept = schedules.get(task["id"])
+    assert (kept["name"], kept["schedule"]) == ("Mediodía", noon)
+    assert datetime.fromtimestamp(kept["next_run_at"]).strftime("%H:%M") == "12:00"
+
+
+def test_in_an_hour_the_clock_repeats_a_cron_never_answers_a_time_that_passed(monkeypatch) -> None:
+    """Asked in the second 01:20 it said the first 01:30, and ran at every check."""
+    from rinari.schedule import rules
+
+    # A zone without its machine: UTC-4 until `back`, then UTC-5 (01:00 comes twice).
+    back = datetime(2026, 11, 1, 6, 0, tzinfo=UTC).timestamp()
+
+    def local(epoch: float) -> datetime:
+        hours, fold = (-4, 0) if epoch < back else (-5, int(epoch < back + 3600))
+        return datetime.fromtimestamp(epoch + hours * 3600, UTC).replace(tzinfo=None, fold=fold)
+
+    def epoch(moment: datetime) -> float:
+        at = moment.replace(tzinfo=UTC, fold=0).timestamp()
+        return at + 4 * 3600 if at + 4 * 3600 < back and not moment.fold else at + 5 * 3600
+
+    monkeypatch.setattr(rules, "_local", local)
+    monkeypatch.setattr(rules, "_epoch", epoch)
+    second = back + 20 * 60
+    assert local(second).strftime("%H:%M") == "01:20"
+    due = next_run(parse_schedule({"kind": "cron", "expr": "*/15 * * * *"}), second)
+    assert due is not None and due > second
 
 
 def test_methods_validate_and_run_now(server) -> None:

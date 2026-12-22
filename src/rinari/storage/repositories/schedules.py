@@ -167,6 +167,20 @@ class ScheduleRepository:
             if not enabled:
                 self.cancel_queued_runs(task_id, updated_at)
 
+    def move_on(
+        self, task_id: str, planned: float, next_run_at: float | None, updated_at: float
+    ) -> None:
+        """From the time a task was due for to its next one; without another, off.
+
+        Only that, and only while `planned` is still its next time: somebody may
+        have changed or removed the task since it was read as due.
+        """
+        self._db.execute(
+            "UPDATE scheduled_tasks SET next_run_at = ?, updated_at = ?, "
+            "enabled = CASE WHEN ? THEN enabled ELSE 0 END WHERE id = ? AND next_run_at = ?",
+            (next_run_at, updated_at, int(next_run_at is not None), task_id, planned),
+        )
+
     def cancel_queued_runs(
         self, task_id: str, finished_at: float, reason: str = "cancelled_by_owner"
     ) -> list[dict[str, Any]]:
