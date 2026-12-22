@@ -219,9 +219,7 @@ def _names_no_model(name: str | None) -> bool:
     return bool(rest) and rest <= _NOT_OFFERED_WORDS
 
 
-def _offers_no_model(
-    status: int, fields: tuple[str, str | None, str | None], model: str | None
-) -> bool:
+def _offers_no_model(status: int, fields: tuple[str, str | None, str | None], model: str) -> bool:
     """Whether the provider says that it does not offer the model asked for.
 
     A 404 alone does not say it: the address can be the wrong one. It does when
@@ -231,14 +229,10 @@ def _offers_no_model(
     message, error_type, error_code = fields
     if _names_no_model(error_type) or _names_no_model(error_code):
         return True
-    text = message.lower()
-    if model:
-        text, named = re.subn(
-            rf"(?<![\w-]){re.escape(model.lower())}(?![\w-]|:\w)", "<model>", text
-        )
-        if named and status in (404, 410):
-            return True
-    return _NO_MODEL.search(text) is not None
+    text, named = re.subn(
+        rf"(?<![\w-]){re.escape(model.lower())}(?![\w-]|:\w)", "<model>", message.lower()
+    )
+    return (named > 0 and status in (404, 410)) or _NO_MODEL.search(text) is not None
 
 
 def _names_a_quota(name: str) -> bool:
@@ -542,7 +536,8 @@ def _classify(
             ),
             **common,
         )
-    if _offers_no_model(status, (error_message, *fields[1:]), common.get("model")):
+    asked = common.get("model")  # None: the request was not to a model
+    if asked and _offers_no_model(status, (error_message, *fields[1:]), asked):
         return _not_offered(detail, **common)
     if status == 404:
         return ProviderError(message, code=ProviderErrorCode.MODEL_NOT_FOUND, **common)
@@ -608,15 +603,13 @@ def _classify(
     return ProviderError(message, code=ProviderErrorCode.SERVER_ERROR, **common)
 
 
-def _not_offered(detail: str, *, model: str | None = None, **common: Any) -> ProviderError:
+def _not_offered(detail: str, *, model: str, **common: Any) -> ProviderError:
     """The model is what is wrong, in plain words and with the way out."""
     result = ProviderError(
-        "The provider says it does not offer "
-        + (f"the model {model!r}" if model else "this model")
-        + detail,
+        f"The provider says it does not offer the model {model!r}{detail}",
         code=ProviderErrorCode.MODEL_NOT_FOUND,
         hint=(
-            f"Test it (`rinari models test {model or '<model>'}`) or choose another model "
+            f"Test it (`rinari models test {model}`) or choose another model "
             "(`rinari models list`)."
         ),
         model=model,

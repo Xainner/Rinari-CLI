@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from rinari import presence, presence_messages
+from rinari.application import model_selection
 from rinari.application.project_service import default_permission
 from rinari.application.provider_service import AddProviderInput
 from rinari.application.services import ServiceContainer
@@ -27,7 +28,7 @@ from rinari.application.session_service import (
     SESSION_STATE_ARCHIVED,
     SESSION_STATE_CLOSED,
 )
-from rinari.cli.serializers import model_dict
+from rinari.cli.serializers import model_dict, provider_models_dict
 from rinari.engine_protocol import protocol
 from rinari.engine_protocol.diagnostics import RequestLog
 from rinari.engine_protocol.diagnostics import collect as collect_diagnostics
@@ -2643,8 +2644,6 @@ class EngineServer:
         return {"checklist": done.as_dict() if done is not None else None}
 
     def _session_model_set(self, params: dict[str, Any]) -> dict[str, Any]:
-        from rinari.application.model_selection import require_selectable
-
         ref = self._need_str(params, "ref")
         model_ref = self._need_str(params, "model")
         provider_ref = self._opt_str(params, "provider")
@@ -2652,7 +2651,9 @@ class EngineServer:
         chosen = ctx.model_repo.get(model_ref)
         if chosen is not None and chosen.id != self._services.sessions.show(ref).model_id:
             # The one it has stays its own even if its provider dropped it.
-            require_selectable(ctx, chosen, ctx.provider_repo.get(chosen.provider_id))
+            model_selection.require_selectable(
+                ctx, chosen, ctx.provider_repo.get(chosen.provider_id)
+            )
         record = self._services.sessions.set_model(ref, model_ref, provider_ref)
         model = self._services.models.resolve(record.model_id)
         self._turns.emit_external(
@@ -3732,13 +3733,11 @@ class EngineServer:
 
     def _check_agent_model(self, alias: str, held: Collection[str | None] = ()) -> None:
         """`held`: the models it already had, which are not chosen again here."""
-        from rinari.application.model_selection import require_selectable
-
         models = self._services.models
         record = models.resolve(alias)
         provider = self._services.providers.get(record.provider_id)
         if alias not in held:
-            require_selectable(self._services.ctx, record, provider)
+            model_selection.require_selectable(self._services.ctx, record, provider)
         router = ModelRouter(self._services.providers, models)
         if not router.capabilities(provider, record.id).tool_calls:
             raise EngineProtocolError(
@@ -3776,6 +3775,7 @@ class EngineServer:
             "provider_model_id": provider_model_id,
             "alias": record.alias,
             "availability": record.availability,
+            **model_selection.described(self._services.ctx, record, provider),
             **router.capability_matrix(provider, record.id),
         }
 
@@ -5688,12 +5688,13 @@ class EngineServer:
 
     def _provider_list(self, params: dict[str, Any]) -> dict[str, Any]:
         _ = params
+        revision = self._services.ctx.catalog_repo.revision()
         current = self._services.providers.current()
         active_alias = current.provider.alias if current is not None else None
         items = []
         for record in self._services.providers.list():
             items.append(self._provider_view(record))
-        return {"providers": items, "active_alias": active_alias}
+        return {"providers": items, "active_alias": active_alias, "revision": revision}
 
     def _model_list(self, params: dict[str, Any]) -> dict[str, Any]:
         provider = params.get("provider")
@@ -5702,15 +5703,19 @@ class EngineServer:
         include_disabled = params.get("include_disabled", False)
         if not isinstance(include_disabled, bool):
             raise EngineProtocolError(INVALID_PARAMS, "Param 'include_disabled' must be a boolean.")
+        known = params.get("known_revision")
+        if known is not None and (isinstance(known, bool) or not isinstance(known, int)):
+            raise EngineProtocolError(INVALID_PARAMS, "Param 'known_revision' must be an integer.")
+        # Read before the list: what changes meanwhile leaves the client with a
+        # revision that is behind, never with an old list that passes for new.
+        revision = self._services.ctx.catalog_repo.revision()
+        if known == revision:
+            # A window that comes back to the front asks whether what it shows
+            # is old. Another process on this home sends it no event.
+            return {"models": [], "revision": revision, "unchanged": True}
         # A turned-off provider's models leave every picker; Settings asks for them (#97).
         models = self._services.models.list(provider, include_disabled=include_disabled)
-        return {"models": [self._model_view(model) for model in models]}
-
-    def _provider_alias(self, provider_id: str) -> str | None:
-        try:
-            return self._services.providers.get(provider_id).alias
-        except Exception:
-            return None
+        return {"models": self._model_views(models), "revision": revision}
 
     # -- provider CRUD / health / discovery -----------------------------------
 
@@ -5745,31 +5750,50 @@ class EngineServer:
         view = provider_to_dict(record, ref is not None)
         current = providers.current()
         view["active"] = current is not None and current.provider.id == record.id
-        view["model_count"] = len(self._services.models.list(record.id))
+        view.update(provider_models_dict(self._services.ctx, record))
         return view
 
     def _model_view(self, model: Any) -> dict[str, Any]:
-        current = self._services.providers.current()
-        active_id = current.model.id if current is not None and current.model is not None else None
-        view = model_dict(
-            model,
-            provider_alias=self._provider_alias(model.provider_id),
-            active=(model.id == active_id),
-        )
-        router = ModelRouter(self._services.providers, self._services.models)
-        provider = self._services.providers.get(model.provider_id)
-        effective = router.capabilities(provider, model.id)
+        return self._model_views([model])[0]
+
+    def _model_views(self, models: list[Any]) -> list[dict[str, Any]]:
+        """Saved models as the clients show them. What they share (the one in
+        use, the owner's word on what each one sees) is read once."""
+        from rinari.application import vision
         from rinari.providers.metadata import effective_metadata
 
-        view["capabilities"] = {
-            **effective_metadata(provider, model),
-            **(view.get("capabilities") or {}),
-            "reasoning_effort": effective.reasoning_effort,
-            "vision": effective.vision,
-            "tool_calls": effective.tool_calls,
-            "max_context_tokens": effective.max_context_tokens,
-        }
-        return view
+        services = self._services
+        current = services.providers.current()
+        active_id = current.model.id if current is not None and current.model is not None else None
+        providers = {provider.id: provider for provider in services.providers.list()}
+        router = ModelRouter(services.providers, services.models)
+        seen: dict[str, Any] = {}
+        with contextlib.suppress(OSError, ValueError):
+            seen = vision.settings(services)
+        views = []
+        for model in models:
+            provider = providers[model.provider_id]
+            facts = effective_metadata(provider, model)
+            sees, _said_by = vision.model_vision(seen, model.id, facts.get("vision"))
+            view = model_dict(
+                model,
+                provider_alias=provider.alias,
+                active=(model.id == active_id),
+                selection=model_selection.described(
+                    services.ctx, model, provider, facts=facts, sees=sees
+                ),
+            )
+            effective = router.capabilities(provider, model.id)
+            view["capabilities"] = {
+                **facts,
+                **(view.get("capabilities") or {}),
+                "reasoning_effort": effective.reasoning_effort,
+                "vision": effective.vision,
+                "tool_calls": effective.tool_calls,
+                "max_context_tokens": effective.max_context_tokens,
+            }
+            views.append(view)
+        return views
 
     def _provider_create(self, params: dict[str, Any]) -> dict[str, Any]:
         alias = self._need_str(params, "alias")

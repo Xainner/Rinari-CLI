@@ -16,7 +16,10 @@ class CatalogState:
     generation: int = 0
     #: The last query whose answer counted. They are numbered as they go out.
     applied: int = 0
+    #: The last query, whatever came of it.
     checked_at: str | None = None
+    #: The list in use: when it was read and how much of the whole it was.
+    answered_at: str | None = None
     coverage: str | None = None
     complete_at: str | None = None
     #: The kind of the last failure, None after a good answer.
@@ -37,6 +40,7 @@ class ModelCatalogRepository:
             generation=row["generation"],
             applied=row["applied"],
             checked_at=row["checked_at"],
+            answered_at=row["answered_at"],
             coverage=row["coverage"],
             complete_at=row["complete_at"],
             error=row["error"],
@@ -61,11 +65,11 @@ class ModelCatalogRepository:
         self._db.execute(
             """
             UPDATE provider_catalogs
-               SET applied = ?, checked_at = ?, coverage = ?, error = NULL,
+               SET applied = ?, checked_at = ?, answered_at = ?, coverage = ?, error = NULL,
                    complete_at = CASE WHEN ? = 'complete' THEN ? ELSE complete_at END
              WHERE provider_id = ?
             """,
-            (query, at, coverage, coverage, at, provider_id),
+            (query, at, at, coverage, coverage, at, provider_id),
         )
 
     def note_failure(self, provider_id: str, query: int, *, at: str, error: str) -> None:
@@ -108,8 +112,8 @@ def new_setup(db: Database, provider_id: str, *, same_account: bool) -> None:
         if same_account:
             return
         db.execute(
-            "UPDATE provider_catalogs SET checked_at = NULL, coverage = NULL, "
-            "complete_at = NULL, error = NULL WHERE provider_id = ?",
+            "UPDATE provider_catalogs SET checked_at = NULL, answered_at = NULL, "
+            "coverage = NULL, complete_at = NULL, error = NULL WHERE provider_id = ?",
             (provider_id,),
         )
         db.execute(

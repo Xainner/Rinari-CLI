@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from rinari.application.model_selection import selectable
 from rinari.providers.adapters.base import DiscoveredModel
 from rinari.shared.copies import work_tree
 from rinari.storage.records import ModelRecord, ProviderRecord, SessionRecord
@@ -33,8 +34,12 @@ def provider_dict(
 
 
 def model_dict(
-    model: ModelRecord, provider_alias: str | None = None, active: bool = False
+    model: ModelRecord,
+    provider_alias: str | None = None,
+    active: bool = False,
+    selection: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    """`selection`: whether it can be chosen and why (`model_selection.described`)."""
     return {
         "id": model.id,
         "alias": model.alias,
@@ -43,10 +48,46 @@ def model_dict(
         "provider_model_id": model.provider_model_id,
         "capabilities": model.capabilities,
         "availability": model.availability,
+        **(selection or {}),
+        "origin": model.origin,
+        "listed_at": model.listed_at,
+        "unlisted_at": model.unlisted_at,
+        "last_check": _last_check(model),
+        "last_success_at": model.answered_at,
         "settings": model.settings,
         "active": active,
         "created_at": model.created_at,
         "updated_at": model.updated_at,
+    }
+
+
+def _last_check(model: ModelRecord) -> dict[str, Any] | None:
+    """The last test or call that reached the provider. None: there was none."""
+    if model.check_at is None:
+        return None
+    return {
+        "kind": model.check_kind,
+        "at": model.check_at,
+        "ok": model.check_error is None,
+        "error": model.check_error,
+    }
+
+
+def provider_models_dict(ctx: Any, record: ProviderRecord) -> dict[str, Any]:
+    """How many models of a provider are saved, how many can be chosen, and how
+    old its list is: one that could not be read again keeps the last."""
+    models = ctx.model_repo.list(record.id)
+    state = ctx.catalog_repo.state(record.id)
+    return {
+        "model_count": len(models),
+        "selectable_count": sum(selectable(ctx, model, record) for model in models),
+        "catalog": {
+            "coverage": state.coverage,
+            "answered_at": state.answered_at,
+            "complete_at": state.complete_at,
+            "checked_at": state.checked_at,
+            "error": state.error,
+        },
     }
 
 

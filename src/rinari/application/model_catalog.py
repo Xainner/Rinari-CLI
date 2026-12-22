@@ -23,8 +23,9 @@ from rinari.providers.adapters.base import (
     PARTIAL,
     DiscoveredModel,
     ModelListing,
+    UnreadableModelList,
 )
-from rinari.providers.errors import failure_kind
+from rinari.providers.errors import ProviderErrorCode, failure_kind
 from rinari.shared.clock import now_iso
 from rinari.shared.errors import ConflictError
 from rinari.storage.records import ModelRecord, ProviderRecord
@@ -95,6 +96,13 @@ def free_alias(ctx: AppContext, provider_id: str, wanted: str) -> str:
     while ctx.model_repo.get_by_alias(provider_id, alias) is not None:
         alias, n = f"{wanted}-{n}", n + 1
     return alias
+
+
+def why_no_list(exc: BaseException) -> str:
+    """The kind of a query that gave no list. A 404 is about the list: the
+    provider has none at that address. No model is in question."""
+    kind = failure_kind(exc)
+    return UnreadableModelList.error_code if kind == ProviderErrorCode.MODEL_NOT_FOUND else kind
 
 
 def was_offered(model: ModelRecord) -> bool:
@@ -219,7 +227,7 @@ class ModelCatalog:
                 if self.generation(provider.id) != key[1]:
                     return  # The setup that failed is not the one in use any more.
                 ctx.catalog_repo.note_failure(
-                    provider.id, query, at=now_iso(ctx.clock), error=failure_kind(exc)
+                    provider.id, query, at=now_iso(ctx.clock), error=why_no_list(exc)
                 )
                 raise
             if flight.learn:

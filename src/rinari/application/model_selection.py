@@ -121,6 +121,27 @@ def choice(
     )
 
 
+def described(
+    ctx: AppContext,
+    model: ModelRecord,
+    provider: ProviderRecord,
+    *,
+    facts: dict[str, Any] | None = None,
+    sees: bool | None = None,
+) -> dict[str, Any]:
+    """The rule for every use at once, the way the clients read it."""
+    reason = standing(ctx, model, provider)
+    return {
+        "selectable": reason not in _REFUSED,
+        "selection": {
+            "reason": reason,
+            "verified": reason in _VERIFIED,
+            "actions": list(_ACTIONS.get(reason, ())),
+            "uses": uses(provider, model, facts=facts, sees=sees),
+        },
+    }
+
+
 def selectable(ctx: AppContext, model: ModelRecord, provider: ProviderRecord | None) -> bool:
     """Whether it can be chosen, or stay where it was put, whatever it serves for."""
     return standing(ctx, model, provider) not in _REFUSED

@@ -531,6 +531,15 @@ CAPABILITIES: dict[str, bool] = {
     # details.stop.approval}. A goal pauses with that reason; a conversation
     # another one opened is `waiting`. Other work goes on without the step.
     "approval_pause_v1": True,
+    # A list of models that says what each one is worth. A model's view carries
+    # `selectable` and `selection` {reason, verified, actions, uses}, where it
+    # came from (origin, listed_at, unlisted_at) and how its last real call went
+    # (last_check, last_success_at). `availability` stays for older clients. A
+    # provider's view says how old its list is (catalog) and how many of its
+    # models can be chosen (selectable_count). model.list, provider.list and the
+    # snapshot (models_revision) carry the revision of all that: model.list with
+    # known_revision answers `unchanged` when nothing did.
+    "model_catalog_v1": True,
 }
 
 

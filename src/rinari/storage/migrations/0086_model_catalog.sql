@@ -33,14 +33,16 @@ UPDATE models
 -- One row per provider asked at least once. generation counts the changes of
 -- destination, account or credential, to throw away an answer about another
 -- setup. asked numbers the queries and applied is the last one that counted, so
--- a slow answer never replaces a newer one. coverage and complete_at are about
--- the setup in use, and error is the kind of the last failure.
+-- a slow answer never replaces a newer one. The rest is about the setup in use:
+-- checked_at is the last query, answered_at the last one that gave a list,
+-- complete_at the last whole list, and error the kind of the last failure.
 CREATE TABLE provider_catalogs (
   provider_id TEXT PRIMARY KEY REFERENCES providers(id) ON DELETE CASCADE,
   generation INTEGER NOT NULL DEFAULT 0,
   asked INTEGER NOT NULL DEFAULT 0,
   applied INTEGER NOT NULL DEFAULT 0,
   checked_at TEXT,
+  answered_at TEXT,
   coverage TEXT,
   complete_at TEXT,
   error TEXT
