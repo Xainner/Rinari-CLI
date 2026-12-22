@@ -2915,9 +2915,9 @@ rinari undo remove ID
 ```
 
 A checkpoint is made only when asked for. It snapshots the working tree dirty
-state at create time: the content of each changed file, the ones of a new folder
-included. A file that was clean then is not in it, so what is done to it later is
-not undone (git has it). Files of 16 MB or more, past 256 MB in all, links and
+state at create time: the content of each file git lists as changed, the ones of a
+new folder included. A file that was clean then is not in it, so what is done to it
+later is not undone (git has it). Files of 16 MB or more, past 256 MB in all, links and
 nested repositories are listed without their content, and over 5,000 changed
 files, or if git cannot list them, no checkpoint is made. Each dirty path is
 classified against the session's worktree baseline. It is captured once, at
@@ -2936,6 +2936,8 @@ Restore semantics are deliberately conservative:
 
 - only `agent` paths are rewritten to their checkpoint content, and removed when
   they were not there then (a file, never a folder);
+- a file is written whole or stays as it was, and nothing out of the project is
+  touched: a folder that is a link to another place by then is not gone through;
 - a path whose content was not kept is reported and left as it is, and so is one
   that cannot be written: the rest goes on;
 - `user` paths are never touched;

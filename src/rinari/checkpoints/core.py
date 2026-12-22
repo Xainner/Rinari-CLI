@@ -23,8 +23,12 @@ for want of a copy.
 
 from __future__ import annotations
 
+import contextlib
+import os
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
+from uuid import uuid4
 
 from rinari.projects._git_process import run_git
 from rinari.projects.worktree import _sha256_bounded
@@ -104,13 +108,22 @@ def classify_worktree(
     session as that one path.
     """
     root = root.resolve()
-    entries: dict[str, CheckpointEntry] = {}
-    room = MAX_CHECKPOINT_BYTES
+    changed = {}
     for status, path in _changed(root):
         owner, baseline = _baseline_for(path, baselines)
-        if baseline is not None and owner != path:
-            entries[owner] = CheckpointEntry(
-                owner, OWNERSHIP_USER, baseline[0], None, None, exists=True
+        changed[path if baseline is None else owner] = (status, baseline, owner != path)
+    if len(changed) > MAX_CHECKPOINT_FILES:
+        raise InvalidUsageError(
+            f"Too many changed files for a checkpoint: {len(changed)} (at most "
+            f"{MAX_CHECKPOINT_FILES})",
+            hint="Leave out what is generated (.gitignore), or commit first.",
+        )
+    entries: list[CheckpointEntry] = []
+    room = MAX_CHECKPOINT_BYTES
+    for path, (status, baseline, in_folder) in changed.items():
+        if baseline is not None and in_folder:
+            entries.append(
+                CheckpointEntry(path, OWNERSHIP_USER, baseline[0], None, None, exists=True)
             )
             continue
         target = root / path
@@ -123,24 +136,19 @@ def classify_worktree(
         else:
             ownership = OWNERSHIP_MIXED
         # The owner's own is never put back: nothing of it is kept.
-        keep = ownership != OWNERSHIP_USER and len(entries) < MAX_CHECKPOINT_FILES
-        kept = _content(target, room) if keep else None
+        kept = _content(target, room) if ownership != OWNERSHIP_USER else None
         room -= len(kept or b"")
-        entries[path] = CheckpointEntry(
-            path=path,
-            ownership=ownership,
-            prior_status=status,
-            prior_sha=sha,
-            prior_bytes=kept,
-            exists=exists,
+        entries.append(
+            CheckpointEntry(
+                path=path,
+                ownership=ownership,
+                prior_status=status,
+                prior_sha=sha,
+                prior_bytes=kept,
+                exists=exists,
+            )
         )
-    if len(entries) > MAX_CHECKPOINT_FILES:
-        raise InvalidUsageError(
-            f"Too many changed files for a checkpoint: {len(entries)} (at most "
-            f"{MAX_CHECKPOINT_FILES})",
-            hint="Leave out what is generated (.gitignore), or commit first.",
-        )
-    return list(entries.values())
+    return entries
 
 
 def plan_restore(
@@ -170,16 +178,31 @@ def plan_restore(
 def apply_restore(root: Path, entry: CheckpointEntry) -> str:
     """Undo one agent-owned path to its checkpoint content. Returns the action."""
     target = root / entry.path
-    if entry.prior_bytes is not None:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(entry.prior_bytes)
-        return "restored"
-    if entry.exists or not (target.exists() or target.is_symlink()):
+    if entry.prior_bytes is None and (entry.exists or not (target.exists() or target.is_symlink())):
         return "noop"  # nothing was kept of it, or it is already gone
+    if not target.parent.resolve().is_relative_to(root.resolve()):
+        raise OSError("its folder is a link to another place now")
+    if entry.prior_bytes is not None:
+        _write(target, entry.prior_bytes)
+        return "restored"
     if target.is_dir() and not target.is_symlink():
         raise IsADirectoryError("there is a folder there now")
     target.unlink()
     return "deleted"
+
+
+def _write(target: Path, content: bytes) -> None:
+    """All of it, or what was there stays. A link is replaced, not written through."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_name(f".rinari-{uuid4().hex[:12]}.tmp")
+    try:
+        temporary.write_bytes(content)
+        if target.is_file() and not target.is_symlink():
+            shutil.copymode(target, temporary)
+        os.replace(temporary, target)
+    finally:
+        with contextlib.suppress(OSError):
+            temporary.unlink()
 
 
 def _as_it_was(target: Path, entry: CheckpointEntry) -> bool:
@@ -189,19 +212,24 @@ def _as_it_was(target: Path, entry: CheckpointEntry) -> bool:
 
 
 def _changed(root: Path) -> list[tuple[str, str]]:
-    result = run_git(
-        root,
-        ["status", "--porcelain=v1", "-z", "--untracked-files=all"],
-        timeout_s=GIT_TIMEOUT_S,
-    )
+    entries = _status(root)
+    if any(code == "??" and path.endswith("/") for code, path in entries):
+        # New folders, file by file. Not asked for when there is none: git may be
+        # set not to list new files, and then the owner's are not in the baseline.
+        entries = _status(root, "--untracked-files=all")
+    # `git rm --cached x` lists it twice: what is on disk is the second one.
+    listed = {path.rstrip("/"): code.strip() for code, path in entries}
+    return [(code, path) for path, code in listed.items()]
+
+
+def _status(root: Path, *options: str) -> list[tuple[str, str]]:
+    result = run_git(root, ["status", "--porcelain=v1", "-z", *options], timeout_s=GIT_TIMEOUT_S)
     if result.returncode != 0:
         # An empty list would be a checkpoint that says it kept everything.
         raise InvalidUsageError(
             "Git could not list what has changed", hint=result.stderr.strip() or result.error
         )
-    # `git rm --cached x` lists it twice: what is on disk is the second one.
-    listed = {path.rstrip("/"): code.strip() for code, path in status_entries(result.stdout)}
-    return [(code, path) for path, code in listed.items()]
+    return status_entries(result.stdout)
 
 
 def _baseline_for(

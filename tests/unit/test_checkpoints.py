@@ -1,4 +1,6 @@
 import base64
+import errno
+import os
 import subprocess
 from pathlib import Path
 
@@ -366,11 +368,105 @@ def test_a_checkpoint_that_cannot_cover_the_changes_is_not_made(made, repo, monk
     service, create = made
     for name in ("a.py", "b.py", "c.py"):
         (repo / name).write_text("1\n", encoding="utf-8")
-    monkeypatch.setattr(core, "MAX_CHECKPOINT_FILES", 2)
-    with pytest.raises(InvalidUsageError, match="Too many changed files"):
-        create()
-    monkeypatch.setattr(core, "MAX_CHECKPOINT_FILES", 5_000)
+    with monkeypatch.context() as patch:
+        patch.setattr(core, "MAX_CHECKPOINT_FILES", 2)
+        patch.setattr(core, "_sha256_bounded", lambda path: pytest.fail("it was read"))
+        with pytest.raises(InvalidUsageError, match="Too many changed files"):
+            create()
     (repo / ".git" / "HEAD").write_text("broken", encoding="utf-8")
     with pytest.raises(InvalidUsageError, match="Git could not list"):
         create()
     assert service.list(repo) == []
+
+
+def test_new_files_git_is_set_not_to_list_are_left_out(repo) -> None:
+    """The owner's are not in the baseline either: they would count as the agent's."""
+    _git(repo, "config", "status.showUntrackedFiles", "no")
+    (repo / "notes.md").write_text("of the owner\n", encoding="utf-8")
+    (repo / "committed.py").write_text("x = 2\n", encoding="utf-8")
+    assert [entry.path for entry in core.classify_worktree(repo, {})] == ["committed.py"]
+
+
+def test_nothing_out_of_the_project_is_touched_through_a_folder_that_is_a_link_now(
+    made, repo, tmp_path
+) -> None:
+    service, create = made
+    docs, elsewhere = repo / "docs", tmp_path / "elsewhere"
+    for folder in (docs, elsewhere):
+        folder.mkdir()
+        (folder / "gone.md").write_text("of the owner\n", encoding="utf-8")
+    (elsewhere / "kept.md").write_text("of the owner\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "docs")
+    (docs / "gone.md").unlink()
+    (docs / "kept.md").write_text("of the agent\n", encoding="utf-8")
+    point = create()
+    (docs / "kept.md").unlink()
+    docs.rmdir()
+    if os.name == "nt":  # a junction: a link needs a permission there
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", docs, elsewhere], check=True, stdout=subprocess.DEVNULL
+        )
+    else:
+        docs.symlink_to(elsewhere, target_is_directory=True)
+    result = service.restore(repo, checkpoint_id=point)
+    assert result["applied"] == []
+    reason = "could not be written: its folder is a link to another place now"
+    assert [(row["path"], row["code"], row["reason"]) for row in result["skipped"]] == [
+        ("docs/gone.md", "failed", reason),
+        ("docs/kept.md", "failed", reason),
+    ]
+    assert {path.name: path.read_text(encoding="utf-8") for path in elsewhere.iterdir()} == {
+        "gone.md": "of the owner\n",
+        "kept.md": "of the owner\n",
+    }
+
+
+def test_a_link_where_the_file_was_is_replaced_not_written_through(made, repo, tmp_path) -> None:
+    service, create = made
+    other = tmp_path / "other.py"
+    other.write_text("of the owner\n", encoding="utf-8")
+    (repo / "a.py").write_text("1\n", encoding="utf-8")
+    point = create()
+    (repo / "a.py").unlink()
+    try:
+        (repo / "a.py").symlink_to(other)
+    except OSError:
+        pytest.skip("a link needs a permission here")
+    assert service.restore(repo, checkpoint_id=point)["applied"] == ["a.py"]
+    assert not (repo / "a.py").is_symlink()
+    assert (repo / "a.py").read_text(encoding="utf-8") == "1\n"
+    assert other.read_text(encoding="utf-8") == "of the owner\n"
+
+
+def test_a_write_that_fails_half_way_leaves_the_file_as_it_was(made, repo, monkeypatch) -> None:
+    service, create = made
+    (repo / "a.py").write_text("one\n", encoding="utf-8")
+    point = create()
+    (repo / "a.py").write_text("two\n", encoding="utf-8")
+
+    def full(path: Path, content: bytes) -> None:
+        with open(path, "wb") as out:
+            out.write(content[:1])
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(Path, "write_bytes", full)
+    result = service.restore(repo, checkpoint_id=point)
+    assert result["applied"] == []
+    assert [(row["path"], row["reason"]) for row in result["skipped"]] == [
+        ("a.py", "could not be written: No space left on device")
+    ]
+    assert (repo / "a.py").read_text(encoding="utf-8") == "two\n"
+    assert sorted(path.name for path in repo.iterdir()) == [".git", "a.py", "committed.py"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="a file has no such permission there")
+def test_a_program_that_is_put_back_can_still_be_run(made, repo) -> None:
+    service, create = made
+    (repo / "run.sh").write_text("echo one\n", encoding="utf-8")
+    (repo / "run.sh").chmod(0o755)
+    point = create()
+    (repo / "run.sh").write_text("echo two\n", encoding="utf-8")
+    assert service.restore(repo, checkpoint_id=point)["applied"] == ["run.sh"]
+    assert (repo / "run.sh").read_text(encoding="utf-8") == "echo one\n"
+    assert (repo / "run.sh").stat().st_mode & 0o111 == 0o111
