@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import pytest
+import typer
 from rich.console import Console
 
+from rinari.cli.agent_runtime import build_agent_session, run_turn
 from rinari.cli.render import (
     RendererMode,
+    approval_answers,
     approval_lines,
+    ask_approval,
     banner_fields,
     context_meter,
     detect_mode,
@@ -19,7 +24,18 @@ from rinari.cli.render import (
     tool_verb,
 )
 from rinari.cli.snapshot import RuntimeSnapshot, SessionUsage
+from rinari.engine_protocol.turns import _DECISION_TO_ANSWER
+from rinari.evals.fixtures import EvalFixture
+from rinari.evals.scripted import answer, calls
+from rinari.evals.spec import EvalCase
+from rinari.policy.approval_store import ApprovalStore, store_path_for
 from rinari.policy.approvals import ApprovalRequest
+from rinari.policy.engine import (
+    CHOICES_HARD,
+    CHOICES_LASTING,
+    CHOICES_SESSION,
+    PermissionProfile,
+)
 
 
 def _snap(**overrides) -> RuntimeSnapshot:
@@ -244,6 +260,93 @@ def test_approval_lines_critical_on_high_risk() -> None:
     assert not any("critical" in line for line in approval_lines(request))
 
 
+def _typing(monkeypatch, *typed: str) -> list[str]:
+    """The questions the terminal makes while the owner types `typed`."""
+    asked, answers = [], iter(typed)
+
+    def prompt(question, **_):
+        asked.append(question)
+        return next(answers)
+
+    monkeypatch.setattr(typer, "prompt", prompt)
+    return asked
+
+
+@pytest.mark.parametrize("choices", [CHOICES_HARD, CHOICES_SESSION, CHOICES_LASTING])
+def test_the_terminal_offers_exactly_what_the_request_allows(choices, monkeypatch) -> None:
+    """It always offered «always», also for what is asked every time."""
+    request = ApprovalRequest(capability="git.push", description="remote", choices=choices)
+    offered = {_DECISION_TO_ANSWER[choice] for choice in choices}  # what an app can answer
+    assert set(approval_answers(request)) == offered
+
+    console = _console()
+    render_approval(console, request)
+    asked = _typing(monkeypatch, "n")
+    assert ask_approval(request) == "n"
+    for menu in (console.export_text(), *asked):
+        assert {key for key in "yspan12345" if f"[{key}]" in menu} == offered
+
+
+def test_an_answer_that_was_not_offered_is_asked_again(monkeypatch, capsys) -> None:
+    request = ApprovalRequest(capability="git.push", description="remote", choices=CHOICES_HARD)
+    asked = _typing(monkeypatch, "a", "always", "s", "Project", "1", "YES")
+    assert ask_approval(request) == "y"
+    assert len(asked) == 6
+    refused = capsys.readouterr().err.splitlines()
+    assert refused[0] == "'a' is not one of the options."
+    assert len(refused) == 5
+
+
+def test_a_lasting_answer_says_what_it_is_kept_for(monkeypatch) -> None:
+    """An MCP tool's is kept with its server: no project's, also in a loose chat."""
+    request = ApprovalRequest(capability="mcp.call", description="notes", choices=CHOICES_LASTING)
+    assert approval_answers(request)["p"] == "always in this project"
+    tool = ApprovalRequest(
+        capability="mcp.call",
+        description="notes",
+        choices=CHOICES_LASTING,
+        project_id="chats",
+        on_always=lambda: None,
+    )
+    assert approval_answers(tool)["p"] == "always for this tool"
+
+
+def test_in_the_terminal_what_is_asked_every_time_gets_no_lasting_grant(
+    tmp_path, monkeypatch
+) -> None:
+    case = EvalCase(
+        case_id="tmp.terminal_approval",
+        suite="tmp",
+        name="terminal approval",
+        description="a forced push is asked every time",
+        prompt="Push it.",
+        setup=lambda f: f.file("a.txt", "a\n"),
+        script=lambda f: [
+            calls(("shell.exec", {"command": "git push --force origin main"})),
+            answer("It was not pushed."),
+        ],
+    )
+    fixture = EvalFixture(case=case, base_dir=tmp_path).build()
+    session = build_agent_session(
+        fixture.services,
+        fixture.record,
+        interactive=True,
+        user_home=fixture.home,
+        profile=PermissionProfile.WORKSPACE,
+        model_caller=fixture.model,
+    )
+    asked = _typing(monkeypatch, "a", "n")
+    run_turn(session, case.prompt)
+
+    assert [question.endswith("? [y] once · [n] no") for question in asked] == [True, True]
+    assert [tool["ok"] for tool in fixture.tools()] == [False]
+    assert ApprovalStore(store_path_for(fixture.layout)).load() == {}
+    # The question is kept too, once (`rinari approvals history`, `rinari metrics`).
+    kept = [event.type for event in fixture.events()]
+    assert kept.count("PermissionRequest") == kept.count("ApprovalDenied") == 1
+    fixture.close()
+
+
 def test_render_approval_panel() -> None:
     console = _console()
     render_approval(
@@ -292,19 +395,6 @@ def test_extensions_line_counts() -> None:
     assert "agents 1/1" in line
     assert "mcp 2" in line
     assert "plugins 3" in line
-
-
-def test_approval_panel_numbered_options() -> None:
-    console = _console()
-    render_approval(
-        console, ApprovalRequest(capability="git.push", description="remote", risk="high")
-    )
-    text = console.export_text()
-    assert "approval required" in text
-    assert "[1] Allow once" in text
-    assert "[2] Allow for session" in text
-    assert "[3] Allow for project" in text
-    assert "[5] Deny" in text
 
 
 def test_thinking_status_is_transient_live() -> None:

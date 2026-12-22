@@ -7089,9 +7089,13 @@ Approval screens should visually interrupt the normal flow because user action i
 │ Risk     high • remote repository mutation
 │ Scope    origin / feature/oauth
 │
-│ [1] Allow once   [2] Allow for session   [3] Deny
+│ [y] once · [s] this session · [n] no
 └──────────────────────────────────────────────────────────────
 ```
+
+The options are the ones the request allows (`ApprovalRequest.choices`, what the
+protocol publishes in `approval.requested`), with what is typed for each. Another
+answer is refused and asked again.
 
 ASCII fallback uses `+---+` borders.
 

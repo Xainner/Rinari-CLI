@@ -3016,6 +3016,11 @@ persistent
 
 Persistent grants should be conservative and fully inspectable.
 
+The terminal's question offers only the answers its request allows, the same
+ones the protocol publishes (`choices`), and takes no other. No request offers
+`persistent` (kept for every project): grants of that scope from before still
+apply until they are revoked here.
+
 ---
 
 # 39. `sandbox`

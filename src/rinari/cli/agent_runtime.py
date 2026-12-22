@@ -16,7 +16,6 @@ import contextlib
 import dataclasses
 import logging
 import os
-import sys
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -2342,32 +2341,22 @@ def _build_tools(
     def ask(request) -> str:
         if approval_prompt is not None:
             return approval_prompt(request)
+        asked = {
+            "capability": getattr(request, "capability", ""),
+            "target": getattr(request, "target", ""),
+            "risk": getattr(request, "risk", ""),
+        }
         if hook_engine is not None:
-            hook_engine.emit(
-                "PermissionRequest",
-                {
-                    "capability": getattr(request, "capability", ""),
-                    "target": getattr(request, "target", ""),
-                    "risk": getattr(request, "risk", ""),
-                },
-            )
+            hook_engine.emit("PermissionRequest", asked)
         if not interactive:
             return "n"
-        target = f" {request.target}" if request.target else ""
-        if sys.stdout.isatty():
-            from rich.console import Console
+        # What `approval.requested` is in an app: `rinari approvals history` and
+        # `rinari metrics` read it.
+        with contextlib.suppress(Exception):
+            _persist_event(services, record.id, "PermissionRequest", asked)
+        from rinari.cli.render import ask_approval  # Only the terminal asks (#91).
 
-            from rinari.cli import render
-
-            render.render_approval(Console(), request)
-        # A loose chat has no «always in the project» (#56).
-        project = "" if request.project_id in (None, "chats") else " · [p] project"
-        options = f"[y] once · [s] session{project} · [a] always · [n] no"
-        question = f"Approve {request.capability}{target}? {options}"
-        import typer  # Only the terminal asks; the Engine loads no CLI (#91).
-
-        answer = typer.prompt(question, default="n").lower()
-        return answer if answer else "n"
+        return ask_approval(request)
 
     return ToolRuntime(
         registry,

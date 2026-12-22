@@ -9,6 +9,7 @@ never invented (AGENTS.md 22).
 from __future__ import annotations
 
 import os
+import sys
 from enum import Enum
 from typing import TYPE_CHECKING
 
@@ -510,15 +511,53 @@ def approval_lines(request: ApprovalRequest) -> list[str]:
     return lines
 
 
+#: What is typed for each choice of a request, and what it does. Which ones there
+#: are says the request (`choices`, what the protocol publishes too).
+_APPROVAL_ANSWERS = {
+    "allow_once": ("y", "once"),
+    "allow_session": ("s", "this session"),
+    "allow_project": ("p", "always in this project"),
+    "deny": ("n", "no"),
+}
+_APPROVAL_WORDS = {"yes": "y", "session": "s", "project": "p", "no": "n"}
+
+
+def approval_answers(request: ApprovalRequest) -> dict[str, str]:
+    """What may be answered to `request` in the terminal, and what each does."""
+    offered = dict(
+        answer for choice, answer in _APPROVAL_ANSWERS.items() if choice in request.choices
+    )
+    if "p" in offered and request.on_always is not None:
+        offered["p"] = "always for this tool"  # an MCP tool's: kept with its server
+    return offered
+
+
+def _approval_menu(request: ApprovalRequest) -> str:
+    return " · ".join(f"[{key}] {label}" for key, label in approval_answers(request).items())
+
+
+def ask_approval(request: ApprovalRequest) -> str:
+    """Ask in the terminal: the answer as the approval engine reads it. One the
+    request does not allow is no answer, and it is asked again."""
+    import typer
+
+    offered = approval_answers(request)
+    if sys.stdout.isatty():
+        render_approval(Console(), request)
+    target = f" {request.target}" if request.target else ""
+    question = f"Approve {request.capability}{target}? {_approval_menu(request)}"
+    while True:
+        typed = typer.prompt(question, default="n").strip().lower()
+        answer = _APPROVAL_WORDS.get(typed, typed)
+        if answer in offered:
+            return answer
+        typer.echo(f"{typed!r} is not one of the options.", err=True)
+
+
 def render_approval(console: Console, request: ApprovalRequest) -> None:
     critical = (request.risk or "medium") == "high"
     body = Text("\n".join(approval_lines(request)))
-    body.append("\n\n")
-    body.append("  [1] Allow once  ", style="bold")
-    body.append("[2] Allow for session  ", style="bold")
-    body.append("[3] Allow for project  ", style="bold")
-    body.append("[4] Always  ", style="bold")
-    body.append("[5] Deny (default)")
+    body.append(f"\n\n  {_approval_menu(request)}", style="bold")
     title = Text(" approval required ", style="bold red" if critical else "bold yellow")
     console.print(
         Panel(
@@ -561,7 +600,9 @@ __all__ = [
     "SYMBOL_WARN",
     "UNKNOWN",
     "RendererMode",
+    "approval_answers",
     "approval_lines",
+    "ask_approval",
     "banner_art",
     "banner_fields",
     "context_meter",
