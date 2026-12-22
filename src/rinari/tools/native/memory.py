@@ -495,7 +495,10 @@ def memory_recall(input: dict, ctx: ToolContext) -> ToolResult:
             rows = service.search_pattern(query, scope=p_scope, limit=limit)
         else:
             root = _project_root(ctx)
-            rows = service.search_episodic(str(root) if root else "", query, limit=limit)
+            rows, searched = service.recall_episodic(
+                ctx.session_id, str(root) if root else "", query, limit=limit
+            )
+            notes = (searched,)
     except Exception as exc:
         return _fail(ToolErrorCode.UNKNOWN, getattr(exc, "message", str(exc)))
     return ToolResult(

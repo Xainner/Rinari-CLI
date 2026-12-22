@@ -22,11 +22,14 @@ import hashlib
 import json
 import re
 import unicodedata
+from collections.abc import Callable
 from dataclasses import dataclass, replace
+from itertools import islice
 from typing import Any
 
 from rinari.application.context import AppContext
 from rinari.memory.forgotten import Readable, readable, visible_messages
+from rinari.presence import is_presence
 from rinari.shared.clock import now_iso
 from rinari.shared.errors import ConflictError, InvalidUsageError, NotFoundError
 from rinari.shared.redaction import REDACTED, redact_text
@@ -61,6 +64,7 @@ CONTEXT_KINDS = ("environment", "workflow")
 MEM_CONTEXT_MAX_ITEMS = 20
 MEM_CONTEXT_MAX_CHARS = 2500
 MEM_CONTEXT_LINE_MAX = 300
+_EPISODE_FIELDS = {"summary": 2, "outcome": 1}
 _SIMILAR_RATIO = 0.9
 # Candidates the model wrote itself: their text lives in the row, so the owner
 # can approve them without re-reading a message (and during a turn).
@@ -2607,12 +2611,67 @@ class MemoryService:
     def search_episodic(
         self, project_root: str = "", query: str = "", *, limit: int = 10
     ) -> list[dict]:
+        """The owner's own search: without a project, in every conversation."""
         # Ranked by the query in both paths: without a project the old code
         # ignored the query and returned the newest rows.
         rows = self.repo.episodic_window(project_root or None)
-        return rank_by_terms(
-            rows, query, {"summary": 2, "outcome": 1}, limit=max(1, min(limit, 100))
-        )
+        return rank_by_terms(rows, query, _EPISODE_FIELDS, limit=max(1, min(limit, 100)))
+
+    def recall_episodic(
+        self, session_id: str, project_root: str, query: str = "", *, limit: int = 10
+    ) -> tuple[list[dict], str]:
+        """What a conversation finds of the past ones, and a line that says which
+        were searched.
+
+        Those of its project or, without one, those without one; Presencia
+        reaches all the owner's. Rinari Agency's are read as its memory is: only
+        by the agent, or the team, that worked in them.
+        """
+        reader = self._conversation_of(session_id)
+        reader_id = reader.id if reader is not None else session_id
+        everywhere = is_presence(reader)
+        rows = self.repo.episodic_window(None if everywhere else project_root)
+        ranked = rank_by_terms(rows, query, _EPISODE_FIELDS, limit=len(rows))
+        found = islice(filter(self._episode_filter(reader_id), ranked), max(1, min(limit, 100)))
+        place, _ = self.place_for("general", reader_id)
+        whose = {"agent": "the owner's and this agent's"}.get(place, "the owner's")
+        if place == "team":
+            whose = "the owner's, this agent's and this team's"
+        if everywhere:
+            where = "with or without a project"
+        elif project_root:
+            where = "of this project only"
+        else:
+            where = "without a project only; a project's are found from inside it"
+        return list(found), f"searched {whose} past conversations {where}"
+
+    def _episode_filter(self, reader_id: str) -> Callable[[dict], bool]:
+        """Whether an episode is this conversation's to read: it belongs where
+        what was learned in the conversation it tells of goes (`place_for`)."""
+        sees = self._place_filter(self._profile_of(reader_id), reader_id)
+        known = {reader_id: True}
+
+        def reads(row: dict) -> bool:
+            told_in = row["session_ref"]
+            if told_in not in known:
+                conversation = self._conversation_of(told_in)
+                # Of a deleted one nobody can say whose it was.
+                known[told_in] = False
+                if conversation is not None:
+                    place, ref = self.place_for("general", conversation.id)
+                    known[told_in] = sees({"place": place, "place_ref": ref})
+            return known[told_in]
+
+        return reads
+
+    def _conversation_of(self, session_id: str) -> Any | None:
+        """The conversation of that id or, when it is a subagent's (it works by
+        `<session>-<agent>`), the one it works for. None once deleted."""
+        record = self._ctx.session_repo.get(session_id)
+        while record is None and "-" in session_id:
+            session_id = session_id.rpartition("-")[0]
+            record = self._ctx.session_repo.get(session_id)
+        return record
 
     def list_episodic(self, project_root: str | None = None, *, limit: int = 20) -> list[dict]:
         return self.repo.episodic_list(project_root, limit=limit)

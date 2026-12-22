@@ -3299,6 +3299,12 @@ memory.propose
   (accent- and case-folded, stopwords dropped; distinct terms hit, then field
   weight, then recency), with or without a project. No FTS index: the bundled
   SQLite build is not guaranteed to ship FTS5 and the corpus is small.
+- Past conversations (`memory.recall` with `scope=episodic`): a conversation
+  finds those of its project or, without one, only those without one; Presencia
+  reaches all the owner's. Those of a Rinari Agency agent or team come out only
+  for that agent or team, as with their memory, and those of a deleted
+  conversation for none. The result says which were searched. The owner's
+  `rinari memory search --scope episodic` reaches every one.
 
 ## 73.2 Portable memory (`memory.export` / `memory.import`, `memory_portability_v1`)
 
