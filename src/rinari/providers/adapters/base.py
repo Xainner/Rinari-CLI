@@ -17,6 +17,20 @@ from typing import Any
 import httpx
 
 from rinari.models.types import ModelRequest, ModelResponse, ProviderCapabilities
+from rinari.shared.errors import ProviderModelError
+
+#: How much of the account's list one answer covers. Only a complete one can
+#: say that a model is gone: a partial one adds and updates, and an estimated
+#: one is names somebody documented, not something the provider said.
+COMPLETE = "complete"
+PARTIAL = "partial"
+ESTIMATED = "estimated"
+
+
+class UnreadableModelList(ProviderModelError):
+    """The provider answered, but not with a list of models."""
+
+    error_code = "NO_LIST"
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,6 +44,21 @@ class DiscoveredModel:
     provider_model_id: str
     capabilities: dict[str, Any] | None = None
     availability: str = "available"
+
+
+@dataclass(frozen=True, slots=True)
+class ModelListing:
+    """The models one query named, and how much of the account's list they are."""
+
+    models: tuple[DiscoveredModel, ...] = ()
+    coverage: str = COMPLETE
+    #: Why it is not the whole list, in plain words.
+    detail: str = ""
+
+    @property
+    def origin(self) -> str:
+        """Where these names come from, kept with every model saved from them."""
+        return "estimated" if self.coverage == ESTIMATED else "discovered"
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,21 +106,32 @@ class ProviderAdapter:
     def validate_credential(self, secret: str | None, endpoint: str | None = None) -> AuthStatus:
         raise NotImplementedError
 
-    def list_models(self, secret: str | None, endpoint: str | None = None) -> list[DiscoveredModel]:
+    def listing(self, secret: str | None, endpoint: str | None = None) -> ModelListing:
+        """The models this account may use, and whether that is all of them.
+
+        Raises when the provider did not answer with a list: an unreadable
+        answer is never an empty one."""
         raise NotImplementedError
+
+    def list_models(self, secret: str | None, endpoint: str | None = None) -> list[DiscoveredModel]:
+        return list(self.listing(secret, endpoint).models)
 
     def health(self, secret: str | None, endpoint: str | None = None) -> ProviderHealth:
         from rinari.providers.errors import ProviderError
 
         try:
-            models = self.list_models(secret, endpoint)
+            listing = self.listing(secret, endpoint)
+        except UnreadableModelList as exc:
+            # It answered and took the credential. Only its list is missing.
+            return ProviderHealth(connected=True, detail=str(exc))
         except ProviderError as exc:
             return ProviderHealth(connected=False, detail=str(exc))
+        incomplete = f" (not its whole list: {listing.detail})" if listing.detail else ""
         return ProviderHealth(
             connected=True,
-            detail=f"{len(models)} model(s) discovered",
-            models_discovered=len(models),
-            models=models,
+            detail=f"{len(listing.models)} model(s) discovered{incomplete}",
+            models_discovered=len(listing.models),
+            models=list(listing.models),
         )
 
     # -- model invocation (phase 2) ---------------------------------------

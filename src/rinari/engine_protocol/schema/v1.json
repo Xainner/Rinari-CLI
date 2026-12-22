@@ -67,6 +67,13 @@
     "providerAuthSnapshot",
     "providerLocalUsage",
     "providerIdentity",
+    "modelSelection",
+    "modelCheck",
+    "modelChanges",
+    "modelChangeCounts",
+    "modelListUpdate",
+    "modelsChanged",
+    "modelCatalogState",
     "turnTokenUsage",
     "mcpSecretState",
     "mcpServer",
@@ -2465,6 +2472,10 @@
         "status"
       ],
       "properties": {
+        "summary_model_missing": {
+          "type": "boolean",
+          "description": "The chosen summary model was deleted: the conversation's own model writes this one and the choice was cleared."
+        },
         "compaction_id": {
           "type": "string"
         },
@@ -4931,6 +4942,13 @@
         "model_count": {
           "type": "integer"
         },
+        "selectable_count": {
+          "type": "integer",
+          "description": "How many of its saved models can be chosen now."
+        },
+        "catalog": {
+          "$ref": "#/$defs/modelCatalogState"
+        },
         "updated_at": {
           "type": "string"
         }
@@ -4941,6 +4959,332 @@
         "experimental",
         "model_count"
       ]
+    },
+    "modelSelection": {
+      "type": "object",
+      "description": "Whether a saved model can be chosen, and why (model_catalog_v1; `selection` in its view, beside `selectable`). Offer it for a use when `selectable` is true and that use is not false. One in use stays where it is, whatever this says.",
+      "required": [
+        "reason",
+        "verified",
+        "actions",
+        "uses"
+      ],
+      "properties": {
+        "reason": {
+          "type": "string",
+          "enum": [
+            "listed",
+            "answered",
+            "works_unlisted",
+            "not_verified",
+            "unlisted",
+            "provider_off"
+          ],
+          "description": "listed: its provider lists it. answered: no whole list settles it and it has answered. works_unlisted: its provider does not list it and it has answered since. not_verified: added by hand, a documented name, or left out of a list that is not whole. unlisted: its provider listed it and no longer does. provider_off: the owner turned its provider off."
+        },
+        "verified": {
+          "type": "boolean",
+          "description": "Its provider lists it, or it has answered a real call."
+        },
+        "actions": {
+          "type": "array",
+          "description": "What the owner can do about it, the most useful first.",
+          "items": {
+            "type": "string",
+            "enum": [
+              "test",
+              "refresh",
+              "choose_another",
+              "enable_provider"
+            ]
+          }
+        },
+        "uses": {
+          "type": "object",
+          "description": "What it serves for. null: nothing says.",
+          "required": [
+            "chat",
+            "subagent",
+            "fallback",
+            "auxiliary",
+            "vision",
+            "image"
+          ],
+          "properties": {
+            "chat": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "subagent": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "fallback": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "auxiliary": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "vision": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "image": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          }
+        }
+      }
+    },
+    "modelCheck": {
+      "type": "object",
+      "description": "The last test or call of a model that reached its provider (`last_check` in its view, null when there was none).",
+      "required": [
+        "kind",
+        "at",
+        "ok",
+        "error"
+      ],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "test",
+            "call"
+          ]
+        },
+        "at": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The kind of the failure, never its text: a provider_error_code, NETWORK, EMPTY_RESPONSE or ERROR."
+        }
+      }
+    },
+    "modelChanges": {
+      "type": "object",
+      "description": "What reading a provider's list really changed, by model ID: saved now, no longer listed, back, and described another way (a context window, vision).",
+      "required": [
+        "new",
+        "unlisted",
+        "recovered",
+        "changed"
+      ],
+      "properties": {
+        "new": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "unlisted": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "recovered": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "changed": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "modelChangeCounts": {
+      "type": "object",
+      "description": "How many of each of modelChanges.",
+      "required": [
+        "new",
+        "unlisted",
+        "recovered",
+        "changed"
+      ],
+      "properties": {
+        "new": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "unlisted": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "recovered": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "changed": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "modelListUpdate": {
+      "type": "object",
+      "description": "What reading one provider's list changed, apart from its totals (model_catalog_v1): in `updates` by provider alias (model.discover, model.discovery.completed) and in each provider of model.refresh. A second reading of the same list changes nothing.",
+      "required": [
+        "coverage",
+        "detail",
+        "changes",
+        "counts",
+        "revision"
+      ],
+      "properties": {
+        "coverage": {
+          "enum": [
+            "complete",
+            "partial",
+            "estimated",
+            null
+          ],
+          "description": "How much of the account's list it was. null: there was none."
+        },
+        "detail": {
+          "type": "string",
+          "description": "Why it was not all of it, in plain English. Empty otherwise."
+        },
+        "changes": {
+          "$ref": "#/$defs/modelChanges"
+        },
+        "counts": {
+          "$ref": "#/$defs/modelChangeCounts"
+        },
+        "revision": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      }
+    },
+    "modelsChanged": {
+      "type": "object",
+      "description": "The payload of models.changed: what a client shows of the models or their providers is old and is read again. One per change, after it is saved. A list that only confirms what was there sends none.",
+      "required": [
+        "reason",
+        "revision"
+      ],
+      "properties": {
+        "reason": {
+          "type": "string",
+          "enum": [
+            "added",
+            "refreshed",
+            "renamed",
+            "hidden",
+            "checked",
+            "updated"
+          ],
+          "description": "added: models saved. refreshed: a provider's list changed something else too. renamed. hidden: one taken out. checked: one answered for the first time, or its test went another way. updated: anything else they show, such as a provider turned off or on, set up another way or removed, or the one in use."
+        },
+        "revision": {
+          "type": "integer"
+        },
+        "provider_id": {
+          "type": "string"
+        },
+        "provider": {
+          "type": "string",
+          "description": "The provider's alias."
+        },
+        "model_id": {
+          "type": "string"
+        },
+        "added": {
+          "type": "object",
+          "description": "Aliases of the models saved, by provider alias.",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "changes": {
+          "$ref": "#/$defs/modelChanges"
+        },
+        "counts": {
+          "$ref": "#/$defs/modelChangeCounts"
+        }
+      }
+    },
+    "modelCatalogState": {
+      "type": "object",
+      "description": "How the list of models of a provider stands (`catalog` in its view). A list that could not be read again takes no model away: the last one is still in use.",
+      "required": [
+        "coverage",
+        "answered_at",
+        "complete_at",
+        "checked_at",
+        "error"
+      ],
+      "properties": {
+        "coverage": {
+          "enum": [
+            "complete",
+            "partial",
+            "estimated",
+            null
+          ],
+          "description": "How much of the account's list it is: all of it, a part, or names from the documentation. null: none was read yet."
+        },
+        "answered_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "When the list in use was read."
+        },
+        "complete_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The last whole list."
+        },
+        "checked_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The last attempt, whatever came of it."
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The kind of the failure when the last attempt gave no list: AUTH, NETWORK, TIMEOUT, RATE_LIMIT, QUOTA_EXHAUSTED, SERVER_ERROR, NO_LIST (it has none at that address, or answered with something else) or ERROR."
+        }
+      }
     },
     "turnTokenUsage": {
       "type": "object",

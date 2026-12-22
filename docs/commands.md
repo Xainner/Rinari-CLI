@@ -853,6 +853,48 @@ part count and digest; `secrets cleanup` treats each part like its entry.
 offers are saved under their provider ID (suffixed `-2`, `-3`… if the alias
 is taken), providers without saved models are read too, and each provider
 result lists them in `added`.
+With `model_catalog_v1` (0.4.6) the lists say what each model is worth and how
+old they are (the rule itself is in section 18, «Which models can be chosen»):
+
+- A model's view adds `selectable`, `selection` `{reason, verified, actions,
+  uses}`, `origin` (`discovered`, `manual`, `estimated`, or null for one saved
+  before 0.4.6), `listed_at`, `unlisted_at`, `last_check` `{kind: "test" |
+  "call", at, ok, error}` (the last one that reached the provider, null when
+  there was none) and `last_success_at`. A picker offers a model when
+  `selectable` is true and `selection.uses.<use>` is not false (null: nothing
+  says, so a guess is the client's). `availability` stays for older clients and
+  only says what the list said. `model.capabilities` carries `selectable` and
+  `selection` too.
+- A provider's view (`provider.list`, `runtime.snapshot.get`) adds
+  `selectable_count` beside `model_count` (saved) and `catalog` `{coverage:
+  "complete" | "partial" | "estimated" | null, answered_at, complete_at,
+  checked_at, error}`. `error` is the kind of the failure when the last attempt
+  gave no list (`AUTH`, `NETWORK`, `TIMEOUT`, `RATE_LIMIT`, `QUOTA_EXHAUSTED`,
+  `SERVER_ERROR`, `NO_LIST`, `ERROR`). The list from `answered_at` is still in
+  use then, and no model is taken away for it.
+- `model.list` and `provider.list` carry `revision`, and the snapshot
+  `models_revision`: it goes up with every change a client would show.
+  `model.list` with `known_revision` (the one that came with the same list, not
+  with one of another provider) answers `{models: [], revision, unchanged:
+  true}` when nothing did. A client in another process than the change gets no
+  event: it asks when its window comes back to the front.
+- Reading a list tells what it changed apart from its totals: `coverage`,
+  `detail` (why it was not the whole list), `changes` and `counts` `{new,
+  unlisted, recovered, changed}` (model ids, and how many) and `revision`. They
+  come in each provider of `model.refresh`, with `error_kind` beside `error`,
+  and in `updates.<alias>` of `model.discover` and `model.discovery.completed`.
+  `marked_unavailable` still counts every saved model that is missing, not only
+  the ones that left this time.
+- `models.changed` is sent once per change, after it is saved: `reason`
+  (`added`, `refreshed`, `renamed`, `hidden`, `checked`), `revision` and what it
+  is about (`provider_id`, `provider`, `model_id`, `added`, `changes`,
+  `counts`). A list that only confirms what was there sends none. `updated`
+  names nothing: something else the lists show changed (a provider turned off or
+  on, set up another way or removed, the model in use, what a model sees).
+- A finished `model.discovery.start` answers for the next one for five minutes,
+  unless the provider was asked again, set up another way or turned off and on
+  since. `model.discovery.failed` says the kind of the failure in `error.kind`.
+
 Slice 4a adds `session.history` (`ref`, `limit` 1..500 default 200):
 persisted conversation rows (`seq`, `role`, `content`, `tool_calls`),
 tail window with `total`/`has_more`. Protocol turns persist through the
@@ -1978,7 +2020,8 @@ account hint
 capabilities
 default model
 last-used model
-saved model aliases
+saved models, and how many of them can be chosen
+how old its list of models is, and why it is not newer
 created/updated timestamps
 ```
 
@@ -2202,6 +2245,37 @@ models remove
 
 ---
 
+## Which models can be chosen
+
+One rule decides for every path (0.4.6): `model use`, the model of a new
+conversation, the default of a provider, the fallback and auxiliary roles,
+agents, vision, compaction and the pickers of the clients.
+
+| What is known of it | Reason | Can be chosen | Picked unasked |
+| --- | --- | --- | --- |
+| Its provider lists it | `listed` | yes | yes |
+| No whole list settles it, and it has answered | `answered` | yes | yes |
+| Added by hand, a documented name, or left out of a list that is not whole | `not_verified` | yes | when nothing above exists |
+| Left out of a whole list, and it has answered since | `works_unlisted` | yes | no |
+| Its provider listed it, a whole list no longer does, and it has not answered since | `unlisted` | no: `MODEL_NOT_LISTED` | no |
+| Its provider is turned off | `provider_off` | no: `PROVIDER_DISABLED` | no |
+
+- Only a whole list can say that a model is gone. A provider that cannot be
+  reached, an expired sign-in or a list in part takes nothing away.
+- Choosing is not calling. A conversation keeps its model and sending tries it,
+  whatever the list says. If the provider answers that it has no such model, the
+  error says so and how to go on: `rinari models test <model>` or another model.
+  Work nobody waits for (a scheduled run, an errand) goes on with the fallback
+  model, if the owner set one.
+- What the owner chose stays written while the model is gone. If it comes back
+  it counts again, unless they chose another one meanwhile.
+- `models test` settles a doubt: a model that answers can be chosen again.
+- What a model serves for (`uses`) comes from the provider, the public catalog
+  and the owner, never from its name. One that only makes images is not picked
+  for a conversation.
+
+---
+
 ## `models list`
 
 ```bash
@@ -2211,12 +2285,16 @@ rinari models list
 Example:
 
 ```text
-ALIAS       PROVIDER           MODEL ID         STATUS      DEFAULT
-main        openai-personal    ...              available   *
-fast        openai-personal    ...              available
+ALIAS       PROVIDER           MODEL ID         STATUS             ACTIVE
+main        openai-personal    ...              available          *
+fast        openai-personal    ...              no longer listed
 opus        anthropic-work     ...              available
-qwen        local-ollama       qwen3-coder      available
+qwen        local-ollama       qwen3-coder      not verified
 ```
+
+STATUS is the reason above: `available` (`listed`), `works` (`answered`),
+`works, unlisted`, `not verified`, `no longer listed` (`unlisted`) or
+`provider off`. `--json` gives it in `selection.reason`, with `selectable`.
 
 Options:
 
@@ -2230,7 +2308,8 @@ rinari models list --json
 
 ## `models available`
 
-Query provider model discovery without saving models automatically.
+Query provider model discovery without saving models automatically. The ones
+already saved learn the answer, as with `models refresh`.
 
 ```bash
 rinari models available --provider openai-personal
@@ -2275,7 +2354,8 @@ Flow:
 ```
 
 Models already saved are marked `*`; picking one re-activates it without
-duplicating. `--non-interactive` fails instead of prompting (pass
+duplicating. One picked from the list is the provider's; an ID it does not list
+is kept as added by hand. `--non-interactive` fails instead of prompting (pass
 `--provider` + `--model` via `models add`/`model use` for scripting). With
 `--json` it behaves like `models available`.
 
@@ -2288,9 +2368,19 @@ rinari models refresh
 rinari models refresh --provider openai-personal
 ```
 
-Refresh discovery metadata.
+Reads the list of each provider again and says what changed apart from the
+totals:
 
-A model missing temporarily from discovery should be marked unavailable/unknown rather than deleting its saved alias.
+```text
+openai-personal: 11/12 available, 1 marked unavailable · 1 no longer listed
+anthropic-work: 4/4 available, 0 marked unavailable (partial list: a later page could not be read)
+local-ollama: could not be read, its saved models stay as they were (error: ...)
+```
+
+A model that is missing from a whole list is marked, never deleted: its alias,
+its settings and its history stay, and it is itself again when it comes back. A
+list in part adds and updates, and marks nothing. One that would drop every
+model at once is asked for again first.
 The desktop refresh also saves the models a provider started offering
 (`model.refresh` with `add_new`); the command keeps the saved list as is.
 
@@ -2398,6 +2488,9 @@ provider
 provider model ID
 capabilities
 availability
+whether it can be chosen and why, and what it serves for
+where it came from and when its provider last listed it
+the last test or call that reached the provider, and the last that answered
 model-specific settings
 provider-specific options
 created/updated timestamps
@@ -2415,6 +2508,8 @@ Use the smallest meaningful request to validate access and expected capabilities
 An empty reply (no text, no reasoning, no output tokens) fails the test (0.4.6):
 a model that answers nothing does not pass, nor does one whose only output is
 an empty message item. The Engine's `model.test` applies the same rule.
+The result is kept with the model, apart from what the provider's list says: one
+that answers can be chosen even when it is no longer listed.
 
 ---
 

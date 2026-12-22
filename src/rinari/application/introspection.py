@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
+from rinari.application.model_selection import LISTED, standing
 from rinari.memory.forgotten import readable, starts_turn
 from rinari.runtime.agent import APPROVAL_STOP, OWN_STOPS
 from rinari.shared.redaction import redact_text
@@ -193,6 +194,7 @@ class Introspection:
             override = model.capabilities or {}
             catalog = model_metadata(owner, model.provider_model_id) if owner else {}
             window, source = None, "unknown"
+            reason = standing(self._services.ctx, model, owner)
             for label, value in (
                 ("manual", manual.get(model.id)),
                 ("override", override.get("max_context_tokens")),
@@ -210,6 +212,9 @@ class Introspection:
                         "provider": owner.alias if owner else None,
                         "provider_model_id": model.provider_model_id,
                         "availability": model.availability,
+                        # Only what it would not guess: why one cannot be chosen,
+                        # or that nothing vouches for it.
+                        "selection": None if reason == LISTED else reason,
                         "window_tokens": window,
                         "window_source": source,
                         "vision": discovered.get("vision", override.get("vision")),

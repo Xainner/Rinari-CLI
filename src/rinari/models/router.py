@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 
+from rinari.models.types import answered
 from rinari.providers.adapters.http import (
     DEFAULT_MODEL_STREAM_READ_TIMEOUT_S,
     MAX_MODEL_STREAM_READ_TIMEOUT_S,
@@ -27,11 +28,11 @@ from rinari.providers.adapters.http import (
     sanitize_tool_name,
 )
 from rinari.providers.catalog import OPENCODE_RESPONSES_MODELS
-from rinari.providers.errors import invoke_with_retry
+from rinari.providers.errors import failure_kind, invoke_with_retry
 from rinari.providers.metadata import effective_metadata
 from rinari.providers.opencode_routes import call_on_route
 from rinari.providers.registry import adapter_for
-from rinari.shared.errors import InvalidUsageError, ProviderModelError
+from rinari.shared.errors import InvalidUsageError, NetworkError, ProviderModelError
 
 if TYPE_CHECKING:
     from rinari.application.model_service import ModelService
@@ -351,10 +352,14 @@ class ModelRouter:
         providers: ProviderService,
         models: ModelService,
         http_client: httpx.Client | None = None,
+        *,
+        check: str = "call",
     ) -> None:
         self._providers = providers
         self._models = models
         self._client = http_client
+        #: How a call made here is kept with its model: `call` or `test`.
+        self._check = check
 
     def adapter(self, provider: ProviderRecord):
         return adapter_for(provider, self._client)
@@ -440,6 +445,11 @@ class ModelRouter:
 
             base = AnthropicAdapter().capabilities()
         return _merge_capabilities(base, effective_metadata(provider, model))
+
+    def refresh_models(self, provider: ProviderRecord):
+        """Read what the provider offers and bring its saved models up to date.
+        None when it is already being read: whoever asks does not wait."""
+        return self._models.catalog.refresh(provider.id, wait=False)
 
     @staticmethod
     def reasoning_levels(model):
@@ -644,10 +654,13 @@ class ModelRouter:
                 continue
             ctx = getattr(self._models, "_ctx", None)
             if ctx is not None:
-                with contextlib.suppress(Exception):
-                    ctx.model_repo.update(
-                        replace(model, settings={**(model.settings or {}), "transport": candidate})
-                    )
+                with contextlib.suppress(Exception), ctx.db.transaction():
+                    # Read again: writing back the model from before the probes
+                    # undid whatever was saved while they ran.
+                    saved = ctx.model_repo.get(model.id)
+                    if saved is not None and not (saved.settings or {}).get("transport"):
+                        settings = {**(saved.settings or {}), "transport": candidate}
+                        ctx.model_repo.update(replace(saved, settings=settings))
             if request.usage_observer is not None:
                 with contextlib.suppress(Exception):
                     request.usage_observer(
@@ -705,6 +718,27 @@ class ModelRouter:
             # Only an authentication rejection before output is safe to retry.
             return call(renewed)
 
+    def _keeping(self, model, call: Callable[[], ModelResponse]) -> ModelResponse:
+        """`call()`, and how it went kept with its model: that it answered says
+        more of it than being in a list. Only what came back from the provider
+        counts, by its kind and never its text."""
+        catalog = self._models.catalog
+        generation = catalog.generation(model.provider_id)
+        try:
+            response = call()
+        except (ProviderModelError, NetworkError) as exc:
+            catalog.note_check(
+                model.id,
+                generation,
+                kind=self._check,
+                error=failure_kind(exc),
+                gone=bool(getattr(exc, "details", {}).get("model_missing")),
+            )
+            raise
+        error = None if answered(response) else "EMPTY_RESPONSE"
+        catalog.note_check(model.id, generation, kind=self._check, error=error)
+        return response
+
     @scheduled
     def invoke(
         self,
@@ -722,9 +756,8 @@ class ModelRouter:
         transport = _resolve_transport(provider, model)
         from rinari.models.usage_tracking import observe_call
 
-        return observe_call(
-            request,
-            lambda _: _unalias_response(
+        def call(_):
+            return _unalias_response(
                 without_rejected_reasoning(
                     request,
                     lambda attempt: within_affordable_tokens(
@@ -741,8 +774,9 @@ class ModelRouter:
                     ),
                 ),
                 real_by_alias,
-            ),
-        )
+            )
+
+        return self._keeping(model, lambda: observe_call(request, call))
 
     @scheduled
     def invoke_stream(
@@ -846,7 +880,7 @@ class ModelRouter:
                 output_started=lambda: emitted,
             )
 
-        response = observe_call(request, invoke, on_delta)
+        response = self._keeping(model, lambda: observe_call(request, invoke, on_delta))
         return self._scope_response(
             _unalias_response(response, real_by_alias), provider, request.model
         )

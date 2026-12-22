@@ -239,12 +239,14 @@ class ScheduleService:
         session_exists: Callable[[str], bool] = lambda session_id: True,
         project_name: Callable[[str], str | None] = lambda project_id: None,
         flow_status: Callable[[str], str | None] = lambda flow_run_id: None,
+        check_model: Callable[[str], None] | None = None,
     ) -> None:
         self._repo = repo
         self._clock = clock
         self._ids = ids
         self._project_exists = project_exists
         self._model_exists = model_exists
+        self._check_model = check_model
         self._skill_exists = skill_exists
         self._agent_exists = agent_exists
         self._session_exists = session_exists
@@ -311,6 +313,8 @@ class ScheduleService:
         model = merged.get("model") or None
         if model is not None and (not isinstance(model, str) or not self._model_exists(model)):
             raise ScheduledTaskError(f"Unknown model: {model}")
+        if model is not None and model != (current or {}).get("model") and self._check_model:
+            self._check_model(model)
         skills = merged.get("skills") or []
         if not isinstance(skills, list) or len(skills) > MAX_SKILLS:
             raise ScheduledTaskError(f"Skills must be a list of up to {MAX_SKILLS} names.")

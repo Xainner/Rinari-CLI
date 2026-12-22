@@ -6,9 +6,10 @@ Each recipe names the calls in order. Stop when the data answers the question; r
 1. `rinari.session` (the id, or `current`): find the turn. Outcome `stopped` or `paused`: `stopped.why` says it; quote it and end there. Otherwise look for `empty` or `tools_only`.
 2. `rinari.turn` on it. If `anomalies` says output tokens were billed with no text and no tool call, the provider answered but the response was not parsed: name the provider and model, and say it is an Engine adapter problem (not the user's prompt). If a tool failed or an approval never resolved, say which.
 
-## "The provider shows 0 models" / a model is missing
+## "The provider shows 0 models" / a model is missing or cannot be chosen
 1. `rinari.status` with `provider`: auth method, whether a credential exists, connection, model count.
 2. No credential: the user must reconnect in Settings > Proveedores. Credential present but no models: the catalog answered empty; suggest **Actualizar modelos** and, if it persists, report the provider type and endpoint.
+3. The model is there and cannot be chosen: its `selection` says why. `unlisted`: its provider dropped it; test it (`rinari models test <model>`) or choose another. `provider_off`: the user turned its provider off.
 
 ## Subscription login "could not be completed"
 1. `rinari.status` with `provider`: a missing credential after a finished browser login points to the save step.

@@ -98,12 +98,15 @@ class AgencyService:
         resolve_model: Callable[[str], str | None] = lambda model: model,
         connector_exists: Callable[[str], bool] = lambda name: True,
         soul_exists: Callable[[str], bool] = lambda soul_id: True,
+        check_model: Callable[[str], None] | None = None,
     ) -> None:
         self._repo = repo
         self._clock = clock
         self._ids = ids
         # The model's id (the card keeps the id, whatever the owner typed).
         self._resolve_model = resolve_model
+        # Refuses a model its provider dropped, when it is being chosen.
+        self._check_model = check_model
         self._connector_exists = connector_exists
         # A saved Soul (soul.list): an agent can speak with one (D-34).
         self._soul_exists = soul_exists
@@ -132,6 +135,8 @@ class AgencyService:
             if resolved is None:
                 raise AgencyError(f"Unknown model: {model}.")
             model = resolved
+            if self._check_model is not None and model != (current or {}).get("model"):
+                self._check_model(model)
         agent["model"] = model
         effort = merged.get("reasoning_effort") or None
         if effort is not None and effort not in EFFORTS:

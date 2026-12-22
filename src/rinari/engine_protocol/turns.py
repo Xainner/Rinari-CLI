@@ -466,6 +466,11 @@ class TurnManager:
             except queue.Empty:
                 return drained
 
+    def post_response(self, payload: dict[str, Any]) -> None:
+        """A late answer to a request, written with the events. No observer
+        hears it."""
+        self._events.put(payload)
+
     def _emit(self, payload: dict[str, Any]) -> None:
         self._events.put(payload)
         self._notify(payload)

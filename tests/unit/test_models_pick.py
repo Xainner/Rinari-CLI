@@ -85,8 +85,8 @@ def test_pick_numbered_selection(app_ctx, monkeypatch) -> None:
     )
     monkeypatch.setattr("rinari.cli.commands.models.typer.prompt", lambda *a, **k: "2")
     console = Console(record=True, no_color=True, width=100)
-    chosen = _select_model(s, record, console, False)
-    assert chosen == "beta"
+    chosen, offered = _select_model(s, record, console, False)
+    assert chosen == "beta" and offered.capabilities == {"tools": True}
 
 
 def test_add_provider_from_catalog(app_ctx, monkeypatch) -> None:

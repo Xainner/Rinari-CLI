@@ -72,6 +72,40 @@ class ProviderDisabledError(ConfigurationError):
             self.details["model"] = model
 
 
+class ModelNotListedError(ConfigurationError):
+    """The provider listed this model, no longer does, and nothing says that it
+    still answers (0.4.6): it is no choice for new work until it does."""
+
+    machine_code = "MODEL_NOT_LISTED"
+
+    def __init__(
+        self,
+        model_id: str,
+        model: str,
+        provider_id: str,
+        provider: str,
+        *,
+        actions: tuple[str, ...] = (),
+        since: str | None = None,
+    ) -> None:
+        super().__init__(
+            f"The provider {provider!r} no longer lists the model {model!r}",
+            hint=(
+                f"Test it (`rinari models test {model} --provider {provider}`): if it answers, "
+                "it can be chosen again. Or choose another model."
+            ),
+        )
+        self.details = {
+            "reason": "unlisted",
+            "actions": list(actions),
+            "model_id": model_id,
+            "model": model,
+            "provider_id": provider_id,
+            "provider_alias": provider,
+            "unlisted_at": since,
+        }
+
+
 class AuthenticationRequiredError(RinariError):
     exit_code = ExitCode.AUTHENTICATION_REQUIRED
     machine_code = "AUTHENTICATION_REQUIRED"

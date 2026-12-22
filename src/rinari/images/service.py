@@ -99,7 +99,7 @@ class ImageService:
 
         found = []
         try:
-            records = self._services.providers.list()
+            records = self._services.providers.list(include_disabled=False)
         except Exception:
             return []
         for record in records:
@@ -171,6 +171,7 @@ class ImageService:
                 raise ImageConnectorError(
                     "AUTH_REQUIRED", f"{entry['label']}: the subscription is no longer connected"
                 ) from exc
+            _refuse_disabled(entry, record)
             return ChatGPTImagesConnector(
                 id=entry["id"],
                 kind="chatgpt",
@@ -218,6 +219,7 @@ class ImageService:
                     raise ImageConnectorError(
                         "AUTH_REQUIRED", f"{entry['label']}: the provider is no longer connected"
                     ) from exc
+                _refuse_disabled(entry, record)
                 if self._services.providers.missing_key(record):
                     raise ImageConnectorError(
                         "AUTH_REQUIRED",
@@ -313,6 +315,15 @@ class ImageService:
                 f"${spent:.2f} spent, this costs {estimate.label()}"
             )
         return None
+
+
+def _refuse_disabled(entry: dict[str, Any], record: Any) -> None:
+    """Turned off, nothing calls a provider: a connector that uses it neither."""
+    if not record.enabled:
+        raise ImageConnectorError(
+            "DEPENDENCY_ERROR",
+            f"{entry['label']}: the provider {record.alias} is turned off in Settings → Providers",
+        )
 
 
 def _exists(credentials: Any, ref: str) -> bool:

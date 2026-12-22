@@ -35,7 +35,7 @@ from rinari.models.types import (
     ToolCall,
     Usage,
 )
-from rinari.providers.adapters.base import AuthStatus, DiscoveredModel, ProviderAdapter
+from rinari.providers.adapters.base import AuthStatus, ModelListing, ProviderAdapter
 from rinari.providers.adapters.http import (
     DEFAULT_MODEL_STREAM_READ_TIMEOUT_S,
     MODEL_CALL_TIMEOUT,
@@ -51,6 +51,7 @@ from rinari.providers.adapters.http import (
     stream_close_details,
     stream_timeout_error,
 )
+from rinari.providers.adapters.listing import openai_listing
 from rinari.shared.errors import NetworkError, ProviderModelError
 from rinari.tools.schema import wire_input_schema
 
@@ -100,30 +101,8 @@ class OpenAIResponsesAdapter(ProviderAdapter):
             )
         return AuthStatus(connected=True, detail="ok")
 
-    def list_models(self, secret: str | None, endpoint: str | None = None) -> list[DiscoveredModel]:
-        url = f"{self.base_url(endpoint, None)}/models"
-        response = send_request(self.client(), "GET", url, headers=self._headers(secret))
-        if response.status_code in (401, 403):
-            raise auth_failure(response, url)
-        if response.status_code >= 400:
-            raise provider_error(response, url)
-        data = decode_json(response, url) or {}
-        entries = data if isinstance(data, list) else data.get("data", [])
-        models: list[DiscoveredModel] = []
-        for entry in entries:
-            model_id = entry.get("id") if isinstance(entry, dict) else str(entry)
-            if not model_id:
-                continue
-            from rinari.context.windows import normalize
-
-            models.append(
-                DiscoveredModel(
-                    provider_model_id=str(model_id),
-                    availability="available",
-                    capabilities=normalize(entry) or None,
-                )
-            )
-        return models
+    def listing(self, secret: str | None, endpoint: str | None = None) -> ModelListing:
+        return openai_listing(self, secret, endpoint)
 
     def capabilities(self) -> ProviderCapabilities:
         return ProviderCapabilities(
@@ -481,7 +460,10 @@ def _response_from_responses(data: Any, url: str) -> ModelResponse:
             # whether this was a quota, a rate limit or an outage.
             from rinari.providers.errors import classify_stream_error
 
-            error = classify_stream_error(data["error"])
+            asked = data.get("model")
+            error = classify_stream_error(
+                data["error"], model=asked if isinstance(asked, str) else None
+            )
             error.details.update(details)
             raise error
         raise ProviderModelError("Provider response " + status, details=details)
@@ -556,7 +538,10 @@ class _ResponsesStreamAccumulator:
 
             said = event["error"] if isinstance(event.get("error"), dict) else event
             fields = {k: said.get(k) for k in ("message", "code", "type") if said.get(k)}
-            error = classify_stream_error({**fields, "status": event.get("status")})
+            error = classify_stream_error(
+                {**fields, "status": event.get("status")},
+                model=getattr(self._request, "model", None),
+            )
             error.details.update(
                 {
                     "kind": "RESPONSE_FAILED",

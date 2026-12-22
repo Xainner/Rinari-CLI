@@ -10,7 +10,7 @@ from __future__ import annotations
 from typing import Any
 
 from rinari.application.services import ServiceContainer
-from rinari.cli.serializers import provider_dict, session_dict
+from rinari.cli.serializers import provider_dict, provider_models_dict, session_dict
 from rinari.engine_protocol import protocol
 from rinari.storage.records import ProviderRecord, SessionMessageRecord, SessionRecord
 
@@ -50,16 +50,19 @@ def provider_to_dict(record: ProviderRecord, has_credential: bool) -> dict[str, 
 
 def build_snapshot(services: ServiceContainer) -> dict[str, Any]:
     """Full UI-reconstruction state: stable presentation-safe data only."""
+    # Before what it is about: what changes meanwhile reads as newer, never as seen.
+    models_revision = services.ctx.catalog_repo.revision()
     sessions = [session_to_dict(s) for s in services.sessions.list(limit=200)]
     providers = []
     for provider in services.providers.list():
         credential = services.ctx.provider_repo.get_credential(provider.id)
         view = provider_to_dict(provider, credential is not None)
-        view["model_count"] = len(services.models.list(provider.id))
+        view.update(provider_models_dict(services.ctx, provider))
         providers.append(view)
     return {
         "protocol_version": protocol.PROTOCOL_VERSION,
         "engine_version": protocol.engine_version(),
         "sessions": sessions,
         "providers": providers,
+        "models_revision": models_revision,
     }

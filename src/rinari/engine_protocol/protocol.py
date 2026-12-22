@@ -586,6 +586,18 @@ CAPABILITIES: dict[str, bool] = {
     # says with schedule.seen that the owner was shown it. schedule.runs goes back
     # with `cursor`; schedule.get gives how the last ones went, in numbers (`stats`).
     "schedule_history_v1": True,
+    # A list of models that says what each one is worth. A model's view carries
+    # `selectable` and `selection` {reason, verified, actions, uses}, where it
+    # came from (origin, listed_at, unlisted_at) and how its last real call went
+    # (last_check, last_success_at). `availability` stays for older clients. A
+    # provider's view says how old its list is (catalog) and how many of its
+    # models can be chosen (selectable_count). model.list, provider.list and the
+    # snapshot (models_revision) carry the revision of all that: model.list with
+    # known_revision answers `unchanged` when nothing did.
+    "model_catalog_v1": True,
+    # governor.compact carries summary_model_missing: true in the one
+    # compaction that found the chosen summary model deleted and took it out.
+    "compaction_model_missing_v1": True,
 }
 
 

@@ -7,7 +7,7 @@ import typer
 from rinari.application.provider_service import AddProviderInput
 from rinari.cli.deps import fail, is_json, services, with_error_handling
 from rinari.cli.output import emit_json, success_envelope
-from rinari.cli.serializers import provider_dict
+from rinari.cli.serializers import provider_dict, provider_models_dict
 from rinari.providers.catalog import CLAUDE_CLI_ENDPOINT
 from rinari.providers.registry import PROVIDER_TYPES
 from rinari.shared.errors import InvalidUsageError, ProviderModelError
@@ -221,6 +221,15 @@ def providers_auth(
         typer.echo(f"Authentication updated for {record.alias!r} ({record.auth_method}).")
 
 
+def _list_age(catalog: dict) -> str:
+    """How old the provider's list of models is, and why it is not newer."""
+    read = f"{catalog['coverage']}, read {catalog['answered_at']}"
+    if catalog["error"] is None:
+        return read if catalog["answered_at"] else "not read yet"
+    failed = f"could not be read {catalog['checked_at']} ({catalog['error']})"
+    return f"{read}, {failed}" if catalog["answered_at"] else failed
+
+
 @app.command("show")
 @with_error_handling("providers.show")
 def providers_show(ctx: typer.Context, alias: str = typer.Argument(...)) -> None:
@@ -234,6 +243,7 @@ def providers_show(ctx: typer.Context, alias: str = typer.Argument(...)) -> None
             credential_ref=s.providers.credential_ref(record),
         )
         data["default_model"] = s.providers.model_alias(record.default_model_id)
+        data.update(provider_models_dict(s.ctx, record))
         if is_json(ctx):
             emit_json(success_envelope("providers.show", data))
             return
@@ -249,6 +259,10 @@ def providers_show(ctx: typer.Context, alias: str = typer.Argument(...)) -> None
         typer.echo(f"endpoint    {record.endpoint or '-'}")
         typer.echo(f"account     {record.account_hint or '-'}")
         typer.echo(f"default     {data['default_model'] or '-'}")
+        typer.echo(
+            f"models      {data['model_count']} saved, {data['selectable_count']} can be chosen"
+        )
+        typer.echo(f"list        {_list_age(data['catalog'])}")
         typer.echo(f"created     {record.created_at}")
         typer.echo(f"updated     {record.updated_at}")
 

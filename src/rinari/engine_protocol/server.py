@@ -14,10 +14,13 @@ import logging
 import secrets
 import threading
 import time
+from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 
 from rinari import presence, presence_messages
+from rinari.application import model_selection, vision
+from rinari.application.model_catalog import CatalogUpdate, why_no_list
 from rinari.application.project_service import default_permission
 from rinari.application.provider_service import AddProviderInput
 from rinari.application.services import ServiceContainer
@@ -26,7 +29,7 @@ from rinari.application.session_service import (
     SESSION_STATE_ARCHIVED,
     SESSION_STATE_CLOSED,
 )
-from rinari.cli.serializers import model_dict
+from rinari.cli.serializers import list_update_dict, model_dict, provider_models_dict
 from rinari.engine_protocol import protocol
 from rinari.engine_protocol.diagnostics import RequestLog
 from rinari.engine_protocol.diagnostics import collect as collect_diagnostics
@@ -72,6 +75,11 @@ from rinari.shared.errors import (
 from rinari.soul.store import SoulStore
 
 logger = logging.getLogger(__name__)
+
+#: How long a finished discovery answers for a new one, if nothing changed.
+DISCOVERY_KEPT_S = 300
+#: The methods that can change what the lists of models and providers show.
+_ABOUT_MODELS = frozenset({"library", "model", "models", "provider", "vision"})
 
 _TEXT_EXTENSIONS = {
     ".c",
@@ -335,12 +343,19 @@ class EngineServer:
                 event("session.created", {"session": session_to_dict(record)})
             )
         )
+        # Whoever read a provider's list (Settings, start-up, a turn that needed
+        # a context window), its news reaches every window once.
+        services.models.catalog.on_changed = lambda reason, provider, details: self._models_changed(
+            reason, provider.id, provider=provider.alias, **details
+        )
         self._pty = EnginePtyService(
             self._turns.emit_external,
             home=home,
             resolve_session=self._services.sessions.show,
         )
         self._dispatcher = EngineDispatcher()
+        self._dispatcher.after = self._tell_models
+        self._models_told = services.ctx.catalog_repo.revision()
         self._model_jobs: dict[str, dict[str, Any]] = {}
         self._model_jobs_lock = threading.Lock()
         # GitHub reads in flight for repo.status (#82), by (root, branch).
@@ -875,6 +890,18 @@ class EngineServer:
         self._dispatcher.register("model.hidden.list", self._model_hidden_list)
         self._dispatcher.register("model.unhide", self._model_unhide)
         self._dispatcher.register("model.test", self._model_test)
+        self._dispatcher.later.update(
+            (
+                "model.discover",
+                "model.refresh",
+                "model.test",
+                "provider.discover",
+                "provider.test",
+                "context.status",
+                "context.models",
+                "usage.report",
+            )
+        )
         self._dispatcher.register("runtime.snapshot.get", self._snapshot_get)
         # Your library, synced between environments by the Gateway (E7b). Last,
         # so it can look after every method that writes a piece of it.
@@ -971,8 +998,19 @@ class EngineServer:
     def cancel_all_turns(self) -> None:
         self._turns.cancel_all_turns()
 
+    def answer_slow_requests_later(self) -> None:
+        """A request that may wait for a provider is answered when it is done,
+        with the responses that follow it not held behind it."""
+
+        def send(line: str, response: dict[str, Any]) -> None:
+            self._requests.record(line, response, 0)
+            self._turns.post_response(response)
+
+        self._dispatcher.send_later = send
+
     def start_background(self) -> None:
         """Background work of a serving Engine (not of one built for a test)."""
+        self.answer_slow_requests_later()
         self._schedule.start()
         self._teams.start()
         self._resume.start()
@@ -2645,6 +2683,13 @@ class EngineServer:
         ref = self._need_str(params, "ref")
         model_ref = self._need_str(params, "model")
         provider_ref = self._opt_str(params, "provider")
+        ctx = self._services.ctx
+        chosen = ctx.model_repo.get(model_ref)
+        if chosen is not None and chosen.id != self._services.sessions.show(ref).model_id:
+            # The one it has stays its own even if its provider dropped it.
+            model_selection.require_selectable(
+                ctx, chosen, ctx.provider_repo.get(chosen.provider_id)
+            )
         record = self._services.sessions.set_model(ref, model_ref, provider_ref)
         model = self._services.models.resolve(record.model_id)
         self._turns.emit_external(
@@ -3698,9 +3743,10 @@ class EngineServer:
             effort = None
         # Strict at config time: no dangling aliases, no tool-less models.
         # (Spawn time stays lenient so stale assignments degrade, never break.)
+        held = self._services.agent_configs.get(definition.name)
         for alias in (model, fallback):
             if alias:
-                self._check_agent_model(alias)
+                self._check_agent_model(alias, (held.model, held.fallback))
         assignment = self._services.agent_configs.set(
             definition.name,
             model=model,
@@ -3721,10 +3767,13 @@ class EngineServer:
             }
         }
 
-    def _check_agent_model(self, alias: str) -> None:
+    def _check_agent_model(self, alias: str, held: Collection[str | None] = ()) -> None:
+        """`held`: the models it already had, which are not chosen again here."""
         models = self._services.models
         record = models.resolve(alias)
         provider = self._services.providers.get(record.provider_id)
+        if alias not in held:
+            model_selection.require_selectable(self._services.ctx, record, provider)
         router = ModelRouter(self._services.providers, models)
         if not router.capabilities(provider, record.id).tool_calls:
             raise EngineProtocolError(
@@ -3762,6 +3811,12 @@ class EngineServer:
             "provider_model_id": provider_model_id,
             "alias": record.alias,
             "availability": record.availability,
+            **model_selection.described(
+                self._services.ctx,
+                record,
+                provider,
+                seen=vision.readable_settings(self._services),
+            ),
             **router.capability_matrix(provider, record.id),
         }
 
@@ -4761,7 +4816,10 @@ class EngineServer:
             for key in ("name", "description", "soul_id", "agents")
             if key in params
         }
-        self._check_bundle_agents(changes.get("agents"))
+        had = self._bundles().get(bundle_id).agents.values()
+        self._check_bundle_agents(
+            changes.get("agents"), {a.get(key) for a in had for key in ("model", "fallback")}
+        )
         bundle = self._bundles().update(bundle_id, **changes)
         self._emit_profiles_changed(bundle.id, "updated")
         return {"profile": bundle.to_summary()}
@@ -4793,7 +4851,7 @@ class EngineServer:
         )
         return {"active_id": bundle.id, "previous_id": previous, "profile": bundle.to_summary()}
 
-    def _check_bundle_agents(self, agents: Any) -> None:
+    def _check_bundle_agents(self, agents: Any, held: Collection[str | None] = ()) -> None:
         """A profile's agents map names known agents and saved models."""
         if not isinstance(agents, dict) or not agents:
             return
@@ -4804,7 +4862,7 @@ class EngineServer:
             for key in ("model", "fallback"):
                 alias = (assignment or {}).get(key) if isinstance(assignment, dict) else None
                 if alias:
-                    self._check_agent_model(alias)
+                    self._check_agent_model(alias, held)
 
     # -- projects with several folders ---------------------------------------------
 
@@ -5686,12 +5744,13 @@ class EngineServer:
 
     def _provider_list(self, params: dict[str, Any]) -> dict[str, Any]:
         _ = params
+        revision = self._services.ctx.catalog_repo.revision()
         current = self._services.providers.current()
         active_alias = current.provider.alias if current is not None else None
         items = []
         for record in self._services.providers.list():
             items.append(self._provider_view(record))
-        return {"providers": items, "active_alias": active_alias}
+        return {"providers": items, "active_alias": active_alias, "revision": revision}
 
     def _model_list(self, params: dict[str, Any]) -> dict[str, Any]:
         provider = params.get("provider")
@@ -5700,15 +5759,19 @@ class EngineServer:
         include_disabled = params.get("include_disabled", False)
         if not isinstance(include_disabled, bool):
             raise EngineProtocolError(INVALID_PARAMS, "Param 'include_disabled' must be a boolean.")
+        known = params.get("known_revision")
+        if known is not None and (isinstance(known, bool) or not isinstance(known, int)):
+            raise EngineProtocolError(INVALID_PARAMS, "Param 'known_revision' must be an integer.")
+        # Read before the list: what changes meanwhile leaves the client with a
+        # revision that is behind, never with an old list that passes for new.
+        revision = self._services.ctx.catalog_repo.revision()
+        if known == revision:
+            # A window that comes back to the front asks whether what it shows
+            # is old. Another process on this home sends it no event.
+            return {"models": [], "revision": revision, "unchanged": True}
         # A turned-off provider's models leave every picker; Settings asks for them (#97).
         models = self._services.models.list(provider, include_disabled=include_disabled)
-        return {"models": [self._model_view(model) for model in models]}
-
-    def _provider_alias(self, provider_id: str) -> str | None:
-        try:
-            return self._services.providers.get(provider_id).alias
-        except Exception:
-            return None
+        return {"models": self._model_views(models), "revision": revision}
 
     # -- provider CRUD / health / discovery -----------------------------------
 
@@ -5743,31 +5806,46 @@ class EngineServer:
         view = provider_to_dict(record, ref is not None)
         current = providers.current()
         view["active"] = current is not None and current.provider.id == record.id
-        view["model_count"] = len(self._services.models.list(record.id))
+        view.update(provider_models_dict(self._services.ctx, record))
         return view
 
     def _model_view(self, model: Any) -> dict[str, Any]:
-        current = self._services.providers.current()
-        active_id = current.model.id if current is not None and current.model is not None else None
-        view = model_dict(
-            model,
-            provider_alias=self._provider_alias(model.provider_id),
-            active=(model.id == active_id),
-        )
-        router = ModelRouter(self._services.providers, self._services.models)
-        provider = self._services.providers.get(model.provider_id)
-        effective = router.capabilities(provider, model.id)
+        return self._model_views([model])[0]
+
+    def _model_views(self, models: list[Any]) -> list[dict[str, Any]]:
+        """Saved models as the clients show them. What they share (the one in
+        use, the owner's word on what each one sees) is read once."""
         from rinari.providers.metadata import effective_metadata
 
-        view["capabilities"] = {
-            **effective_metadata(provider, model),
-            **(view.get("capabilities") or {}),
-            "reasoning_effort": effective.reasoning_effort,
-            "vision": effective.vision,
-            "tool_calls": effective.tool_calls,
-            "max_context_tokens": effective.max_context_tokens,
-        }
-        return view
+        services = self._services
+        current = services.providers.current()
+        active_id = current.model.id if current is not None and current.model is not None else None
+        providers = {provider.id: provider for provider in services.providers.list()}
+        router = ModelRouter(services.providers, services.models)
+        seen = vision.readable_settings(services)
+        views = []
+        for model in models:
+            provider = providers[model.provider_id]
+            facts = effective_metadata(provider, model)
+            view = model_dict(
+                model,
+                provider_alias=provider.alias,
+                active=(model.id == active_id),
+                selection=model_selection.described(
+                    services.ctx, model, provider, facts=facts, seen=seen
+                ),
+            )
+            effective = router.capabilities(provider, model.id)
+            view["capabilities"] = {
+                **facts,
+                **(view.get("capabilities") or {}),
+                "reasoning_effort": effective.reasoning_effort,
+                "vision": effective.vision,
+                "tool_calls": effective.tool_calls,
+                "max_context_tokens": effective.max_context_tokens,
+            }
+            views.append(view)
+        return views
 
     def _provider_create(self, params: dict[str, Any]) -> dict[str, Any]:
         alias = self._need_str(params, "alias")
@@ -5961,7 +6039,20 @@ class EngineServer:
         if provider_id is not None:
             payload["provider_id"] = provider_id
         with contextlib.suppress(Exception):
+            # The list a client reads next is at least this new.
+            payload["revision"] = self._services.ctx.catalog_repo.revision()
+            self._models_told = max(self._models_told, payload["revision"])
             self._turns.emit_external(event("models.changed", payload))
+
+    def _tell_models(self, method: str) -> None:
+        """What a request changed and nobody told (a provider turned off, another
+        account, the model in use) reaches every window too. So does what
+        another process changed on this home."""
+        if (
+            method.split(".", 1)[0] in _ABOUT_MODELS
+            and self._services.ctx.catalog_repo.revision() > self._models_told
+        ):
+            self._models_changed("updated")
 
     def _model_use(self, params: dict[str, Any]) -> dict[str, Any]:
         resolved = self._services.models.use(
@@ -5974,13 +6065,14 @@ class EngineServer:
         }
 
     def _model_discover(self, params: dict[str, Any]) -> dict[str, Any]:
-        found = self._services.models.available(self._opt_str(params, "provider"))
         # What the provider offers is saved (#93): nothing stays «por guardar».
-        added = self._services.models.save_discovered(found)
-        if added:
-            self._models_changed("added", added=added)
+        return self._discovered(self._services.models.discover(self._opt_str(params, "provider")))
+
+    def _discovered(self, update: CatalogUpdate) -> dict[str, Any]:
+        alias = update.provider.alias
         return {
-            "added": added,
+            "added": {alias: list(update.added)} if update.added else {},
+            "updates": {alias: list_update_dict(update)},
             "providers": {
                 alias: [
                     {
@@ -5988,40 +6080,46 @@ class EngineServer:
                         "capabilities": model.capabilities,
                         "availability": model.availability,
                     }
-                    for model in models
+                    for model in self._services.models.described(update.provider, update.listing)
                 ]
-                for alias, models in found.items()
             },
         }
 
+    def _discovery_of(self, ref: str | None) -> tuple[str, int, int] | None:
+        """The provider a discovery is about, the way it is set up now and the
+        last time it was asked. None: the discovery itself says why."""
+        try:
+            provider = self._services.models.selected_provider(ref)
+        except NotFoundError:
+            return None
+        state = self._services.ctx.catalog_repo.state(provider.id)
+        return provider.id, state.generation, state.asked
+
     def _model_discovery_start(self, params: dict[str, Any]) -> dict[str, Any]:
         provider = self._opt_str(params, "provider")
-        cache_key = provider or "*"
         now = time.time()
+        about = self._discovery_of(provider)
         with self._model_jobs_lock:
-            cached = next(
-                (
-                    job
-                    for job in reversed(list(self._model_jobs.values()))
-                    if job.get("cache_key") == cache_key
-                    and job.get("status") == "completed"
-                    and now - float(job.get("finished_at") or 0) < 300
-                ),
-                None,
-            )
-            if cached is not None:
+            self._model_jobs = {
+                key: job
+                for key, job in self._model_jobs.items()
+                if job["status"] == "running" or now - job["finished_at"] < DISCOVERY_KEPT_S
+            }
+            jobs = list(reversed(self._model_jobs.values())) if about is not None else []
+            # A finished one stands while nobody has asked again and the provider
+            # is set up the same way. After a refresh, another account or a
+            # provider turned off and on, it would bring back a list that is not
+            # true any more, or hide that it can no longer be read.
+            kept = next((job for job in jobs if job.get("answer") == about), None)
+            if kept is not None:
                 return {
-                    "job_id": cached["job_id"],
+                    "job_id": kept["job_id"],
                     "status": "completed",
                     "cached": True,
-                    "providers": cached.get("result", {}).get("providers", {}),
+                    "providers": kept["result"]["providers"],
                 }
             running = next(
-                (
-                    job
-                    for job in self._model_jobs.values()
-                    if job.get("cache_key") == cache_key and job.get("status") == "running"
-                ),
+                (job for job in jobs if job["status"] == "running" and job["setup"] == about[:2]),
                 None,
             )
             if running is not None:
@@ -6029,31 +6127,32 @@ class EngineServer:
             job_id = self._services.ctx.ids.new("job")
             self._model_jobs[job_id] = {
                 "job_id": job_id,
-                "cache_key": cache_key,
                 "provider": provider,
                 "status": "running",
                 "started_at": now,
+                "setup": about[:2] if about is not None else None,
             }
 
         def discover() -> None:
             try:
-                result = self._model_discover({"provider": provider})
-                payload = {
-                    "job_id": job_id,
-                    "provider": provider,
-                    "providers": result["providers"],
-                    "added": result.get("added", {}),
-                    "cached": False,
-                }
+                update = self._services.models.discover(provider)
+                result = self._discovered(update)
+                payload = {"job_id": job_id, "provider": provider, **result, "cached": False}
                 with self._model_jobs_lock:
                     self._model_jobs[job_id].update(
                         status="completed",
                         finished_at=time.time(),
+                        answer=(update.provider.id, update.generation, update.query),
                         result=result,
                     )
                 self._turns.emit_external(event("model.discovery.completed", payload))
             except Exception as exc:
-                error = {"code": "MODEL_DISCOVERY_FAILED", "message": str(exc), "retryable": True}
+                error = {
+                    "code": "MODEL_DISCOVERY_FAILED",
+                    "message": str(exc),
+                    "retryable": True,
+                    "kind": why_no_list(exc),
+                }
                 with self._model_jobs_lock:
                     self._model_jobs[job_id].update(
                         status="failed",
@@ -6084,11 +6183,6 @@ class EngineServer:
         results = self._services.models.refresh(
             provider, add_new=add_new, public_catalog=provider is None
         )
-        if any(result.added or result.marked_unavailable for result in results.values()):
-            self._models_changed(
-                "refreshed",
-                added={alias: list(r.added) for alias, r in results.items() if r.added},
-            )
         providers: dict[str, Any] = {}
         for alias, result in results.items():
             providers[alias] = {
@@ -6098,6 +6192,8 @@ class EngineServer:
                 "discovered": result.discovered,
                 "added": list(result.added),
                 "error": result.error,
+                "error_kind": result.error_kind,
+                **list_update_dict(result),
             }
         if provider is None and self._services.models.last_catalog_refresh is not None:
             return {"providers": providers, "catalog": self._services.models.last_catalog_refresh}
@@ -6125,7 +6221,7 @@ class EngineServer:
             ]
         with self._model_jobs_lock:
             snapshot["model_discovery_jobs"] = [
-                {key: value for key, value in job.items() if key not in ("cache_key", "result")}
+                {key: job[key] for key in ("job_id", "provider", "status", "started_at")}
                 for job in self._model_jobs.values()
                 if job.get("status") == "running"
             ]

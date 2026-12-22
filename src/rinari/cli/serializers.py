@@ -2,11 +2,35 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from rinari.application.model_selection import (
+    ANSWERED,
+    LISTED,
+    NOT_VERIFIED,
+    PROVIDER_OFF,
+    UNLISTED,
+    WORKS_UNLISTED,
+    described,
+    selectable,
+)
 from rinari.providers.adapters.base import DiscoveredModel
 from rinari.shared.copies import work_tree
 from rinari.storage.records import ModelRecord, ProviderRecord, SessionRecord
+
+if TYPE_CHECKING:
+    from rinari.application.model_catalog import CatalogUpdate
+    from rinari.application.model_service import RefreshResult
+
+#: What the terminal calls each reason of `model_selection`.
+MODEL_STATUS = {
+    LISTED: "available",
+    ANSWERED: "works",
+    WORKS_UNLISTED: "works, unlisted",
+    NOT_VERIFIED: "not verified",
+    UNLISTED: "no longer listed",
+    PROVIDER_OFF: "provider off",
+}
 
 
 def provider_dict(
@@ -33,8 +57,12 @@ def provider_dict(
 
 
 def model_dict(
-    model: ModelRecord, provider_alias: str | None = None, active: bool = False
+    model: ModelRecord,
+    provider_alias: str | None = None,
+    active: bool = False,
+    selection: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    """`selection`: whether it can be chosen and why (`model_selection.described`)."""
     return {
         "id": model.id,
         "alias": model.alias,
@@ -43,10 +71,77 @@ def model_dict(
         "provider_model_id": model.provider_model_id,
         "capabilities": model.capabilities,
         "availability": model.availability,
+        **(selection or {}),
+        "origin": model.origin,
+        "listed_at": model.listed_at,
+        "unlisted_at": model.unlisted_at,
+        "last_check": _last_check(model),
+        "last_success_at": model.answered_at,
         "settings": model.settings,
         "active": active,
         "created_at": model.created_at,
         "updated_at": model.updated_at,
+    }
+
+
+def model_views(services: Any, models: list[ModelRecord]) -> list[dict[str, Any]]:
+    """Saved models with whether each one can be chosen, for the terminal."""
+    from rinari.application.vision import readable_settings
+
+    current = services.providers.current()
+    active = current.model.id if current is not None and current.model is not None else None
+    providers = {provider.id: provider for provider in services.providers.list()}
+    seen = readable_settings(services)
+    return [
+        model_dict(
+            model,
+            provider_alias=providers[model.provider_id].alias,
+            active=model.id == active,
+            selection=described(services.ctx, model, providers[model.provider_id], seen=seen),
+        )
+        for model in models
+    ]
+
+
+def list_update_dict(read: CatalogUpdate | RefreshResult) -> dict[str, Any]:
+    """What reading a provider's list really changed, apart from its totals, and
+    how much of the list it was."""
+    return {
+        "coverage": read.coverage,
+        "detail": read.detail,
+        "changes": read.changes.ids(),
+        "counts": read.changes.counts(),
+        "revision": read.revision,
+    }
+
+
+def _last_check(model: ModelRecord) -> dict[str, Any] | None:
+    """The last test or call that reached the provider. None: there was none."""
+    if model.check_at is None:
+        return None
+    return {
+        "kind": model.check_kind,
+        "at": model.check_at,
+        "ok": model.check_error is None,
+        "error": model.check_error,
+    }
+
+
+def provider_models_dict(ctx: Any, record: ProviderRecord) -> dict[str, Any]:
+    """How many models of a provider are saved, how many can be chosen, and how
+    old its list is: one that could not be read again keeps the last."""
+    models = ctx.model_repo.list(record.id)
+    state = ctx.catalog_repo.state(record.id)
+    return {
+        "model_count": len(models),
+        "selectable_count": sum(selectable(ctx, model, record) for model in models),
+        "catalog": {
+            "coverage": state.coverage,
+            "answered_at": state.answered_at,
+            "complete_at": state.complete_at,
+            "checked_at": state.checked_at,
+            "error": state.error,
+        },
     }
 
 

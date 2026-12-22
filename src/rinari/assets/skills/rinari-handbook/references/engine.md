@@ -24,6 +24,7 @@
 ## Providers, models, credentials
 - A provider = endpoint + auth (`api-key`, `oauth` subscription, `none`). A model = a saved alias of a provider model id.
 - `model.refresh` from the desktop ("Actualizar modelos") re-reads every provider: availability, capabilities, context windows, and saves new models under their provider id.
+- Whether a saved model can be chosen is one rule for every picker. Only a whole list says that a model is gone (`selection: "unlisted"` in `rinari.status`): new work cannot pick it until its provider lists it again or `rinari models test <model>` gets an answer. A conversation that has it keeps it and still calls it. A provider that cannot be read takes no model away.
 - Subscription logins (ChatGPT, Copilot) are OAuth; long tokens are stored in parts in the OS store. The ChatGPT catalog lists only models for a recent `client_version`, and its stream delivers output items in `response.output_item.done`.
 
 ## Context and compaction

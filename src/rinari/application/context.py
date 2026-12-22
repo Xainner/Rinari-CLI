@@ -26,6 +26,7 @@ from rinari.storage.repositories import (
     IndexRepository,
     McpServerRepository,
     MemoryRepository,
+    ModelCatalogRepository,
     ModelRepository,
     NetworkRepository,
     PinRepository,
@@ -79,6 +80,7 @@ class AppContext:
     schedule_repo: ScheduleRepository = None
     agency_repo: AgencyRepository = None
     team_repo: TeamRepository = None
+    catalog_repo: ModelCatalogRepository = None
 
     def close(self) -> None:
         self.db.close()
@@ -141,6 +143,7 @@ def build_app_context(
         schedule_repo=ScheduleRepository(db),
         agency_repo=AgencyRepository(db),
         team_repo=TeamRepository(db),
+        catalog_repo=ModelCatalogRepository(db),
     )
 
 

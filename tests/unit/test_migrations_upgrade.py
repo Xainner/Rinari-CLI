@@ -92,6 +92,54 @@ def test_upgrade_preserves_data(db_path, tmp_path):
     db2.close()
 
 
+def test_a_saved_model_keeps_what_is_known_of_it_and_nothing_is_made_up(db_path, tmp_path):
+    """0086: who saved a model was never noted, so it stays unknown. A model
+    marked gone is not taken as gone until a whole list says so."""
+    from rinari.storage.repositories.model_catalog import ModelCatalogRepository
+    from rinari.storage.repositories.models import ModelRepository
+
+    db = Database(db_path)
+    MigrationRunner(db, _clock(), directory=_stage_migrations(tmp_path, 83)).migrate()
+    now = "2026-01-01T00:00:00+00:00"
+    db.execute(
+        "INSERT INTO providers (id, alias, type, auth_method, created_at, updated_at) "
+        "VALUES ('prov_1', 'demo', 'custom', 'api-key', ?, ?)",
+        (now, now),
+    )
+    seen = '{"discovered_at": "2026-02-02T00:00:00+00:00", "discovered_capabilities": {}}'
+    for model_id, settings, availability in (
+        ("announced", seen, "available"),
+        ("gone", seen, "unavailable"),
+        ("by_hand", "{}", "unknown"),
+        ("broken", "not json", "available"),
+    ):
+        db.execute(
+            "INSERT INTO models (id, alias, provider_id, provider_model_id, settings_json, "
+            "availability, created_at, updated_at) VALUES (?, ?, 'prov_1', ?, ?, ?, ?, ?)",
+            (model_id, model_id, model_id, settings, availability, now, now),
+        )
+    MigrationRunner(db, _clock()).migrate()
+
+    db.execute("UPDATE models SET settings_json = '{}' WHERE id = 'broken'")
+    models = {model.id: model for model in ModelRepository(db).list("prov_1")}
+    assert {model.origin for model in models.values()} == {None}
+    assert {model.listed for model in models.values()} == {None}
+    assert {model.unlisted_at for model in models.values()} == {None}
+    assert {model.answered_at for model in models.values()} == {None}
+    assert models["announced"].listed_at == "2026-02-02T00:00:00+00:00"
+    assert models["gone"].listed_at == "2026-02-02T00:00:00+00:00"
+    assert models["by_hand"].listed_at is None and models["broken"].listed_at is None
+    assert {i: m.availability for i, m in models.items()} == {
+        "announced": "available",
+        "gone": "unavailable",
+        "by_hand": "unknown",
+        "broken": "available",
+    }
+    state = ModelCatalogRepository(db).state("prov_1")
+    assert state.generation == 0 and state.complete_at is None
+    db.close()
+
+
 def test_upgrade_idempotent(db_path):
     """Migrating twice applies nothing the second time."""
     clock = _clock()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from typing import TYPE_CHECKING
 
 import typer
 from rich.console import Console
@@ -11,10 +12,20 @@ from rich.text import Text
 
 from rinari.cli.deps import fail, is_json, services, with_error_handling
 from rinari.cli.output import emit_json, success_envelope
-from rinari.cli.serializers import discovered_model_dict, model_dict
+from rinari.cli.serializers import (
+    MODEL_STATUS,
+    discovered_model_dict,
+    list_update_dict,
+    model_dict,
+    model_views,
+)
 from rinari.providers.adapters.http import is_opencode_endpoint
 from rinari.providers.catalog import OPENCODE_RESPONSES_MODELS
 from rinari.shared.errors import InvalidUsageError, ProviderModelError
+
+if TYPE_CHECKING:
+    from rinari.application.model_service import RefreshResult
+    from rinari.providers.adapters.base import DiscoveredModel
 
 app = typer.Typer(help="Manage the model registry.", no_args_is_help=True)
 
@@ -34,32 +45,19 @@ def models_list(
 ) -> None:
     """List saved models."""
     with services(ctx) as s:
-        records = s.models.list(provider)
-        current = s.providers.current()
-        active_model_id = (
-            current.model.id if current is not None and current.model is not None else None
-        )
-        data = [
-            model_dict(
-                m,
-                provider_alias=_provider_alias(s, m.provider_id),
-                active=(m.id == active_model_id),
-            )
-            for m in records
-        ]
+        data = model_views(s, s.models.list(provider))
         if is_json(ctx):
             emit_json(success_envelope("models.list", data))
             return
-        if not records:
+        if not data:
             typer.echo("No models saved. Add one with:")
             typer.echo("  rinari models add --provider <alias> --model <id> --name <alias>")
             return
-        typer.echo(f"{'ALIAS':<16} {'PROVIDER':<18} {'MODEL ID':<28} {'STATUS':<12} ACTIVE")
-        for m in records:
-            marker = "*" if m.id == active_model_id else ""
+        typer.echo(f"{'ALIAS':<16} {'PROVIDER':<18} {'MODEL ID':<28} {'STATUS':<16} ACTIVE")
+        for m in data:
             typer.echo(
-                f"{m.alias:<16} {_provider_alias(s, m.provider_id) or '?':<18} "
-                f"{m.provider_model_id:<28} {m.availability:<12} {marker}"
+                f"{m['alias']:<16} {m['provider']:<18} {m['provider_model_id']:<28} "
+                f"{MODEL_STATUS[m['selection']['reason']]:<16} {'*' if m['active'] else ''}"
             )
 
 
@@ -117,8 +115,8 @@ def models_pick(
             record = s.providers.get(provider)
         else:
             record = _pick_provider(s, console, non_interactive)
-        model_id = _select_model(s, record, console, non_interactive)
-        chosen = _save_and_activate(s, record, model_id, model_name)
+        model_id, offered = _select_model(s, record, console, non_interactive)
+        chosen = _save_and_activate(s, record, model_id, model_name, offered)
         console.print(
             Text(
                 f"Model {chosen.alias!r} saved and active on {record.alias!r} "
@@ -249,7 +247,8 @@ def _prompt_hidden(text: str) -> str:
             return value.strip()
 
 
-def _select_model(s, record, console, non_interactive: bool) -> str:
+def _select_model(s, record, console, non_interactive: bool) -> tuple[str, DiscoveredModel | None]:
+    """The model ID, and what the provider says of it when its list has it."""
     from rinari.cli import render
 
     discovered = []
@@ -303,11 +302,13 @@ def _select_model(s, record, console, non_interactive: bool) -> str:
         if not raw:
             continue
         if raw.isdigit() and 1 <= int(raw) <= len(discovered):
-            return discovered[int(raw) - 1].provider_model_id
-        return raw
+            raw = discovered[int(raw) - 1].provider_model_id
+        return raw, next((m for m in discovered if m.provider_model_id == raw), None)
 
 
-def _save_and_activate(s, record, model_id: str, model_name: str | None):
+def _save_and_activate(
+    s, record, model_id: str, model_name: str | None, offered: DiscoveredModel | None = None
+):
     existing = s.ctx.model_repo.get_by_provider_model_id(record.id, model_id)
     if existing is not None:
         s.models.use(existing.id, record.alias)
@@ -315,7 +316,13 @@ def _save_and_activate(s, record, model_id: str, model_name: str | None):
     settings: dict = {}
     if is_opencode_endpoint(record.endpoint) and model_id in OPENCODE_RESPONSES_MODELS:
         settings["transport"] = "responses"
-    created = s.models.add(record.alias, model_id, model_name or model_id, settings=settings)
+    created = s.models.add(
+        record.alias,
+        model_id,
+        model_name or model_id,
+        capabilities=offered.capabilities if offered is not None else None,
+        settings=settings,
+    )
     s.models.use(created.id, record.alias)
     return created
 
@@ -326,7 +333,7 @@ def models_refresh(
     ctx: typer.Context,
     provider: str = typer.Option(None, "--provider", help="Only refresh one provider."),
 ) -> None:
-    """Refresh availability. Missing models are marked unavailable, never deleted."""
+    """Read what each provider lists. Missing models are marked, never deleted."""
     with services(ctx) as s:
         results = s.models.refresh(provider, public_catalog=provider is None)
         data = {
@@ -336,6 +343,8 @@ def models_refresh(
                 "marked_unavailable": r.marked_unavailable,
                 "discovered": r.discovered,
                 "error": r.error,
+                "error_kind": r.error_kind,
+                **list_update_dict(r),
             }
             for alias, r in results.items()
         }
@@ -343,13 +352,30 @@ def models_refresh(
             emit_json(success_envelope("models.refresh", data))
             return
         for alias, r in results.items():
-            line = (
-                f"{alias}: {r.still_available}/{r.saved} available, "
-                f"{r.marked_unavailable} marked unavailable"
+            typer.echo(f"{alias}: {_refreshed(r)}")
+
+
+def _refreshed(r: RefreshResult) -> str:
+    """The totals, what changed this time and why it was not the whole list."""
+    if r.error == "disabled":
+        return "turned off, not asked"
+    if r.error:
+        return f"could not be read, its saved models stay as they were (error: {r.error})"
+    counts = r.changes.counts()
+    parts = [
+        f"{r.still_available}/{r.saved} available, {r.marked_unavailable} marked unavailable",
+        *(
+            f"{counts[kind]} {word}"
+            for kind, word in (
+                ("new", "new"),
+                ("unlisted", "no longer listed"),
+                ("recovered", "recovered"),
+                ("changed", "changed"),
             )
-            if r.error:
-                line += f" (error: {r.error})"
-            typer.echo(line)
+            if counts[kind]
+        ),
+    ]
+    return " · ".join(parts) + (f" ({r.coverage} list: {r.detail})" if r.detail else "")
 
 
 @app.command("add")
@@ -409,8 +435,7 @@ def models_show(
 ) -> None:
     """Show one saved model's full record."""
     with services(ctx) as s:
-        record = s.models.resolve(ref, provider)
-        data = model_dict(record, provider_alias=_provider_alias(s, record.provider_id))
+        (data,) = model_views(s, [s.models.resolve(ref, provider)])
         if is_json(ctx):
             emit_json(success_envelope("models.show", data))
             return
