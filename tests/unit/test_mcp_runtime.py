@@ -8,6 +8,7 @@ trust gate + invocation path.
 
 from __future__ import annotations
 
+import contextlib
 import json
 from pathlib import Path
 from typing import Any
@@ -345,6 +346,30 @@ def test_remove_disconnects(mcp_service):
     mcp_service.mcp.connect("srv1")
     assert mcp_service.mcp.remove("srv1") is True
     assert mcp_service.mcp.show("srv1") is None
+
+
+def test_the_log_gives_its_latest_entries(mcp_service, monkeypatch) -> None:
+    """`rinari mcp logs` showed the oldest ones, and never what had just happened."""
+    from typer.testing import CliRunner
+
+    from rinari.cli.commands import mcp as command
+
+    mcp = mcp_service.mcp
+    for number in range(6):
+        mcp._log_entry("srv1" if number % 2 else "other", "info", f"line {number}")
+    assert [entry["message"] for entry in mcp.logs(limit=2)] == ["line 5", "line 4"]
+    assert [entry["message"] for entry in mcp.logs("other", 2)] == ["line 4", "line 2"]
+    assert len(mcp.logs()) == 6
+
+    @contextlib.contextmanager
+    def container(_ctx):
+        yield mcp_service
+
+    monkeypatch.setattr(command, "services", container)
+    monkeypatch.setattr(command, "is_json", lambda _ctx: False)
+    printed = CliRunner().invoke(command.app, ["logs", "--limit", "3"], catch_exceptions=False)
+    # A log reads downwards: what happened last is the last line.
+    assert [line[-6:] for line in printed.output.splitlines()] == ["line 3", "line 4", "line 5"]
 
 
 def test_tool_calls_carry_a_progress_token() -> None:

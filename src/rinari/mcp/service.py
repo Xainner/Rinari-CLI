@@ -1621,11 +1621,12 @@ class McpService:
             raise _plain(exc, name)  # noqa: B904 - the same error, or said plainly
 
     def logs(self, name: str | None = None, limit: int = 50) -> list[dict]:
+        """The last `limit` entries, the newest first."""
         with self._lock:
             entries = list(self._logs)
         if name is not None:
             entries = [e for e in entries if e["server"] == name]
-        return list(reversed(entries))[-limit:]
+        return entries[::-1][:limit]
 
     # -- testing -----------------------------------------------------------------
 
