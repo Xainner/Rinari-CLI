@@ -17,7 +17,11 @@ from typing import Any, TypeVar
 
 import httpx
 
-from rinari.shared.errors import ProviderModelError
+from rinari.shared.errors import (
+    AuthenticationRequiredError,
+    NetworkError,
+    ProviderModelError,
+)
 
 
 class ProviderErrorCode(StrEnum):
@@ -213,6 +217,16 @@ def _status_said(source: dict[str, Any], *names: str | None) -> int | None:
         if name in _STATUS_OF_NAME:
             return _STATUS_OF_NAME[name]
     return 400 if any(_REFUSAL_NAME.search(name) for name in lowered) else None
+
+
+def failure_kind(exc: BaseException) -> str:
+    """The kind of a failure, to keep with its date. Never its text."""
+    code = getattr(exc, "error_code", None)
+    if code is not None:
+        return str(getattr(code, "value", code))
+    if isinstance(exc, NetworkError):
+        return "TIMEOUT" if exc.details.get("kind") == "TIMEOUT" else "NETWORK"
+    return "AUTH" if isinstance(exc, AuthenticationRequiredError) else "ERROR"
 
 
 class ProviderError(ProviderModelError):

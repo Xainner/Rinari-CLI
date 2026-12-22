@@ -30,6 +30,8 @@ ESTIMATED = "estimated"
 class UnreadableModelList(ProviderModelError):
     """The provider answered, but not with a list of models."""
 
+    error_code = "NO_LIST"
+
 
 @dataclass(frozen=True, slots=True)
 class AuthStatus:

@@ -337,7 +337,9 @@ class EngineServer:
         )
         # Whoever read a provider's list (Settings, start-up, a turn that needed
         # a context window), its news reaches every window once.
-        services.models.catalog.on_changed = self._models_refreshed
+        services.models.catalog.on_changed = lambda reason, provider, details: self._models_changed(
+            reason, provider.id, provider=provider.alias, **details
+        )
         self._pty = EnginePtyService(
             self._turns.emit_external,
             home=home,
@@ -5944,24 +5946,9 @@ class EngineServer:
         if provider_id is not None:
             payload["provider_id"] = provider_id
         with contextlib.suppress(Exception):
+            # The list a client reads next is at least this new.
+            payload["revision"] = self._services.ctx.catalog_repo.revision()
             self._turns.emit_external(event("models.changed", payload))
-
-    def _models_refreshed(self, update: Any) -> None:
-        """What a list of a provider changed, once it is saved."""
-        changes = update.changes
-        only_new = bool(changes.new) and not (
-            changes.unlisted or changes.recovered or changes.changed
-        )
-        alias = update.provider.alias
-        self._models_changed(
-            "added" if only_new else "refreshed",
-            update.provider.id,
-            provider=alias,
-            added={alias: list(update.added)} if update.added else {},
-            changes=changes.ids(),
-            counts=changes.counts(),
-            revision=update.revision,
-        )
 
     def _model_use(self, params: dict[str, Any]) -> dict[str, Any]:
         resolved = self._services.models.use(

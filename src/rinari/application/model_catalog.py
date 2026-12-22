@@ -9,6 +9,7 @@ one transaction, and what really changed is told once, after it.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import threading
 from collections.abc import Callable
@@ -21,10 +22,10 @@ from rinari.providers.adapters.base import (
     PARTIAL,
     DiscoveredModel,
     ModelListing,
-    UnreadableModelList,
 )
+from rinari.providers.errors import failure_kind
 from rinari.shared.clock import now_iso
-from rinari.shared.errors import AuthenticationRequiredError, ConflictError, NetworkError
+from rinari.shared.errors import ConflictError
 from rinari.storage.records import ModelRecord, ProviderRecord
 
 if TYPE_CHECKING:
@@ -95,18 +96,6 @@ def free_alias(ctx: AppContext, provider_id: str, wanted: str) -> str:
     return alias
 
 
-def failure_kind(exc: BaseException) -> str:
-    """The category of a failure, to keep with its date. Never its text."""
-    code = getattr(exc, "error_code", None)
-    if code is not None:
-        return str(getattr(code, "value", code))
-    if isinstance(exc, UnreadableModelList):
-        return "NO_LIST"
-    if isinstance(exc, NetworkError):
-        return "TIMEOUT" if exc.details.get("kind") == "TIMEOUT" else "NETWORK"
-    return "AUTH" if isinstance(exc, AuthenticationRequiredError) else "ERROR"
-
-
 def was_offered(model: ModelRecord) -> bool:
     """Whether the provider was offering it, as far as the last answer told.
 
@@ -117,6 +106,14 @@ def was_offered(model: ModelRecord) -> bool:
     if model.availability == "unknown":
         return model.listed_at is not None
     return model.availability == "available"
+
+
+def answers(model: ModelRecord) -> bool:
+    """Whether it answered a real call, and has since its provider stopped
+    listing it. A list can be wrong about a model. An answer cannot."""
+    if model.answered_at is None:
+        return False
+    return model.unlisted_at is None or model.answered_at > model.unlisted_at
 
 
 class _Flight:
@@ -147,8 +144,40 @@ class ModelCatalog:
         self._learn = learn
         self._lock = threading.Lock()
         self._flights: dict[tuple[str, int], _Flight] = {}
-        #: Called after the commit with what `models.changed` carries.
-        self.on_changed: Callable[[CatalogUpdate], None] | None = None
+        #: Called after the commit with the reason, the provider and what else
+        #: `models.changed` says.
+        self.on_changed: Callable[[str, ProviderRecord, dict[str, Any]], None] | None = None
+
+    def tell(self, reason: str, provider: ProviderRecord, **details: Any) -> None:
+        if self.on_changed is not None:
+            self.on_changed(reason, provider, details)
+
+    def generation(self, provider_id: str) -> int:
+        return self._ctx.catalog_repo.state(provider_id).generation
+
+    def note_check(
+        self, model_id: str, generation: int, *, kind: str, error: str | None = None
+    ) -> None:
+        """Keep how a real call to a model went, unless its provider was set up
+        another way meanwhile. It never raises: the call is what matters.
+
+        Only what changes the model for whoever chooses is told: that it answers
+        for the first time (or since it left the list), or that a test went
+        another way than the last. A failing call is kept and not told, or every
+        busy minute of a provider would reload the lists of every window."""
+        ctx = self._ctx
+        with contextlib.suppress(Exception):
+            with ctx.db.transaction():
+                model = ctx.model_repo.get(model_id)
+                if model is None or self.generation(model.provider_id) != generation:
+                    return
+                ctx.model_repo.note_check(model.id, kind=kind, at=now_iso(ctx.clock), error=error)
+                tested = kind == "test" and (model.check_at is None or model.check_error != error)
+                if not tested and (error is not None or answers(model)):
+                    return
+                provider = ctx.provider_repo.get(model.provider_id)
+                ctx.catalog_repo.changed()
+            self.tell("checked", provider, model_id=model.id)
 
     def refresh(
         self, provider_id: str, *, add_new: bool = False, learn: bool = False
@@ -163,7 +192,7 @@ class ModelCatalog:
         for _ in range(ATTEMPTS):
             # The setup before the provider: a change between both makes the
             # answer be thrown away, never applied to another setup.
-            generation = self._ctx.catalog_repo.state(provider_id).generation
+            generation = self.generation(provider_id)
             provider = self._providers.get(provider_id)
             self._providers.ensure_enabled(provider)
             key = (provider.id, generation)
@@ -194,7 +223,7 @@ class ModelCatalog:
             try:
                 listing = self._confirmed(provider, self._read(provider))
             except Exception as exc:
-                if ctx.catalog_repo.state(provider.id).generation != key[1]:
+                if self.generation(provider.id) != key[1]:
                     return  # The setup that failed is not the one in use any more.
                 ctx.catalog_repo.note_failure(
                     provider.id, query, at=now_iso(ctx.clock), error=failure_kind(exc)
@@ -210,8 +239,17 @@ class ModelCatalog:
         finally:
             self._close(key, flight)
             flight.done.set()
-        if flight.update is not None and flight.update.news and self.on_changed is not None:
-            self.on_changed(flight.update)
+        update = flight.update
+        if update is None or not update.news:
+            return
+        others = update.changes.unlisted or update.changes.recovered or update.changes.changed
+        self.tell(
+            "refreshed" if others or not update.added else "added",
+            update.provider,
+            added={update.provider.alias: list(update.added)} if update.added else {},
+            changes=update.changes.ids(),
+            counts=update.changes.counts(),
+        )
 
     def _close(self, key: tuple[str, int], flight: _Flight) -> None:
         with self._lock:

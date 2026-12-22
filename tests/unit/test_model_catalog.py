@@ -23,27 +23,43 @@ from rinari.engine_protocol.server import EngineServer
 from rinari.models.types import ChatMessage, ModelRequest
 from rinari.providers.adapters.base import ESTIMATED, DiscoveredModel, ModelListing
 from rinari.providers.catalog import PROVIDER_CATALOG
-from rinari.shared.errors import NetworkError, NotFoundError, ProviderDisabledError
+from rinari.providers.errors import ProviderError
+from rinari.shared.errors import (
+    CancelledError,
+    NetworkError,
+    NotFoundError,
+    ProviderDisabledError,
+)
 
 HOST = "https://api.example.com/v1"
 OTHER = "https://other.example.com/v1"
 
 
+def _said(text: str) -> httpx.Response:
+    message = {"role": "assistant", "content": text}
+    choices = [{"message": message, "finish_reason": "stop"}]
+    return httpx.Response(200, json={"choices": choices})
+
+
 class Lists:
-    """Providers by host. `offer` writes what the next queries answer."""
+    """Providers by host. `offer` writes what the next queries answer, `says`
+    what the next calls to a model do."""
 
     def __init__(self) -> None:
         self.offers: dict[str, object] = {}
         self.asked: list[httpx.Request] = []
         self.meanwhile: list = []
+        self.says: object = _said("OK")
 
     def offer(self, models: object, endpoint: str = HOST) -> None:
         self.offers[httpx.URL(endpoint).host] = models
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
-        assert request.url.path.endswith("/models"), request.url
-        self.asked.append(request)
-        answer = self.offers.get(request.url.host, [])
+        if request.url.path.endswith("/models"):
+            self.asked.append(request)
+            answer = self.offers.get(request.url.host, [])
+        else:
+            answer = self.says
         if isinstance(answer, Answers):
             answer = answer.next()
         if self.meanwhile:
@@ -615,6 +631,98 @@ def test_learning_a_protocol_does_not_undo_what_changed_meanwhile(app_ctx) -> No
     router.invoke(providers.get("main"), model.id, request)
     saved = app_ctx.model_repo.get(model.id)
     assert saved.settings["transport"] == "anthropic" and saved.alias == "favourite"
+
+
+# -- a real call -------------------------------------------------------------------------
+
+
+def _ask(services, model, **request) -> None:
+    messages = (ChatMessage.user("hi"),)
+    _caller(services, model).invoke(ModelRequest(model="", messages=messages, **request))
+
+
+def test_a_model_that_answers_though_it_left_the_list_is_told_once(services, server, lists) -> None:
+    lists.offer(["mx-a", "mx-b"])
+    services.models.discover("main")
+    lists.offer(["mx-b"])
+    services.models.discover("main")
+    model = _saved(services)["mx-a"]
+    server.drain_events()
+
+    _ask(services, model)
+    _ask(services, model)
+    (news,) = _news(server)
+    assert (news["reason"], news["model_id"]) == ("checked", model.id)
+    after = services.models.resolve(model.id)
+    assert after.check_kind == "call" and after.check_error is None
+    assert after.answered_at == after.check_at > after.unlisted_at
+    # What the provider's list says of it is another matter.
+    assert after.availability == "unavailable" and after.listed is False
+
+
+def test_a_call_that_fails_keeps_its_kind_and_the_last_answer(services, server, lists) -> None:
+    lists.offer(["mx-a"])
+    services.models.discover("main")
+    model = _saved(services)["mx-a"]
+    _ask(services, model)
+    good = services.models.resolve(model.id)
+    server.drain_events()
+
+    lists.says = httpx.Response(401, json={"error": {"message": "sk-first-not-real is wrong"}})
+    with pytest.raises(ProviderError):
+        _ask(services, model)
+    after = services.models.resolve(model.id)
+    assert after.check_error == "AUTH" and after.check_at > good.check_at
+    assert after.answered_at == good.answered_at
+    # One bad call reloads nothing.
+    assert _news(server) == []
+    assert after.updated_at == good.updated_at
+
+
+def test_an_empty_answer_is_not_one(services, lists) -> None:
+    model = services.models.add("main", "mx-a", "mx-a")
+    lists.says = _said("")
+    _ask(services, model)
+    after = services.models.resolve(model.id)
+    assert after.check_error == "EMPTY_RESPONSE" and after.answered_at is None
+
+
+def test_a_cancelled_call_says_nothing_of_the_model(services, lists) -> None:
+    from rinari.runtime.cancellation import CancellationToken
+
+    model = services.models.add("main", "mx-a", "mx-a")
+    token = CancellationToken()
+    token.cancel()
+    with pytest.raises(CancelledError):
+        _ask(services, model, cancellation=token)
+    assert services.models.resolve(model.id).check_at is None
+
+
+def test_a_call_to_the_previous_endpoint_says_nothing_of_the_new_one(services, lists) -> None:
+    model = services.models.add("main", "mx-a", "mx-a")
+    lists.meanwhile.append(lambda: services.providers.update("main", endpoint=OTHER))
+    _ask(services, model)
+    assert services.models.resolve(model.id).answered_at is None
+
+    _ask(services, model)
+    assert services.models.resolve(model.id).answered_at
+    # Nor does an answer of the account that was there before.
+    services.providers.set_auth("main", secret="sk-second-not-real")
+    assert services.models.resolve(model.id).answered_at is None
+
+
+def test_a_test_is_kept_and_told_when_it_goes_another_way(services, server, lists) -> None:
+    model = services.models.add("main", "mx-a", "mx-a")
+    assert _call(server, "model.test", ref=model.id)["ok"] is True
+    assert services.models.resolve(model.id).check_kind == "test"
+    assert [news["reason"] for news in _news(server)] == ["checked"]
+    _call(server, "model.test", ref=model.id)
+    assert _news(server) == []
+
+    lists.says = httpx.Response(503, json={"error": {"message": "busy"}})
+    assert _call(server, "model.test", ref=model.id)["ok"] is False
+    assert services.models.resolve(model.id).check_error == "SERVER_ERROR"
+    assert [news["reason"] for news in _news(server)] == ["checked"]
 
 
 def test_a_provider_synced_from_another_place_brings_no_hidden_model(services) -> None:

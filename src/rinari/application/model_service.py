@@ -498,11 +498,11 @@ class ModelService:
         import time
 
         from rinari.models.router import ModelRouter, _resolve_transport
-        from rinari.models.types import ChatMessage, ModelRequest
+        from rinari.models.types import ChatMessage, ModelRequest, answered
 
         record = self.resolve(ref, provider_ref)
         provider = self._providers.get(record.provider_id)
-        router = ModelRouter(self._providers, self, http_client=self._client)
+        router = ModelRouter(self._providers, self, http_client=self._client, check="test")
         started = time.monotonic()
         try:
             response = router.invoke(
@@ -518,16 +518,16 @@ class ModelService:
             return ModelTestResult(
                 ok=False,
                 detail=str(getattr(exc, "message", exc))[:300],
-                model=record,
+                model=self._ctx.model_repo.get(record.id) or record,
                 provider=provider,
             )
-        if not _answered(response):
+        if not answered(response):
             # A reply with no text, no tokens and no reasoning is no proof the
             # model works: an endpoint can return an empty 200.
             return ModelTestResult(
                 ok=False,
                 detail="the model returned an empty reply (no text, no reasoning, no tokens)",
-                model=record,
+                model=self._ctx.model_repo.get(record.id) or record,
                 provider=provider,
             )
         seconds = time.monotonic() - started
@@ -539,41 +539,3 @@ class ModelService:
             model=current,
             provider=provider,
         )
-
-
-def _answered(response: Any) -> bool:
-    """Whether a test reply shows the model produced anything.
-
-    Text counts, and so does a sign of output without text: a reasoning model
-    at 32 output tokens can spend them all thinking, which the provider tells
-    by the tokens it counted, a reasoning block or stopping at the token cap.
-    """
-    from rinari.models.types import StopReason
-
-    if response is None:
-        return False
-    if (getattr(response, "content", "") or "").strip() or getattr(response, "tool_calls", ()):
-        return True
-    usage = getattr(response, "usage", None)
-    if usage is not None and ((usage.output_tokens or 0) > 0 or (usage.reasoning_tokens or 0) > 0):
-        return True
-    if getattr(response, "stop_reason", None) is StopReason.MAX_TOKENS:
-        return True
-    return any(_item_said_something(item) for item in getattr(response, "items", ()) or ())
-
-
-def _item_said_something(item: Any) -> bool:
-    """A reasoning block or a call is output; a text or a message counts only
-    with text in it: an empty message item passed as an answer (2026-12 review)."""
-    data = item.data or {}
-    if item.type == "text":
-        return bool(str(data.get("text") or "").strip())
-    if item.type == "message":
-        content = data.get("content")
-        if not isinstance(content, list):
-            return bool(str(content or "").strip())
-        return any(
-            isinstance(block, dict) and str(block.get("text") or block.get("refusal") or "").strip()
-            for block in content
-        )
-    return True

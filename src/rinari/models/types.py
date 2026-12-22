@@ -157,6 +157,42 @@ class ModelResponse:
         return bool(self.tool_calls)
 
 
+def answered(response: Any) -> bool:
+    """Whether a reply shows the model produced anything.
+
+    Text counts, and so does a sign of output without text: a reasoning model
+    at 32 output tokens can spend them all thinking, which the provider tells
+    by the tokens it counted, a reasoning block or stopping at the token cap.
+    """
+    if response is None:
+        return False
+    if (getattr(response, "content", "") or "").strip() or getattr(response, "tool_calls", ()):
+        return True
+    usage = getattr(response, "usage", None)
+    if usage is not None and ((usage.output_tokens or 0) > 0 or (usage.reasoning_tokens or 0) > 0):
+        return True
+    if getattr(response, "stop_reason", None) is StopReason.MAX_TOKENS:
+        return True
+    return any(_item_said_something(item) for item in getattr(response, "items", ()) or ())
+
+
+def _item_said_something(item: Any) -> bool:
+    """A reasoning block or a call is output; a text or a message counts only
+    with text in it: an empty message item passed as an answer (2026-12 review)."""
+    data = item.data or {}
+    if item.type == "text":
+        return bool(str(data.get("text") or "").strip())
+    if item.type == "message":
+        content = data.get("content")
+        if not isinstance(content, list):
+            return bool(str(content or "").strip())
+        return any(
+            isinstance(block, dict) and str(block.get("text") or block.get("refusal") or "").strip()
+            for block in content
+        )
+    return True
+
+
 @dataclass(frozen=True, slots=True)
 class ProviderCapabilities:
     streaming: bool = False
