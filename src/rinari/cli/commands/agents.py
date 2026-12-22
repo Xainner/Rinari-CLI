@@ -7,7 +7,7 @@ from pathlib import Path
 import typer
 
 from rinari.cli.deps import is_json, services, with_error_handling
-from rinari.shared.errors import InvalidUsageError, NotFoundError
+from rinari.shared.errors import ExitCode, InvalidUsageError, NotFoundError
 
 from ..output import emit_json, success_envelope
 
@@ -126,6 +126,8 @@ def validate(
                     typer.echo(f"  [x] {issue['message']}", err=True)
         if bad:
             raise typer.Exit(1)
+        if name and not rows:
+            raise typer.Exit(ExitCode.NOT_FOUND)
 
 
 @app.command("create")
@@ -224,18 +226,20 @@ def run(
     }
     if is_json(ctx):
         emit_json(success_envelope("agents.run", data))
-        return
-    typer.echo(f"[{result.status}] agent {agent}")
-    if result.summary:
-        typer.echo()
-        typer.echo(result.summary)
-    if result.error:
-        typer.echo(f"error: {result.error}", err=True)
-    if usage_model is not None or usage_tools is not None:
-        typer.echo(
-            f"model calls: {usage_model}, tool calls: {usage_tools}",
-            err=True,
-        )
+    else:
+        typer.echo(f"[{result.status}] agent {agent}")
+        if result.summary:
+            typer.echo()
+            typer.echo(result.summary)
+        if result.error:
+            typer.echo(f"error: {result.error}", err=True)
+        if usage_model is not None or usage_tools is not None:
+            typer.echo(
+                f"model calls: {usage_model}, tool calls: {usage_tools}",
+                err=True,
+            )
+    if not result.ok:
+        raise typer.Exit(130 if result.status == "cancelled" else 1)
 
 
 @app.command("stop")

@@ -12,13 +12,16 @@ from types import SimpleNamespace
 
 import pytest
 
+from rinari.agents.orchestrator import AgentResult
 from rinari.application.context import build_app_context
+from rinari.application.services import build_services
 from rinari.cli import deps as cli_deps
 from rinari.cli import main as cli_main
 from rinari.evals.reports import save_report
 from rinari.runtime.agent import TurnResult
 from rinari.shared.paths import ENV_HOME
 from tests.unit.test_cli_commands_coverage import _provider
+from tests.unit.test_openapi_runtime import PETSTORE
 from tests.unit.test_session_delete import _terminal
 
 
@@ -134,3 +137,60 @@ def test_a_tool_that_is_not_well_made(work, monkeypatch, schema, code) -> None:
 def test_a_completion_without_its_shell(work) -> None:
     exits, data = _exits("completion")
     assert exits == 2 and "--shell" in data["hint"]
+
+
+# --- What said FAIL and ended as a success, with `--json` and without it -------
+
+
+@pytest.mark.parametrize(("ends", "code"), [(0, 0), (3, 1)])
+def test_a_program_of_the_sandbox_that_fails(work, ends, code) -> None:
+    program = ["--", sys.executable, "-c", f"raise SystemExit({ends})"]
+    exits, data = _exits("sandbox", "exec", "--yes", *program)
+    assert (exits, data["exit"]) == (code, ends)
+
+
+@pytest.mark.parametrize(
+    ("status", "code"), [("completed", 0), ("failed", 1), ("budget", 1), ("cancelled", 130)]
+)
+def test_an_agent_that_does_not_end_its_task(work, monkeypatch, status, code) -> None:
+    from rinari.cli import agent_runtime
+
+    _provider()
+    result = AgentResult(agent="explore", objective="look", status=status, summary="said")
+    orchestrator = SimpleNamespace(spawn=lambda *_a, **_k: "agt_1", wait=lambda *_a, **_k: result)
+    session = SimpleNamespace(orchestrator=orchestrator, end=lambda: None)
+    monkeypatch.setattr(agent_runtime, "build_agent_session", lambda *_a, **_k: session)
+    exits, data = _exits("agents", "run", "explore", "look")
+    assert (exits, data["status"]) == (code, status)
+
+
+def test_an_agent_that_does_not_exist_is_not_a_valid_one(work) -> None:
+    assert _exits("agents", "validate", "nobody") == (7, [])
+
+
+def test_a_spec_that_no_longer_reads(work) -> None:
+    spec = work / "pets.json"
+    spec.write_text(json.dumps(PETSTORE), "utf-8")
+    assert _terminal("api", "add", "pets", str(spec)).exit_code == 0
+    exits, data = _exits("api", "validate", "pets")
+    assert (exits, data["ok"]) == (0, True)
+    spec.write_text("{", "utf-8")
+    exits, data = _exits("api", "validate", "pets")
+    assert (exits, data["ok"]) == (1, False)
+
+
+@pytest.mark.parametrize(("ends", "code"), [(0, 0), (3, 1)])
+def test_a_hook_that_fails(work, tmp_path, ends, code) -> None:
+    said = _terminal("hooks", "test", "PreToolUse")
+    assert (said.exit_code, said.output.strip()) == (0, "No hooks for PreToolUse.")
+    hook = {"name": "h", "event": "PreToolUse", "handler_type": "shell", "command": f"exit {ends}"}
+    hooks = [{**hook, "capabilities": ["shell.exec"]}]
+    ctx = build_app_context()
+    try:
+        file = build_services(ctx).hooks.user_hooks_file()
+    finally:
+        ctx.close()
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text(json.dumps(hooks), "utf-8")
+    exits, data = _exits("hooks", "test", "PreToolUse")
+    assert (exits, [outcome["ok"] for outcome in data["outcomes"]]) == (code, [code == 0])

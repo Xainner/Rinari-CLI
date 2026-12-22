@@ -138,15 +138,16 @@ def hooks_test(
         outcomes = s.hooks.test(event, data, _project(ctx))
         if is_json(ctx):
             emit_json(success_envelope("hooks.test", {"event": event, "outcomes": outcomes}))
-            return
-        if not outcomes:
+        elif not outcomes:
             typer.echo(f"No hooks for {event}.")
-            return
-        for outcome in outcomes:
-            status = "ok" if outcome["ok"] else f"FAIL {outcome['error']}"
-            typer.echo(f"{outcome['name']}  {status}")
-            if outcome.get("output"):
-                typer.echo(f"  {outcome['output'][:200]}")
+        else:
+            for outcome in outcomes:
+                status = "ok" if outcome["ok"] else f"FAIL {outcome['error']}"
+                typer.echo(f"{outcome['name']}  {status}")
+                if outcome.get("output"):
+                    typer.echo(f"  {outcome['output'][:200]}")
+        if not all(outcome["ok"] for outcome in outcomes):
+            raise typer.Exit(1)
 
 
 @app.command("doctor")

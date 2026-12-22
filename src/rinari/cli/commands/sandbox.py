@@ -186,12 +186,14 @@ def _run_exec(ctx: typer.Context, command: list[str], project: str | None, yes: 
         data = {"command": command, "cwd": workdir, "exit": code, "stdout": out, "stderr": err}
         if is_json(ctx):
             emit_json(success_envelope("sandbox.exec", data))
-            return
-        if out:
-            typer.echo(out.rstrip())
-        if err:
-            typer.echo(err.rstrip(), err=True)
-        typer.echo(f"exit: {code}")
+        else:
+            if out:
+                typer.echo(out.rstrip())
+            if err:
+                typer.echo(err.rstrip(), err=True)
+            typer.echo(f"exit: {code}")
+        if code != 0:  # As `verify`: the program's own code would read as one of Rinari's.
+            raise typer.Exit(1)
 
 
 __all__ = ["app"]

@@ -155,11 +155,12 @@ def api_validate(
         data = s.api.validate(name, scope)
         if is_json(ctx):
             emit_json(success_envelope("api.validate", data))
-            return
-        if data.get("ok"):
+        elif data["ok"]:
             typer.echo(f"OK: {data['operations']} operation(s)")
         else:
             typer.echo(f"FAIL [{data.get('code')}]: {data.get('message')}")
+        if not data["ok"]:
+            raise typer.Exit(1)
 
 
 @app.command("auth")
