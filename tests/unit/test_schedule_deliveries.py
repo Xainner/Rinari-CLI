@@ -99,6 +99,18 @@ def _ran(server, task):
     return told, _ok(_call(server, "schedule.run.get", {"run_id": run_id}))["run"]
 
 
+def _worked(server, task):
+    """Run a task now until its own thread is over; what broke in it, if anything."""
+    broken: list = []
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(threading, "excepthook", broken.append)
+        _ok(_call(server, "schedule.run_now", {"task_id": task["id"]}))
+        for thread in threading.enumerate():
+            if thread.name.startswith("rinari-scheduled-"):
+                thread.join(timeout=20)
+    return broken
+
+
 def _retry(server, run_id, **params):
     _ok(_call(server, "schedule.delivery.retry", {"run_id": run_id, **params}))
     told = _told(server, "schedule.delivery.updated", run_id)
@@ -284,12 +296,11 @@ def test_an_office_post_cut_by_a_restart_is_looked_for_before_it_is_made_again(
 def test_a_send_cut_by_a_restart_is_unknown_and_told_once(server, connector) -> None:
     task = _digest(server)
     connector.fails = [SystemExit()]  # its thread ends here, as when the Engine stops
-    run_id = _ok(_call(server, "schedule.run_now", {"task_id": task["id"]}))["run"]["id"]
-    deadline = time.monotonic() + 20
-    while not connector.sent() and time.monotonic() < deadline:
-        time.sleep(0.02)
+    [stopped] = _worked(server, task)
+    assert stopped.exc_type is SystemExit
+    [run] = server._services.schedules.runs(task["id"])
     _restart(server)
-    told = _told(server, "schedule.run.completed", run_id)
+    told = _told(server, "schedule.run.completed", run["id"])
     assert (told["delivery"], told["reason"], told["problem"]) == (
         "unknown",
         "engine_restarted",
@@ -489,18 +500,6 @@ def test_a_kept_result_has_no_credentials_and_goes_with_its_task(server, connect
     _ok(_call(server, "schedule.delete", {"task_id": task["id"]}))
     for table in ("scheduled_runs", "scheduled_results", "scheduled_deliveries"):
         assert server._services.ctx.db.query(f"SELECT * FROM {table}") == []
-
-
-def _worked(server, task):
-    """Run a task now until its own thread is over; what broke in it, if anything."""
-    broken: list = []
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(threading, "excepthook", broken.append)
-        _ok(_call(server, "schedule.run_now", {"task_id": task["id"]}))
-        for thread in threading.enumerate():
-            if thread.name.startswith("rinari-scheduled-"):
-                thread.join(timeout=20)
-    return broken
 
 
 @pytest.mark.parametrize("when", ["search", "send"])
