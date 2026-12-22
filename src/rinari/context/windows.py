@@ -160,27 +160,33 @@ def _cached(ctx, provider):
 
 
 def _discover(ctx, main, provider):
-    with _lock(_key(provider)):
-        cached = _cached(ctx, provider)
-        if cached is None:
-            generation = ctx.catalog_repo.state(provider.id).generation
-            try:
-                # The one reading of the list there is: a window that changed
-                # reaches the saved model too, not only this turn.
-                main.router.refresh_models(provider)
-            except Exception:
-                # Discovery is optional; authenticated invocation remains authoritative.
-                _write(
-                    _path(ctx, provider),
-                    {
-                        "ok": False,
-                        "generation": generation,
-                        "expires": time.time() + FAILURE_TTL,
-                    },
-                )
-                return None
-            cached = _cached(ctx, provider)
-        return cached if cached is not None and cached.get("ok") else None
+    """What the list of the provider says, asking for it when nothing recent is
+    kept. None while someone else is asking: the caller goes on with what is
+    saved instead of waiting on the network."""
+    cached = _cached(ctx, provider)
+    lock = _lock(_key(provider))
+    if cached is None and lock.acquire(blocking=False):
+        try:
+            cached = _cached(ctx, provider) or _ask(ctx, main, provider)
+        finally:
+            lock.release()
+    return cached if cached is not None and cached.get("ok") else None
+
+
+def _ask(ctx, main, provider):
+    generation = ctx.catalog_repo.state(provider.id).generation
+    try:
+        # The one reading of the list there is: a window that changed reaches
+        # the saved model too, not only this turn.
+        main.router.refresh_models(provider)
+    except Exception:
+        # Discovery is optional; authenticated invocation remains authoritative.
+        _write(
+            _path(ctx, provider),
+            {"ok": False, "generation": generation, "expires": time.time() + FAILURE_TTL},
+        )
+        return None
+    return _cached(ctx, provider)
 
 
 def endpoint_limits(ctx, main, model, provider):

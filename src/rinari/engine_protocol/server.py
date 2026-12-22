@@ -885,6 +885,15 @@ class EngineServer:
         self._dispatcher.register("model.hidden.list", self._model_hidden_list)
         self._dispatcher.register("model.unhide", self._model_unhide)
         self._dispatcher.register("model.test", self._model_test)
+        self._dispatcher.later.update(
+            (
+                "model.discover",
+                "model.refresh",
+                "context.status",
+                "context.models",
+                "usage.report",
+            )
+        )
         self._dispatcher.register("runtime.snapshot.get", self._snapshot_get)
         # Your library, synced between environments by the Gateway (E7b). Last,
         # so it can look after every method that writes a piece of it.
@@ -981,8 +990,19 @@ class EngineServer:
     def cancel_all_turns(self) -> None:
         self._turns.cancel_all_turns()
 
+    def answer_slow_requests_later(self) -> None:
+        """A request that may wait for a provider is answered when it is done,
+        with the responses that follow it not held behind it."""
+
+        def send(line: str, response: dict[str, Any]) -> None:
+            self._requests.record(line, response, 0)
+            self._turns.post_response(response)
+
+        self._dispatcher.send_later = send
+
     def start_background(self) -> None:
         """Background work of a serving Engine (not of one built for a test)."""
+        self.answer_slow_requests_later()
         self._schedule.start()
         self._teams.start()
         self._resume.start()

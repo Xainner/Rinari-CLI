@@ -113,6 +113,10 @@ class EngineDispatcher:
         self._watch = _Watch()
         #: Called with the method when a request is over, whatever came of it.
         self.after: Callable[[str], None] | None = None
+        #: Methods that may wait for a provider. With `send_later` set each runs
+        #: in its own thread and its answer goes out when it is done.
+        self.later: set[str] = set()
+        self.send_later: Callable[[str, dict[str, Any]], None] | None = None
 
     def register(self, method: str, handler: Handler) -> None:
         self._handlers[method] = handler
@@ -158,8 +162,27 @@ class EngineDispatcher:
                 details={"method": method},
             )
         self._seen_ids.add(request_id)
+        if self.send_later is not None and method in self.later:
+            send = self.send_later
+            threading.Thread(
+                target=lambda: send(line, self._answer(request_id, method, handler, params)),
+                name=f"rinari-{method}",
+                daemon=True,
+            ).start()
+            return None
         started = time.monotonic()
         self._watch.begin(method)
+        try:
+            return self._answer(request_id, method, handler, params)
+        finally:
+            self._watch.end()
+            elapsed = time.monotonic() - started
+            if elapsed >= SLOW_REQUEST_S:
+                _log.warning("Slow request on the request thread: %s took %.1fs", method, elapsed)
+
+    def _answer(
+        self, request_id: str | int, method: str, handler: Handler, params: dict[str, Any]
+    ) -> dict[str, Any]:
         try:
             return success(request_id, handler(params))
         except EngineProtocolError as err:
@@ -175,7 +198,3 @@ class EngineDispatcher:
             if self.after is not None:
                 with contextlib.suppress(Exception):
                     self.after(method)
-            self._watch.end()
-            elapsed = time.monotonic() - started
-            if elapsed >= SLOW_REQUEST_S:
-                _log.warning("Slow request on the request thread: %s took %.1fs", method, elapsed)

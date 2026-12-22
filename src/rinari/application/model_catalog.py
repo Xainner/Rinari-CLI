@@ -192,11 +192,13 @@ class ModelCatalog:
             self.tell("checked", provider, model_id=model.id)
 
     def refresh(
-        self, provider_id: str, *, add_new: bool = False, learn: bool = False
-    ) -> CatalogUpdate:
+        self, provider_id: str, *, add_new: bool = False, learn: bool = False, wait: bool = True
+    ) -> CatalogUpdate | None:
         """Ask a provider for its models and apply its answer.
 
-        Whoever asks while the same provider is being asked gets that answer.
+        Whoever asks while the same provider is being asked gets that answer,
+        or None at once with `wait=False`: a turn does not wait for another's
+        query.
         `add_new` saves the models that are not saved yet. `learn` brings the
         public catalog up to date first when it does not know one of them.
         Raises when the provider did not answer with a list: what is saved
@@ -217,6 +219,8 @@ class ModelCatalog:
                 flight.learn |= learn
             if leads:
                 self._fly(provider, key, flight)
+            elif not wait:
+                return None
             else:
                 flight.done.wait()
             if flight.error is not None:

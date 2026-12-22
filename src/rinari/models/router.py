@@ -447,8 +447,9 @@ class ModelRouter:
         return _merge_capabilities(base, effective_metadata(provider, model))
 
     def refresh_models(self, provider: ProviderRecord):
-        """Read what the provider offers and bring its saved models up to date."""
-        return self._models.catalog.refresh(provider.id)
+        """Read what the provider offers and bring its saved models up to date.
+        None when it is already being read: whoever asks does not wait."""
+        return self._models.catalog.refresh(provider.id, wait=False)
 
     @staticmethod
     def reasoning_levels(model):
