@@ -377,6 +377,10 @@ class TurnState:
         # step it paused on, and the turn ends after that round.
         self.attended = False
         self.unanswered: dict[str, Any] | None = None
+        # What an approval of the turn (or of a subagent) asked for and nobody
+        # answered in time, by capability and target. False once it was answered
+        # after all, or let through by what the owner allowed since.
+        self.lapsed: dict[tuple[str, str], bool] = {}
         # What the turn wrote and looked at, in order (2026-12 review): a
         # manual check counts as observed only when what the turn delivered
         # was looked at after its last write (`looked_since_last_write`).
@@ -387,6 +391,8 @@ class TurnState:
         # The blocker the model last gave verify.evaluate this turn (None once
         # it evaluates again without one): the turn's verdict is BLOCKED too.
         self.blocked: str | None = None
+        # Its subagents note theirs here too, each from its own thread.
+        self._lock = threading.Lock()
         self._step = 0
         self._last_write = 0
         # The last look at each (kind, target): a cap on the log forgot the
@@ -404,24 +410,35 @@ class TurnState:
         while a message of the owner waits to be read: they are there."""
         return self.attended and session_id == self.owner_session and not self.owner_wrote.is_set()
 
+    def note_lapse(self, capability: str, target: str | None, lapsed: bool) -> None:
+        """An approval nobody answered in time (`lapsed`), or one that was answered
+        or needed no answer: that one no longer lapses."""
+        key = (capability, target or "")
+        if lapsed or key in self.lapsed:
+            self.lapsed[key] = lapsed
+
     def for_agent(self) -> AgentTurnState:
         """The turn's state as a subagent sees it (`AgentTurnState`)."""
         return AgentTurnState(self)
 
     def note_write(self, paths) -> None:
-        self._step += 1
-        self._last_write = self._step
-        self.written.update(paths)
+        paths = set(paths)
+        with self._lock:
+            self._step += 1
+            self._last_write = self._step
+            self.written.update(paths)
 
     def note_look(self, kind: str, target: str) -> None:
         """`kind` file (a file read back) or page (a local page the browser showed)."""
-        self._step += 1
-        self._looks[(kind, target)] = self._step
+        with self._lock:
+            self._step += 1
+            self._looks[(kind, target)] = self._step
 
     def note_run(self, command: str, cwd: str) -> None:
         """A command that ended well in `cwd`: exit 0, no failure in its output."""
-        self._step += 1
-        self._runs[(command, cwd)] = self._step
+        with self._lock:
+            self._step += 1
+            self._runs[(command, cwd)] = self._step
 
     def ran_since_last_write(self, command: str, cwd: str = "") -> bool:
         """Whether `command` (run in `cwd`), or a broader run of it, ended well
@@ -430,9 +447,10 @@ class TurnState:
 
         from rinari.verify.gate import broader_command
 
+        with self._lock:
+            runs = [run for run, step in self._runs.items() if step > self._last_write]
         return any(
-            step > self._last_write and broader_command(text, folder, command, cwd, os.path.exists)
-            for (text, folder), step in self._runs.items()
+            broader_command(text, folder, command, cwd, os.path.exists) for text, folder in runs
         )
 
     def looked_since_last_write(self, root: str | None = None) -> bool:
@@ -443,13 +461,14 @@ class TurnState:
         import os
 
         prefix = root.rstrip(os.sep) + os.sep if root else None
-        for (kind, target), step in self._looks.items():
-            if step <= self._last_write:
-                continue
+        with self._lock:
+            looks = [look for look, step in self._looks.items() if step > self._last_write]
+            written = set(self.written)
+        for kind, target in looks:
             inside = prefix is not None and (target + os.sep).startswith(prefix)
-            if target in self.written or (kind == "page" and (inside or "://" in target)):
+            if target in written or (kind == "page" and (inside or "://" in target)):
                 return True
-            if not self.written and inside:
+            if not written and inside:
                 return True
         return False
 
@@ -468,16 +487,21 @@ class AgentTurnState:
     The turn's facts stay shared: what any agent wrote is the turn's writes,
     and what it read, ran, presented or met from outside counts for the turn.
     What is the agent's own is kept here: the blocker it reported to
-    verify.evaluate (a child neither sets nor clears its parent's) and the
-    page its own browser last loaded.
+    verify.evaluate (a child neither sets nor clears its parent's), the page
+    its own browser last loaded, the approval its turn pauses on (none: only
+    the conversation pauses) and the message of the owner that ends a wait
+    (none: they write to the conversation, and its own instructions read here
+    would clear the mark of a message still to read there).
     """
 
-    _OWN = frozenset({"blocked", "page"})
+    _OWN = frozenset({"blocked", "page", "unanswered", "owner_wrote"})
 
     def __init__(self, turn: TurnState) -> None:
         object.__setattr__(self, "_turn", getattr(turn, "_turn", turn))
         object.__setattr__(self, "blocked", None)
         object.__setattr__(self, "page", None)
+        object.__setattr__(self, "unanswered", None)
+        object.__setattr__(self, "owner_wrote", threading.Event())
 
     def __getattr__(self, name: str):
         if name == "_turn" or name.startswith("__"):

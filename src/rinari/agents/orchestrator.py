@@ -111,6 +111,8 @@ class SubagentRunSpec:
     # Spawning turn's BudgetMeter for the hierarchical ledger (P0.10);
     # None keeps the legacy standalone meter.
     parent_budget: Any | None = None
+    # The turn that started it (TurnState): the agent works with its facts.
+    turn_state: Any | None = None
 
 
 class SubagentRunner(Protocol):
@@ -254,6 +256,7 @@ class AgentOrchestrator:
         depth: int = 1,
         timeout_s: float = 600.0,
         parent_budget: Any | None = None,
+        turn_state: Any | None = None,
     ) -> str:
         with self._lock:
             if self._spawned_total >= self.max_total:
@@ -293,6 +296,7 @@ class AgentOrchestrator:
             token=token,
             worktree=self._prepare_worktree(definition, agent_id, use_worktree),
             parent_budget=parent_budget,
+            turn_state=turn_state,
             nickname=nickname,
         )
         state = {
@@ -463,7 +467,7 @@ class AgentOrchestrator:
         state = self._state(agent_id)
         if state["state"] in _terminal_states:
             return False
-        state["token"].cancel()
+        state["token"].cancel(reason)
         state["state"] = f"cancelling ({reason})"
         return True
 
@@ -480,6 +484,7 @@ class AgentOrchestrator:
         text: str,
         *,
         parent_budget: Any | None = None,
+        turn_state: Any | None = None,
         steer_id: str | None = None,
     ) -> str:
         """Hand a follow-up instruction to an agent; say how it gets it.
@@ -514,6 +519,7 @@ class AgentOrchestrator:
                 token=CancellationToken(),
                 messages=queue.Queue(),
                 parent_budget=parent_budget if parent_budget is not None else spec.parent_budget,
+                turn_state=turn_state if turn_state is not None else spec.turn_state,
             )
             thread = threading.Thread(target=self._run_agent, args=(agent_id,), daemon=True)
             state.update(

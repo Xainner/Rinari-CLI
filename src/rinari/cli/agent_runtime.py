@@ -3781,7 +3781,7 @@ def _present_unshown(tool_ctx) -> None:
     for present_id, items in by_card.items():
         with contextlib.suppress(Exception):
             present_items(tool_ctx, items, present_id)
-    turn_state.to_present.clear()
+    del turn_state.to_present[: len(pending)]
 
 
 def _account_turn(session: AgentSession, *, result: TurnResult, budget: BudgetMeter) -> None:

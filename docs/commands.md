@@ -1014,8 +1014,9 @@ read-only a command that only reads is asked with any but those of language,
 colour or time zone (`GIT_EXTERNAL_DIFF` makes `git diff` run a program). On
 Windows such a command takes no program from the project's folder.
 Once a turn has read
-external content (an internet page or API, an MCP result), sending data out
-asks even in full-access (`rule_id = external_content_send`). Approvals offer
+external content (an internet page or API, an MCP result), itself or a subagent
+of it, sending data out asks (`rule_id = external_content_send`); in full-access
+only with `permissions.ask_new_destinations` on. Approvals offer
 `allow_project`: "always" for this project, or for every loose chat, kept in
 `policies/project_grants.json`, bound to the rule that asked (a host, a folder
 or the rule itself) and listed/revoked with `permission.grants.list` /
@@ -5354,7 +5355,9 @@ wins:
 - `BLOCKED`: a step of the turn's checklist is `blocked`, or the model gave
   `verify.evaluate` a `blocked_reason` this turn (`reasons`: `blocked: …`). A
   subagent's blocker is its own: its `verify.evaluate` neither sets nor clears
-  the turn's, while what it writes, reads and runs counts for the turn;
+  the turn's, while what it writes, reads and runs counts for the turn, and so
+  does the outside content it met (the guard) and an image it made and could
+  not show;
 - `FAILED`: a check of this turn failed (any kind, not only the required one)
   and no later pass of the same check resolved it: the same command in the
   same folder or a broader run of it (below), or any later pass of the kind
@@ -6259,11 +6262,17 @@ another PC. Conversations live in one; devices and chats are only windows.
   owner still to read, the turn goes on and reads it. What runs with nobody
   waiting (a scheduled run, a team's work, an errand of another environment,
   Presencia on her own, a subagent) goes on without that step and says so: no
-  `paused` there, and a scheduled run ends `blocked` with the reason
-  `nobody answered in time: <what it wanted>` (several, separated by `; `).
-  That includes the approval of a subagent stopped at its own limit, closed with
-  `reason: "turn_cancelled"`. A run whose turn fails says its error instead, and
-  a cancelled one says neither.
+  `paused` there. The end of that turn (`turn.completed`, `turn.failed`,
+  `turn.stopped`) carries `unanswered: ["<capability>: <target>", …]`: what
+  nobody answered and is still so. That includes what a subagent stopped at its
+  own limit was asking (its approval closes with `reason: "turn_cancelled"`),
+  and not what was asked again and answered, yes or no, what the owner's later
+  permissions let through, nor what a subagent another agent cancelled was
+  asking; with nothing left it is an empty list, and a turn where no approval
+  lapsed has no such field. A scheduled run with something in it ends `blocked`
+  with the reason `nobody answered in time: <what it wanted>` (several,
+  separated by `; `). A run whose turn fails says its error instead, and a
+  cancelled one says neither.
 - **Channels**: a binding may grant the chat's native tools
   (`channel_native_tools_v1`): `channel.info`, `channel.send` (buttons),
   `channel.edit`, `channel.react` and `channel.poll`, on demand: out of the

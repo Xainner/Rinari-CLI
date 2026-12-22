@@ -103,8 +103,6 @@ class ScheduleRunner:
         self._admitted_runs: dict[str, str] = {}
         # run_id -> {approval_id: what it wants}: the approvals it waits for.
         self._asked: dict[str, dict[str, str]] = {}
-        # run_id -> what the approvals nobody answered wanted (the run ends blocked).
-        self._unanswered: dict[str, list[str]] = {}
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._recovered = False
@@ -1011,12 +1009,11 @@ class ScheduleRunner:
                 reason=reason,
             )
         elif name in ("approval.resolved", "approval.expired"):
-            self._approval_over(run_id, payload, unanswered=name == "approval.expired")
+            self._approval_over(run_id, payload)
         elif name in _TERMINAL:
             with self._lock:
                 self._live.pop(session_id, None)
                 self._asked.pop(run_id, None)
-                unanswered = self._unanswered.pop(run_id, None)
             status, reason, summary, content = _TERMINAL[name], None, None, None
             if name == "turn.completed":
                 content = payload.get("content")
@@ -1026,6 +1023,7 @@ class ScheduleRunner:
                 reason = error.get("message") if isinstance(error, dict) else None
             elif name == "turn.stopped":
                 reason = payload.get("reason")
+            unanswered = payload.get("unanswered")
             if unanswered and status != "cancelled":
                 # What nobody allowed is why it is not done, also when its turn then
                 # stopped on its own. A run that broke says its error: that is worse.
@@ -1045,22 +1043,16 @@ class ScheduleRunner:
                 again=name != "turn.stopped",
             )
 
-    def _approval_over(self, run_id: str, payload: dict[str, Any], *, unanswered: bool) -> None:
+    def _approval_over(self, run_id: str, payload: dict[str, Any]) -> None:
         """One of the approvals a run waited for is over; another may still wait.
 
-        One closed because who asked was cut counts as unanswered too: a subagent
-        stopped at its own limit leaves its step undone, and the run goes on. When
-        the whole run was cancelled, its end says that and forgets this.
+        Which ones nobody answered is said by the end of its turn (`unanswered`):
+        the same step may be asked again and answered.
         """
         with self._lock:
             waiting = self._asked.get(run_id) or {}
-            wanted = waiting.pop(str(payload.get("approval_id")), None)
-            if wanted is None:
+            if waiting.pop(str(payload.get("approval_id")), None) is None:
                 return
-            if unanswered:
-                lapsed = self._unanswered.setdefault(run_id, [])
-                if wanted not in lapsed:
-                    lapsed.append(wanted)
             left = list(waiting.values())
             if (self._repo.run(run_id) or {}).get("status") == "needs_you":
                 self._repo.save_run(

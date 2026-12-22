@@ -116,6 +116,7 @@ def test_the_owners_turn_pauses_and_goes_on_when_they_continue(
     stopped = _payload(seen, "turn.stopped")
     assert stopped["reason"] == "approval_expired" and stopped["recoverable"] is True
     assert stopped["details"]["stop"]["approval"]["tool"] == "fs.write"
+    assert stopped["unanswered"] == [f"fs.write: {outside.resolve()}"]
     # No more model calls, and the rest of that round waits too.
     assert len(fake.requests) == 1
     assert not outside.exists() and not (work / "inside.txt").exists()
@@ -274,6 +275,23 @@ def test_a_scheduled_run_ends_blocked_and_says_why(server, tmp_path, monkeypatch
     assert not outside.exists()
 
 
+def test_what_nobody_answered_never_says_a_credential(server, tmp_path, monkeypatch) -> None:
+    secret = "gh" + "p_" + "A1b2C3d4" * 4  # made up; the text is cut twelve letters into it
+    before = turns_module.UNANSWERED_CHARS - len("shell.exec: echo  ") - 12
+    command = f"echo {'x' * before} {secret} > {_outside(tmp_path)}"
+    call = ToolCall("s1", "shell.exec", {"command": command})
+    fake = FakeModel([_calls(call), _answer()])
+    monkeypatch.setattr(agent_runtime, "_caller_for", lambda *args: fake)
+    created = server.handle_line(_req("run-s", "schedule.create", {"task": _task()}))
+    due = server._services.schedules.get(created["result"]["task"]["id"])["next_run_at"] + 1
+    [run_id] = server._schedule.tick(due)
+    runs = server._services.ctx.schedule_repo
+    assert _wait(lambda: runs.run(run_id)["status"] not in ("queued", "running", "needs_you"))
+    run = runs.run(run_id)
+    assert run["status"] == "blocked" and "shell.exec: echo xxx" in run["reason"]
+    assert run["reason"].endswith("x [REDACTED]") or run["reason"].endswith("x [REDACTED] >")
+
+
 def test_a_run_cancelled_while_it_waits_is_not_one_nobody_answered(
     server, tmp_path, monkeypatch
 ) -> None:
@@ -334,26 +352,100 @@ def _scheduled(server, monkeypatch, model, on_event=lambda evt: None):
     return run
 
 
-def test_a_scheduled_run_whose_subagent_was_cut_while_it_asked_ends_blocked(
-    server, services, tmp_path, monkeypatch
-) -> None:
-    """A subagent has less time than an approval waits: it is cut with its approval
-    still open, and the run goes on to its answer without that step."""
+def _short_subagents(monkeypatch) -> None:
+    """A subagent has less time than an approval waits."""
     monkeypatch.setattr(turns_module, "APPROVAL_TIMEOUT_S", 60)
     limits = AgentOrchestrator.spawn.__kwdefaults__
     monkeypatch.setattr(AgentOrchestrator.spawn, "__kwdefaults__", {**limits, "timeout_s": 1.0})
+
+
+def _wait_for_it():
+    return _calls(ToolCall("wait1", "agent.wait", {"agent_id": "agt_001", "timeout_s": 300}))
+
+
+def _resolve(server, evt, decision) -> None:
+    choice = {"approval_id": evt["payload"]["approval_id"], "decision": decision}
+    assert server.handle_line(_req("yes", "approval.resolve", choice))["ok"]
+
+
+def _read_as_unanswered(services, run) -> bool:
+    """What Rinari reads of the run: one turn (its subagent is not another one)."""
+    [turn] = Introspection(services).session(run["session_id"])["turns"]
+    assert turn["outcome"] == "answered"
+    said = "Nobody answered an approval in time: that step was not done."
+    return said in turn.get("anomalies", [])
+
+
+def test_a_scheduled_run_whose_subagent_was_cut_while_it_asked_ends_blocked(
+    server, services, tmp_path, monkeypatch
+) -> None:
+    """It is cut with its approval still open, and the run goes on to its answer
+    without that step."""
+    _short_subagents(monkeypatch)
     outside = _outside(tmp_path)
-    wait = ToolCall("wait1", "agent.wait", {"agent_id": "agt_001", "timeout_s": 300})
     model = _MotherAndChild(
-        [_delegate(), _calls(wait), _answer(), _answer()], [_calls(_write("c1", outside))]
+        [_delegate(), _wait_for_it(), _answer(), _answer()], [_calls(_write("c1", outside))]
     )
     run = _scheduled(server, monkeypatch, model)
     assert run["status"] == "blocked" and not outside.exists()
     assert run["reason"].startswith("nobody answered in time: ") and "note.txt" in run["reason"]
-    # Read by Rinari herself: one turn, that says so, and not another one for the subagent.
-    [turn] = Introspection(services).session(run["session_id"])["turns"]
-    assert turn["outcome"] == "answered"
-    assert "Nobody answered an approval in time: that step was not done." in turn["anomalies"]
+    assert _read_as_unanswered(services, run)
+
+
+@pytest.mark.parametrize("answer", ["allow_once", "deny", "allow_session", "full-access"])
+def test_a_permission_that_lapsed_and_was_answered_later_does_not_block_the_run(
+    server, services, tmp_path, monkeypatch, answer
+) -> None:
+    """Its subagent was cut while it asked; then the owner is there. They answer
+    when the mother asks for the same, allow this folder on another file, or open
+    the permissions of the chat: nobody is waiting for them any more."""
+    _short_subagents(monkeypatch)
+    note, other = _outside(tmp_path), _outside(tmp_path, "other.txt")
+    asked = []
+
+    def owner(evt):
+        if evt["event"] == "approval.expired" and answer == "full-access":
+            services.sessions.set_permission(evt["payload"]["session_id"], answer)
+        elif evt["event"] == "approval.requested":
+            asked.append(evt["payload"]["target"])
+            if len(asked) == 2:
+                _resolve(server, evt, answer)
+
+    first = other if answer == "allow_session" else note
+    then = [_calls(_write("m1", first)), _calls(_write("m2", note))][: 1 + (first is other)]
+    model = _MotherAndChild(
+        [_delegate(), _wait_for_it(), *then, _answer(), _answer()], [_calls(_write("c1", note))]
+    )
+    run = _scheduled(server, monkeypatch, model, owner)
+    assert (run["status"], run["reason"]) == ("completed", None)
+    assert note.exists() is (answer != "deny") and len(asked) == (
+        1 if answer == "full-access" else 2
+    )
+    assert not _read_as_unanswered(services, run)
+
+
+def test_a_subagent_its_mother_cancelled_left_no_permission_unanswered(
+    server, services, tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setattr(turns_module, "APPROVAL_TIMEOUT_S", 60)
+    outside, asked = _outside(tmp_path), threading.Event()
+
+    def change_of_plans():
+        assert asked.wait(20)
+        return _calls(ToolCall("stop1", "agent.cancel", {"agent_id": "agt_001"}))
+
+    model = _MotherAndChild(
+        [_delegate(), change_of_plans, _wait_for_it(), _answer(), _answer()],
+        [_calls(_write("c1", outside))],
+    )
+    run = _scheduled(
+        server,
+        monkeypatch,
+        model,
+        lambda evt: asked.set() if evt["event"] == "approval.requested" else None,
+    )
+    assert (run["status"], run["reason"]) == ("completed", None) and not outside.exists()
+    assert not _read_as_unanswered(services, run)
 
 
 def test_of_two_approvals_at_once_the_one_nobody_answered_is_named(
@@ -371,8 +463,7 @@ def test_of_two_approvals_at_once_the_one_nobody_answered_is_named(
         if evt["event"] == "approval.requested" and "lapses" in evt["payload"]["target"]:
             asked.set()
         elif evt["event"] == "approval.requested":
-            choice = {"approval_id": evt["payload"]["approval_id"], "decision": "allow_once"}
-            assert server.handle_line(_req("yes", "approval.resolve", choice))["ok"]
+            _resolve(server, evt, "allow_once")
         elif evt["event"] == "approval.resolved":
             waits_for.extend((run["status"], run["reason"]) for run in runs.unfinished_runs())
 

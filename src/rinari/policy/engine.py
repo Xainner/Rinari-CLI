@@ -1756,7 +1756,7 @@ class PolicyEngine:
         send data out after external content from another source asks for
         this session at most, whatever the setting.
         """
-        name = f"{facts.server}/{facts.tool}"
+        name = facts.name
         by = "for this tool" if facts.decision_source == "tool" else "for this server"
         if facts.decision == DECISION_DENY:
             return self._deny(

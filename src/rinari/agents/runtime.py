@@ -117,11 +117,18 @@ class _LinkedToken(CancellationToken):
             or (self._parent is not None and self._parent.cancelled)
         )
 
-    def cancel(self) -> None:
-        super().cancel()
-        self._own.cancel()
+    @property
+    def reason(self) -> str:
+        """The parent's cut takes this one with it: that is the reason then."""
+        if self._parent is not None and self._parent.cancelled:
+            return self._parent.reason
+        return self._own.reason or super().reason
+
+    def cancel(self, reason: str = "") -> None:
+        super().cancel(reason)
+        self._own.cancel(reason)
         if self._parent is not None:
-            self._parent.cancel()
+            self._parent.cancel(reason)
 
     def throw_if_cancelled(self, message: str = "Operation cancelled") -> None:
         # The base implementation checks only the internal flag; the link
@@ -522,14 +529,14 @@ class _SubagentRunner:
             session_id=f"{spec.session_id}-{spec.agent_id}",
             home_root=(parent_ctx.user_home or parent_ctx.artifact_root) / ".rinari",
         )
-        parent_state = getattr(parent_ctx, "turn_state", None)
+        # The turn that started it: the context the session was built with has none.
+        parent_state = spec.turn_state or getattr(parent_ctx, "turn_state", None)
         return replace(
             parent_ctx,
             # Tool output spills use this ID as a directory component.
             # Keep it aligned with the browser's portable child namespace.
             session_id=f"{spec.session_id}-{spec.agent_id}",
-            # The turn's facts, with its own blocker and browser page (2026-12
-            # review: a child's verify.evaluate withdrew its parent's blocker).
+            # The turn's facts, with what is only its own (`AgentTurnState`).
             turn_state=parent_state.for_agent()
             if hasattr(parent_state, "for_agent")
             else parent_state,

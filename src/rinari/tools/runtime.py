@@ -139,6 +139,20 @@ def scope_from_context(ctx: ToolContext) -> SessionScope:
     )
 
 
+def _note_lapse(ctx: ToolContext, decision, action, lapsed: bool) -> None:
+    """Tell the turn whether what this decision is about is left unanswered.
+
+    Named the same whether it asks or lets it through: one that lets it through
+    may name no target.
+    """
+    note = getattr(ctx.turn_state, "note_lapse", None)
+    if note is None:
+        return
+    facts = getattr(action, "mcp", None)
+    target = decision.target or (facts.name if facts is not None else action.target)
+    note(decision.capability, target, lapsed)
+
+
 def _external_source(action, tool, ctx=None) -> tuple[str, str] | None:
     """What makes this action's result untrusted outside content, if anything:
     `(source, origin)`, where an MCP result's origin is its server (C5).
@@ -705,19 +719,31 @@ class ToolRuntime:
                         decision.action.value,
                         decision.reason,
                     )
+            if decision.action is not PolicyAction.ASK:
+                # Judged without asking by now (the owner changed the permissions).
+                _note_lapse(ctx, decision, action, False)
             if decision.action is PolicyAction.DENY:
                 return self._error(ctx, ToolErrorCode.POLICY_DENIED, decision.reason)
             if decision.action is PolicyAction.ASK:
                 recheck = self._recheck(tool, action, ctx)
-                granted, ctx = self._request_approval(
-                    tool,
-                    decision,
-                    ctx,
-                    tool_call_id,
-                    mcp=getattr(action, "mcp", None),
-                    recheck=recheck,
-                    grant_target=getattr(action, "grant_key", None) or decision.grant_target,
-                )
+                try:
+                    granted, ctx = self._request_approval(
+                        tool,
+                        decision,
+                        ctx,
+                        tool_call_id,
+                        mcp=getattr(action, "mcp", None),
+                        recheck=recheck,
+                        grant_target=getattr(action, "grant_key", None) or decision.grant_target,
+                    )
+                except CancelledError:
+                    # A subagent has less time than an approval waits: cut at its limit,
+                    # its step is one nobody answered. Cut by somebody, nobody needs the
+                    # answer.
+                    if getattr(ctx.cancellation, "reason", "") == "timeout":
+                        _note_lapse(ctx, decision, action, True)
+                    raise
+                _note_lapse(ctx, decision, action, granted is None)
                 if granted is None:
                     paused = getattr(ctx.turn_state, "unanswered", None) is not None
                     return self._error(

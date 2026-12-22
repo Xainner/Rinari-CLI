@@ -67,6 +67,7 @@ def _agent_tools(host: AgentToolHost):
                 context={str(k): str(v) for k, v in context.items()},
                 use_worktree=use_worktree,
                 parent_budget=getattr(ctx, "parent_budget", None),
+                turn_state=getattr(ctx, "turn_state", None),
             )
         except Exception as exc:
             return _err(getattr(exc, "code", ""), str(exc))
@@ -177,6 +178,7 @@ def _agent_tools(host: AgentToolHost):
                 agent_id,
                 text,
                 parent_budget=getattr(ctx, "parent_budget", None),
+                turn_state=getattr(ctx, "turn_state", None),
                 steer_id=getattr(ctx, "tool_call_id", "") or None,
             )
         except Exception as exc:

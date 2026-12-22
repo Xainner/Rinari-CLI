@@ -239,6 +239,23 @@ def test_an_approval_closed_by_cancelling_its_turn_is_not_one_nobody_answered(wo
     assert "anomalies" not in turn and "stopped" not in turn
 
 
+@pytest.mark.parametrize("reason", ["timeout", "turn_cancelled"])
+def test_the_end_of_a_turn_says_which_approvals_nobody_answered(world, reason):
+    # A subagent's is closed as `turn_cancelled` when it is cut at its limit.
+    services, _model, session, event, _message = world
+    said = "Nobody answered an approval in time: that step was not done."
+    for sid, unanswered in (("ses_left", ["fs.write: a.txt"]), ("ses_later", [])):
+        session(sid, "Asks")
+        event(sid, "turn.started", {"message": "x"}, sid)
+        event(sid, "approval.requested", {"approval_id": "a1"}, sid)
+        event(sid, "approval.expired", {"approval_id": "a1", "reason": reason}, sid)
+        event(sid, "approval.requested", {"approval_id": "a2"}, sid)
+        event(sid, "approval.resolved", {"approval_id": "a2", "decision": "deny"}, sid)
+        event(sid, "turn.completed", {"content": "Hecho.", "unanswered": unanswered}, sid)
+        (turn,) = Introspection(services).session(sid)["turns"]
+        assert (said in turn.get("anomalies", [])) is bool(unanswered)
+
+
 def test_what_a_subagent_records_is_not_another_turn_nor_this_ones_end(world):
     # Its loop writes in the conversation that sent it, marked `agent_session`.
     services, _model, session, event, _message = world

@@ -63,6 +63,8 @@ APPROVAL_POLL_S = 0.05
 PREPARATION_TIMEOUT_S = 20.0
 PREPARATION_POLL_S = 0.05
 MAX_DELTA_CHARS = 8000
+#: How much of what an approval wanted the end of a turn says (`unanswered`).
+UNANSWERED_CHARS = 300
 MAX_DETAIL_CHARS = 2000
 MAX_STREAM_CHARS = 64_000
 _TOOL_ENDS = frozenset({"tool.completed", "tool.failed", "tool.cancelled"})
@@ -261,6 +263,13 @@ class _PendingApproval:
 
 # Events whose text is the owner's, not the model's or a tool's.
 _OWNER_TEXT_EVENTS = ("steer.", "question.")
+
+
+def _turn_state(turn: Any) -> Any:
+    """What the running turn knows of itself (TurnState); None before it has a session."""
+    if turn.session is None:
+        return None
+    return getattr(getattr(turn.session.context, "tool_ctx", None), "turn_state", None)
 
 
 def _attended(origin: dict[str, Any] | None) -> bool:
@@ -516,9 +525,7 @@ class TurnManager:
         Also when it failed or was cancelled: never the previous turn's value
         (#75). Before the turn had a session, its origin's mark is all there is.
         """
-        state = None
-        if turn.session is not None:
-            state = getattr(getattr(turn.session.context, "tool_ctx", None), "turn_state", None)
+        state = _turn_state(turn)
         if state is not None:
             external = bool(getattr(state, "external_content", False))
         else:
@@ -3072,6 +3079,18 @@ class TurnManager:
                 update = turn.token_usage.finish()
                 if update is not None:
                     _on_activity("usage.updated", {**update, "_checkpoint": True})
+                lapsed = getattr(_turn_state(turn), "lapsed", None)
+                if lapsed:
+                    # The approvals nobody answered in time, without the ones that
+                    # were answered later (empty: all of them). A credential in a
+                    # command is hidden before the cut, which could break its shape.
+                    payload["unanswered"] = [
+                        redact_value(f"{capability}: {target}" if target else capability)[
+                            :UNANSWERED_CHARS
+                        ]
+                        for (capability, target), still in list(lapsed.items())
+                        if still
+                    ]
                 with self._lock:
                     pending_visual = [
                         dict(item)

@@ -55,6 +55,11 @@ class McpToolFacts:
     decision_source: str = SOURCE_MODE
 
     @property
+    def name(self) -> str:
+        """How a card, a rule and a reason call it."""
+        return f"{self.server}/{self.tool}"
+
+    @property
     def origin(self) -> str:
         """The external-content origin of this server's results."""
         return mcp_origin(self.server)

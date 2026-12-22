@@ -7,6 +7,7 @@ scripted approval answers, no network.
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -288,6 +289,26 @@ def test_reading_one_connector_and_sending_with_another_asks(tmp_path) -> None:
     assert request.target == "beta/send"
     assert "allow_project" not in request.choices
     assert ("beta", "send") not in service.calls
+
+
+def test_what_nobody_answered_stays_so_until_that_same_tool_is_answered(tmp_path) -> None:
+    """Let through later (the owner opened the permissions), the decision names no
+    target: it is that tool, and not any other of its server."""
+    permissions = {"tools": {"send": {"decision": "ask"}, "search": {"decision": "ask"}}}
+    answers = ["expired", "expired", "y"]
+    runtime, ctx, asked, service = _runtime(tmp_path, answers, permissions=permissions)
+
+    def unanswered():
+        return [target for (_, target), still in ctx.turn_state.lapsed.items() if still]
+
+    for tool in ("send", "search"):
+        result = runtime.execute(f"mcp.alpha.{tool}", {}, ctx)
+        assert result.error.code is ToolErrorCode.APPROVAL_EXPIRED
+    assert unanswered() == ["alpha/send", "alpha/search"] and service.calls == []
+    assert runtime.execute("mcp.alpha.send", {}, replace(ctx, profile=FULL)).ok
+    assert unanswered() == ["alpha/search"]
+    assert runtime.execute("mcp.alpha.search", {}, ctx).ok  # asked again
+    assert unanswered() == [] and len(asked) == 3
 
 
 def test_always_on_a_tool_card_saves_allow_for_that_tool(tmp_path) -> None:

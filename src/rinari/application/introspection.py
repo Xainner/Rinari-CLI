@@ -141,9 +141,11 @@ class _Turn:
     wall_time_s: float | None = None
     compactions: list[dict] = field(default_factory=list)
     approvals_requested: int = 0
-    approvals_resolved: int = 0
-    approvals_expired: int = 0
-    approvals_cut: int = 0
+    approvals_closed: int = 0
+    #: What nobody allowed in time, as the end of the turn says it. Before 0.4.6 it
+    #: said nothing: then, whether an approval lapsed.
+    unanswered: list[str] | None = None
+    approval_lapsed: bool = False
     loop_detected: bool = False
     changes: dict | None = None
     events: list[Any] = field(default_factory=list)
@@ -568,6 +570,8 @@ class Introspection:
 
 def _apply(turn: _Turn, kind: str, payload: dict, created_at: str) -> None:
     at = payload.get("occurred_at") or created_at
+    if isinstance(payload.get("unanswered"), list):
+        turn.unanswered = payload["unanswered"]
     if kind == "model.started":
         turn.model_calls += 1
         if payload.get("model"):
@@ -666,12 +670,10 @@ def _apply(turn: _Turn, kind: str, payload: dict, created_at: str) -> None:
             )
     elif kind == "approval.requested":
         turn.approvals_requested += 1
-    elif kind == "approval.resolved":
-        turn.approvals_resolved += 1
-    elif kind == "approval.expired" and payload.get("reason") == "turn_cancelled":
-        turn.approvals_cut += 1  # closed with who asked: the turn, or only a subagent
-    elif kind == "approval.expired":
-        turn.approvals_expired += 1
+    elif kind in ("approval.resolved", "approval.expired"):
+        turn.approvals_closed += 1
+        if kind == "approval.expired" and payload.get("reason") != "turn_cancelled":
+            turn.approval_lapsed = True
     elif kind == "LoopDetected":
         turn.loop_detected = True
     elif kind == "turn.changes.completed":
@@ -724,12 +726,10 @@ def _anomalies(turn: _Turn, outcome: str, failed_tools: int) -> list[str]:
         found.append("The turn has no end event: the engine stopped or crashed mid-turn.")
     if failed_tools:
         found.append(f"{failed_tools} tool call(s) failed.")
-    unanswered = turn.approvals_expired + turn.approvals_cut
-    if turn.approvals_requested > turn.approvals_resolved + unanswered:
+    if turn.approvals_requested > turn.approvals_closed:
         found.append("An approval was requested and never resolved.")
-    if outcome == "cancelled":
-        unanswered = turn.approvals_expired  # the others were closed by cancelling it
-    if unanswered and outcome != "paused":
+    lapsed = turn.approval_lapsed if turn.unanswered is None else turn.unanswered
+    if lapsed and outcome != "paused":
         found.append("Nobody answered an approval in time: that step was not done.")
     if turn.loop_detected:
         found.append("The loop detector intervened.")
