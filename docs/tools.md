@@ -2288,6 +2288,10 @@ the last 256 requests and are not durable exactly-once guarantees across restart
   `shell.exec(background=true)` starts the existing process service. Process cwd
   defaults to the session, stdin is closed, and `process.list(running_only=true)`
   filters completed handles.
+  The program that `shell` names gets the text of `command` as it is, whatever its
+  length. On Windows, Git's bash finds it in the variable `RINARI_SCRIPT`, which none
+  of its commands gets: on its command line it lost a `\` of each two and what came
+  after some 8 000 characters.
   For SSH, keep the remote program as one literal argv element so the local
   shell never expands remote variables. For example,
   `{"argv":["ssh","logs-host","awk '{print $1}' /var/log/app.log"]}` sends

@@ -621,6 +621,63 @@ def test_shell_argv_finds_a_cmd_script_on_path(project) -> None:
     assert missing.ok is False and missing.error.code is ToolErrorCode.DEPENDENCY_ERROR
 
 
+def test_bash_runs_the_text_it_was_given(project) -> None:
+    """On Windows it got another one: without one `\\` of each two, and cut after
+    some 8 000 characters, with exit code 0 when that was inside a document."""
+    from rinari.tools.native.shell import _bash
+
+    if _bash() is None:
+        pytest.skip("no bash here")
+    tmp_path, root, _ = project
+    ctx = _ctx(tmp_path, root)
+    runtime, _ = _runtime(ctx, tmp_path)
+    document = "path = 'C:\\\\a b'  # \"x\" ñ\n" * 1000
+    command = f"cat > out.py <<'EOF'\n{document}EOF\n"
+    # Read, it is one command: what follows `\;` is its text.
+    command += "echo \\\\\\; echo '{a,b}'; env | grep -c RINARI_SCRIPT"
+    result = runtime.execute("shell.exec", {"command": command, "shell": "bash"}, ctx)
+    assert result.ok, result.error
+    assert result.data["stdout"].splitlines() == ["\\; echo {a,b}", "0"]
+    assert (root / "out.py").read_text(encoding="utf-8") == document
+
+
+def test_cmd_gets_the_quotes_of_its_command(project) -> None:
+    if not sys_platform_is_windows():
+        pytest.skip("cmd is Windows'")
+    tmp_path, root, _ = project
+    (root / "a b.txt").write_text("hello", encoding="utf-8")
+    ctx = _ctx(tmp_path, root)
+    runtime, _ = _runtime(ctx, tmp_path)
+    for shell in ("cmd", "default"):
+        result = runtime.execute("shell.exec", {"command": 'type "a b.txt"', "shell": shell}, ctx)
+        assert (result.data["exit_code"], result.data["stdout"]) == (0, "hello"), shell
+
+
+def test_only_the_bash_of_windows_gets_its_script_in_a_variable(monkeypatch, tmp_path) -> None:
+    from rinari.tools.native import shell
+
+    for name in ("git/bin", "git/usr/bin", "system32"):
+        (tmp_path / name).mkdir(parents=True)
+    (tmp_path / "git/usr/bin/msys-2.0.dll").touch()
+    monkeypatch.setattr(shell.sys, "platform", "win32")
+    for program in ("git/bin/bash.exe", "git/usr/bin/sh.exe"):
+        env = {"A": "1"}
+        launched = shell.resolve_argv([str(tmp_path / program), "-lc", "echo $1", "_", "x"], env)
+        assert env == {"A": "1", "RINARI_SCRIPT": "echo $1"}
+        assert (
+            launched[1] == "-lc" and "RINARI_SCRIPT" in launched[2] and launched[3:] == ["_", "x"]
+        )
+    # WSL's gets no variables; a file or no script are given as they are.
+    for given in (
+        [str(tmp_path / "system32/bash.exe"), "-c", "echo a"],
+        [str(tmp_path / "git/bin/bash.exe"), "run.sh", "-c"],
+        [str(tmp_path / "git/bin/bash.exe"), "-c"],
+        [str(tmp_path / "git/bin/bash.exe")],
+    ):
+        env = {}
+        assert shell.resolve_argv(given, env) == given and env == {}
+
+
 def test_shell_timeout(project) -> None:
     tmp_path, root, _ = project
     ctx = _ctx(tmp_path, root)

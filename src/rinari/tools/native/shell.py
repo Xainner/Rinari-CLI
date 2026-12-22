@@ -10,6 +10,7 @@ from __future__ import annotations
 import codecs
 import contextlib
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -91,17 +92,36 @@ def resolve_argv(command: Any, env: dict[str, str]) -> Any:
     PowerShell: a `git.cmd` inside the project must not stand in for git. A
     name with a directory, or one that is not found, is left alone and fails
     exactly as before.
+
+    Git's bash gets its script in `env`, which is changed for that.
     """
     if sys.platform != "win32" or not isinstance(command, list) or not command:
         return command
     program = command[0]
-    if not program or os.path.dirname(program):
-        return command
-    import shutil
+    if program and not os.path.dirname(program):
+        import shutil
 
-    search = env.get("PATH") or env.get("Path") or os.environ.get("PATH", "")
-    found = shutil.which(program, path=search)
-    return [found, *command[1:]] if found else command
+        search = env.get("PATH") or env.get("Path") or os.environ.get("PATH", "")
+        program = shutil.which(program, path=search) or program
+    if re.fullmatch("-[a-z]*c", "".join(command[1:2])) and command[2:] and _is_msys_shell(program):
+        env[_SCRIPT] = command[2]
+        return [program, command[1], f'export -n {_SCRIPT}; eval "${_SCRIPT}"', *command[3:]]
+    return [program, *command[1:]]
+
+
+# Bash takes its command line apart by itself on Windows: it drops one of each
+# two `\\`, expands `{a,b}` and cuts a script after some 8 000 characters, with
+# exit code 0 when that is in the middle of a document. A variable arrives whole.
+_SCRIPT = "RINARI_SCRIPT"
+
+
+def _is_msys_shell(program: str) -> bool:
+    """Git's bash or MSYS2's or Cygwin's; not WSL's, which gets no variables."""
+    folder, name = os.path.split(program.lower())
+    return name in ("bash.exe", "sh.exe") and any(
+        os.path.isfile(os.path.join(folder, *at))
+        for at in (("msys-2.0.dll",), ("cygwin1.dll",), ("..", "usr", "bin", "msys-2.0.dll"))
+    )
 
 
 SHELLS = ("default", "cmd", "powershell", "bash", "sh")
@@ -127,7 +147,7 @@ def shell_argv(command: Any, shell: Any) -> Any:
     if shell == "cmd":
         if sys.platform != "win32":
             raise ValueError("cmd is only available on Windows")
-        return [os.environ.get("COMSPEC") or "cmd.exe", "/d", "/s", "/c", command]
+        return command  # the default there; in a list its quotes would get a `\`
     if shell in ("bash", "sh"):
         program = _bash() if shell == "bash" else shutil.which("sh") or _bash()
         if not program:
