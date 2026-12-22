@@ -259,8 +259,28 @@ def test_a_scheduled_run_ends_blocked_and_says_why(server, tmp_path, monkeypatch
     runs = server._services.ctx.schedule_repo
     assert _wait(lambda: runs.run(run_id)["status"] not in ("queued", "running", "needs_you"))
     run = runs.run(run_id)
-    assert run["status"] == "blocked" and "note.txt" in run["reason"]
+    assert run["status"] == "blocked"
+    # Not only what it wanted: that nobody answered it.
+    assert run["reason"].startswith("nobody answered in time: ") and "note.txt" in run["reason"]
     assert not outside.exists()
+
+
+def test_a_run_cancelled_while_it_waits_is_not_one_nobody_answered(
+    server, tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setattr(turns_module, "APPROVAL_TIMEOUT_S", 60)
+    fake = FakeModel([_calls(_write("out1", _outside(tmp_path))), _answer()])
+    monkeypatch.setattr(agent_runtime, "_caller_for", lambda *args: fake)
+    created = server.handle_line(_req("run-d", "schedule.create", {"task": _task()}))
+    assert created["ok"], created
+    due = server._services.schedules.get(created["result"]["task"]["id"])["next_run_at"] + 1
+    [run_id] = server._schedule.tick(due)
+    runs = server._services.ctx.schedule_repo
+    assert _wait(lambda: runs.run(run_id)["status"] == "needs_you")
+    server.turns.cancel_turn(runs.run(run_id)["session_id"])
+    assert _wait(lambda: runs.run(run_id)["status"] not in ("queued", "running", "needs_you"))
+    run = runs.run(run_id)
+    assert run["status"] == "cancelled" and run["reason"] is None
 
 
 def test_a_subagents_approval_does_not_pause_the_turn(env) -> None:

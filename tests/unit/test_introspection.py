@@ -226,6 +226,19 @@ def test_a_turn_that_stopped_on_its_own_says_why_and_is_not_called_cancelled(wor
     assert last["ses_loop"] == "stopped" and last["ses_wait"] == "paused"
 
 
+def test_an_approval_closed_by_cancelling_its_turn_is_not_one_nobody_answered(world):
+    services, _model, session, event, _message = world
+    session("ses_cut", "Cut")
+    event("ses_cut", "turn.started", {"message": "x"}, "turn_cut")
+    event("ses_cut", "approval.requested", {"approval_id": "a1"}, "turn_cut")
+    closed = {"approval_id": "a1", "reason": "turn_cancelled"}
+    event("ses_cut", "approval.expired", closed, "turn_cut")
+    event("ses_cut", "turn.cancelled", {}, "turn_cut")
+    (turn,) = Introspection(services).session("ses_cut")["turns"]
+    assert turn["outcome"] == "cancelled"
+    assert "anomalies" not in turn and "stopped" not in turn
+
+
 def test_a_terminal_turn_that_ran_out_of_budget_reads_as_stopped(world):
     # The terminal writes no turn.stopped: its own end event says the kind.
     services, _model, session, event, _message = world

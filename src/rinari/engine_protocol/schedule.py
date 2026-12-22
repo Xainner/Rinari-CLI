@@ -52,6 +52,8 @@ SUMMARY_CHARS = 600
 MAX_CHANGE_FAILURES = 3
 #: Why a tool rule waits past its `max_per_day`; the folder's change waits with it.
 DAILY_LIMIT = "daily limit reached"
+#: Why a run ended blocked: this, and the permission it had asked for.
+UNANSWERED = "nobody answered in time"
 #: Why a «Repetir aquí» run could not reach its conversation.
 CONVERSATION_DELETED = "conversation_deleted"
 #: Why a run in Presencia's conversation did not run: the owner turned her off.
@@ -1007,9 +1009,10 @@ class ScheduleRunner:
         elif name == "approval.resolved":
             if run["status"] == "needs_you":
                 self._repo.save_run(run_id, status="running")
-        elif name == "approval.expired":
+        elif name == "approval.expired" and payload.get("reason") != "turn_cancelled":
+            wanted = run.get("reason")
             with self._lock:
-                self._blocked[run_id] = run.get("reason") or "approval_expired"
+                self._blocked[run_id] = f"{UNANSWERED}: {wanted}" if wanted else UNANSWERED
         elif name in _TERMINAL:
             with self._lock:
                 self._live.pop(session_id, None)

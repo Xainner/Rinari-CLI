@@ -659,6 +659,8 @@ def _apply(turn: _Turn, kind: str, payload: dict, created_at: str) -> None:
         turn.approvals_requested += 1
     elif kind == "approval.resolved":
         turn.approvals_resolved += 1
+    elif kind == "approval.expired" and payload.get("reason") == "turn_cancelled":
+        turn.approvals_resolved += 1  # closed with its turn, not left unanswered
     elif kind == "approval.expired":
         turn.approvals_expired += 1
     elif kind == "LoopDetected":

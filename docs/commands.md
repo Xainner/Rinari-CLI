@@ -6251,7 +6251,8 @@ another PC. Conversations live in one; devices and chats are only windows.
   owner still to read, the turn goes on and reads it. What runs with nobody
   waiting (a scheduled run, a team's work, an errand of another environment,
   Presencia on her own, a subagent) goes on without that step and says so: no
-  `paused` there, and a scheduled run ends `blocked` with what it wanted.
+  `paused` there, and a scheduled run ends `blocked` with the reason
+  `nobody answered in time: <what it wanted>`.
 - **Channels**: a binding may grant the chat's native tools
   (`channel_native_tools_v1`): `channel.info`, `channel.send` (buttons),
   `channel.edit`, `channel.react` and `channel.poll`, on demand: out of the
