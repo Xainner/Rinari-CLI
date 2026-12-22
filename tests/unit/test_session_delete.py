@@ -117,7 +117,8 @@ def _delete(client, server, session_id, *, cascade=False):
     if not answer["ok"]:
         return None, answer["error"]["code"]
     result = answer["result"]
-    return {"id": result["deleted"]["id"], **{k: result[k] for k in ("cascade", "memory")}}, None
+    parts = {key: result[key] for key in ("cascade", "files", "memory")}
+    return {"id": result["deleted"]["id"], **parts}, None
 
 
 def _chat(services, tmp_path):
@@ -137,30 +138,29 @@ def _names_a_session(column):
     return "session" in column and column.endswith(("_id", "_ref"))
 
 
+def _insert(db, table, name, value):
+    """A row that says that there. What else it says, or points to, does not matter."""
+    values = {name: value}
+    for column in _columns(db, table):
+        if column["pk"] or (column["notnull"] and column["dflt_value"] is None):
+            text = "TEXT" in column["type"].upper()
+            values.setdefault(column["name"], f"{table}.{name}" if text else 7)
+    marks = ", ".join("?" for _ in values)
+    db.execute("PRAGMA foreign_keys=OFF")
+    db.execute("PRAGMA ignore_check_constraints=ON")
+    db.execute(f"INSERT INTO {table} ({', '.join(values)}) VALUES ({marks})", list(values.values()))
+    db.execute("PRAGMA ignore_check_constraints=OFF")
+    db.execute("PRAGMA foreign_keys=ON")
+
+
 def _fill(services, session_id):
     """One row per table and column that names a conversation, whatever the table."""
     db = services.ctx.db
     filled = set()
-    # What else those rows say, or point to, does not matter here.
-    db.execute("PRAGMA foreign_keys=OFF")
-    db.execute("PRAGMA ignore_check_constraints=ON")
     for table in _tables(db):
-        columns = _columns(db, table)
-        for name in [c["name"] for c in columns if _names_a_session(c["name"])]:
-            values = {}
-            for column in columns:
-                if column["name"] == name:
-                    values[name] = session_id
-                elif column["pk"] or (column["notnull"] and column["dflt_value"] is None):
-                    text = "TEXT" in column["type"].upper()
-                    values[column["name"]] = f"{table}.{name}" if text else 7
-            marks = ", ".join("?" for _ in values)
-            db.execute(
-                f"INSERT INTO {table} ({', '.join(values)}) VALUES ({marks})", list(values.values())
-            )
+        for name in [c["name"] for c in _columns(db, table) if _names_a_session(c["name"])]:
+            _insert(db, table, name, session_id)
             filled.add(table)
-    db.execute("PRAGMA ignore_check_constraints=OFF")
-    db.execute("PRAGMA foreign_keys=ON")
     return filled
 
 

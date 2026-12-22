@@ -13,8 +13,9 @@ import time
 from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass
+from functools import cached_property
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from rinari.application.context import AppContext
 from rinari.application.project_service import ProjectService, default_permission
@@ -40,6 +41,9 @@ from rinari.storage.records import (
     WorktreeBaselineRecord,
 )
 from rinari.trust import TrustService
+
+if TYPE_CHECKING:
+    from rinari.application.session_files import SessionFiles
 
 logger = logging.getLogger(__name__)
 
@@ -1022,6 +1026,7 @@ class SessionService:
         *,
         cascade: bool = False,
         release: Callable[[], int] | None = None,
+        seconds: float | None = None,
     ) -> dict[str, Any]:
         """Delete a conversation and all that is only its own (irreversible).
 
@@ -1032,13 +1037,17 @@ class SessionService:
         here or in another process.
 
         Tasks belong to the project and stay. So do its checkpoints and its
-        artifacts, addressable by id, unless `cascade`.
+        artifacts, addressable by id, unless `cascade`, and the files it made
+        that have no row (`SessionFiles`: what it downloaded, its chat folder).
+        A file that cannot be removed now never stops the deletion: it goes
+        later, and the result says how many.
 
         `release` lets go of what a running Engine holds for it in memory (its
         queue, browser, processes…) and returns how many messages were queued.
         Called once nothing refuses the deletion, before any file is removed.
+        `seconds`: how long the files may take while the caller waits.
         """
-        from rinari.artifacts.store import ArtifactStore
+        from rinari.artifacts.store import RETENTION_SESSION
         from rinari.checkpoints.service import CheckpointService
         from rinari.context.session_state import discard
         from rinari.memory import MemoryService
@@ -1049,8 +1058,7 @@ class SessionService:
             raise ConflictError(
                 "Presencia's conversation cannot be deleted; turn the mode off instead."
             )
-        db, checkpoints = self._ctx.db, CheckpointService(self._ctx)
-        artifacts = ArtifactStore(self._ctx)
+        db, checkpoints, files = self._ctx.db, CheckpointService(self._ctx), self.files
         # Its own id, and the ones its subagents work by (`agent_session`).
         ids = (record.id, f"{record.id}-*")
         lock = lock_path(self._ctx.layout.dir("sessions"), record.id)
@@ -1063,10 +1071,18 @@ class SessionService:
             # Before the rows: cut in between, losing it costs one cache miss.
             discard(self._ctx.layout, record.id)
             checkpoint_ids = checkpoints.ids_for_session(record.id)
+            leaving = files.leaving(record, cascade=cascade)
+            whose = "(session_ref = ? OR session_ref GLOB ?)"
+            artifacts_removed = 0
             with db.transaction():
                 if cascade:
                     for checkpoint_id in checkpoint_ids:
                         checkpoints.remove(checkpoint_id)
+                    artifacts_removed = db.execute(
+                        f"DELETE FROM artifacts WHERE {whose} AND retention = ?",
+                        (*ids, RETENTION_SESSION),
+                    ).rowcount
+                files.write_down(record.id, leaving)
                 memory = MemoryService(self._ctx).delete_conversation(record.id)
                 for table, column in (_OWN_ROWS + _ARTIFACT_ROWS) if cascade else _OWN_ROWS:
                     db.execute(f"DELETE FROM {table} WHERE {column} = ? OR {column} GLOB ?", ids)
@@ -1075,9 +1091,7 @@ class SessionService:
         # After the rows: no turn can start in a session that is gone. A lock
         # taken again meanwhile is left for the engine-start sweep.
         discard_lock(lock, record.id)
-        whose = "SELECT session_ref FROM artifacts WHERE session_ref = ? OR session_ref GLOB ?"
-        owners = {row["session_ref"] for row in db.query(whose, ids)} if cascade else ()
-        artifacts_removed = sum(artifacts.gc(session_id=owner) for owner in owners)
+        gone = files.remove(record.id, leaving, seconds=seconds)
         return {
             "id": record.id,
             "cascade": {
@@ -1085,10 +1099,22 @@ class SessionService:
                 "checkpoints_removed": len(checkpoint_ids) if cascade else 0,
                 "checkpoints_kept": 0 if cascade else len(checkpoint_ids),
                 "artifacts_removed": artifacts_removed,
-                "artifacts_kept": len(db.query(whose, ids)),
+                "artifacts_kept": len(db.query(f"SELECT id FROM artifacts WHERE {whose}", ids)),
+            },
+            "files": {
+                "removed": gone.removed,
+                "pending": gone.left,
+                "kept": list(leaving.kept),
             },
             "memory": memory,
         }
+
+    @cached_property
+    def files(self) -> SessionFiles:
+        """What the deleted ones leave on disk."""
+        from rinari.application.session_files import SessionFiles
+
+        return SessionFiles(self._ctx)
 
     def sweep_turn_locks(self) -> int:
         """Discard the free turn-lock files of sessions that no longer exist."""

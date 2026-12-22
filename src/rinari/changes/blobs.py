@@ -32,6 +32,9 @@ class ChangeBlobStore:
                 os.unlink(temporary)
         return digest
 
+    def has(self, reference: str) -> bool:
+        return self._target(reference).is_file()
+
     def read(self, reference: str) -> bytes:
         content = self._target(reference).read_bytes()
         if hashlib.sha256(content).hexdigest() != reference:

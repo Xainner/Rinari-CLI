@@ -218,7 +218,7 @@ def session_delete(
     ref: str = typer.Argument(...),
     yes: bool = typer.Option(False, "--yes", help="Skip confirmation."),
     cascade: bool = typer.Option(
-        False, "--cascade", help="Also delete its checkpoints and artifacts."
+        False, "--cascade", help="Also delete its checkpoints, its artifacts and its files."
     ),
 ) -> None:
     """Delete a session and all that is only its own (irreversible)."""
@@ -241,6 +241,12 @@ def session_delete(
         ]
         if kept:
             typer.echo(f"kept: {', '.join(kept)}")
+        files = deleted["files"]
+        for place in files["kept"]:
+            used = " (something else uses them)" if place["in_use"] else ""
+            typer.echo(f"kept files: {place['path']}{used}")
+        if count := files["pending"]:
+            typer.echo(f"{count} file{'' if count == 1 else 's'} could not be removed now: later")
 
 
 @session_app.command("export")

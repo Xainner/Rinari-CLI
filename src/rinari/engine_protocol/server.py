@@ -192,6 +192,9 @@ TIMELINE_PAGE_BYTES = 500_000
 #: Each long text inside a call's arguments, as the page shows them: the
 #: path or the command stay whole, a file's content is cut.
 TIMELINE_ARGUMENT_CHARS = 300
+#: How long a deletion removes files while the client, and the other requests,
+#: wait; what takes longer goes on in the background (`SessionFiles`).
+DELETED_FILES_S = 2.0
 
 
 def _shorten(value: Any, limit: int, depth: int = 0) -> tuple[Any, bool]:
@@ -977,6 +980,8 @@ class EngineServer:
         self._turns.autonomy.start()
         # Connect the MCP servers now, in parallel; no turn waits for them (C2).
         self._services.mcp.start_background()
+        # Files of deleted conversations that another program had open then.
+        self._services.sessions.files.sweep_in_background()
 
     def close(self) -> None:
         # The Agency board ticks on its own thread and reads the database.
@@ -1281,8 +1286,9 @@ class EngineServer:
         """Delete a session with explicit cascade accounting.
 
         Tasks are project-scoped (shared across sessions) and are never
-        deleted here. Checkpoints and session-retention artifacts are kept
-        unless cascade is true; the live turn queue is always drained.
+        deleted here. Checkpoints, session-retention artifacts and the files
+        it made that have no row are kept unless cascade is true; the live
+        turn queue is always drained.
         """
         ref = params.get("ref")
         if not isinstance(ref, str) or not ref:
@@ -1308,10 +1314,13 @@ class EngineServer:
             self._turns.grants.forget(record.id)
             return dropped
 
-        deleted = self._services.sessions.delete(record.id, cascade=cascade, release=release)
+        deleted = self._services.sessions.delete(
+            record.id, cascade=cascade, release=release, seconds=DELETED_FILES_S
+        )
         return {
             "deleted": {"id": deleted["id"]},
             "cascade": deleted["cascade"],
+            "files": deleted["files"],
             "memory": deleted["memory"],
         }
 
@@ -2109,6 +2118,11 @@ class EngineServer:
                         "checkpoints_kept": 0,
                         "artifacts_removed": 0,
                         "artifacts_kept": 0,
+                    },
+                    "files": {
+                        "removed": 0,
+                        "pending": self._services.sessions.files.waiting(session_id),
+                        "kept": [],
                     },
                     "memory": {
                         "session_id": session_id,

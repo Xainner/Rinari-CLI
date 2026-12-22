@@ -39,6 +39,8 @@ tasks        → NEVER deleted here: tasks are project-scoped and shared
                tests/unit/test_engine_session_lifecycle.py)
 checkpoints  → kept (addressable by id) unless cascade: true
 artifacts    → kept (store is content-addressed) unless cascade: true
+files        → what nobody can reach any more goes; what it downloaded and
+               its chat folder stay (told in `files.kept`) unless cascade: true
 context      → deleted with the session
 queue        → drained; caller is told how many were dropped
 active turn  → delete/close is rejected with TURN_RUNNING unless the

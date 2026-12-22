@@ -453,6 +453,12 @@ CAPABILITIES: dict[str, bool] = {
     # reads what it had. Every change: session.unread.changed {items:
     # [{session_id, read_seq, result_seq, unread}]}, for every window.
     "session_read_v1": True,
+    # A deleted conversation leaves no file that nobody can reach. session.delete
+    # and conversation.delete say in `files` how many went (`removed`), how many
+    # could not go now and go later (`pending`: one open in a program), and where
+    # some stay (`kept` [{path, in_use}]): those of its work, unless `cascade`,
+    # and those that something else uses (`in_use`).
+    "session_delete_files_v1": True,
     # Plan «Entornos» E6a (D16-D20): errands between environments. host.declare
     # takes `environments` [{id, name, online}], and then a turn may call
     # environment.errand (on demand): the Engine keeps it and asks its host with

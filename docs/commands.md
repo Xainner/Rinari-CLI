@@ -1093,6 +1093,15 @@ drains the turn queue and reports
 cascade also removes the session's checkpoints and session-retention
 artifacts; tasks are project-scoped and never deleted with a session).
 `rinari session delete` is the same operation (`SessionService.delete`).
+Files with no row go too (`session_delete_files_v1`, 0.4.6; also in
+`conversation.delete`): always what nobody can reach any more (the whole outputs
+its tools saved, the copies that undo its changes unless another conversation's
+changes need them, its browser profiles, its chat folder when it is empty), and
+with cascade its work (what it downloaded or captured, its chat folder). `files
+{removed, pending, kept: [{path, in_use}]}` counts what went, what could not go
+now (a file open in another program: it goes at the next deletion or when the
+Engine starts) and names where some stay: without cascade, or because another
+conversation, a project, a scheduled task… uses that folder (`in_use`).
 `session.branch` (`ref`, `title?`, `checkpoint_id?` as history upper
 bound, `until_turn_id?` to stop after that turn's last message («Bifurcar»
 on an answer, 0.4.6; an unknown turn → `NOT_FOUND`, and a compact state that
@@ -2740,10 +2749,12 @@ rinari session fork ses_123 --name alternate-approach
 
 `session delete <ref> [--cascade] [--yes]` leaves what the protocol's `session.delete`
 leaves: the conversation goes with what memory took from it, its list, goal, changes and
-pins; its checkpoints and artifacts stay unless `--cascade`, and the project's tasks always
-do. It refuses a conversation with a turn running in any process (`TURN_RUNNING`, exit
-code 8) and Presencia's. With `--json`, `data` is `{id, cascade: {queue_dropped,
-checkpoints_removed, checkpoints_kept, artifacts_removed, artifacts_kept}, memory}`.
+pins; its checkpoints, its artifacts and the files it made stay unless `--cascade`, and the
+project's tasks always do. It refuses a conversation with a turn running in any process
+(`TURN_RUNNING`, exit code 8) and Presencia's. It says where files stay, and how many could
+not be removed now: those go later. With `--json`, `data` is `{id, cascade: {queue_dropped,
+checkpoints_removed, checkpoints_kept, artifacts_removed, artifacts_kept}, files: {removed,
+pending, kept: [{path, in_use}]}, memory}`.
 
 `session fork` (and `session.fork`) refuses a Rinari Agency conversation (an agent's
 direct chat, a post or anything with `agent_id`): an agent works in its direct chat and
