@@ -32,7 +32,7 @@ provider = "custom"
 temperature = 0.7
 
 [profile.casa]
-base_url = "http://192.168.0.3:8020/v1"
+base_url = "http://10.0.0.3:8020/v1"
 model = "qwen3.6-27b"
 api_key = "sk-fake-legacy-casa"
 provider = "local"

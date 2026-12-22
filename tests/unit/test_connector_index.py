@@ -117,6 +117,21 @@ def test_each_connector_says_what_it_is_for_and_its_state() -> None:
     assert "mcp.later" not in text
 
 
+def test_a_server_no_longer_retried_is_said_with_what_brings_it_back() -> None:
+    known = _registry(_mcp_tool("tracker", "read_thing"))
+    away = [
+        Connector(name, "error", hint="check_url_or_network", stopped=True)
+        for name in ("tracker", "never")
+    ]
+    text = deferred_index(known, connected=True, connectors=away) or ""
+    lines = {line.split(" ", 2)[1]: line for line in text.splitlines() if line.startswith("- ")}
+    assert all("stopped trying to connect it on its own" in line for line in lines.values())
+    assert all("reconnect it in Settings → Connectors" in line for line in lines.values())
+    # Without a tool of its own to call, only the owner can.
+    assert "Calling one of its tools" in lines["mcp.tracker"]
+    assert "Calling one of its tools" not in lines["mcp.never"]
+
+
 def test_the_line_appears_only_with_active_connectors() -> None:
     empty = _registry()
     assert deferred_index(empty, connected=True, connectors=[]) is None

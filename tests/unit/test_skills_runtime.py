@@ -191,6 +191,44 @@ def test_summaries_marks_active(app_ctx, tmp_path):
     assert row["active"] is True
 
 
+def test_the_model_is_told_which_skills_are_active(app_ctx, tmp_path):
+    """`skills.list` said none was, also right after activating one."""
+    from types import SimpleNamespace
+
+    from rinari.skills.tools import SkillToolHost, skill_tools
+
+    services, record = _service_session(app_ctx, tmp_path)
+    tools = {tool.name: tool for tool in skill_tools(SkillToolHost(service=services.skills))}
+    chat = SimpleNamespace(session_id=record.id)
+    # A sub-agent works in its parent's conversation, with skills of its own.
+    child = SimpleNamespace(session_id=record.id, skill_pins={})
+
+    def active(ctx, **arguments):
+        rows = tools["skills.list"].handler(arguments, ctx).data["skills"]
+        return {row["name"] for row in rows if row["active"]}
+
+    assert active(chat) == active(child) == set()
+    assert tools["skills.activate"].handler({"name": "fix-ci"}, chat).ok
+    assert tools["skills.activate"].handler({"name": "debug"}, child).ok
+    assert active(chat) == active(chat, query="ci pipeline") == {"fix-ci"}
+    assert active(child) == {"debug"} and active(child, query="ci pipeline") == set()
+    tools["skills.deactivate"].handler({"name": "fix-ci"}, chat)
+    assert active(chat) == set()
+
+
+def test_every_built_in_skill_validates(app_ctx, tmp_path):
+    """`computer-use` had no Procedure section, and nothing said so."""
+    import rinari
+
+    shipped = Path(rinari.__file__).parent / "assets" / "skills"
+    skills = build_services(app_ctx, user_home=tmp_path / "home").skills
+    report = {
+        row["name"]: row["issues"] for row in skills.validate() if row["source"] == "packaged"
+    }
+    names = {path.parent.name for path in shipped.glob("*/SKILL.md")}
+    assert names and report == {name: [] for name in names}
+
+
 def test_activate_unknown_skill_raises(app_ctx, tmp_path):
     services, record = _service_session(app_ctx, tmp_path)
     with pytest.raises(SkillError) as exc:

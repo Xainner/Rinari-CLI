@@ -11,6 +11,7 @@ import contextlib
 import time
 from typing import Any
 
+from rinari.artifacts.names import own_file
 from rinari.tools.definition import (
     RISK_LOW,
     SIDE_EFFECT_NONE,
@@ -141,10 +142,12 @@ def speak_tools(host: SpeakHost) -> list[ToolDefinition]:
             return _fail(code, exc.message, {"speak_error": exc.code})
         session_id = host.session_id or getattr(ctx, "session_id", "")
         stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(ctx.clock.now()))
-        record = host.services.artifacts.create(
+        store = host.services.artifacts
+        folder = store._storage_path(f"{session_id}/voice")
+        record = store.create(
             session_id,
             "voice",
-            f"rinari-{stamp}{said['suffix']}",
+            own_file(folder, f"rinari-{stamp}{said['suffix']}").name,
             said["data"],
             content_type=said["content_type"],
             summary="Rinari's voice note",

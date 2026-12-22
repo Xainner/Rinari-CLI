@@ -95,6 +95,41 @@ def test_sources_results_and_mcp_by_connector(server, tmp_path):
     assert summary["background"] == {"processes": [], "scheduled": []}
 
 
+def test_the_files_on_a_card_are_results(server, tmp_path):
+    """`file.present` names its files in `items`: the summary read a `path` it
+    never had, so nothing Rinari handed over was among the results."""
+    session_id = _session(server, tmp_path)
+    paper, folder = tmp_path / "informe.docx", tmp_path / "salida"
+    paper.write_bytes(b"PK")
+    folder.mkdir()
+    names = [paper.name, "no-existe.mp3", folder.name]
+    _tool(
+        server,
+        session_id,
+        "p1",
+        "file.present",
+        {"items": [{"path": name} for name in names]},
+        {"presented": 2, "items": [], "failed": [{"path": "no-existe.mp3"}]},
+    )
+    server._turns.emit_persisted_activity(
+        "file.presented",
+        session_id=session_id,
+        turn_id="turn_x",
+        payload={
+            "present_id": "p1",
+            "items": [
+                {"path": str(paper), "name": paper.name, "kind": "office"},
+                {"path": str(folder), "name": folder.name, "kind": "folder"},
+                {"url": "http://localhost:5173/", "name": "localhost:5173", "kind": "preview"},
+            ],
+        },
+    )
+    results = _call(server, "session.summary", {"session_id": session_id})["result"]["results"]
+    assert [(r["name"], r["kind"], r["tool"], r["turn_id"], r["exists"]) for r in results] == [
+        ("informe.docx", "document", "file.present", "turn_x", True)
+    ]
+
+
 def test_the_project_scheduled_tasks_show_in_background(server, tmp_path):
     root = tmp_path / "tienda"
     root.mkdir()

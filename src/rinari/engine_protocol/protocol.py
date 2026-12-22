@@ -202,6 +202,21 @@ CAPABILITIES: dict[str, bool] = {
     # mcp.status.changed event, mcp.reconnect, tools refreshed on the
     # server's list_changed, and mcp.resources.list/read for the model.
     "mcp_background_connect_v1": True,
+    # What a server's state says beyond that: connection.retries_stopped (it
+    # failed too many times and nothing tries it again on its own; until then
+    # retry_in_s says when).
+    "mcp_connection_state_v1": True,
+    # `connection.catalog` (also in mcp.tools.list): what the server's list of
+    # tools is; `partial` says why it may lack some (page_limit or
+    # repeated_cursor), `received`, `registered` and `left_out` how many it sent
+    # and what became of them, and `refresh_error` that it could not be read
+    # again since `read_at`. mcp.test / mcp.probe: `partial {tools?, resources?,
+    # prompts?}`, the lists whose count is a minimum.
+    "mcp_catalog_state_v1": True,
+    # mcp.get / update / remove / enable / disable take `scope` (global, the
+    # default, or project) and `path`, the project's folder: a project's server
+    # is turned on and off, edited and removed too.
+    "mcp_server_scope_v1": True,
     # OAuth for remote MCP servers (plan de conectores C1): auth.kind "oauth",
     # mcp.auth.start/status/cancel/signout, mcp.auth.progress/finished, the
     # `oauth` support block in mcp.test/mcp.probe, hints oauth_required and

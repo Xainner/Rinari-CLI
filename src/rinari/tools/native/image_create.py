@@ -18,6 +18,7 @@ import time
 from dataclasses import replace
 from typing import Any
 
+from rinari.artifacts.names import own_file
 from rinari.images.connectors import (
     QUALITIES,
     SIZES,
@@ -198,6 +199,7 @@ class ImageHost:
         items: list[dict[str, Any]] = []
         for index, image in enumerate(batch.images, 1):
             name = f"{base}-{stamp}-{index}.png" if len(batch.images) > 1 else f"{base}-{stamp}.png"
+            name = own_file(store._storage_path(f"{ctx.session_id}/media"), name).name
             record = store.create(
                 ctx.session_id,
                 "media",

@@ -233,7 +233,7 @@ def test_settings_accept_the_new_kinds_and_keep_comfyui_on_the_local_network() -
                 {
                     "id": "comfy",
                     "kind": "comfyui",
-                    "endpoint": "http://192.168.1.20:8188",
+                    "endpoint": "http://10.0.0.20:8188",
                     "workflows": {"generate": {"1": {}}},
                 },
                 {

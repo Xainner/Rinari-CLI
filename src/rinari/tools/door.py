@@ -132,6 +132,15 @@ def _matches(name: str, registry) -> list[str]:
     return list(dict.fromkeys([*close, *(n for n in searched if n != DOOR_TOOL)]))[:_MATCHES]
 
 
+def _calls_of(tools: list[ToolDefinition], registry) -> list[dict[str, Any]]:
+    """`how_to_call` of each tool offered here, which the model has read from now on."""
+    from rinari.mcp.versions import shown
+
+    for tool in tools:
+        shown(getattr(registry, "context", None), tool)
+    return [how_to_call(tool) for tool in tools]
+
+
 def _error(message: str, details: dict[str, Any]) -> ToolResult:
     return ToolResult(
         ok=False,
@@ -143,22 +152,17 @@ def _error(message: str, details: dict[str, Any]) -> ToolResult:
 def _not_connected(name: str, registry) -> ToolResult | None:
     """Why an MCP tool that is not registered cannot run yet (C6), or None.
 
-    A server still connecting, failing or waiting for a new sign-in has no
-    tools in the registry; the model is told that instead of "unknown tool".
+    A server that is off, still connecting, failing or waiting for a new
+    sign-in has no tools in the registry; the model is told that instead of
+    "unknown tool".
     """
-    from rinari.tools.index import server_of, unavailable_reason
+    from rinari.mcp.reach import absent_server
 
-    service = getattr(getattr(registry, "context", None), "mcp", None)
-    if not name.startswith("mcp.") or service is None or not hasattr(service, "connectors_for"):
+    absent = absent_server(name, registry)
+    if absent is None:
         return None
-    rows = {str(row["name"]): row for row in service.connectors_for(registry) or ()}
-    server = server_of(name, rows)
-    if server is None:
-        return None
-    row = rows[server]
-    reason = unavailable_reason(server, str(row.get("status")), row.get("hint"))
-    if reason is None:
-        return None
+    row, reason = absent
+    server = str(row["name"])
     reauth = row.get("status") == "reauth_required"
     return ToolResult(
         ok=False,
@@ -262,10 +266,10 @@ def _accepting(keys: set[str], registry) -> list[ToolDefinition]:
     """
     if not keys:
         return []
-    from rinari.tools.availability import availability
+    from rinari.tools.availability import Availability
     from rinari.tools.schema import declared_properties
 
-    ctx = getattr(registry, "context", None)
+    look = Availability(getattr(registry, "context", None))
     fits: list[tuple[int, str, ToolDefinition]] = []
     for name in registry.names():
         tool = registry.get(name)
@@ -275,7 +279,7 @@ def _accepting(keys: set[str], registry) -> list[ToolDefinition]:
         declared = declared_properties(schema)
         if declared is None or not keys <= declared or not _required_met(schema, keys):
             continue
-        if availability(name, ctx)["available"] is False:
+        if look.of(tool)["available"] is False:
             continue
         # The tightest fit first: the fewest parameters left unused.
         fits.append((len(declared - keys - _INCIDENTAL_KEYS), name, tool))
@@ -290,7 +294,7 @@ def _by_arguments(keys: set[str], registry) -> tuple[str, dict[str, Any]]:
     if found:
         return (
             f" Tools here that take {listed}: {', '.join(t.name for t in found)}.",
-            {"matches": [how_to_call(t) for t in found]},
+            {"matches": _calls_of(found, registry)},
         )
     if keys:
         return (
@@ -333,10 +337,16 @@ def unwrap(call: ToolCall, registry) -> tuple[ToolCall, ToolResult | None]:
     Any other call comes back unchanged. The id stays the same, so the
     result still answers the model's own call. Unwrapping only changes what
     is called: the real call then goes through policy and approvals as if the
-    model had named it.
+    model had named it. A call to a connector's tool, wrapped or not, that no
+    longer fits the schema its server has now comes back with that schema.
     """
+    from rinari.mcp.versions import for_an_old_schema, keep_current
+
+    context = getattr(registry, "context", None)
+    keep_current(registry, context)
     if not _is_door(call.name, registry):
-        return call, None
+        named = None if call.arguments_invalid else _lookup(call.name, registry)
+        return call, for_an_old_schema(named, call.arguments, context) if named else None
     arguments = call.arguments if isinstance(call.arguments, dict) else {}
     doors = 1
     while True:
@@ -375,13 +385,16 @@ def unwrap(call: ToolCall, registry) -> tuple[ToolCall, ToolResult | None]:
     if tool is None and (absent := _not_here(requested, registry)) is not None:
         return failed, absent
     if tool is None or tool.name == DOOR_TOOL:
-        matches = _matches(requested, registry)
-        found = [registry.get(n) for n in matches if registry.get(n) is not None]
+        from rinari.tools.availability import Availability
+
+        look = Availability(getattr(registry, "context", None))
+        close = [registry.get(n) for n in _matches(requested, registry)]
+        found = [t for t in close if t is not None and look.of(t)["available"] is not False]
         return failed, _error(
             f"Unknown tool {requested!r} for tool.call. Closest: "
             + (", ".join(t.name for t in found) or "none")
             + ". Use one of them as shown, or search with capability.search.",
-            {"matches": [how_to_call(t) for t in found]},
+            {"matches": _calls_of(found, registry)},
         )
     raw = arguments.get("arguments")
     if raw is None or raw == "":
@@ -402,7 +415,8 @@ def unwrap(call: ToolCall, registry) -> tuple[ToolCall, ToolResult | None]:
             f"arguments for {tool.name} must be a JSON object, not {type(parsed).__name__}.",
             how_to_call(tool),
         )
-    return ToolCall(id=call.id, name=tool.name, arguments=parsed), None
+    real = ToolCall(id=call.id, name=tool.name, arguments=parsed)
+    return real, for_an_old_schema(tool, parsed, context)
 
 
 def replace_name(call: ToolCall, name: str) -> ToolCall:

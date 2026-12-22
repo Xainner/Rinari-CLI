@@ -1274,8 +1274,8 @@ def test_owner_turn_keeps_a_memory_in_the_models_own_words(server, services, tmp
                         arguments={
                             "scope": "user",
                             "kind": "fact",
-                            "topic": "casa3090",
-                            "text": "El bot de Discord de casa3090 es el stack Docker Together.",
+                            "topic": "homebox",
+                            "text": "El bot de Discord de homebox es el stack Docker Together.",
                         },
                     ),
                 ),
@@ -1285,7 +1285,7 @@ def test_owner_turn_keeps_a_memory_in_the_models_own_words(server, services, tmp
         ]
     )
     monkeypatch.setattr(agent_runtime, "_caller_for", lambda *_: fake)
-    message = "Guarda en memoria: el bot de discord de casa3090 es Together"
+    message = "Guarda en memoria: el bot de discord de homebox es Together"
     started = server.handle_line(
         _req(
             "memory-own-start", "session.turn.start", {"session_id": session_id, "message": message}
@@ -1302,7 +1302,7 @@ def test_owner_turn_keeps_a_memory_in_the_models_own_words(server, services, tmp
     assert completed and completed[0]["payload"]["ok"] is True, events
     records = services.memory.list_user()
     assert [row["text"] for row in records] == [
-        "El bot de Discord de casa3090 es el stack Docker Together."
+        "El bot de Discord de homebox es el stack Docker Together."
     ]
     owner = [row for row in services.ctx.message_repo.list(session_id) if row.role == "user"]
     assert records[0]["provenance"] == f"session:{session_id}/message:{owner[0].id}"

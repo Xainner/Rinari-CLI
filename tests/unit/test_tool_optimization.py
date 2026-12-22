@@ -40,14 +40,12 @@ def test_static_ssh_alias_does_not_execute_config(tmp_path):
     folder = tmp_path / ".ssh"
     folder.mkdir()
     config = folder / "config"
-    config.write_text(
-        "Host casa3090\n HostName 192.168.0.3\n User owner\n Port 22\n", encoding="utf-8"
-    )
-    result = resolve_alias("casa3090", tmp_path)
-    assert result["host"] == "192.168.0.3"
+    config.write_text("Host homebox\n HostName 10.0.0.3\n User owner\n Port 22\n", encoding="utf-8")
+    result = resolve_alias("homebox", tmp_path)
+    assert result["host"] == "10.0.0.3"
     assert result["username"] == "owner"
     config.write_text("Match exec touch-danger\n HostName bad\n", encoding="utf-8")
-    assert resolve_alias("casa3090", tmp_path) is None
+    assert resolve_alias("homebox", tmp_path) is None
 
 
 def test_shared_glob_ignores_and_pagination(tmp_path):

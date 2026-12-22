@@ -177,3 +177,22 @@ def test_the_tool_keeps_the_voice_note_in_the_conversation(services, monkeypatch
     assert result.ok, result.error
     assert result.data["voice_note"] is True and result.data["name"].endswith(".ogg")
     assert services.artifacts.get(result.data["uri"]).startswith(b"OggS")
+
+
+def test_two_voice_notes_of_the_same_second_are_two_files(services, monkeypatch) -> None:
+    said = iter([b"OggS one", b"OggS two"])
+    monkeypatch.setattr(
+        speak_module,
+        "speak",
+        lambda svc, text: {
+            "data": next(said),
+            "suffix": ".ogg",
+            "content_type": "audio/ogg",
+            "voice_note": True,
+            "voice": "marin",
+        },
+    )
+    tool = speak_tools(SpeakHost(services, "ses_voice"))[0]
+    ctx = SimpleNamespace(clock=SimpleNamespace(now=lambda: 1_700_000_000.0))
+    notes = [tool.handler({"text": text}, ctx).data["uri"] for text in ("uno", "dos")]
+    assert [services.artifacts.get(uri) for uri in notes] == [b"OggS one", b"OggS two"]

@@ -26,6 +26,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from rinari.artifacts.names import own_file
 from rinari.browser.manager import BrowserError, BrowserManager
 from rinari.shared.errors import PermissionDeniedError, SandboxViolationError
 from rinari.tools.definition import (
@@ -428,7 +429,7 @@ def browser_snapshot(input: dict, ctx: ToolContext) -> ToolResult:
     data: dict[str, Any] = {"bytes": snap["bytes"], "truncated": snap["truncated"]}
     artifacts: list[ArtifactRef] = []
     if snap["truncated"]:
-        path = _artifact_dir(ctx) / f"snapshot-{int(time.time())}.html"
+        path = own_file(_artifact_dir(ctx), f"snapshot-{int(time.time())}.html")
         path.write_text(snap["html"], encoding="utf-8")
         artifacts.append(ArtifactRef(uri=f"file://{path}", name=path.name, kind="browser-snapshot"))
         data["html"] = snap["html"][:8000]
@@ -462,7 +463,7 @@ def browser_screenshot(input: dict, ctx: ToolContext) -> ToolResult:
     name = f"screenshot-{int(time.time())}.png"
     store = getattr(ctx, "artifact_store", None)
     if store is None:
-        path = _artifact_dir(ctx) / name
+        path = own_file(_artifact_dir(ctx), name)
         path.write_bytes(png)
         ref = ArtifactRef(uri=f"file://{path}", name=path.name, kind="screenshot")
         return _with_artifacts(
@@ -796,7 +797,8 @@ def browser_download(input: dict, ctx: ToolContext) -> ToolResult:
     if error is not None:
         return error
     try:
-        directory = manager.begin_download(_artifact_dir(ctx))
+        # Their own folder: a snapshot or screenshot written here is no download.
+        directory = manager.begin_download(_artifact_dir(ctx) / "downloads")
         ref = manager.poll_download(
             timeout_s=float(input.get("wait_s") or 15.0), cancelled=_cancelled_fn(ctx)
         )

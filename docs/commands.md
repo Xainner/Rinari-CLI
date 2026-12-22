@@ -1307,7 +1307,13 @@ headers?, timeout_s?}` and `mcp.update {name, …same fields}` share the shape:
 / `{env: NAME}`; literals go to the credential store under
 `mcp/<server id>/<slot>` and the row keeps only the reference; `keyring://` or
 `file://` references from a client are refused (`INVALID_PARAMS`), so a server
-can never be pointed at another stored secret. Header names that look
+can never be pointed at another stored secret. `mcp.get`, `mcp.update`,
+`mcp.remove`, `mcp.enable` and `mcp.disable` act on a global server; with
+`scope: "project"` (`mcp_server_scope_v1`), on a project's, and `path`, the
+project's folder, says so too and answers `NOT_FOUND` for a server of another
+folder. Turning a server off closes its connection and takes its tools away
+from every conversation that has them; turning a project's on connects it at
+once for its folder (or `path`), when it is trusted. Header names that look
 sensitive (auth, token, key, secret, password, cookie, session) default to
 `secret: true`. `mcp.update` merges `env`/`headers` per key (`null` removes
 one and retires its stored secret), replaces `auth` (`{kind: "bearer"}`
@@ -1323,8 +1329,9 @@ turns is untouched; a disabled server can be tested) and `mcp.probe {name?,
 fields patch that saved server, so an edit form tests a new URL without
 re-typing a stored token. Both return `{test}` and never raise for connection
 problems: `{ok, server, transport, latency_ms, server_info {name, version},
-protocol_version, tools, names, resources, prompts}` (`resources`/`prompts`
-are null when the server does not advertise them) or `{ok: false, code,
+protocol_version, tools, names, resources, prompts, partial}` (`resources`/`prompts`
+are null when the server does not advertise them; `partial` names the lists
+that may lack some, below) or `{ok: false, code,
 message, http_status, hint, retryable, latency_ms}`. Codes:
 `MCP_AUTH_REJECTED` (401/403), `MCP_NOT_FOUND` (404, or an unregistered
 name), `MCP_UNREACHABLE`, `MCP_TLS`, `MCP_TIMEOUT`, `MCP_PROTOCOL`,
@@ -1347,24 +1354,53 @@ trusted project builds its runtime. No turn waits for any server: a server
 that arrives later joins the running turn's registry (`capability.search`,
 `tool.call`) and the turn note's index of what is connected, never the
 model's tool list (F42). The connection, its client and its `tools/list`
-live in the Engine process and are shared by every session; `tools/list` is
-read again only when the server sends `notifications/tools/list_changed`
-(over Streamable HTTP, only when it arrives on a POST's event stream: the
-standalone GET stream is not opened). Views add `status` (`idle` before any
+live in the Engine process and are shared by every session. Their requests
+run at the same time: one that is long, or fails, holds or cuts no other, and
+one that had not left when the connection was closed goes on the next one.
+`tools/list` is read again when the server sends
+`notifications/tools/list_changed` (over Streamable HTTP, only when it arrives
+on a POST's event stream: the standalone GET stream is not opened) and when it
+refuses a call (below). Views add `status` (`idle` before any
 attempt, `connecting`, `connected`, `reauth_required`, `error`, `disabled`)
-and `connection {code, hint, message, tools, resources, attempts,
-retry_in_s, changed_at}`; `mcp.status.changed {name, status, connection}`
+and `connection {code, hint, message, tools, catalog, resources, attempts,
+retry_in_s, retries_stopped, changed_at}`; `mcp.status.changed {name, status, connection}`
 is emitted on every change, and `engine.diagnostics` carries the same per
 server. A failed server is retried with a growing wait (2 s, 4 s, 8 s… up to
 5 min; six timer retries in a serving Engine), by a call to one of its tools
 once the wait is over, or at once with `mcp.reconnect {name}` (returns
-`{server}`, usually `connecting`; the outcome arrives as the event). A call
+`{server}`, usually `connecting`; the outcome arrives as the event). After the
+sixth nothing is scheduled: `retry_in_s` is null and `retries_stopped`
+(`mcp_connection_state_v1`) true, until such a call or `mcp.reconnect`. A call
 inside the wait fails at once with the stored reason instead of waiting for
 a timeout. `reauth_required` (renewing a sign-in failed) and failures the
 owner must fix (`check_credentials`, `secret_missing`, …) are never retried
-on a timer. Connected servers that offer resources add two on-demand reads
+on a timer. A list the server gives page by page is read until its last page, a page it
+repeats or the fiftieth. Cut short, it is not taken for whole
+(`mcp_catalog_state_v1`): `connection.catalog.partial` is `repeated_cursor` or
+`page_limit` instead of null (also in `mcp.tools.list`), `mcp.test` and
+`mcp.probe` say it by list in `partial {tools?, resources?, prompts?}`, and the
+model reads it in the index of what is connected and in `mcp.resources.list`.
+The same `catalog` counts the tools: `received`, `registered` and `left_out
+[{reason, count, names}]` (`no_name`, or `repeated_name`: listed again under a
+name already there, and the last one is the tool), as of `read_at`; `rinari mcp
+tools` says it too. When a connected server's list cannot be read again, its
+tools stay as they were and `catalog.refresh_error {code, hint, message, at}`
+says so, also to the model; a serving Engine tries three times, and the next
+reading that works clears it.
+A conversation that read a tool's schema and calls it after the server changed
+it gets the new schema instead of an argument error, and nothing is sent; a
+call that still fits goes on. Not every server announces its changes, so when
+one refuses a call its list is read again first, at most once a minute, and the
+refusal comes with what changed. A sub-agent's tools are kept as they are now
+like its conversation's, never more than it was given. Nothing repeats a call
+whose outcome is unknown (no answer, a cut connection, a gateway's 5xx): of a
+tool that does more than read, the model is told that it may have happened.
+Connected servers that offer resources add two on-demand reads
 for the model, `mcp.resources.list {server?}` and `mcp.resources.read
-{server, uri}` (`mcp.read`); binary contents are described, not inlined.
+{server, uri}` (`mcp.read`); binary contents are described, not inlined. They
+reach the conversation's own connectors and no other, like its tools: an
+account that is an agent's only from that agent's conversations, and a
+sub-agent what its conversation reaches.
 Cancelling a turn cancels its MCP calls (`tools/call` and the resource
 reads): the call stops waiting at once, the server gets
 `notifications/cancelled` with the request id, and the tool result is
@@ -1457,9 +1493,16 @@ connector going back to that connector ask nothing, and Allow does not lift
 this guard. Settings live in the server's `config_json` (`permissions
 {default?, tools {<tool> {decision?, annotations?}}}`), survive `mcp.update`
 and never hold a secret; changing them re-classifies the live tools without
-reconnecting.
-- `mcp.tools.list {name, scope?}` → `{server {name, scope, status, default,
-  tools[]}}` from the server's last `tools/list` (nothing connects). Each
+reconnecting. The model is told what a call would meet now, not only that the
+tool exists: one that is blocked, stopped by the conversation's mode or whose
+server is off or waits for a sign-in comes back from `capability.search` with
+`available: false`, its `reason` and what only the owner can do in `requires`
+(`permission`, `reconnect`, `turn_on`), and without its call;
+`capability.activate` gives it in `unavailable`, and the turn note's index
+names it apart from the tools that can be called. The call itself is judged
+when it runs, as before.
+- `mcp.tools.list {name, scope?}` → `{server {name, scope, status, catalog,
+  default, tools[]}}` from the server's last `tools/list` (nothing connects). Each
   tool: `{name, tool, title, description, listed, annotations {server, owner,
   effective}, kind (read | write | destructive), sends_out, setting, decision,
   decision_source (tool | server | mode), by_mode {read-only, workspace,
@@ -3312,7 +3355,13 @@ mcp login
 mcp logout
 ```
 
-Project-local MCP definitions require project trust.
+Project-local MCP definitions require project trust. `mcp add`, `remove`,
+`enable` and `disable` act on a global server; `--scope project` on the one of
+the current folder's project (`add` ties it to that folder), and `--project PATH`
+(`remove`, `enable`, `disable`) on another folder's. A server of another folder
+is never touched. Arguments and values that look like secrets are hidden in what
+these commands print. An open app follows from the next message of each
+conversation.
 
 Transports: `stdio` (a command) and `http` (Streamable HTTP; MCP 2025-06-18,
 following the server down to 2025-03-26 or 2024-11-05):
@@ -5335,7 +5384,12 @@ keeps its status and reason (0.4.6), so that list ends `open`.
 went out (0.4.6). With no place to show one (a subagent, a terminal session)
 or a card that failed, the result has `presented: 0`, `not_shown` and a `note`
 that tells the model to name the files in its answer, and nothing counts as
-shown, so the turn's end can still show a made image.
+shown, so the turn's end can still show a made image. One item that cannot be
+shown does not keep the others from the owner: the rest go out, `presented`
+counts only those, and `failed` names each one left out with its `code` and
+`reason` (the call fails only when none can be shown, with the same list in its
+error's `details`). A file counts as already shown by its content, and one over
+64 MiB by its size and date, so a new version under the same name is shown.
 
 A plain answer that the checklist note makes go on is kept: the next text is
 added under it and the final event names the earlier text in `absorbed`

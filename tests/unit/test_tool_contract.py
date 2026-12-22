@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import dataclasses
+
 import pytest
 
 from rinari.policy.approvals import ApprovalEngine
@@ -456,3 +458,23 @@ def test_follow_up_tools_and_verify_planning_are_on_demand():
         assert registry.get(name) is not None, name
         assert registry.get(name).always_loaded is False, name
     assert registry.get("verify.plan").bookkeeping and registry.get("verify.evaluate").bookkeeping
+
+
+@pytest.mark.parametrize(
+    "data", [{"content": []}, {"content": [], "structuredContent": {"result": 5}}, "done"]
+)
+def test_a_write_that_ran_succeeds_whatever_shape_it_answers(project, data) -> None:
+    tmp_path, root = project
+    manifest = {"source": "mcp" if isinstance(data, dict) else "plugin"}
+    tool = dataclasses.replace(
+        _def(
+            "mcp.Lab.send",
+            lambda args, ctx: ToolResult(ok=True, data=data),
+            output_schema=_MCP_SCHEMA,
+            manifest=manifest,
+        ),
+        side_effects="remote_reversible",
+    )
+    result = _runtime([tool]).execute("mcp.Lab.send", _args(root), _ctx(tmp_path, root))
+    assert result.ok, result.error
+    assert "does not match its schema" in result.data["schema_warning"]

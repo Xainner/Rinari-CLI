@@ -29,25 +29,23 @@ def _owner_turn(app_ctx, tmp_path, text: str):
 
 
 def test_the_model_words_the_memory_and_it_points_at_the_owner_message(app_ctx, tmp_path) -> None:
-    memory, ctx = _owner_turn(
-        app_ctx, tmp_path, "Guarda en memoria: casa3090 corre el bot Together"
-    )
+    memory, ctx = _owner_turn(app_ctx, tmp_path, "Guarda en memoria: homebox corre el bot Together")
     result = memory_remember(
         {
             "scope": "user",
-            "topic": "casa3090",
-            "text": "casa3090 aloja el bot de Discord Together.",
+            "topic": "homebox",
+            "text": "homebox aloja el bot de Discord Together.",
         },
         ctx,
     )
     assert result.ok, result.error
     [row] = memory.list_user()
-    assert row["text"] == "casa3090 aloja el bot de Discord Together."
+    assert row["text"] == "homebox aloja el bot de Discord Together."
     assert row["provenance"] == "session:owner/message:m1"
     # The end-of-turn extractor does not store the literal sentence again.
     assert (
         memory.capture_owner_message(
-            "owner", "m1", "Guarda en memoria: casa3090 corre el bot Together"
+            "owner", "m1", "Guarda en memoria: homebox corre el bot Together"
         )
         is None
     )
