@@ -818,6 +818,11 @@ rinari verify project
 
 Runs the verification planner and records structured validation results.
 
+`rinari verify -- pytest -q` runs that program (its options go after `--`). One
+that is not found ends in a line that names it, with exit code 7, and records
+nothing; `sandbox exec` says it the same way. One that takes over ten minutes is
+stopped and recorded as unfinished, which proves nothing either way.
+
 ---
 
 ## `engine`

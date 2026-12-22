@@ -11,6 +11,7 @@ import typer
 from rinari.cli.deps import is_json, services, with_error_handling
 from rinari.policy.engine import PermissionProfile
 from rinari.policy.sandbox import FilesystemSandbox, ProcessLimits
+from rinari.shared.errors import NotFoundError, ToolError
 
 from ..output import emit_json, success_envelope
 
@@ -126,6 +127,30 @@ def _can(sandbox: FilesystemSandbox, target: Path, mode: str) -> bool:
         return False
 
 
+def run_program(
+    command: list[str], cwd: str | Path, timeout_s: float
+) -> subprocess.CompletedProcess[bytes]:
+    """Run a program the user named and wait for it. When it does not start, the
+    error is one line that says which one: `rinari verify` runs its own here too."""
+    from rinari.tools.native.shell import resolve_argv, start_error
+
+    program, env = command[0], dict(os.environ)
+    if not Path(cwd).is_dir():  # said by the system as if the program were missing
+        raise NotFoundError(f"Folder not found: {cwd}")
+    try:
+        return subprocess.run(
+            resolve_argv(command, env), cwd=cwd, env=env, capture_output=True, timeout=timeout_s
+        )
+    except (OSError, ValueError) as exc:
+        reason = start_error(exc)
+        # A script that is there and is «not found» lacks its interpreter.
+        there = os.path.dirname(program) and Path(cwd, program).exists()
+        if reason is None and isinstance(exc, FileNotFoundError) and not there:
+            raise NotFoundError(f"Program not found: {program}") from exc
+        reason = reason or getattr(exc, "strerror", None) or str(exc)
+        raise ToolError(f"{program} did not start: {reason}") from exc
+
+
 @app.command("exec")
 @with_error_handling("sandbox.exec")
 def exec_cmd(
@@ -150,17 +175,9 @@ def _run_exec(ctx: typer.Context, command: list[str], project: str | None, yes: 
                 typer.echo("cancelled")
                 return
         from rinari.shared.output_text import program_text
-        from rinari.tools.native.shell import resolve_argv
 
-        env = dict(os.environ)
         try:
-            proc = subprocess.run(
-                resolve_argv(command, env),
-                cwd=workdir,
-                env=env,
-                capture_output=True,
-                timeout=limits.timeout_s,
-            )
+            proc = run_program(command, workdir, limits.timeout_s)
             out = program_text(proc.stdout)[: limits.max_output_bytes]
             err = program_text(proc.stderr)[: limits.max_output_bytes]
             code = proc.returncode

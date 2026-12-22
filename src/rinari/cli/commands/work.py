@@ -10,7 +10,6 @@ so they cannot modify the working tree.
 
 from __future__ import annotations
 
-import os
 import subprocess
 import sys
 import time
@@ -26,6 +25,8 @@ from rinari.cli.output import emit_json, success_envelope
 from rinari.policy.engine import PermissionProfile
 from rinari.shared.clock import now_iso
 from rinari.shared.errors import InvalidUsageError, NotFoundError
+
+from .sandbox import run_program
 
 app = typer.Typer(help="One-shot work commands.", no_args_is_help=True)
 
@@ -281,33 +282,38 @@ def verify(
         if not cmd:
             raise InvalidUsageError(
                 "No verification command given and none detected",
-                hint="Pass a command: rinari verify pytest -q",
+                hint="Pass a command: rinari verify -- pytest -q",
             )
         from rinari.shared.output_text import program_text
-        from rinari.tools.native.shell import resolve_argv
         from rinari.tools.native.verify import command_meta
 
-        env = dict(os.environ)
-        result = subprocess.run(
-            resolve_argv(cmd, env), cwd=root, env=env, capture_output=True, timeout=600
-        )
-        stdout, stderr = program_text(result.stdout), program_text(result.stderr)
+        try:
+            run = run_program(cmd, root, timeout_s=600)
+            code, result, ended = run.returncode, "failed", f"exit {run.returncode}"
+            if code == 0:
+                result = "passed"
+        except subprocess.TimeoutExpired as exc:
+            # Kept as shell.exec keeps it: it proves nothing either way.
+            run, code, result, ended = exc, None, "error", f"timed out after {exc.timeout}s"
+        stdout, stderr = program_text(run.stdout or b""), program_text(run.stderr or b"")
         record = s.verification.record(
             root,
             kind="test",
-            result="passed" if result.returncode == 0 else "failed",
+            result=result,
             command=" ".join(cmd),
-            summary=f"exit {result.returncode}",
+            summary=ended,
             detail=stdout[-4000:],
             # The same run as shell.exec `verifies`: only a later pass of this
             # command in this folder, or of a broader run of it, resolves its
             # failure (2026-12 review).
-            meta=command_meta(" ".join(cmd), root),
+            meta=command_meta(
+                " ".join(cmd), root, **({"unfinished": True} if code is None else {})
+            ),
         )
         data = {
             "command": " ".join(cmd),
-            "result": "passed" if result.returncode == 0 else "failed",
-            "exit": result.returncode,
+            "result": result,
+            "exit": code,
             "stdout": stdout[-4000:],
             "stderr": stderr[-4000:],
             "record": record,
@@ -319,9 +325,9 @@ def verify(
             typer.echo(stdout.rstrip())
         if stderr.rstrip():
             typer.echo(stderr.rstrip(), err=True)
-        status = "PASS" if result.returncode == 0 else "FAIL"
-        typer.echo(f"[{status}] {' '.join(cmd)} (exit {result.returncode})")
-        if result.returncode != 0:
+        status = {"passed": "PASS", "failed": "FAIL"}.get(result, "NOT FINISHED")
+        typer.echo(f"[{status}] {' '.join(cmd)} ({ended})")
+        if code != 0:
             raise typer.Exit(1)
 
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import json
 import subprocess
+import sys
 
 import pytest
 from typer.testing import CliRunner
@@ -529,6 +530,75 @@ def test_commands_of_the_terminal_find_a_cmd_script(env, tmp_path, monkeypatch):
     assert res.exit_code == 0 and "ran test" in res.output, res.output
     res = _call("verify", "fake-npm", "test")
     assert res.exit_code == 0, res.output
+
+
+RUNS_A_PROGRAM = (["verify", "--"], ["sandbox", "exec", "--yes", "--"])
+
+
+def _validations():
+    ctx = build_app_context()
+    try:
+        rows = ctx.db.query("SELECT result, summary, detail FROM validation_records")
+        return [(row["result"], row["summary"], row["detail"]) for row in rows]
+    finally:
+        ctx.close()
+
+
+def test_the_command_verify_suggests_is_one_it_takes(env):
+    """`rinari verify pytest -q` was refused: «No such option: -q»."""
+    res = _call("verify")
+    assert res.exit_code == 2 and "rinari verify -- pytest -q" in res.output, res.output
+
+
+@pytest.mark.parametrize("command", RUNS_A_PROGRAM)
+@pytest.mark.parametrize("program", ["no-such-program", "./no-such-program"])
+def test_a_program_that_does_not_exist_is_named_in_one_line(env, command, program):
+    """Both ended in a FileNotFoundError traceback."""
+    res = _call(*command, program, "test")
+    assert res.exit_code == 7, res.output
+    assert res.output.strip() == f"error: Program not found: {program}"
+    assert _validations() == []  # nothing ran, so nothing was checked
+
+
+@pytest.mark.parametrize("command", RUNS_A_PROGRAM)
+def test_a_program_that_does_not_start_says_why_in_one_line(env, command, monkeypatch):
+    def refuse(*_args, **_kwargs):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(subprocess, "run", refuse)
+    res = _call(*command, sys.executable, "--version")
+    assert res.exit_code == 12, res.output
+    assert res.output.strip() == f"error: {sys.executable} did not start: Permission denied"
+
+
+def test_a_folder_that_does_not_exist_is_not_a_missing_program(env, tmp_path):
+    gone = tmp_path / "gone"
+    res = _call(
+        "sandbox", "exec", "--yes", "--project", str(gone), "--", sys.executable, "--version"
+    )
+    assert res.exit_code == 7, res.output
+    assert res.output.strip() == f"error: Folder not found: {gone}"
+
+
+def test_a_check_that_runs_out_of_time_is_kept_as_unfinished(env, monkeypatch):
+    """It ended in a traceback after ten minutes, with no record of the run."""
+    run = subprocess.run
+
+    def never_ends(command, **kwargs):
+        if sys.executable not in command:
+            return run(command, **kwargs)
+        raise subprocess.TimeoutExpired(command, kwargs["timeout"], output=b"3 passed so far\n")
+
+    monkeypatch.setattr(subprocess, "run", never_ends)
+    res = _call("verify", "--", sys.executable, "-m", "pytest")
+    assert res.exit_code == 1, res.output
+    assert res.output.splitlines() == [
+        "3 passed so far",
+        f"[NOT FINISHED] {sys.executable} -m pytest (timed out after 600s)",
+    ]
+    ((result, summary, detail),) = _validations()
+    assert (result, summary) == ("error", "timed out after 600s")
+    assert '"unfinished": true' in detail  # as shell.exec keeps it: it proves nothing
 
 
 # --- update: tests/unit/test_update_rework.py ------------------------------
