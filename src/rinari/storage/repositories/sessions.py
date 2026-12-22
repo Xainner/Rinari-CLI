@@ -5,6 +5,7 @@ from collections.abc import Sequence
 from dataclasses import replace
 from typing import Any
 
+from rinari.shared.git_names import unquoted
 from rinari.storage.db import Database
 from rinari.storage.records import (
     SessionEventRecord,
@@ -679,7 +680,8 @@ class WorktreeBaselineRepository:
         return [
             WorktreeBaselineRecord(
                 session_id=row["session_id"],
-                path=row["path"],
+                # Kept as git escaped it until 0.4.6.
+                path=unquoted(row["path"]),
                 git_status=row["git_status"],
                 blob_sha=row["blob_sha"],
                 created_at=row["created_at"],
