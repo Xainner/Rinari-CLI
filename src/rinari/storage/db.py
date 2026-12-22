@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+import time
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
@@ -30,9 +31,23 @@ class Database:
 
     def _set_pragmas(self) -> None:
         with self._lock:
-            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._switch_to_wal()
             self._conn.execute("PRAGMA foreign_keys=ON")
             self._conn.execute("PRAGMA busy_timeout=5000")
+
+    def _switch_to_wal(self, wait_s: float = 5.0) -> None:
+        """Waits by itself while another process opens the same new file: SQLite
+        refuses this one statement at once, whatever the busy timeout is."""
+        deadline = time.monotonic() + wait_s
+        while True:
+            try:
+                self._conn.execute("PRAGMA journal_mode=WAL")
+                return
+            except sqlite3.OperationalError as exc:
+                busy = exc.sqlite_errorcode & 0xFF == sqlite3.SQLITE_BUSY
+                if not busy or time.monotonic() >= deadline:
+                    raise
+            time.sleep(0.01)
 
     @property
     def connection(self) -> sqlite3.Connection:
