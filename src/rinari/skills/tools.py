@@ -131,6 +131,10 @@ def skill_tools(host: SkillToolHost):
     def list_(arguments, ctx):
         query = str((arguments or {}).get("query") or "").strip()
         rows = service.search(query, _project()) if query else service.summaries(_project())
+        # A sub-agent has the ones it activated for its own run, not its parent's.
+        pins = getattr(ctx, "skill_pins", None)
+        active = service.active_names(_sid(ctx)) if pins is None else frozenset(pins)
+        rows = [{**row, "active": row["name"] in active} for row in rows]
         return ToolResult(ok=True, data={"skills": rows}, origin="skills")
 
     def show(arguments, ctx):
