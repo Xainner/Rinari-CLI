@@ -1979,3 +1979,31 @@ def test_a_subagent_hears_which_tools_its_guidelines_name_that_it_lacks(tmp_path
     for name in ("followup.suggest", "memory.propose", "capability.search"):
         assert name in named
     assert "fs.read," not in named and "turn.finish" not in named
+
+
+def test_a_session_that_ends_waits_for_the_end_hooks_of_cancelled_runs(monkeypatch):
+    from rinari.agents import orchestrator
+
+    started, release = threading.Event(), threading.Event()
+    told: list[str] = []
+
+    class SlowToStop(FakeRunner):
+        def run(self, spec):
+            started.set()
+            release.wait(10)
+            return super().run(spec)
+
+    orch = _orchestrator(SlowToStop(), hook_sink=lambda event, _payload: told.append(event))
+    agent_id = orch.spawn("explore", "task")
+    assert started.wait(5)
+    orch.cancel(agent_id, reason="session-end")
+
+    # One that does not stop holds the end only for so long.
+    monkeypatch.setattr(orchestrator, "CANCEL_GRACE_S", 0.1, raising=False)
+    orch.let_hooks_end()
+    assert "SubagentStop" not in told
+    monkeypatch.setattr(orchestrator, "CANCEL_GRACE_S", 10.0, raising=False)
+    threading.Timer(0.3, release.set).start()
+    orch.let_hooks_end()
+
+    assert told == ["SubagentStart", "SubagentStop"]

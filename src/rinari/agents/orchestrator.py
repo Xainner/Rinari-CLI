@@ -70,6 +70,9 @@ class OrchestratorError(Exception):
         self.message = message
 
 
+#: How long a session that ends waits for the agents it cancelled.
+CANCEL_GRACE_S = 10.0
+
 # The words of the validation block's contract, as an agent may write them in
 # English. First what says there was no failure: "8 passed, 0 failed", "failed: 0",
 # "no failed tests", "none failed".
@@ -742,11 +745,21 @@ class AgentOrchestrator:
             self._hook_sink(event, payload)
 
     def let_hooks_end(self) -> None:
-        """Wait for the hooks of the runs that ended; each has its time limit."""
+        """Wait for the hooks of the runs that ended, each with its time limit, and,
+        for a while, for the runs still being cancelled: their end hooks are to come."""
         with self._lock:
             ended = [s["thread"] for s in self._agents.values() if s["state"] in _terminal_states]
+            ending = [
+                s["thread"]
+                for s in self._agents.values()
+                if s["state"].startswith("cancelling") and s["thread"] is not None
+            ]
         for thread in ended:
             thread.join()
+        # One wait for them all: a run that does not heed its cancellation is left.
+        deadline = time.monotonic() + CANCEL_GRACE_S
+        for thread in ending:
+            thread.join(max(0.0, deadline - time.monotonic()))
 
     def _run_agent(self, agent_id: str) -> dict:
         """Run it once; what its SubagentStop says."""
