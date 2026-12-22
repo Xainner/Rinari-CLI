@@ -108,8 +108,10 @@ def build(ctx: Any, day: date) -> dict[str, Any]:
         "LEFT JOIN projects p ON p.id = s.project_id "
         "WHERE e.type IN ('turn.started', 'turn.completed', 'turn.failed', 'turn.cancelled', "
         "'turn.stopped') "
-        "AND e.created_at >= ? AND e.created_at < ? AND s.parent_session_id IS NULL "
-        "AND s.agent_id IS NULL "
+        "AND e.created_at >= ? AND e.created_at < ? AND s.agent_id IS NULL "
+        # A child's work is told by the chat it reports to; a branch is a chat of
+        # the owner's like any other.
+        "AND (s.parent_session_id IS NULL OR s.lineage_kind = 'fork') "
         "ORDER BY e.created_at, e.seq",
         [start, end],
     )
