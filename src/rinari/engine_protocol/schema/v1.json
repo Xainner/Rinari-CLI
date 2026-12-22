@@ -38,6 +38,14 @@
     "toolResultDelivery",
     "messageOrigin",
     "queuedPromptEntry",
+    "scheduledTask",
+    "scheduledTime",
+    "scheduleTimeZone",
+    "scheduledRun",
+    "scheduledPhase",
+    "scheduledFile",
+    "scheduledDelivery",
+    "scheduleStats",
     "browserTarget",
     "browserContext",
     "browserControl",
@@ -699,6 +707,11 @@
         "schedule.run_now",
         "schedule.grant",
         "schedule.rehearse",
+        "schedule.seen",
+        "schedule.preview",
+        "schedule.run.get",
+        "schedule.delivery.retry",
+        "schedule.delivery.confirm",
         "agency.agent.list",
         "agency.agent.get",
         "agency.agent.create",
@@ -914,6 +927,7 @@
         "schedule.run.started",
         "schedule.run.needs_you",
         "schedule.run.completed",
+        "schedule.delivery.updated",
         "schedule.proposed",
         "steer.applied",
         "session.child.updated",
@@ -2950,6 +2964,757 @@
             "string",
             "null"
           ]
+        }
+      }
+    },
+    "scheduledTask": {
+      "type": "object",
+      "description": "A scheduled task as schedule.list/get/create/update give it. Times are epoch seconds; its schedule is in the local time of the machine the Engine runs on.",
+      "required": [
+        "id",
+        "name",
+        "kind",
+        "schedule",
+        "enabled"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "agent",
+            "reminder",
+            "command",
+            "tool",
+            "flow"
+          ]
+        },
+        "schedule": {
+          "type": "object"
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Its schedule in short English; clients word their own."
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "Whether it runs by itself. Never true without a next_run_at."
+        },
+        "off_reason": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "paused",
+            "time_passed",
+            "never_runs",
+            null
+          ],
+          "description": "schedule_times_v1: why it does not run by itself: its schedule matches no date (never_runs), its only time went by (time_passed) or it was switched off (paused, see paused_by). Null while it is on."
+        },
+        "paused_by": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Who switched it off when it was not the owner."
+        },
+        "next_run_at": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "When it runs next by itself. Null while it is off (0.4.6; an older Engine gave the date it had been going to run)."
+        },
+        "next_runs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/scheduledTime"
+          },
+          "description": "schedule_times_v1: its next three times, next_run_at first. Fewer when it has no more; empty while it is off."
+        },
+        "prompt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "project_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "agent_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "target": {
+          "type": "string",
+          "enum": [
+            "new_session",
+            "this_conversation"
+          ]
+        },
+        "session_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mode": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "permission_profile": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "skills": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "grants": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "command": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "tool": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "flow": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "watch": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "deliver_to": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "notify": {
+          "type": "string",
+          "enum": [
+            "all",
+            "problems",
+            "none"
+          ]
+        },
+        "use_last_result": {
+          "type": "boolean",
+          "description": "schedule_continuity_v1: each run is given, as data and at most 4000 characters, what the last one that went well made. Only for a task that runs a turn (kind agent, or on_result agent); false in the rest."
+        },
+        "unseen_problems": {
+          "type": "integer",
+          "description": "schedule_history_v1: how many of its runs ended in a problem the owner was not shown yet (schedule.seen)."
+        },
+        "last_run": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/scheduledRun"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The newest, whatever it is: a skipped one too."
+        },
+        "active_run": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/scheduledRun"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "schedule_times_v1: the one in progress (queued, running or needs_you), however many were skipped since. Null when there is none."
+        },
+        "last_result_run": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/scheduledRun"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "schedule_times_v1: the last one that did something and ended (completed, failed, blocked or cancelled). It may be last_run."
+        },
+        "created_at": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "updated_at": {
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      }
+    },
+    "scheduledTime": {
+      "type": "object",
+      "description": "schedule_times_v1: a time of a schedule, worked out by the Engine that will run it.",
+      "required": [
+        "at",
+        "local"
+      ],
+      "properties": {
+        "at": {
+          "type": "number",
+          "description": "Epoch seconds."
+        },
+        "local": {
+          "type": "string",
+          "description": "The same moment by the clock of the Engine's machine, with its distance from UTC then: 2026-12-23T08:30:00-06:00."
+        }
+      }
+    },
+    "scheduleTimeZone": {
+      "type": "object",
+      "description": "schedule_times_v1: the time zone every schedule of this Engine is in (schedule.list/get/preview, as timezone).",
+      "required": [
+        "name",
+        "utc_offset"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "A name to show, as the system of its machine displays it (it may be translated): not an IANA name, so nothing is looked up or worked out from it. utc_offset is what says the distance from UTC."
+        },
+        "utc_offset": {
+          "type": "string",
+          "description": "Now, as -06:00."
+        }
+      }
+    },
+    "scheduledRun": {
+      "type": "object",
+      "description": "A run of a scheduled task (schedule.get/runs/run_now, a task's last_run). Times are epoch seconds.",
+      "required": [
+        "id",
+        "task_id",
+        "status",
+        "trigger"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "task_id": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "queued",
+            "running",
+            "needs_you",
+            "completed",
+            "failed",
+            "cancelled",
+            "blocked",
+            "skipped"
+          ]
+        },
+        "trigger": {
+          "type": "string",
+          "enum": [
+            "schedule",
+            "manual"
+          ]
+        },
+        "scheduled_for": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "The time it was planned for; null for one started by hand."
+        },
+        "started_at": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "finished_at": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "session_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "turn_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "summary": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Why it ended so, in the Engine's words: clients word it."
+        },
+        "problem": {
+          "type": "boolean",
+          "description": "schedule_delivery_v1: its end is something the owner has to hear of, also from a task that tells only problems. A completed run whose result was not delivered is one."
+        },
+        "unseen": {
+          "type": "boolean",
+          "description": "schedule_history_v1: it ended in a problem, or it is a reminder that was told late (not a problem), and no client said yet that the owner saw it (schedule.seen). A client that starts listening late finds in it what it missed."
+        },
+        "times": {
+          "type": "integer",
+          "description": "schedule_history_v1: how many times in a row it was skipped for this reason: they are one run, the last of them. 1 in any other."
+        },
+        "missed": {
+          "type": "integer",
+          "description": "schedule_history_v1: how many of its task's times had passed with nothing open to run them, this one too when its reason is missed. At most 1000 are counted."
+        },
+        "since": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "schedule_history_v1: when the first of those times was, or the first of the times it was skipped. Null when there was only this one."
+        },
+        "waits": {
+          "type": "integer",
+          "description": "schedule_history_v1: how often it waited for a permission."
+        },
+        "waited_s": {
+          "type": "number",
+          "description": "schedule_history_v1: for how long, in all."
+        },
+        "phases": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/scheduledPhase"
+          },
+          "description": "schedule_delivery_v1: what it went through, in order. Empty for a reminder and for a run from before 0.4.6."
+        },
+        "summary_cut": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "schedule_delivery_v1: summary is only a part; schedule.run.get gives the whole. Null in a run from before 0.4.6: not known."
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/scheduledFile"
+          },
+          "description": "schedule_delivery_v1: what its turn changed or showed, as the Engine saw it (at most 50; files_total says how many)."
+        },
+        "files_total": {
+          "type": "integer"
+        },
+        "verification": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "schedule_delivery_v1: the Engine's own verdict on the work of its turn, null when it checked nothing. Never what the answer claims.",
+          "properties": {
+            "outcome": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "reasons": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "left": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "what": {
+                "type": "string"
+              },
+              "why": {
+                "type": "string"
+              }
+            }
+          },
+          "description": "schedule_delivery_v1: what its answer says is still open. Not empty: a partial result."
+        },
+        "delivery": {
+          "type": "string",
+          "enum": [
+            "not_needed",
+            "pending",
+            "delivered",
+            "failed",
+            "unknown"
+          ],
+          "description": "schedule_delivery_v1: how its result got where it had to go, the worst of its deliveries. unknown: it went out and no answer came back, or the run is from before 0.4.6 and did not write it down (not confirmed). not_needed: it had nowhere to go, or there was no result."
+        },
+        "deliveries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/scheduledDelivery"
+          },
+          "description": "schedule_delivery_v1: one per destination. Empty for a run from before 0.4.6."
+        }
+      }
+    },
+    "scheduledPhase": {
+      "type": "object",
+      "description": "schedule_delivery_v1: a step of a scheduled run: the turn, the command, the connector call or the flow it started.",
+      "required": [
+        "kind",
+        "status"
+      ],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "turn",
+            "command",
+            "connector",
+            "flow"
+          ]
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "running",
+            "completed",
+            "failed",
+            "cancelled",
+            "blocked",
+            "skipped",
+            "started"
+          ],
+          "description": "started: a flow that was started and is no longer there to say how it went. A flow's phase says how the flow goes now, after its scheduled run ended."
+        },
+        "reason": {
+          "type": "string"
+        },
+        "started_at": {
+          "type": "number"
+        },
+        "finished_at": {
+          "type": "number"
+        },
+        "exit_code": {
+          "type": "integer"
+        },
+        "duration_s": {
+          "type": "number"
+        },
+        "summary": {
+          "type": "string",
+          "description": "The end of what a command or a connector said, when a turn worked on it after."
+        },
+        "server": {
+          "type": "string"
+        },
+        "tool": {
+          "type": "string"
+        },
+        "team_id": {
+          "type": "string"
+        },
+        "flow_id": {
+          "type": "string"
+        },
+        "flow_run_id": {
+          "type": "string"
+        }
+      }
+    },
+    "scheduledFile": {
+      "type": "object",
+      "description": "schedule_delivery_v1: a file a scheduled run's turn changed or showed.",
+      "required": [
+        "path",
+        "shown"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Absolute path, or the address of a page."
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "change": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "created",
+            "modified",
+            "deleted",
+            "renamed",
+            null
+          ]
+        },
+        "shown": {
+          "type": "boolean",
+          "description": "It was presented to the owner (file.presented)."
+        },
+        "uri": {
+          "type": "string",
+          "description": "artifact:// address of a saved output."
+        }
+      }
+    },
+    "scheduledDelivery": {
+      "type": "object",
+      "description": "schedule_delivery_v1: a run's result on its way to one destination.",
+      "required": [
+        "destination",
+        "kind",
+        "status",
+        "attempts"
+      ],
+      "properties": {
+        "destination": {
+          "type": "string",
+          "description": "Its name within the run, the same in every attempt: what schedule.delivery.retry and schedule.delivery.confirm take."
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "office",
+            "agent",
+            "connector"
+          ]
+        },
+        "team_id": {
+          "type": "string"
+        },
+        "agent_id": {
+          "type": "string"
+        },
+        "server": {
+          "type": "string"
+        },
+        "tool": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "pending",
+            "delivered",
+            "failed",
+            "unknown"
+          ]
+        },
+        "attempts": {
+          "type": "integer"
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Why it did not arrive, or that it was posted and woke nobody."
+        },
+        "receipt": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "What says it arrived: the office message's id, what the connector answered (data from outside), or `owner` when the owner said so."
+        },
+        "attempted_at": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "delivered_at": {
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      }
+    },
+    "scheduleStats": {
+      "type": "object",
+      "description": "schedule_history_v1: how a task's last runs went, 200 at most (schedule.get, as stats). Numbers only.",
+      "required": [
+        "since",
+        "completed",
+        "failed",
+        "blocked",
+        "cancelled",
+        "missed",
+        "overlaps",
+        "skipped_other",
+        "waits",
+        "deliveries"
+      ],
+      "properties": {
+        "since": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "The first time these runs were for. Null without runs."
+        },
+        "completed": {
+          "type": "integer"
+        },
+        "failed": {
+          "type": "integer"
+        },
+        "blocked": {
+          "type": "integer"
+        },
+        "cancelled": {
+          "type": "integer"
+        },
+        "missed": {
+          "type": "integer",
+          "description": "Times that passed with nothing open to run them."
+        },
+        "overlaps": {
+          "type": "integer",
+          "description": "Times skipped because the run before was still in progress."
+        },
+        "skipped_other": {
+          "type": "integer",
+          "description": "Times skipped for anything else: nothing new, no changes, the limit of the day."
+        },
+        "waits": {
+          "type": "integer",
+          "description": "How often its runs waited for a permission."
+        },
+        "waited_s": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "For how long, in all."
+        },
+        "delay_avg_s": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "How late its own runs began."
+        },
+        "delay_max_s": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "duration_avg_s": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "How long its runs took, their waits included."
+        },
+        "duration_max_s": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "deliveries": {
+          "type": "object",
+          "description": "Of every run it keeps: how many are in each state, and how many were tried more than once.",
+          "required": [
+            "pending",
+            "delivered",
+            "failed",
+            "unknown",
+            "repeated"
+          ],
+          "properties": {
+            "pending": {
+              "type": "integer"
+            },
+            "delivered": {
+              "type": "integer"
+            },
+            "failed": {
+              "type": "integer"
+            },
+            "unknown": {
+              "type": "integer"
+            },
+            "repeated": {
+              "type": "integer"
+            }
+          }
         }
       }
     },

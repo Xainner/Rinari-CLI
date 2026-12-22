@@ -402,6 +402,39 @@ def metrics_cost(
         typer.echo("cost:    unknown (no reliable pricing data)")
 
 
+@app.command("schedules")
+@with_error_handling("metrics.schedules")
+def metrics_schedules(ctx: typer.Context) -> None:
+    """How scheduled tasks run: delay, missed times, overlaps, waits, deliveries.
+
+    Of the last runs of each task (`since` says from when): numbers only, by task id."""
+    with services(ctx) as s:
+        tasks = s.ctx.schedule_repo.list()
+        data = {
+            **s.schedules.stats(),
+            "tasks": [
+                {"id": task["id"], "kind": task["kind"], **s.schedules.stats(task["id"])}
+                for task in tasks
+            ],
+        }
+    _emit(ctx, "metrics.schedules", data)
+    if not is_json(ctx):
+        typer.echo(f"tasks: {len(tasks)}")
+        for name, row in [("all", data), *((row["id"], row) for row in data["tasks"])]:
+            sent = row["deliveries"]
+            typer.echo(
+                f"{name}: completed={row['completed']}  failed={row['failed']}  "
+                f"blocked={row['blocked']}  cancelled={row['cancelled']}  "
+                f"missed={row['missed']}  overlaps={row['overlaps']}  "
+                f"skipped (other)={row['skipped_other']}\n"
+                f"  delay avg={row['delay_avg_s']} max={row['delay_max_s']} s  "
+                f"duration avg={row['duration_avg_s']} max={row['duration_max_s']} s  "
+                f"permission waits={row['waits']} ({row['waited_s']} s)\n"
+                f"  deliveries pending={sent['pending']}  failed={sent['failed']}  "
+                f"unknown={sent['unknown']}  repeated={sent['repeated']}"
+            )
+
+
 @app.command("latency")
 @with_error_handling("metrics.latency")
 def metrics_latency(

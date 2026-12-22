@@ -555,6 +555,37 @@ CAPABILITIES: dict[str, bool] = {
     # details.stop.approval}. A goal pauses with that reason; a conversation
     # another one opened is `waiting`. Other work goes on without the step.
     "approval_pause_v1": True,
+    # A scheduled run says what it did and where its result went, apart:
+    # schedule.run.completed and a run (scheduledRun) carry `problem`, whether
+    # its end is something to tell a task that tells only problems. `completed`
+    # still means that the work ran: with a failed delivery it is a problem.
+    # A run also has its phases, files, verification, what is left open and its
+    # deliveries; schedule.run.get gives its whole result. A delivery that did
+    # not arrive is sent again with schedule.delivery.retry (never the work;
+    # `confirmed` for one that may have arrived) or taken as arrived with
+    # schedule.delivery.confirm; schedule.delivery.updated says how it went.
+    "schedule_delivery_v1": True,
+    # What a scheduled task does in a conversation is not the owner asking: a
+    # harness note says who sent the message, it is neither the conversation's
+    # goal nor its title, and the owner's steps stay as they were (a list of its
+    # own lasts while it runs). A task may set `use_last_result`: each run gets,
+    # as data, what the last one that went well made. Off by default.
+    "schedule_continuity_v1": True,
+    # When a task runs, whole: one that cannot run by itself is never `enabled`
+    # and `off_reason` says why (paused | time_passed | never_runs, a cron for a
+    # day that does not exist: refused when created or edited). A task gives its
+    # `next_runs` (three, in the clock of the Engine's machine, whose `timezone`
+    # comes with schedule.list/get), its `active_run` and its `last_result_run`;
+    # schedule.preview gives the times of a schedule before it is saved.
+    # schedule.run_now always runs and moves nothing.
+    "schedule_times_v1": True,
+    # A task's history stays short and says all of it: times skipped in a row for
+    # the same reason are one run (`times`, `since`), one after a gap says how many
+    # it `missed`, and past the last 200 only the runs that may still be needed are
+    # kept. A problem (`unseen`, `unseen_problems` on the task) is, until a client
+    # says with schedule.seen that the owner was shown it. schedule.runs goes back
+    # with `cursor`; schedule.get gives how the last ones went, in numbers (`stats`).
+    "schedule_history_v1": True,
 }
 
 

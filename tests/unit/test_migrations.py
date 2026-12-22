@@ -21,6 +21,8 @@ TABLES_AFTER_MIGRATIONS = {
     "skill_records",
     "scheduled_tasks",
     "scheduled_runs",
+    "scheduled_results",
+    "scheduled_deliveries",
     "providers",
     "provider_credentials_metadata",
     "retained_credentials",
@@ -195,6 +197,8 @@ def test_migrate_fresh_database_applies_all(db):
         81,
         82,
         83,
+        88,
+        89,
     ]
     assert _table_names(db) == TABLES_AFTER_MIGRATIONS
 
@@ -203,7 +207,7 @@ def test_migrate_is_idempotent(db):
     runner = MigrationRunner(db, FakeClock())
     runner.migrate()
     assert runner.migrate() == []
-    assert runner.current_version() == 83
+    assert runner.current_version() == 89
 
 
 def _previous_home_migrations(tmp_path: Path, upto: int) -> Path:
@@ -403,6 +407,8 @@ def test_a_home_migrated_by_the_voice_branch_gets_the_missing_migrations(db, tmp
         81,
         82,
         83,
+        88,
+        89,
     ]
     columns = {row["name"] for row in db.query("PRAGMA table_info(sessions)")}
     assert "pinned_at" in columns
@@ -465,6 +471,8 @@ def test_a_home_that_applied_the_old_numbers_is_not_migrated_twice(db, tmp_path)
         81,
         82,
         83,
+        88,
+        89,
     ]
     recorded = {row["version"]: row["name"] for row in db.query("SELECT * FROM schema_migrations")}
     assert recorded[38] == "0038_session_pins" and recorded[40] == "0040_scheduled_tasks"
@@ -549,6 +557,8 @@ def test_stored_runtime_notes_are_marked_as_harness_not_as_the_owner(db, tmp_pat
         81,
         82,
         83,
+        88,
+        89,
     ]
     origins = {m.id: m.origin for m in SessionMessageRepository(db).list("ses_h")}
     assert origins == {
@@ -712,7 +722,7 @@ def test_lineage_is_filled_for_forks_notes_and_scheduled_runs(db, tmp_path):
         "VALUES ('run_1', 'tsk_1', 'done', 'schedule', 'ses_run')"
     )
 
-    assert MigrationRunner(db, FakeClock()).migrate() == list(range(53, 84))
+    assert MigrationRunner(db, FakeClock()).migrate() == [*range(53, 84), 88, 89]
     repo = SessionRepository(db)
     fork, note, run, plain = (repo.get(i) for i in ("ses_fork", "ses_note", "ses_run", "ses_plain"))
     assert (fork.parent_session_id, fork.lineage_kind) == ("ses_mother", "fork")
@@ -813,3 +823,57 @@ def test_the_library_keeps_what_it_shares_and_where_it_came_from(db):
     assert scopes == {"scope", "revision", "peers", "name", "kinds_json", "synced_at"}
     memory = {row["name"] for row in db.query("PRAGMA table_info(project_memory)")}
     assert "origin_environment_json" in memory
+
+
+def test_scheduled_runs_from_before_say_which_ends_were_a_problem(db, tmp_path):
+    """0088 (0.4.6): a rule whose result never reached its office was «completed»."""
+    from rinari.storage.repositories.schedules import ScheduleRepository
+
+    MigrationRunner(db, FakeClock(), directory=_previous_home_migrations(tmp_path, 83)).migrate()
+    ends = {
+        "run_ok": ("completed", None),
+        "run_failed": ("failed", "exit code 3"),
+        "run_blocked": ("blocked", "nobody answered in time"),
+        "run_lost": ("completed", "not delivered: its team no longer exists"),
+        "run_said": ("completed", "not delivered: posted, but not woken: ana (unknown_name)"),
+        "run_late": ("skipped", "missed"),
+        "run_open": ("running", None),
+    }
+    for run_id, (status, reason) in ends.items():
+        db.execute(
+            "INSERT INTO scheduled_runs (id, task_id, status, trigger, reason) "
+            "VALUES (?, 'sch_1', ?, 'schedule', ?)",
+            (run_id, status, reason),
+        )
+    MigrationRunner(db, FakeClock()).migrate()
+    runs = {run["id"]: run for run in ScheduleRepository(db).runs("sch_1")}
+    assert {run_id for run_id, run in runs.items() if run["problem"]} == {
+        "run_failed",
+        "run_blocked",
+        "run_lost",
+    }
+    # What each run said stays as it was, and what it did not write down is not known (0089).
+    assert {run_id: (run["status"], run["reason"]) for run_id, run in runs.items()} == ends
+    assert all(run["record"] is None for run in runs.values())
+    # Nobody knows whether the owner saw them, and only the one skipped as missed was.
+    assert not any(run["unseen"] for run in runs.values())
+    assert {run_id for run_id, run in runs.items() if run["missed"]} == {"run_late"}
+
+
+def test_a_task_saved_as_on_without_a_next_date_is_off(db, tmp_path):
+    """0088 (0.4.6): a cron for 31 February looked on and never ran."""
+    from rinari.storage.repositories.schedules import ScheduleRepository
+
+    MigrationRunner(db, FakeClock(), directory=_previous_home_migrations(tmp_path, 83)).migrate()
+    for task_id, expr, next_run_at in (
+        ("sch_never", "0 9 31 2 *", None),
+        ("sch_ok", "0 9 * * *", 9),
+    ):
+        db.execute(
+            "INSERT INTO scheduled_tasks (id, name, kind, schedule_json, prompt, enabled, "
+            "next_run_at, created_at, updated_at) VALUES (?, ?, 'reminder', ?, 'Hola', 1, ?, 0, 0)",
+            (task_id, task_id, f'{{"kind": "cron", "expr": "{expr}"}}', next_run_at),
+        )
+    MigrationRunner(db, FakeClock()).migrate()
+    tasks = {task["id"]: task["enabled"] for task in ScheduleRepository(db).list()}
+    assert tasks == {"sch_never": False, "sch_ok": True}

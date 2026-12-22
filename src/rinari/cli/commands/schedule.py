@@ -17,6 +17,9 @@ from rinari.shared.errors import InvalidUsageError, NotFoundError
 
 app = typer.Typer(help="Scheduled tasks (run by the desktop app's Engine).", no_args_is_help=True)
 
+#: Why a task that is off does not run, when nobody paused it.
+_OFF = {"time_passed": "off: its time passed", "never_runs": "off: its schedule has no date"}
+
 
 def _when(epoch: float | None) -> str:
     return datetime.fromtimestamp(epoch).strftime("%Y-%m-%d %H:%M") if epoch else "-"
@@ -66,9 +69,11 @@ def schedule_list(ctx: typer.Context) -> None:
             typer.echo("No scheduled tasks (rinari schedule add ...).")
             return
         for task in tasks:
-            state = "on " if task["enabled"] else "off"
-            last = task["last_run"]
+            state = "on " if task["enabled"] else _OFF.get(task["off_reason"], "off")
+            last = task["last_result_run"] or task["last_run"]
             last_text = f"last {last['status']}" if last else "never ran"
+            if task["active_run"]:
+                last_text = f"{task['active_run']['status']} now"
             typer.echo(
                 f"{task['id']}  [{state}] {task['name']} · {task['description']} · "
                 f"next {_when(task['next_run_at'])} · {last_text}"
@@ -97,6 +102,9 @@ def schedule_add(
     allow: list[str] = typer.Option(
         [], "--allow", help="Capability approved in advance (repeatable), e.g. shell.exec."
     ),
+    use_last_result: bool = typer.Option(
+        False, "--use-last-result", help="Give each run what the last one made, as data."
+    ),
 ) -> None:
     """Create a scheduled task."""
     with services(ctx) as s:
@@ -112,6 +120,7 @@ def schedule_add(
                     "permission_profile": permission,
                     "model": model,
                     "grants": [{"capability": capability} for capability in allow],
+                    "use_last_result": use_last_result,
                 }
             )
         except ScheduledTaskError as exc:
@@ -125,7 +134,11 @@ def schedule_add(
 def _set_enabled(ctx: typer.Context, task_id: str, enabled: bool, command: str) -> None:
     with services(ctx) as s:
         _task(s, task_id)
-        task = s.schedules.update(task_id, {"enabled": enabled})
+        try:
+            task = s.schedules.update(task_id, {"enabled": enabled})
+        except ScheduledTaskError as exc:
+            # Its time passed, or its schedule has no date.
+            raise InvalidUsageError(str(exc)) from None
         if is_json(ctx):
             emit_json(success_envelope(command, task))
             return
@@ -169,7 +182,7 @@ def schedule_runs(
     """Show a task's recent runs."""
     with services(ctx) as s:
         _task(s, task_id)
-        runs = s.ctx.schedule_repo.runs(task_id, limit=limit)
+        runs = s.schedules.runs(task_id, limit=limit)
         if is_json(ctx):
             emit_json(success_envelope("schedule.runs", runs))
             return
@@ -180,5 +193,13 @@ def schedule_runs(
             when = _when(run["started_at"] or run["scheduled_for"])
             detail = run["reason"] or (run["summary"] or "").splitlines()[0:1]
             text = detail if isinstance(detail, str) else " ".join(detail)
+            if run["times"] > 1:
+                text += f" ({run['times']} times since {_when(run['since'])})"
+            # Beside its own time: the ones before it that nothing was open to run.
+            if earlier := run["missed"] - (run["reason"] == "missed"):
+                text += f" ({earlier} earlier missed)"
+            # What it did and where it got to are two things: said when it did not.
+            lost = run["delivery"] in ("failed", "unknown", "pending")
+            delivery = f" · delivery {run['delivery']}" if lost else ""
             session = f" · {run['session_id']}" if run["session_id"] else ""
-            typer.echo(f"{when}  {run['status']:<9} {text}{session}".rstrip())
+            typer.echo(f"{when}  {run['status']:<9} {text}{delivery}{session}".rstrip())

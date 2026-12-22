@@ -9,7 +9,9 @@ it works on something with several steps. The point is that it stays true:
   a cancelled, failed or stopped turn with items left -> `interrupted`;
 - the next turn clears a `completed` list (`cleared`) and tells the model
   about an `open` or `interrupted` one, so it reconciles it instead of
-  leaving a stale list on screen.
+  leaving a stale list on screen;
+- a turn a scheduled task started is not the user moving on: it may mark the
+  steps it did, and a list of its own lasts only while it runs.
 
 One row per session holds the current list (`session_checklists`); every
 change is also a turn event (`checklist.updated`), which is its history.
@@ -20,7 +22,7 @@ from __future__ import annotations
 import json
 import re
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from rinari.shared.clock import now_iso
@@ -122,10 +124,17 @@ class ChecklistService:
         self._lock = threading.Lock()
         # The turn each session is running now (set by the turn manager).
         self._current_turn: dict[str, str] = {}
+        # Sessions whose turn a scheduled task started, and the list of its own that turn
+        # keeps while the conversation's is still open: never stored, it goes with the turn.
+        self._scheduled: set[str] = set()
+        self._own: dict[str, Checklist] = {}
 
     # -- reads -----------------------------------------------------------------
 
     def get(self, session_id: str) -> Checklist | None:
+        return self._own.get(session_id) or self._stored(session_id)
+
+    def _stored(self, session_id: str) -> Checklist | None:
         row = self._ctx.db.query_one(
             "SELECT * FROM session_checklists WHERE session_id = ?", (session_id,)
         )
@@ -144,12 +153,18 @@ class ChecklistService:
         if not current.items:
             return None
         marks = {"pending": " ", "in_progress": "~", "completed": "x", "blocked": "!"}
+        left = "(interrupted)" if current.state == "interrupted" else "(unfinished)"
         lines = [
-            "Checklist left from an earlier turn "
-            + ("(interrupted)" if current.state == "interrupted" else "(unfinished)")
-            + ": reconcile it with checklist.update before continuing (mark what is "
-            "really done, update the rest), or clear it with items: [] if the user "
-            "moved on."
+            f"Checklist left from an earlier turn {left}: "
+            + (
+                "it is the user's, and a scheduled task started this turn. Leave it as it "
+                "is, unless the task is about these steps: then send the whole list with "
+                "checklist.update, marking only what it did."
+                if session_id in self._scheduled
+                else "reconcile it with checklist.update before continuing (mark what is "
+                "really done, update the rest), or clear it with items: [] if the user "
+                "moved on."
+            )
         ]
         for item in current.items:
             line = f"- [{marks[item['status']]}] {item['id']}: {item['content']}"
@@ -160,8 +175,10 @@ class ChecklistService:
 
     # -- writes ----------------------------------------------------------------
 
-    def begin_turn(self, session_id: str, turn_id: str) -> Checklist | None:
-        """A turn starts; returns the list if it changed.
+    def begin_turn(
+        self, session_id: str, turn_id: str, *, scheduled: bool = False
+    ) -> Checklist | None:
+        """A turn starts (`scheduled`: a scheduled task's); returns the list if it changed.
 
         A completed list is cleared. One left open or interrupted by an
         earlier turn stays as it is, and the model gets it to reconcile
@@ -172,6 +189,8 @@ class ChecklistService:
         """
         with self._lock:
             self._current_turn[session_id] = turn_id
+            self._own.pop(session_id, None)
+            (self._scheduled.add if scheduled else self._scheduled.discard)(session_id)
             current = self.get(session_id)
             if current is None:
                 return None
@@ -181,7 +200,20 @@ class ChecklistService:
 
     def end_turn(self, session_id: str) -> None:
         with self._lock:
+            self._put_back(session_id)  # a turn that ended without being settled
             self._current_turn.pop(session_id, None)
+            self._scheduled.discard(session_id)
+
+    def _put_back(self, session_id: str) -> Checklist | None:
+        """A scheduled turn with a list of its own is over: the conversation's is the
+        list again, as it was left, in a later revision than the ones shown since."""
+        own = self._own.pop(session_id, None)
+        stored = self._stored(session_id) if own is not None else None
+        if stored is None:
+            return None
+        return self._write(
+            session_id, stored.turn_id, replace(stored, revision=own.revision), state=stored.state
+        )
 
     def replace(
         self, session_id: str, items: Any, explanation: Any = ""
@@ -198,6 +230,21 @@ class ChecklistService:
                 item["status"] == "completed" for item in normalized
             )
             state = "completed" if finished else "active" if normalized else "cleared"
+            own = False
+            if session_id in self._scheduled and _left_open(current, turn_id):
+                # What a scheduled task does here closes none of the steps the user is
+                # waiting for, unless it says that it did that one (0.4.6).
+                sent = {(item["id"], item["content"]) for item in normalized}
+                if all((item["id"], item["content"]) in sent for item in _unfinished(current)):
+                    # Still the conversation's list: this turn's answer does not close it.
+                    turn_id = current.turn_id
+                    state = "completed" if finished else current.state
+                else:
+                    own = True
+                    warnings.append(
+                        "this list is the scheduled task's own: the conversation's "
+                        "unfinished steps are kept as they were and come back when it ends"
+                    )
             checklist = self._write(
                 session_id,
                 turn_id,
@@ -205,6 +252,7 @@ class ChecklistService:
                 state=state,
                 items=normalized,
                 explanation=note,
+                own=own,
             )
         return checklist, warnings
 
@@ -215,11 +263,12 @@ class ChecklistService:
         list when it changed, None when this turn never touched it.
         """
         with self._lock:
+            if session_id in self._own:
+                return self._put_back(session_id)
             current = self.get(session_id)
             if current is None or current.state != "active" or current.turn_id != turn_id:
                 return None
-            left = any(item["status"] != "completed" for item in current.items)
-            if not left:
+            if not _unfinished(current):
                 state = "completed"
             elif outcome == "completed":
                 state = "open"
@@ -313,12 +362,25 @@ class ChecklistService:
         state: str,
         items: list[dict[str, Any]] | None = None,
         explanation: str | None = None,
+        own: bool = False,
     ) -> Checklist:
         assert state in _STATES
         revision = (current.revision if current is not None else 0) + 1
         next_items = items if items is not None else list(current.items if current else ())
         note = explanation if explanation is not None else (current.explanation if current else "")
         now = now_iso(self._ctx.clock)
+        checklist = Checklist(
+            session_id=session_id,
+            turn_id=turn_id,
+            revision=revision,
+            state=state,
+            items=tuple(next_items),
+            explanation=note,
+            updated_at=now,
+        )
+        if own or session_id in self._own:
+            self._own[session_id] = checklist
+            return checklist
         self._ctx.db.execute(
             "INSERT INTO session_checklists "
             "(session_id, turn_id, revision, state, items_json, explanation, updated_at) "
@@ -337,15 +399,21 @@ class ChecklistService:
                 now,
             ),
         )
-        return Checklist(
-            session_id=session_id,
-            turn_id=turn_id,
-            revision=revision,
-            state=state,
-            items=tuple(next_items),
-            explanation=note,
-            updated_at=now,
-        )
+        return checklist
+
+
+def _unfinished(checklist: Checklist) -> list[dict[str, Any]]:
+    return [item for item in checklist.items if item["status"] != "completed"]
+
+
+def _left_open(checklist: Checklist | None, turn_id: str | None) -> bool:
+    """A list with steps to do that another turn left."""
+    return (
+        checklist is not None
+        and checklist.state in ("active", "open", "interrupted")
+        and checklist.turn_id != turn_id
+        and bool(_unfinished(checklist))
+    )
 
 
 def _from_row(row) -> Checklist:

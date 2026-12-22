@@ -1135,7 +1135,12 @@ delete/runs/run_now/grant`, events `schedule.changed`,
 (project or chat, mode, model, skills) on a local-time schedule (`once`,
 `interval` in minutes or seconds, from 5 s, `daily`, `weekly`). The serving
 Engine checks every 5 s; a run due while it was down still runs within 12 h and is
-recorded `skipped` after that, as is one whose previous run is still active.
+recorded `skipped` after that, as is one whose previous run is still active (a
+one-time task waits for it instead: it has no other time).
+Of the times a gap missed only the last one counts: how late it is, and the one
+run for all of them. A reminder is only a message: it is always delivered, and
+more than 5 minutes late its text starts with the time it was for (`[YYYY-MM-DD
+HH:MM] …`, local).
 An agent run is a turn in its own session ("⏰ name · date") with
 `origin.kind = "schedule"`. The task's `grants` ({capability, target?}) are
 seeded as session grants of that session: creating the task approves them.
@@ -1189,6 +1194,117 @@ its own (`turn.stopped`) ends `failed`, not `cancelled`, with the stop's
 `reason` (`loop`, `stagnation`, `emergency_limit`, `empty_response`), or
 `blocked` when an approval nobody answered came first; it takes the change of a
 watched folder, so the same change does not start it again.
+How a run ended and whether to tell it (`schedule_delivery_v1`, 0.4.6). Every
+run and `schedule.run.completed` carry `problem`: its end is something the
+owner has to hear of, also from a task whose `notify` is `problems`. It is
+true for `failed` and `blocked`, for work that did not run because it was too
+late (`skipped`, `missed`), and for a `completed` run whose result was not
+delivered: the work ran (`completed` keeps that meaning) and its `reason`
+says why nobody got it (`not delivered: …`), so such a run is never `quiet`.
+The event carries `scheduled_for` too, the time the run was planned for. A run
+in progress when the Engine stopped ends `failed` (`engine_restarted`) and its
+event is emitted once, on the next start.
+A result posted in its office that woke nobody (`not delivered: posted, but
+not woken: …`) is a problem only when it was for one teammate.
+What a run did and where its result got to are kept apart, and every run
+(`schedule.get/runs/run_now`, a task's `last_run`) carries both. What it did:
+`phases` (`turn`, `command` with its `exit_code`, `connector`, `flow`, each with
+its `status` and `reason`), `files` its turn changed or showed, `verification`
+(the Engine's own verdict, null when it checked nothing), `left` (what the
+answer says is still open) and `summary_cut`; `schedule.run.get {run_id}` gives
+the run with its whole `result {text, external, cut}`. A command that failed and
+whose output Rinari then looked into ends `completed` with both phases, `reason`
+`exit code N` and `problem`; a `flow` phase says how that flow goes now. Where it
+got to: `delivery` (`not_needed`, `pending`, `delivered`, `failed` or `unknown`,
+the worst of them) and `deliveries`, one per `destination`: a team's office, a
+teammate, or the connector of a rule that delivers. Each says its `attempts`, why
+it did not arrive and its `receipt`. `unknown` went out and got no answer; a
+completed run from before 0.4.6 with somewhere to go reads `unknown` too, with no
+`deliveries`: not confirmed. The event carries `delivery` when it is not
+`not_needed`. `schedule.delivery.retry {run_id, destination?, confirmed?}` sends
+the result the run kept again to where it failed, as it was planned then, and
+never does the work again: it answers `{run}` at once and
+`schedule.delivery.updated {task_id, run_id, status, reason, problem, delivery,
+deliveries}` says how it went. A run delivered at last is `completed` with no
+problem. One that may have arrived is refused (`SCHEDULE_DELIVERY_UNKNOWN`)
+unless `confirmed: true`: the owner looked and it is not there;
+`schedule.delivery.confirm {run_id, destination?}` is the other answer: it is
+there, nothing is sent. A run whose whole result was not kept refuses with
+`SCHEDULE_RESULT_NOT_KEPT`, one being delivered with `SCHEDULE_DELIVERY_ACTIVE`.
+The Engine never sends again on its own, except what it knows did not go out: at
+its next start, a result that was waiting when it stopped. A post cut there is
+looked for in the office first; a connector's is `unknown`.
+What is kept has its credentials hidden, also when it is sent again.
+What a task does in a conversation is not the owner asking
+(`schedule_continuity_v1`, 0.4.6). A harness note (`origin.source = "schedule"`)
+says which task sent the message, for its turn, for later ones and for a
+compaction's summary; the message is neither the conversation's goal, nor one of
+its constraints, nor its title. The owner's open steps stay as they are: the run
+may mark the ones it did (`checklist.update`) and its answer closes none; a list
+of its own shows while it runs, and at its end `checklist.updated` brings the
+owner's back, in a later revision. A task may go on from its last run
+(`use_last_result`, false by default, for a task that runs a turn): each run gets,
+after its prompt and as data, what the last one that went well made: its files,
+its answer and what it left open, at most 4000 characters, with no other model
+call. The message shown is the prompt alone (`display_message`). If that run had
+read something from outside, the new one starts with the guard for outside content on.
+When a task runs (`schedule_times_v1`, 0.4.6). A task that is on always has a
+next date: a cron for a day that does not exist (31 February) is refused when
+created or edited, as a one-time schedule in the past is, and one saved by an
+older version is off. `off_reason` says why a task does not run by itself:
+`never_runs` (its schedule matches no date), `time_passed` (its only time went
+by) or `paused` (switched off; `paused_by` says by whom when it was not the
+owner). It is null while the task is on. An interval counts from the time each
+run was planned for, not from when it was seen some seconds later, so it does
+not drift; after a long gap the task runs once and waits for its next time
+ahead.
+The Engine works its times out where they will run: a task gives `next_runs`,
+its next three (`{at, local}`, `local` by the clock of the Engine's machine with
+its distance from UTC then), the first of them `next_run_at`; both are empty while
+it is off. `schedule.list/get` give the `timezone {name, utc_offset}` every
+schedule is in (`name` is what that system displays, not an IANA name: show it, do
+not look it up), and `schedule.preview {schedule}` → `{schedule, description,
+next_runs, timezone}` does it for one that is being written, or refuses it with the
+reason that saving it would. Beside `last_run` (the newest, a skipped one too) a
+task gives its `active_run` (`queued`, `running` or `needs_you`, however many were
+skipped since) and its `last_result_run`, the last that did something and ended.
+A time runs once: a one-time task that ran has no other, and after the system's time
+zone moves, a daily or cron time that already ran is not run again by the same clock
+time. A next time further off than the schedule could give from now (the system's
+clock was far ahead once, by more than two days) is worked out again.
+`schedule.run_now {task_id}` is «Test now» for a saved task: it runs, for real and
+now, with what the task has (its permissions, its destinations), also when it is
+off, its folder has not changed, its rule reached `max_per_day` or Presencia is
+off. It moves nothing: `next_run_at` stays, and it does not count for `max_per_day`.
+It answers the run as it is by then: `running`, `queued` (its conversation is
+busy), `completed` (a reminder) or `failed` with its `reason`; with one in progress
+it is refused (`SCHEDULE_RUN_ACTIVE`). `schedule.rehearse` is not a run: it reads
+with the first tool of a rule and sends nothing.
+The history of a task (`schedule_history_v1`, 0.4.6). Its times skipped one after
+the other for the same reason, when that is no problem (nothing new, the run before
+still in progress), are one run, the last of them: `times` says how many and `since`
+from when. A run that comes after times that passed with nothing open to run them
+says how many in `missed` (its event too), a run skipped as `missed` counting itself.
+`waits` and `waited_s` are how often and how long it waited for a permission. The
+last 200 runs of a task are kept. Of the older ones, those in progress, the last 200
+that ended in a problem the owner has not seen (`unseen`), those with a result still on
+its way, the last that did something and the last 20 that went well; the rest go,
+with the result they kept. The whole result of the last 10 runs that ended in a
+problem is kept; of an older one without destinations, its start and its end (its
+`result` says `cut`). Reading the runs is not seeing them: `schedule.seen
+{task_id}` (or `{run_id}`, for one) → `{task}` is a client saying that the owner was
+shown how they ended. A reminder told late, because nothing was open at its time, is
+no problem and reads `unseen: true` too, so a client that starts slowly can still show
+it. Until then the task counts its problems in `unseen_problems`, and
+`schedule.changed` with `change: "seen"` tells the other clients. A run from before
+0.4.6 reads `unseen: false`: whether it was seen is not known, so one that ended in a
+problem is kept too, until then. `schedule.runs {task_id, limit?, cursor?}` → `{runs,
+next_cursor}` goes back to the first one there is (`next_cursor` null at the end). A
+result kept beside its run goes when the conversation it was made in is deleted.
+`schedule.get` gives in `stats` how the last 200 went, in numbers only: how each
+ended, `missed`, `overlaps`, `skipped_other`, the delay they really began with, how
+long they took and waited for a permission, and how many `deliveries` are pending,
+failed, unknown or `repeated` (tried more than once).
 Rinari Agency audit (`agency_audit_v1`, 2026-10-21). A chain of work stops
 at 8 hops (D-31; 5 mentions per message, 20 deliveries per chain). Whatever
 stops it (`too_many_hops`, `too_many_mentions`, `too_many_deliveries`,
@@ -1278,7 +1394,7 @@ team_id}` / `{kind: "agent", agent_id, team_id}`: a completed run's result
 (the final answer, the reminder or the connector's result) is posted in that
 office as the agent, mentioning only the teammate for `agent`; a failed
 delivery is the run's `reason` (`not delivered: …`; of the mentions that woke
-nobody, the first ones and `+N` for the rest). `schedule.propose`
+nobody, the first ones and `+N` for the rest) and a `problem`. `schedule.propose`
 takes `deliver_to` with names. An agent's direct chat has `office.say {team,
 text}` for the offices of its teams, and `teams.list` says which are `yours`.
 `agency.templates.list {language?}` → `{templates: [{id, language,
@@ -3271,15 +3387,26 @@ rinari schedule list
 rinari schedule add NAME --prompt TEXT (--at YYYY-MM-DDTHH:MM | --every MIN | --daily HH:MM | --weekly DAYS@HH:MM)
                     [--reminder] [--project ID] [--mode plan|build|review]
                     [--permission read-only|workspace|full-access] [--model ALIAS] [--allow CAPABILITY]...
+                    [--use-last-result]
 rinari schedule enable|disable|remove ID
 rinari schedule runs ID [--limit N]
 ```
 
+`list` says whether a task has a run in progress or how its last one ended (one
+that was skipped only when there was no other), and why a task that is off does
+not run when nobody paused it (its time passed, or its schedule has no date);
+`enable` refuses those. `runs` says
+beside each run when its result did not get where it had to go (`delivery
+failed`) or it is not known (`delivery unknown`), how many times in a row it was
+skipped for the same reason, and how many of its times had passed with nothing open
+to run them. How a task's runs go, in numbers: `rinari metrics schedules`.
 Tasks run in the desktop app's Engine (open or in the system tray), not in
 this command. `--allow` approves a capability in advance for every run;
 anything else a run needs asks in the app. Days of `--weekly` are 0 (Monday)
 to 6. Switching a task back on counts from now: missed runs are not caught up.
-Without `--permission` a run starts in its project's default mode.
+Without `--permission` a run starts in its project's default mode. With
+`--use-last-result` each run is given what the last one made, to compare or to go
+on where it left.
 
 ---
 
@@ -3559,7 +3686,13 @@ metrics agents
 metrics cost
 metrics latency
 metrics success
+metrics schedules
 ```
+
+`schedules` is of the last runs of each scheduled task, by its id: how they ended,
+the delay they really began with, missed times, overlaps, how long they took and
+waited for a permission, and the deliveries that are pending, failed, unknown or
+were tried again. No name, prompt or result.
 
 Examples:
 
@@ -5343,6 +5476,9 @@ card per turn (`checklist:{turn_id}`). The engine keeps it true:
   stays as it is (0.4.6: no longer made active again) until the model updates
   it with `checklist.update`, which makes it that turn's list, so a turn about
   something else neither takes it nor closes it;
+- a turn a scheduled task started keeps an open list as it was: it may mark the
+  steps it did, and a list of its own lasts only while it runs
+  (`schedule_continuity_v1`);
 - compaction keeps the items in the compact state's task lists.
 
 `session.checklist.get {session_id}` → `{checklist|null}` (null once cleared).

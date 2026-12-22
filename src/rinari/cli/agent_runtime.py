@@ -959,6 +959,26 @@ def _clock_note(services: ServiceContainer) -> ChatMessage:
     )
 
 
+def _schedule_note(session: AgentSession) -> ChatMessage | None:
+    """Who sent this turn's message, when it was a scheduled task.
+
+    It travels as the user's. In a conversation it comes after what they asked for,
+    so it was taken for their latest request, and its answer for the end of theirs
+    (0.4.6). Saved after the message, it also tells later turns and a summary.
+    """
+    origin = session.context.pending_origin or {}
+    if origin.get("kind") != "schedule":
+        return None
+    name = origin.get("task_name") or (session.record.brief or {}).get("title") or ""
+    text = f"A scheduled task sent the message above («{name}»): the user did not write it now."
+    if origin.get("target") == "this_conversation":
+        text += (
+            " Do what it asks and only that: it neither answers nor closes what the user "
+            "asked for in this conversation."
+        )
+    return ChatMessage.harness(text, "schedule")
+
+
 #: The owner's chats, by the name the model reads.
 _CHAT_WINDOWS = {"telegram": "Telegram", "whatsapp": "WhatsApp", "discord": "Discord"}
 
@@ -3494,6 +3514,10 @@ def _run_turn_unlocked(
     session.next_turn_tools = ()
     notes = [_clock_note(services)]
     with contextlib.suppress(Exception):
+        sender = _schedule_note(session)
+        if sender is not None:
+            notes.append(sender)
+    with contextlib.suppress(Exception):
         where = _window_note(session, memory_origin)
         if where is not None:
             notes.append(where)
@@ -3622,8 +3646,11 @@ def _run_turn_unlocked(
     session_id_for_title = session.record.id
     # Read now: by the time the thread runs, the turn has stored this message.
     had_messages = bool(services.ctx.message_repo.list(session_id_for_title))
+    scheduled = (session.context.pending_origin or {}).get("kind") == "schedule"
 
     def name_in_background() -> None:
+        if scheduled:
+            return  # what a scheduled task sends is not what the conversation is about
         try:
             services.sessions.name_from_first_message(
                 session_id_for_title,

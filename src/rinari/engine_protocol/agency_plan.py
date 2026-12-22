@@ -48,6 +48,7 @@ from rinari.engine_protocol.errors import INVALID_PARAMS, EngineProtocolError
 from rinari.engine_protocol.messages import event
 from rinari.mcp.config import AUTH_OAUTH, draft_from_row
 from rinari.mcp.service import STATUS_CONNECTED, STATUS_IDLE
+from rinari.schedule.service import ScheduledTaskError
 from rinari.shared.errors import NotFoundError
 
 if TYPE_CHECKING:
@@ -627,9 +628,19 @@ class AgencyPlanner:
                 held = PAUSED_BY_TEAM_STOP
             elif task.get("agent_id") and board._team_halted(team["id"]):
                 held = PAUSED_BY_STOP  # «Detener a todos» holds the rules of agents
-            self._services.ctx.schedule_repo.set_enabled(
-                task["id"], held is None, now, paused_by=held
-            )
+            repo = self._services.ctx.schedule_repo
+            if held is not None:
+                repo.set_enabled(task["id"], False, now, paused_by=held)
+            else:
+                try:
+                    # From now, not from the date it had while it was held.
+                    self._services.schedules.update(task["id"], {"enabled": True})
+                except KeyError:
+                    continue  # removed meanwhile
+                except ScheduledTaskError:
+                    # Its one time came while it was held, or it no longer validates. As
+                    # with the app closed: it runs late, or it is told that it did not.
+                    repo.set_enabled(task["id"], True, now)
             self._turns.emit_external(
                 event("schedule.changed", {"task_id": task["id"], "change": "updated"})
             )
