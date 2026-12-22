@@ -14,6 +14,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from rinari.schedule import record as records
 from rinari.schedule.rules import (
     Schedule,
     ScheduleError,
@@ -229,6 +230,7 @@ class ScheduleService:
         agent_exists: Callable[[str], bool] = lambda agent_id: True,
         session_exists: Callable[[str], bool] = lambda session_id: True,
         project_name: Callable[[str], str | None] = lambda project_id: None,
+        flow_status: Callable[[str], str | None] = lambda flow_run_id: None,
     ) -> None:
         self._repo = repo
         self._clock = clock
@@ -239,6 +241,7 @@ class ScheduleService:
         self._agent_exists = agent_exists
         self._session_exists = session_exists
         self._project_name = project_name
+        self._flow_status = flow_status
         # Set by the Engine server: a validated proposal becomes the
         # `schedule.proposed` event the desktop shows as a card.
         self.on_proposed: Callable[[dict[str, Any]], None] | None = None
@@ -439,8 +442,24 @@ class ScheduleService:
             "enabled": enabled,
             "off_reason": None if enabled else self._off_reason(schedule),
             "description": describe(schedule),
-            "last_run": self._repo.last_run(task["id"]),
+            "last_run": next(iter(self._runs(task, self._repo.runs(task["id"], limit=1))), None),
         }
+
+    def runs(self, task_id: str, limit: int = 50) -> list[dict[str, Any]]:
+        """A task's runs as clients read them, the newest first."""
+        return self._runs(self._repo.get(task_id), self._repo.runs(task_id, limit=limit))
+
+    def run(self, run_id: str) -> dict[str, Any]:
+        run = self._repo.run(run_id)
+        if run is None:
+            raise KeyError(run_id)
+        return self._runs(self._repo.get(run["task_id"]), [run])[0]
+
+    def _runs(
+        self, task: dict[str, Any] | None, runs: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        sent = self._repo.deliveries_of([run["id"] for run in runs])
+        return [records.view(run, task, sent.get(run["id"], []), self._flow_status) for run in runs]
 
     def _off_reason(self, schedule: Schedule) -> str:
         """Why a task that is off does not run: no date matches its schedule, its only

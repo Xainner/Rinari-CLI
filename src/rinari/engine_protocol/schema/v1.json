@@ -40,6 +40,9 @@
     "queuedPromptEntry",
     "scheduledTask",
     "scheduledRun",
+    "scheduledPhase",
+    "scheduledFile",
+    "scheduledDelivery",
     "browserTarget",
     "browserContext",
     "browserControl",
@@ -700,6 +703,9 @@
         "schedule.run_now",
         "schedule.grant",
         "schedule.rehearse",
+        "schedule.run.get",
+        "schedule.delivery.retry",
+        "schedule.delivery.confirm",
         "agency.agent.list",
         "agency.agent.get",
         "agency.agent.create",
@@ -915,6 +921,7 @@
         "schedule.run.started",
         "schedule.run.needs_you",
         "schedule.run.completed",
+        "schedule.delivery.updated",
         "schedule.proposed",
         "steer.applied",
         "session.child.updated",
@@ -3227,6 +3234,265 @@
         "problem": {
           "type": "boolean",
           "description": "schedule_delivery_v1: its end is something the owner has to hear of, also from a task that tells only problems. A completed run whose result was not delivered is one."
+        },
+        "phases": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/scheduledPhase"
+          },
+          "description": "schedule_delivery_v1: what it went through, in order. Empty for a reminder and for a run from before 0.4.6."
+        },
+        "summary_cut": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "schedule_delivery_v1: summary is only a part; schedule.run.get gives the whole. Null in a run from before 0.4.6: not known."
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/scheduledFile"
+          },
+          "description": "schedule_delivery_v1: what its turn changed or showed, as the Engine saw it (at most 50; files_total says how many)."
+        },
+        "files_total": {
+          "type": "integer"
+        },
+        "verification": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "schedule_delivery_v1: the Engine's own verdict on the work of its turn, null when it checked nothing. Never what the answer claims.",
+          "properties": {
+            "outcome": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "reasons": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "left": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "what": {
+                "type": "string"
+              },
+              "why": {
+                "type": "string"
+              }
+            }
+          },
+          "description": "schedule_delivery_v1: what its answer says is still open. Not empty: a partial result."
+        },
+        "delivery": {
+          "type": "string",
+          "enum": [
+            "not_needed",
+            "pending",
+            "delivered",
+            "failed",
+            "unknown"
+          ],
+          "description": "schedule_delivery_v1: how its result got where it had to go, the worst of its deliveries. unknown: it went out and no answer came back, or the run is from before 0.4.6 and did not write it down (not confirmed). not_needed: it had nowhere to go, or there was no result."
+        },
+        "deliveries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/scheduledDelivery"
+          },
+          "description": "schedule_delivery_v1: one per destination. Empty for a run from before 0.4.6."
+        }
+      }
+    },
+    "scheduledPhase": {
+      "type": "object",
+      "description": "schedule_delivery_v1: a step of a scheduled run: the turn, the command, the connector call or the flow it started.",
+      "required": [
+        "kind",
+        "status"
+      ],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "turn",
+            "command",
+            "connector",
+            "flow"
+          ]
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "running",
+            "completed",
+            "failed",
+            "cancelled",
+            "blocked",
+            "skipped",
+            "started"
+          ],
+          "description": "started: a flow that was started and is no longer there to say how it went. A flow's phase says how the flow goes now, after its scheduled run ended."
+        },
+        "reason": {
+          "type": "string"
+        },
+        "started_at": {
+          "type": "number"
+        },
+        "finished_at": {
+          "type": "number"
+        },
+        "exit_code": {
+          "type": "integer"
+        },
+        "duration_s": {
+          "type": "number"
+        },
+        "summary": {
+          "type": "string",
+          "description": "The end of what a command or a connector said, when a turn worked on it after."
+        },
+        "server": {
+          "type": "string"
+        },
+        "tool": {
+          "type": "string"
+        },
+        "team_id": {
+          "type": "string"
+        },
+        "flow_id": {
+          "type": "string"
+        },
+        "flow_run_id": {
+          "type": "string"
+        }
+      }
+    },
+    "scheduledFile": {
+      "type": "object",
+      "description": "schedule_delivery_v1: a file a scheduled run's turn changed or showed.",
+      "required": [
+        "path",
+        "shown"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Absolute path, or the address of a page."
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "change": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "created",
+            "modified",
+            "deleted",
+            "renamed",
+            null
+          ]
+        },
+        "shown": {
+          "type": "boolean",
+          "description": "It was presented to the owner (file.presented)."
+        },
+        "uri": {
+          "type": "string",
+          "description": "artifact:// address of a saved output."
+        }
+      }
+    },
+    "scheduledDelivery": {
+      "type": "object",
+      "description": "schedule_delivery_v1: a run's result on its way to one destination.",
+      "required": [
+        "destination",
+        "kind",
+        "status",
+        "attempts"
+      ],
+      "properties": {
+        "destination": {
+          "type": "string",
+          "description": "Its name within the run, the same in every attempt: what schedule.delivery.retry and schedule.delivery.confirm take."
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "office",
+            "agent",
+            "connector"
+          ]
+        },
+        "team_id": {
+          "type": "string"
+        },
+        "agent_id": {
+          "type": "string"
+        },
+        "server": {
+          "type": "string"
+        },
+        "tool": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "pending",
+            "delivered",
+            "failed",
+            "unknown"
+          ]
+        },
+        "attempts": {
+          "type": "integer"
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Why it did not arrive, or that it was posted and woke nobody."
+        },
+        "receipt": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "What says it arrived: the office message's id, what the connector answered (data from outside), or `owner` when the owner said so."
+        },
+        "attempted_at": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "delivered_at": {
+          "type": [
+            "number",
+            "null"
+          ]
         }
       }
     },

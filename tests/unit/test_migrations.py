@@ -21,6 +21,8 @@ TABLES_AFTER_MIGRATIONS = {
     "skill_records",
     "scheduled_tasks",
     "scheduled_runs",
+    "scheduled_results",
+    "scheduled_deliveries",
     "providers",
     "provider_credentials_metadata",
     "retained_credentials",
@@ -196,6 +198,7 @@ def test_migrate_fresh_database_applies_all(db):
         82,
         83,
         88,
+        89,
     ]
     assert _table_names(db) == TABLES_AFTER_MIGRATIONS
 
@@ -204,7 +207,7 @@ def test_migrate_is_idempotent(db):
     runner = MigrationRunner(db, FakeClock())
     runner.migrate()
     assert runner.migrate() == []
-    assert runner.current_version() == 88
+    assert runner.current_version() == 89
 
 
 def _previous_home_migrations(tmp_path: Path, upto: int) -> Path:
@@ -405,6 +408,7 @@ def test_a_home_migrated_by_the_voice_branch_gets_the_missing_migrations(db, tmp
         82,
         83,
         88,
+        89,
     ]
     columns = {row["name"] for row in db.query("PRAGMA table_info(sessions)")}
     assert "pinned_at" in columns
@@ -468,6 +472,7 @@ def test_a_home_that_applied_the_old_numbers_is_not_migrated_twice(db, tmp_path)
         82,
         83,
         88,
+        89,
     ]
     recorded = {row["version"]: row["name"] for row in db.query("SELECT * FROM schema_migrations")}
     assert recorded[38] == "0038_session_pins" and recorded[40] == "0040_scheduled_tasks"
@@ -553,6 +558,7 @@ def test_stored_runtime_notes_are_marked_as_harness_not_as_the_owner(db, tmp_pat
         82,
         83,
         88,
+        89,
     ]
     origins = {m.id: m.origin for m in SessionMessageRepository(db).list("ses_h")}
     assert origins == {
@@ -716,7 +722,7 @@ def test_lineage_is_filled_for_forks_notes_and_scheduled_runs(db, tmp_path):
         "VALUES ('run_1', 'tsk_1', 'done', 'schedule', 'ses_run')"
     )
 
-    assert MigrationRunner(db, FakeClock()).migrate() == [*range(53, 84), 88]
+    assert MigrationRunner(db, FakeClock()).migrate() == [*range(53, 84), 88, 89]
     repo = SessionRepository(db)
     fork, note, run, plain = (repo.get(i) for i in ("ses_fork", "ses_note", "ses_run", "ses_plain"))
     assert (fork.parent_session_id, fork.lineage_kind) == ("ses_mother", "fork")
@@ -846,8 +852,9 @@ def test_scheduled_runs_from_before_say_which_ends_were_a_problem(db, tmp_path):
         "run_blocked",
         "run_lost",
     }
-    # What each run said stays as it was.
+    # What each run said stays as it was, and what it did not write down is not known (0089).
     assert {run_id: (run["status"], run["reason"]) for run_id, run in runs.items()} == ends
+    assert all(run["record"] is None for run in runs.values())
 
 
 def test_a_task_saved_as_on_without_a_next_date_is_off(db, tmp_path):

@@ -37,10 +37,13 @@ from rinari.engine_protocol.errors import INVALID_PARAMS, TURN_RUNNING, EnginePr
 from rinari.engine_protocol.errors import PRESENCE_OFF as PRESENCE_OFF_CODE
 from rinari.engine_protocol.messages import event
 from rinari.policy.approvals import ApprovalGrant, GrantScope
+from rinari.schedule import record as records
+from rinari.schedule.record import NOT_DELIVERED, POSTED
 from rinari.schedule.rules import CATCH_UP_WINDOW_S, SCHEDULER_TICK_S
 from rinari.schedule.service import MAX_PER_DAY, RESULT_PLACEHOLDER, ScheduledTaskError
 from rinari.shared.copies import COPIES_DIR
 from rinari.shared.errors import NotFoundError
+from rinari.shared.redaction import redact_text
 
 if TYPE_CHECKING:
     from rinari.engine_protocol.server import EngineServer
@@ -62,12 +65,8 @@ ENGINE_RESTARTED = "engine_restarted"
 CONVERSATION_DELETED = "conversation_deleted"
 #: Why a run in Presencia's conversation did not run: the owner turned her off.
 PRESENCE_OFF = "presence_off"
-#: The reason of a run that did its work and whose result did not reach its
-#: office or teammate; and what follows when it is there, but woke nobody.
-NOT_DELIVERED = "not delivered: "
-POSTED = "posted, but not woken: "
 #: Ends the owner hears of when a task tells only problems. A run that ended well
-#: and could not deliver its result is one too (`_finish`), and work that did not
+#: and could not deliver its result is one too (`_told`), and work that did not
 #: run because it was too late.
 PROBLEMS = ("failed", "blocked")
 MISSED = "missed"
@@ -82,6 +81,23 @@ _TERMINAL = {
 }
 #: A run's row already says how it ended: a turn that starts for it must not run.
 _ENDED = ("completed", "failed", "cancelled", "blocked", "skipped")
+#: What a run's turn says of what it leaves (`records.notice`).
+_LEAVES = (
+    "turn.changes.completed",
+    "file.presented",
+    "verification.completed",
+    "model.content.completed",
+)
+#: The events of a run's turn that say something of the run.
+_FOLLOWED = {
+    *_TERMINAL,
+    *_LEAVES,
+    "approval.requested",
+    "approval.resolved",
+    "approval.expired",
+}
+#: How much of a connector's answer to a delivery is kept as its receipt.
+RECEIPT_CHARS = 300
 
 
 def _command_refused(spec: dict[str, Any], cwd: str) -> str | None:
@@ -118,6 +134,8 @@ class ScheduleRunner:
         self._admitted_runs: dict[str, str] = {}
         # run_id -> {approval_id: what it wants}: the approvals it waits for.
         self._asked: dict[str, dict[str, str]] = {}
+        # run_id -> what its turn left so far (files, checks, what is still open).
+        self._facts: dict[str, dict[str, Any]] = {}
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._recovered = False
@@ -207,8 +225,22 @@ class ScheduleRunner:
                 self._repo.save_run(
                     run["id"], status="failed", finished_at=now, reason=ENGINE_RESTARTED
                 )
+            elif (run["record"] or {}).get("work"):
+                # Its work was over: only its result was on its way.
+                self._apart(self._resume, task, run["id"])
             else:
                 self._finish(task, run["id"], "failed", reason=ENGINE_RESTARTED)
+        for run_id in {row["run_id"] for row in self._repo.pending_deliveries()}:
+            # Sent again by the owner when the Engine stopped.
+            run = self._repo.run(run_id)
+            task = self._repo.get(run["task_id"]) if run else None
+            if run is not None and task is not None and run["status"] in _ENDED:
+                self._apart(self._resume, task, run_id)
+
+    @staticmethod
+    def _apart(work: Any, *args: Any) -> None:
+        """Do what may wait for an answer from outside without keeping the clock waiting."""
+        threading.Thread(target=work, args=args, name="rinari-scheduled-send", daemon=True).start()
 
     def _requeue(self, run: dict[str, Any], now: float) -> None:
         task = self._repo.get(run["task_id"])
@@ -339,6 +371,7 @@ class ScheduleRunner:
             finished_at=self._clock.now(),
             reason=reason,
             problem=problem,
+            record={},
         )
         self._emit(
             "schedule.run.completed",
@@ -364,7 +397,7 @@ class ScheduleRunner:
                     "SCHEDULE_RUN_ACTIVE", "This task already has a run in progress."
                 )
             run_id = self._run(task, trigger="manual", scheduled_for=None)
-        return {"run": self._repo.run(run_id)}
+        return {"run": self.tasks.run(run_id)}
 
     def _unchanged(self, task: dict[str, Any]) -> tuple[str | None, str | None]:
         """A watched folder that did not change since the last check: why it is skipped.
@@ -498,11 +531,12 @@ class ScheduleRunner:
         if task.get("target") == "this_conversation":
             self._start_or_queue(task, run_id, trigger=trigger)
             return run_id
+        self._phase(run_id, "turn")
         try:
             session_id, turn_id = self._start_agent_run(task, run_id, started)
         except Exception as exc:
             message = getattr(exc, "message", None) or str(exc)
-            self._finish(task, run_id, "failed", reason=message[:500])
+            self._finish(task, run_id, "failed", reason=message)
             return run_id
         self._repo.save_run(run_id, session_id=session_id, turn_id=turn_id)
         self._emit("schedule.run.started", task, run_id, session_id=session_id)
@@ -555,6 +589,7 @@ class ScheduleRunner:
         if not busy:
             with self._lock:
                 self._live[session_id] = run_id
+            self._phase(run_id, "turn")
             try:
                 started = self._turns.start_turn(
                     session_id, task["prompt"], memory_origin="automation", origin=origin
@@ -567,7 +602,7 @@ class ScheduleRunner:
                     self._finish(task, run_id, "blocked", reason=PRESENCE_OFF)
                     return
                 if exc.code != TURN_RUNNING:
-                    self._finish(task, run_id, "failed", reason=str(exc.message)[:500])
+                    self._finish(task, run_id, "failed", reason=str(exc.message))
                     return
             else:
                 self._repo.save_run(
@@ -581,13 +616,15 @@ class ScheduleRunner:
                 return
         # Queued before it is in the queue: a turn ending in between starts it at
         # once, and its `turn.started` must find it waiting (`_observe`).
-        self._repo.save_run(run_id, status="queued", session_id=session_id, started_at=None)
+        self._repo.save_run(
+            run_id, status="queued", session_id=session_id, started_at=None, record={"phases": []}
+        )
         try:
             self._turns.queue_add(
                 session_id, task["prompt"], origin=origin, memory_origin="automation"
             )
         except EngineProtocolError as exc:
-            self._finish(task, run_id, "failed", reason=str(exc.message)[:500])
+            self._finish(task, run_id, "failed", reason=str(exc.message))
             return
         # The turn it waited for may have ended before it was in the queue.
         self._turns.kick_queue(session_id)
@@ -611,32 +648,49 @@ class ScheduleRunner:
         output to a turn of Rinari, with the task's prompt as the question.
         """
         spec = task.get("command") or {}
+        self._phase(run_id, "command")
         cwd = self._command_cwd(task, spec)
         refused = _command_refused(spec, cwd)
         if refused:
             # M-7: what permissions never allow does not run on a schedule either.
-            self._finish(task, run_id, "failed", reason=refused[:500])
+            self._finish(task, run_id, "failed", reason=refused)
             return
         try:
             outcome = run_scheduled_command(spec, cwd)
         except Exception as exc:  # never a silent failure
             outcome = {"exit_code": None, "output": "", "error": str(exc)[:500], "duration_s": 0.0}
         failed = outcome["exit_code"] != 0
-        summary = (outcome["output"] or "")[-SUMMARY_CHARS * 4 :]
+        # Hidden before it is cut: half a credential is not recognised as one.
+        output = redact_text(outcome["output"] or "")
+        summary = output[-SUMMARY_CHARS * 4 :]
         reason = (
             outcome.get("error") or (f"exit code {outcome['exit_code']}" if failed else "") or None
         )
-        if spec.get("on_result") == "agent":
+        asks = spec.get("on_result") == "agent"
+        self._phase(
+            run_id,
+            "command",
+            "failed" if failed else "completed",
+            exit_code=outcome["exit_code"],
+            duration_s=outcome["duration_s"],
+            reason=reason,
+            # The run's own summary will be what Rinari made of it.
+            summary=summary if asks else None,
+        )
+        if asks:
             prompt = command_agent_prompt(task, spec, outcome)
+            # Before its turn starts: one that ends at once writes its own summary.
+            self._repo.save_run(run_id, summary=summary)
+            self._phase(run_id, "turn")
             try:
                 session_id, turn_id = self._start_agent_run(
                     {**task, "kind": "agent", "prompt": prompt}, run_id, started
                 )
             except Exception as exc:
                 message = getattr(exc, "message", None) or str(exc)
-                self._finish(task, run_id, "failed", summary=summary, reason=message[:500])
+                self._finish(task, run_id, "failed", summary=summary, reason=message)
                 return
-            self._repo.save_run(run_id, session_id=session_id, turn_id=turn_id, summary=summary)
+            self._repo.save_run(run_id, session_id=session_id, turn_id=turn_id)
             self._emit("schedule.run.started", task, run_id, session_id=session_id)
             return
         quiet = spec.get("on_result") == "nothing" or not failed
@@ -647,6 +701,7 @@ class ScheduleRunner:
             summary=summary,
             reason=reason,
             quiet=True if quiet else None,
+            result=output,
         )
 
     def _run_flow(self, task: dict[str, Any], run_id: str) -> None:
@@ -660,6 +715,8 @@ class ScheduleRunner:
         from rinari.agency import AgencyError
 
         spec = task.get("flow") or {}
+        where = {"team_id": spec.get("team_id"), "flow_id": spec.get("flow_id")}
+        self._phase(run_id, "flow", **where)
         board = getattr(self._services.teams, "board", None)
         try:
             if board is None:
@@ -667,12 +724,13 @@ class ScheduleRunner:
             team = self._services.teams.get(spec.get("team_id"))
             run = board.work.start(team, spec.get("flow_id"), spec.get("input") or "")
         except (AgencyError, LookupError) as exc:
-            self._finish(task, run_id, "failed", reason=str(exc)[:500])
+            self._finish(task, run_id, "failed", reason=str(exc))
             return
         except Exception as exc:  # never a silent failure
             message = getattr(exc, "message", None) or str(exc)
-            self._finish(task, run_id, "failed", reason=message[:500])
+            self._finish(task, run_id, "failed", reason=message)
             return
+        self._phase(run_id, "flow", "started", flow_run_id=run["id"])
         flow = board.work.flow_name(run.get("flow_id"))
         self._finish(
             task, run_id, "completed", summary=f"Started the flow «{flow}» (run {run['id']})."
@@ -688,6 +746,7 @@ class ScheduleRunner:
         «nothing new» (skipped, quiet); past `max_per_day`, it waits.
         """
         spec = task.get("tool") or {}
+        self._phase(run_id, "connector", server=spec.get("server"), tool=spec.get("tool"))
         try:
             allowed, agent_id = self._rule_scope(task)
             limit = spec.get("max_per_day")
@@ -695,6 +754,14 @@ class ScheduleRunner:
                 self._finish(task, run_id, "skipped", reason=DAILY_LIMIT, quiet=True)
                 return
             text = self._call_rule_tool(spec, allowed, agent_id)
+            on_result = spec.get("on_result") or "notify"
+            summary = redact_text(text)[-SUMMARY_CHARS * 4 :]
+            self._phase(
+                run_id,
+                "connector",
+                "completed",
+                summary=summary if on_result == "agent" else None,
+            )
             if not text.strip():
                 self._finish(task, run_id, "skipped", reason="nothing new", quiet=True)
                 return
@@ -702,29 +769,12 @@ class ScheduleRunner:
             if wanted and wanted.casefold() not in text.casefold():
                 self._finish(task, run_id, "skipped", reason="condition not met", quiet=True)
                 return
-            summary = text[-SUMMARY_CHARS * 4 :]
-            on_result = spec.get("on_result") or "notify"
-            if on_result == "deliver":
-                deliver = spec["deliver"]
-                self._call_rule_tool(
-                    {**deliver, "arguments": fill_result(deliver.get("arguments") or {}, text)},
-                    allowed,
-                    agent_id,
-                )
-                self._finish(
-                    task,
-                    run_id,
-                    "completed",
-                    summary=summary,
-                    quiet=True,
-                    deliver_text=text,
-                    deliver_external=True,
-                )
-                return
             if on_result == "agent":
                 from rinari.policy.mcp_tools import mcp_origin
 
                 prompt = tool_agent_prompt(task, spec, text)
+                self._repo.save_run(run_id, summary=summary)
+                self._phase(run_id, "turn")
                 # The connector's result is in the prompt: the turn starts with
                 # the external-content guard on, and whatever it hands on (an
                 # errand to a team) keeps the mark (#75).
@@ -734,7 +784,7 @@ class ScheduleRunner:
                     started,
                     external_source=mcp_origin(str(spec.get("server") or "*")),
                 )
-                self._repo.save_run(run_id, session_id=session_id, turn_id=turn_id, summary=summary)
+                self._repo.save_run(run_id, session_id=session_id, turn_id=turn_id)
                 self._emit("schedule.run.started", task, run_id, session_id=session_id)
                 return
             self._finish(
@@ -742,16 +792,17 @@ class ScheduleRunner:
                 run_id,
                 "completed",
                 summary=summary,
-                quiet=True if on_result == "nothing" else None,
+                # Delivered elsewhere («deliver»), it is not told here too.
+                quiet=True if on_result in ("nothing", "deliver") else None,
                 # What a connector returned is content from outside the machine.
-                deliver_text=text,
-                deliver_external=True,
+                result=text,
+                external=True,
             )
         except RuleBlockedError as exc:
-            self._finish(task, run_id, "blocked", reason=str(exc)[:500])
+            self._finish(task, run_id, "blocked", reason=str(exc))
         except Exception as exc:  # never a silent failure
             message = getattr(exc, "message", None) or str(exc)
-            self._finish(task, run_id, "failed", reason=message[:500])
+            self._finish(task, run_id, "failed", reason=message)
 
     def rehearse(self, params: dict[str, Any]) -> dict[str, Any]:
         """«Probar» a proposed rule before turning it on (Agency 10.1.3).
@@ -966,32 +1017,93 @@ class ScheduleRunner:
             raise RuleBlockedError("Its agent was archived.")
         return agent
 
+    def _phase(self, run_id: str, kind: str, status: str = "running", **facts: Any) -> None:
+        """A step of a run began (or ended, saying how): kept as it happens."""
+        at = self._clock.now()
+        self._repo.note(run_id, lambda record: records.phase(record, kind, status, at, **facts))
+
     def _finish(
         self,
         task: dict[str, Any],
         run_id: str,
         status: str,
         quiet: bool | None = None,
-        deliver_text: str | None = None,
-        deliver_external: bool = False,
+        result: str | None = None,
+        external: bool = False,
         again: bool = True,
         **fields: Any,
     ) -> None:
+        """A run's work is over, and `status` is how. What it made then goes where its task
+        says; how that went is told beside it, and never makes the work run again.
+
+        `result` is the whole of what it made, when `summary` is only a part."""
+        at = self._clock.now()
+        made = result if result is not None else fields.get("summary") or ""
+        # What stays in the database keeps no credential, whoever said it.
+        text = redact_text(made)
+        if fields.get("summary"):
+            fields["summary"] = redact_text(fields["summary"])
+        if fields.get("reason"):
+            fields["reason"] = redact_text(fields["reason"])[:500]
+        with self._lock:
+            facts = self._facts.pop(run_id, {})
+        record = dict((self._repo.run(run_id) or {}).get("record") or {})
+        records.close(record, status, fields.get("reason"), at)
+        record.update(records.left_by(facts))
+        record["summary_cut"] = len(text) > len(fields.get("summary") or "")
+        record["external"] = external
+        problem = status in PROBLEMS or fields.get("reason") == MISSED
+        trouble = records.trouble(record) if status == "completed" else None
+        if trouble:
+            # The command failed and Rinari's look at it went well: both are told.
+            problem, fields["reason"] = True, fields.get("reason") or trouble
+        goes = records.targets(task) if status == "completed" and text.strip() else []
+        if goes or record["summary_cut"]:
+            whole = text[: records.RESULT_CHARS]
+            self._repo.keep_result(run_id, task["id"], whole, cut=len(whole) < len(text))
+        change = self._pending_fingerprints.get(run_id)
+        work = {
+            "status": status,
+            "reason": fields.get("reason"),
+            "problem": problem,
+            "quiet": quiet,
+            "change": change[1] if change else None,
+        }
+        refused: set[str] = set()
+        if goes:
+            record["work"] = work
+            sent = self._repo.hand_over(
+                run_id, task["id"], record=record, targets=goes, at=at, **fields
+            )
+            refused = self._send_all(task, run_id, sent, made, text, external)
+        self._conclude(task, run_id, work, record, refused=refused, again=again, **fields)
+
+    def _conclude(
+        self,
+        task: dict[str, Any],
+        run_id: str,
+        work: dict[str, Any],
+        record: dict[str, Any],
+        *,
+        refused: set[str],
+        again: bool = True,
+        **fields: Any,
+    ) -> None:
+        """End a run whose work is over and whose deliveries were tried, and tell it."""
+        sent = self._repo.deliveries(run_id)
+        status, reason, problem = self._told(work, sent, refused)
+        # A result that did not get where it had to is told also by a task that says
+        # nothing when it goes well.
+        quiet = None if problem and not work["problem"] else work["quiet"]
+        fields["reason"] = reason
         pending = self._pending_fingerprints.pop(run_id, None)
         if pending is not None:
-            status, fields = self._take_change(task, pending, status, fields, again=again)
-        problem = status in PROBLEMS or fields.get("reason") == MISSED
-        if status == "completed" and task.get("deliver_to"):
-            # Rinari Agency: the result also goes to an office or a teammate.
-            text = deliver_text if deliver_text is not None else fields.get("summary")
-            why = self._deliver(task, text or "", deliver_external)
-            if why:
-                fields["reason"] = f"{NOT_DELIVERED}{why}"[:500]
-                if not why.startswith(POSTED) or task["deliver_to"].get("kind") == "agent":
-                    # It ran, and what it made is not where the owner wanted it (or
-                    # the teammate it was for never heard of it): told also by a
-                    # task that says nothing when it goes well.
-                    problem, quiet = True, None
+            # What got somewhere is not made again for the same change: it would get
+            # there twice. What did not is sent again on its own.
+            reached = any(row["status"] in ("delivered", "unknown") for row in sent)
+            status, fields = self._take_change(
+                task, pending, status, fields, again=again and not reached
+            )
         if task["id"] in self._truncated:
             note = (
                 f"the folder has more than {MAX_WATCHED_FILES} files: "
@@ -999,9 +1111,15 @@ class ScheduleRunner:
             )
             fields["reason"] = f"{fields['reason']} ({note})" if fields.get("reason") else note
         self._repo.save_run(
-            run_id, status=status, finished_at=self._clock.now(), problem=problem, **fields
+            run_id,
+            status=status,
+            finished_at=self._clock.now(),
+            problem=problem,
+            record=record,
+            **fields,
         )
         run = self._repo.run(run_id) or {}
+        delivery = records.delivery_of({**run, "record": record}, task, sent)
         self._emit(
             "schedule.run.completed",
             task,
@@ -1012,9 +1130,113 @@ class ScheduleRunner:
             reason=run.get("reason"),
             scheduled_for=run.get("scheduled_for"),
             problem=problem,
+            delivery=delivery if delivery != records.NOT_NEEDED else None,
             # A command task that went well (or never tells) is not announced (#50).
             quiet=quiet,
         )
+
+    # -- deliveries --------------------------------------------------------------
+
+    @staticmethod
+    def _told(
+        work: dict[str, Any], sent: list[dict[str, Any]], refused: set[str]
+    ) -> tuple[str, str | None, bool]:
+        """How a run's work ended, with what its deliveries add: (status, reason, problem).
+
+        «Deliver» is what a connector's rule is for, so without it the run failed. An
+        office or a teammate gets what a run made besides: it ran, and did not get there.
+        """
+        status, reason, problem = work["status"], work["reason"], work["problem"]
+        for row in sent:
+            lost = row["status"] in ("failed", "unknown")
+            if row["target"]["kind"] == "connector":
+                if lost:
+                    status = "blocked" if row["destination"] in refused else "failed"
+                    reason, problem = row["reason"], True
+            elif row["reason"] and status == "completed":
+                reason = f"{NOT_DELIVERED}{row['reason']}"[:500]
+                # In the office and read by nobody it is there; the teammate it was for
+                # never heard of it.
+                problem = problem or lost or row["target"]["kind"] == "agent"
+        return status, reason, problem
+
+    def _send_all(
+        self,
+        task: dict[str, Any],
+        run_id: str,
+        rows: list[dict[str, Any]],
+        made: str,
+        text: str,
+        external: bool,
+    ) -> set[str]:
+        """Send a run's result to each of these places, each on its own, and write down how
+        it went. Returns the ones the rule may not use as it is.
+
+        The try is written before it goes out: cut halfway, it is not one never made."""
+        refused = set()
+        for row in rows:
+            where = row["destination"]
+            self._repo.save_delivery(
+                run_id,
+                where,
+                status="pending",
+                attempts=row["attempts"] + 1,
+                attempted_at=self._clock.now(),
+                reason=None,
+            )
+            if row["target"]["kind"] != "connector":
+                state, reason, receipt = self._post(task, row["target"], text, external)
+            else:
+                state, reason, receipt = "delivered", None, None
+                try:
+                    receipt = self._send(task, row["target"], made)
+                except RuleBlockedError as exc:
+                    state, reason = "failed", str(exc)
+                    refused.add(where)
+                except Exception as exc:  # said, never lost
+                    # It went out and nobody answered: it may be there.
+                    state = "unknown" if getattr(exc, "uncertain", False) else "failed"
+                    reason = getattr(exc, "message", None) or str(exc) or type(exc).__name__
+            self._repo.save_delivery(
+                run_id,
+                where,
+                status=state,
+                reason=redact_text(reason)[:500] if reason else None,
+                receipt=receipt,
+                delivered_at=self._clock.now() if state == "delivered" else None,
+            )
+        return refused
+
+    def _send(self, task: dict[str, Any], target: dict[str, Any], text: str) -> str | None:
+        """Call the connector a rule delivers with; what it answered is the receipt."""
+        allowed, agent_id = self._rule_scope(task)
+        arguments = fill_result(target.get("arguments") or {}, text)
+        said = self._call_rule_tool({**target, "arguments": arguments}, allowed, agent_id)
+        return redact_text(said).strip()[:RECEIPT_CHARS] or None
+
+    def _post(
+        self, task: dict[str, Any], target: dict[str, Any], text: str, external: bool
+    ) -> tuple[str, str | None, str | None]:
+        """Post a run's result in its office or to a teammate: (state, what to say, receipt)."""
+        why = self._deliver({**task, "deliver_to": target}, text, external)
+        if why and not why.startswith(POSTED):
+            return "failed", why, None
+        return "delivered", why, self._posted(task, target, text)
+
+    def _posted(
+        self, task: dict[str, Any], target: dict[str, Any], text: str, since: float = 0.0
+    ) -> str | None:
+        """The office message that has this result, posted from `since` on."""
+        said = text.strip()[:SUMMARY_CHARS]
+        repo = self._services.ctx.team_repo
+        for message in reversed(repo.messages(target.get("team_id") or "")):
+            if (
+                message["created_at"] >= since
+                and message.get("agent_id") == task.get("agent_id")
+                and said in (message.get("text") or "")
+            ):
+                return message["id"]
+        return None
 
     def _deliver(self, task: dict[str, Any], text: str, external: bool) -> str | None:
         """Hand a run's result to the Agency board; None when delivered, else why not."""
@@ -1027,6 +1249,158 @@ class ScheduleRunner:
             logger.info("rule %s could not deliver: %s", task.get("id"), exc)
             return str(exc)[:300] or type(exc).__name__
 
+    def _resume(self, task: dict[str, Any], run_id: str) -> None:
+        """What was on its way when the Engine stopped.
+
+        An office is in this same database: the message is there or it was never
+        posted. What a connector was sending may have got there: it is not known, and
+        it is not sent again."""
+        run = self._repo.run(run_id) or {}
+        record = run.get("record") or {}
+        kept = self._kept(run)
+        text, external = (kept["text"], kept["external"]) if kept else ("", False)
+        todo = []
+        for row in self._repo.deliveries(run_id):
+            if row["status"] != "pending":
+                continue
+            where, target = row["destination"], row["target"]
+            if row["attempts"] and target["kind"] == "connector":
+                self._repo.save_delivery(run_id, where, status="unknown", reason=ENGINE_RESTARTED)
+                continue
+            there = row["attempts"] and self._posted(task, target, text, row["attempted_at"] or 0.0)
+            if there:
+                self._repo.save_delivery(
+                    run_id, where, status="delivered", receipt=there, delivered_at=self._clock.now()
+                )
+            elif kept:
+                todo.append(row)
+            else:
+                self._repo.save_delivery(run_id, where, status="failed", reason=ENGINE_RESTARTED)
+        refused = self._send_all(task, run_id, todo, text, text, external)
+        if run.get("status") in _ENDED:
+            self._redelivered(task, run_id, refused)
+            return
+        work = record["work"]
+        if work.get("change"):
+            self._pending_fingerprints[run_id] = (task["id"], work["change"])
+        self._conclude(task, run_id, work, record, refused=refused)
+
+    def _kept(self, run: dict[str, Any]) -> dict[str, Any] | None:
+        """The whole result of a run, or None when there is not one to send again."""
+        record = run.get("record")
+        if record is None:
+            return None  # from before: whether its summary is the whole of it is not known
+        kept = self._repo.result(run["id"])
+        if kept is None and run.get("summary") and not record.get("summary_cut"):
+            kept = {"text": run["summary"], "cut": False}
+        return {**kept, "external": bool(record.get("external"))} if kept else None
+
+    def _redelivered(self, task: dict[str, Any], run_id: str, refused: set[str]) -> None:
+        """A run that had ended was delivered again (or could not be): what it says now."""
+        run = self._repo.run(run_id) or {}
+        sent = self._repo.deliveries(run_id)
+        status, reason, problem = self._told(run["record"]["work"], sent, refused)
+        run = self._repo.save_run(run_id, status=status, reason=reason, problem=problem)
+        shown = records.view(run, task, sent)
+        self._emit(
+            "schedule.delivery.updated",
+            task,
+            run_id,
+            status=status,
+            reason=reason,
+            problem=problem,
+            delivery=shown["delivery"],
+            deliveries=shown["deliveries"],
+        )
+
+    def _chosen(self, params: dict[str, Any]) -> tuple[dict, dict, list[dict[str, Any]]]:
+        """The run a delivery method names, its task, and its deliveries (one, or all)."""
+        run_id, where = params.get("run_id"), params.get("destination")
+        if not isinstance(run_id, str) or not run_id:
+            raise EngineProtocolError(INVALID_PARAMS, "Param 'run_id' must be a non-empty string.")
+        run = self._repo.run(run_id)
+        task = self._repo.get(run["task_id"]) if run else None
+        if run is None or task is None:
+            raise NotFoundError(f"Unknown scheduled run: {run_id}")
+        rows = self._repo.deliveries(run_id)
+        if where is not None:
+            rows = [row for row in rows if row["destination"] == where]
+            if not rows:
+                raise EngineProtocolError(
+                    INVALID_PARAMS, f"This run has no delivery to {where} (see its `deliveries`)."
+                )
+        return run, task, rows
+
+    def retry_delivery(self, params: dict[str, Any]) -> dict[str, Any]:
+        """«Reintentar entrega»: send what a run made again, where it did not get.
+
+        It takes the result the run kept: the work is never done again. What may have
+        arrived already is only sent again when the owner says so (`confirmed`).
+        Answers at once; how it went arrives as `schedule.delivery.updated`."""
+        confirmed = params.get("confirmed", False)
+        if not isinstance(confirmed, bool):
+            raise EngineProtocolError(INVALID_PARAMS, "Param 'confirmed' must be a boolean.")
+        with self._lock:
+            run, task, rows = self._chosen(params)
+            if run["status"] not in _ENDED or any(row["status"] == "pending" for row in rows):
+                raise EngineProtocolError(
+                    "SCHEDULE_DELIVERY_ACTIVE", "This result is being delivered right now."
+                )
+            todo = [
+                row
+                for row in rows
+                if row["status"] == "failed" or (row["status"] == "unknown" and confirmed)
+            ]
+            if not todo and any(row["status"] == "unknown" for row in rows):
+                raise EngineProtocolError(
+                    "SCHEDULE_DELIVERY_UNKNOWN",
+                    "It was sent and no answer came back, so it may have arrived. Look there "
+                    "first; send it again (`confirmed: true`) only if it is not there.",
+                )
+            if not todo and rows:
+                return {"run": self.tasks.run(run["id"])}  # it is there already
+            kept = self._kept(run)
+            if (
+                not todo
+                or kept is None
+                or (kept["cut"] and any(r["target"]["kind"] == "connector" for r in todo))
+            ):
+                raise EngineProtocolError(
+                    "SCHEDULE_RESULT_NOT_KEPT",
+                    "The whole result of this run was not kept, so it cannot be sent again. "
+                    "Running the task makes a new one.",
+                )
+            for row in todo:
+                self._repo.save_delivery(run["id"], row["destination"], status="pending")
+
+        def send() -> None:
+            text = kept["text"]
+            refused = self._send_all(task, run["id"], todo, text, text, kept["external"])
+            self._redelivered(task, run["id"], refused)
+
+        self._apart(send)
+        return {"run": self.tasks.run(run["id"])}
+
+    def confirm_delivery(self, params: dict[str, Any]) -> dict[str, Any]:
+        """The owner says that a run's result is where it had to be: nothing is sent."""
+        with self._lock:
+            run, task, rows = self._chosen(params)
+            if not rows:
+                raise EngineProtocolError(INVALID_PARAMS, "This run kept no deliveries.")
+            for row in rows:
+                if row["status"] in ("unknown", "failed"):
+                    self._repo.save_delivery(
+                        run["id"],
+                        row["destination"],
+                        status="delivered",
+                        reason=None,
+                        receipt="owner",
+                        delivered_at=self._clock.now(),
+                    )
+            if run["status"] in _ENDED:
+                self._redelivered(task, run["id"], set())
+        return {"run": self.tasks.run(run["id"])}
+
     # -- following the turn ----------------------------------------------------
 
     def _observe(self, frame: dict[str, Any]) -> None:
@@ -1038,6 +1412,8 @@ class ScheduleRunner:
         if name == "turn.started":
             self._queued_run_started(session_id, payload)
             return
+        if name not in _FOLLOWED:
+            return
         with self._lock:
             run_id = self._live.get(session_id)
         if run_id is None:
@@ -1047,10 +1423,18 @@ class ScheduleRunner:
         if run is None or task is None:
             return
         turn_id = payload.get("turn_id")
-        if name in _TERMINAL and run.get("turn_id") and turn_id and turn_id != run["turn_id"]:
+        if (
+            name in (*_TERMINAL, *_LEAVES)
+            and run.get("turn_id")
+            and turn_id
+            and turn_id != run["turn_id"]
+        ):
             # Another turn of a shared conversation («Repetir aquí»).
             return
-        if name == "approval.requested":
+        if name in _LEAVES:
+            with self._lock:
+                records.notice(self._facts.setdefault(run_id, {}), name, payload)
+        elif name == "approval.requested":
             reason = _wanted(payload)
             with self._lock:  # a turn and its subagents ask from their own threads
                 self._asked.setdefault(run_id, {})[str(payload.get("approval_id"))] = reason
@@ -1074,7 +1458,9 @@ class ScheduleRunner:
             status, reason, summary, content = _TERMINAL[name], None, None, None
             if name == "turn.completed":
                 content = payload.get("content")
-                summary = content[:SUMMARY_CHARS] if isinstance(content, str) else None
+                if isinstance(content, str):
+                    content = redact_text(content)
+                    summary = content[:SUMMARY_CHARS]
             elif name == "turn.failed":
                 error = payload.get("error") or {}
                 reason = error.get("message") if isinstance(error, dict) else None
@@ -1095,8 +1481,8 @@ class ScheduleRunner:
                 status,
                 summary=summary,
                 reason=reason,
-                deliver_text=content if isinstance(content, str) else None,
-                deliver_external=self._turns.last_turn_external(session_id),
+                result=content if isinstance(content, str) else None,
+                external=self._turns.last_turn_external(session_id),
                 again=name != "turn.stopped",
             )
 
@@ -1146,6 +1532,7 @@ class ScheduleRunner:
         self._repo.save_run(
             run_id, status="running", turn_id=payload.get("turn_id"), started_at=self._clock.now()
         )
+        self._phase(run_id, "turn")
         self._emit("schedule.run.started", task, run_id, session_id=session_id)
 
     def _emit(self, name: str, task: dict[str, Any], run_id: str, **fields: Any) -> None:
@@ -1183,7 +1570,7 @@ class ScheduleRunner:
 
     def get(self, params: dict[str, Any]) -> dict[str, Any]:
         task = self._task(params.get("task_id"))
-        return {"task": self.tasks.view(task), "runs": self._repo.runs(task["id"], limit=20)}
+        return {"task": self.tasks.view(task), "runs": self.tasks.runs(task["id"], limit=20)}
 
     def create(self, params: dict[str, Any]) -> dict[str, Any]:
         raw = params.get("task")
@@ -1225,7 +1612,12 @@ class ScheduleRunner:
         limit = params.get("limit", 50)
         if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 200:
             raise EngineProtocolError(INVALID_PARAMS, "Param 'limit' must be an int in 1..200.")
-        return {"runs": self._repo.runs(task["id"], limit=limit)}
+        return {"runs": self.tasks.runs(task["id"], limit=limit)}
+
+    def run_get(self, params: dict[str, Any]) -> dict[str, Any]:
+        """One run with the whole of what it made (its row only has a summary)."""
+        run, _, _ = self._chosen({"run_id": params.get("run_id")})
+        return {"run": self.tasks.run(run["id"]), "result": self._kept(run)}
 
     def run(self, params: dict[str, Any]) -> dict[str, Any]:
         return self.run_now(self._task(params.get("task_id"))["id"])

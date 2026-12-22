@@ -176,7 +176,7 @@ def schedule_runs(
     """Show a task's recent runs."""
     with services(ctx) as s:
         _task(s, task_id)
-        runs = s.ctx.schedule_repo.runs(task_id, limit=limit)
+        runs = s.schedules.runs(task_id, limit=limit)
         if is_json(ctx):
             emit_json(success_envelope("schedule.runs", runs))
             return
@@ -187,5 +187,8 @@ def schedule_runs(
             when = _when(run["started_at"] or run["scheduled_for"])
             detail = run["reason"] or (run["summary"] or "").splitlines()[0:1]
             text = detail if isinstance(detail, str) else " ".join(detail)
+            # What it did and where it got to are two things: said when it did not.
+            lost = run["delivery"] in ("failed", "unknown", "pending")
+            delivery = f" · delivery {run['delivery']}" if lost else ""
             session = f" · {run['session_id']}" if run["session_id"] else ""
-            typer.echo(f"{when}  {run['status']:<9} {text}{session}".rstrip())
+            typer.echo(f"{when}  {run['status']:<9} {text}{delivery}{session}".rstrip())

@@ -936,6 +936,28 @@ def test_a_run_started_before_the_first_check_is_not_taken_for_a_cut_one(server,
     assert _finished(server, run["id"])["status"] == "completed"
 
 
+def test_a_run_that_ends_while_it_is_still_being_started_stays_ended(server, monkeypatch) -> None:
+    """A turn that fails as it starts ends its run on its own thread, while the one that
+    started it writes where it runs: that wrote the end over, and its task never ran again."""
+    repo = server._services.ctx.schedule_repo
+    repo.save_run("run_1", task_id="sch_1", status="running")
+    ends = threading.Thread(target=repo.save_run, args=("run_1",), kwargs={"status": "failed"})
+    read, me = repo._db.query_one, threading.current_thread()
+
+    def between(sql, params=()):
+        row = read(sql, params)
+        if threading.current_thread() is me and ends.ident is None:
+            ends.start()
+            ends.join(0.3)
+        return row
+
+    monkeypatch.setattr(repo._db, "query_one", between)
+    repo.save_run("run_1", session_id="ses_1", turn_id="turn_1")
+    ends.join(5)
+    run = repo.run("run_1")
+    assert (run["status"], run["session_id"], run["turn_id"]) == ("failed", "ses_1", "turn_1")
+
+
 def test_command_tasks_are_validated(server) -> None:
     bad = _call(server, "schedule.create", {"task": _command_task("")})
     assert bad["ok"] is False

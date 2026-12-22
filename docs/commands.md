@@ -1205,6 +1205,35 @@ in progress when the Engine stopped ends `failed` (`engine_restarted`) and its
 event is emitted once, on the next start.
 A result posted in its office that woke nobody (`not delivered: posted, but
 not woken: …`) is a problem only when it was for one teammate.
+What a run did and where its result got to are kept apart, and every run
+(`schedule.get/runs/run_now`, a task's `last_run`) carries both. What it did:
+`phases` (`turn`, `command` with its `exit_code`, `connector`, `flow`, each with
+its `status` and `reason`), `files` its turn changed or showed, `verification`
+(the Engine's own verdict, null when it checked nothing), `left` (what the
+answer says is still open) and `summary_cut`; `schedule.run.get {run_id}` gives
+the run with its whole `result {text, external, cut}`. A command that failed and
+whose output Rinari then looked into ends `completed` with both phases, `reason`
+`exit code N` and `problem`; a `flow` phase says how that flow goes now. Where it
+got to: `delivery` (`not_needed`, `pending`, `delivered`, `failed` or `unknown`,
+the worst of them) and `deliveries`, one per `destination`: a team's office, a
+teammate, or the connector of a rule that delivers. Each says its `attempts`, why
+it did not arrive and its `receipt`. `unknown` went out and got no answer; a
+completed run from before 0.4.6 with somewhere to go reads `unknown` too, with no
+`deliveries`: not confirmed. The event carries `delivery` when it is not
+`not_needed`. `schedule.delivery.retry {run_id, destination?, confirmed?}` sends
+the result the run kept again to where it failed, as it was planned then, and
+never does the work again: it answers `{run}` at once and
+`schedule.delivery.updated {task_id, run_id, status, reason, problem, delivery,
+deliveries}` says how it went. A run delivered at last is `completed` with no
+problem. One that may have arrived is refused (`SCHEDULE_DELIVERY_UNKNOWN`)
+unless `confirmed: true`: the owner looked and it is not there;
+`schedule.delivery.confirm {run_id, destination?}` is the other answer: it is
+there, nothing is sent. A run whose whole result was not kept refuses with
+`SCHEDULE_RESULT_NOT_KEPT`, one being delivered with `SCHEDULE_DELIVERY_ACTIVE`.
+The Engine never sends again on its own, except what it knows did not go out: at
+its next start, a result that was waiting when it stopped. A post cut there is
+looked for in the office first; a connector's is `unknown`.
+What is kept has its credentials hidden, also when it is sent again.
 When a task runs (`schedule_times_v1`, 0.4.6). A task that is on always has a
 next date: a cron for a day that does not exist (31 February) is refused when
 created or edited, as a one-time schedule in the past is, and one saved by an
@@ -3244,7 +3273,9 @@ rinari schedule runs ID [--limit N]
 ```
 
 `list` says why a task that is off does not run when nobody paused it (its time
-passed, or its schedule has no date), and `enable` refuses those.
+passed, or its schedule has no date), and `enable` refuses those. `runs` says
+beside each run when its result did not get where it had to go (`delivery
+failed`) or it is not known (`delivery unknown`).
 Tasks run in the desktop app's Engine (open or in the system tray), not in
 this command. `--allow` approves a capability in advance for every run;
 anything else a run needs asks in the app. Days of `--weekly` are 0 (Monday)

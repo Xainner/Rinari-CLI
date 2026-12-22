@@ -1,4 +1,4 @@
-"""Scheduled tasks and their runs (migration 0037).
+"""Scheduled tasks, their runs and where each result got to (migrations 0037, 0089).
 
 Rows only: validation and the meaning of each field live in
 `rinari.schedule.service`.
@@ -7,6 +7,7 @@ Rows only: validation and the meaning of each field live in
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from typing import Any
 
 from rinari.storage.db import Database
@@ -49,6 +50,15 @@ _RUN_COLUMNS = (
     "summary",
     "reason",
     "problem",
+    "record_json",
+)
+_DELIVERY_COLUMNS = (
+    "status",
+    "attempts",
+    "reason",
+    "receipt",
+    "attempted_at",
+    "delivered_at",
 )
 
 
@@ -79,6 +89,15 @@ def _task(row: Any) -> dict[str, Any]:
 def _run(row: Any) -> dict[str, Any]:
     item = dict(row)
     item["problem"] = bool(item["problem"])
+    raw_record = item.pop("record_json", None)
+    # None: a run from before 0.4.6, which kept none.
+    item["record"] = json.loads(raw_record) if raw_record else None
+    return item
+
+
+def _sent(row: Any) -> dict[str, Any]:
+    item = dict(row)
+    item["target"] = json.loads(item.pop("target_json"))
     return item
 
 
@@ -210,6 +229,8 @@ class ScheduleRepository:
     def delete(self, task_id: str) -> bool:
         existed = self.get(task_id) is not None
         with self._db.transaction():
+            self._db.execute("DELETE FROM scheduled_deliveries WHERE task_id = ?", (task_id,))
+            self._db.execute("DELETE FROM scheduled_results WHERE task_id = ?", (task_id,))
             self._db.execute("DELETE FROM scheduled_runs WHERE task_id = ?", (task_id,))
             self._db.execute("DELETE FROM scheduled_tasks WHERE id = ?", (task_id,))
         return existed
@@ -271,24 +292,109 @@ class ScheduleRepository:
         return [_run(row) for row in rows]
 
     def save_run(self, run_id: str, **fields: Any) -> dict[str, Any]:
+        if "record" in fields:
+            fields["record_json"] = json.dumps(
+                fields.pop("record"), ensure_ascii=False, sort_keys=True
+            )
         unknown = set(fields) - set(_RUN_COLUMNS)
         if unknown:
             raise ValueError(f"unknown run fields: {sorted(unknown)}")
-        current = self.run(run_id) or {}
-        row = {column: fields.get(column, current.get(column)) for column in _RUN_COLUMNS}
-        row["trigger"] = row["trigger"] or "schedule"
-        row["problem"] = int(bool(row["problem"]))
-        self._db.execute(
-            f"""
-            INSERT INTO scheduled_runs (id, {", ".join(_RUN_COLUMNS)})
-            VALUES (?, {", ".join("?" for _ in _RUN_COLUMNS)})
-            ON CONFLICT(id) DO UPDATE SET
-                {", ".join(f"{column} = excluded.{column}" for column in _RUN_COLUMNS)}
-            """,
-            (run_id, *(row[column] for column in _RUN_COLUMNS)),
-        )
-        return self.run(run_id) or {}
+        # Read and written at once: a turn that fails as it starts ends its run on its
+        # own thread, while the one that started it still writes where it runs.
+        with self._db.transaction():
+            found = self._db.query_one("SELECT * FROM scheduled_runs WHERE id = ?", (run_id,))
+            current = dict(found) if found else {}
+            row = {column: fields.get(column, current.get(column)) for column in _RUN_COLUMNS}
+            row["trigger"] = row["trigger"] or "schedule"
+            row["problem"] = int(bool(row["problem"]))
+            self._db.execute(
+                f"""
+                INSERT INTO scheduled_runs (id, {", ".join(_RUN_COLUMNS)})
+                VALUES (?, {", ".join("?" for _ in _RUN_COLUMNS)})
+                ON CONFLICT(id) DO UPDATE SET
+                    {", ".join(f"{column} = excluded.{column}" for column in _RUN_COLUMNS)}
+                """,
+                (run_id, *(row[column] for column in _RUN_COLUMNS)),
+            )
+            return self.run(run_id) or {}
+
+    def note(self, run_id: str, change: Callable[[dict[str, Any]], None]) -> None:
+        """Add to a run's record what is known of it by now (`change` edits it)."""
+        with self._db.transaction():
+            run = self.run(run_id)
+            if run is None:
+                return
+            record = dict(run["record"] or {})
+            change(record)
+            self.save_run(run_id, record=record)
 
     def last_run(self, task_id: str) -> dict[str, Any] | None:
         runs = self.runs(task_id, limit=1)
         return runs[0] if runs else None
+
+    # -- results and deliveries ----------------------------------------------
+
+    def hand_over(
+        self,
+        run_id: str,
+        task_id: str,
+        *,
+        record: dict[str, Any],
+        targets: list[tuple[str, dict[str, Any]]],
+        at: float,
+        **fields: Any,
+    ) -> list[dict[str, Any]]:
+        """A run's work is over and its result still has to get somewhere: both facts at
+        once, before anything goes out. Returns its deliveries, none of them tried."""
+        with self._db.transaction():
+            self.save_run(run_id, record=record, **fields)
+            for destination, target in targets:
+                self._db.execute(
+                    "INSERT INTO scheduled_deliveries "
+                    "(run_id, destination, task_id, target_json, status, created_at) "
+                    "VALUES (?, ?, ?, ?, 'pending', ?) ON CONFLICT DO NOTHING",
+                    (run_id, destination, task_id, json.dumps(target, sort_keys=True), at),
+                )
+        return self.deliveries(run_id)
+
+    def deliveries(self, run_id: str) -> list[dict[str, Any]]:
+        return self.deliveries_of([run_id]).get(run_id, [])
+
+    def deliveries_of(self, run_ids: list[str]) -> dict[str, list[dict[str, Any]]]:
+        """Each run's deliveries, in the order they go out. A run without any is absent."""
+        found: dict[str, list[dict[str, Any]]] = {}
+        for start in range(0, len(run_ids), 500):
+            some = run_ids[start : start + 500]
+            rows = self._db.query(
+                "SELECT * FROM scheduled_deliveries WHERE run_id IN "
+                f"({', '.join('?' for _ in some)}) ORDER BY rowid",
+                some,
+            )
+            for row in rows:
+                found.setdefault(row["run_id"], []).append(_sent(row))
+        return found
+
+    def pending_deliveries(self) -> list[dict[str, Any]]:
+        rows = self._db.query("SELECT * FROM scheduled_deliveries WHERE status = 'pending'")
+        return [_sent(row) for row in rows]
+
+    def save_delivery(self, run_id: str, destination: str, **fields: Any) -> None:
+        unknown = set(fields) - set(_DELIVERY_COLUMNS)
+        if unknown:
+            raise ValueError(f"unknown delivery fields: {sorted(unknown)}")
+        self._db.execute(
+            f"UPDATE scheduled_deliveries SET {', '.join(f'{name} = ?' for name in fields)} "
+            "WHERE run_id = ? AND destination = ?",
+            (*fields.values(), run_id, destination),
+        )
+
+    def keep_result(self, run_id: str, task_id: str, text: str, *, cut: bool) -> None:
+        self._db.execute(
+            "INSERT INTO scheduled_results (run_id, task_id, text, cut) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(run_id) DO UPDATE SET text = excluded.text, cut = excluded.cut",
+            (run_id, task_id, text, int(cut)),
+        )
+
+    def result(self, run_id: str) -> dict[str, Any] | None:
+        row = self._db.query_one("SELECT * FROM scheduled_results WHERE run_id = ?", (run_id,))
+        return {"text": row["text"], "cut": bool(row["cut"])} if row else None

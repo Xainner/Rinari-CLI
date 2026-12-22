@@ -134,6 +134,8 @@ def build_services(
         agent_exists=lambda agent_id: ctx.agency_repo.get(agent_id) is not None,
         # «Repetir aquí»: the conversation the task runs in.
         session_exists=lambda session_id: ctx.session_repo.get(session_id) is not None,
+        # A «flow» task's run ends by starting it; the flow says how it goes.
+        flow_status=lambda flow_run_id: (ctx.team_repo.flow_run(flow_run_id) or {}).get("status"),
     )
     rinari_profiles = RinariProfileService(ctx)
     projects.profiles = rinari_profiles
