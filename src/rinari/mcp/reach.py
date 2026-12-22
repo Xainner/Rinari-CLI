@@ -61,7 +61,7 @@ def call_meets(row: Mapping[str, Any]) -> str:
         return RUNS
     if status == "connecting":
         return WAITS
-    if status in ("reauth_required", "disabled") or row.get("owner_acts"):
+    if status in ("reauth_required", "disabled"):
         return FAILS
     return TRIES
 
@@ -144,7 +144,7 @@ class Reach:
 
     def _connection(self, server: str) -> dict[str, Any] | None:
         """What a call meets when its server is not connected, or None."""
-        from rinari.tools.index import unavailable_reason
+        from rinari.tools.index import SIGN_IN_AGAIN, needs_sign_in, unavailable_reason
 
         if server not in self._standing:
             look = getattr(getattr(self._ctx, "mcp", None), "standing", None)
@@ -165,7 +165,8 @@ class Reach:
             None,
             f"MCP server {server} is not connected now{f' ({hint})' if hint else ''}. A call "
             "connects it again if it can, or says when it is tried next; if it fails, tell the "
-            "owner, who can check it in Settings → Connectors.",
+            "owner, who can check it in Settings → Connectors."
+            + (f" {SIGN_IN_AGAIN}" if needs_sign_in(hint) else ""),
         )
 
 

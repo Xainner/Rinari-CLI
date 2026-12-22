@@ -40,6 +40,12 @@ MAX_PURPOSE = 200
 #: Sources the owner connects and disconnects while a conversation goes on.
 CONNECTED_SOURCES = frozenset({"mcp", "openapi", "plugin"})
 
+#: A failure the owner may have to undo with a new sign-in.
+_SIGN_IN_HINTS = frozenset({"check_credentials", "oauth_required"})
+SIGN_IN_AGAIN = (
+    "Its server did not accept the sign-in: if a call fails too, the owner has to sign in "
+    "again in Settings → Connectors."
+)
 #: What the model is told about a connector that is not connected (C2 states).
 _NOT_CONNECTED = {
     "connecting": (
@@ -91,8 +97,6 @@ class Connector:
     hint: str | None = None
     #: It failed and nothing tries it again on its own.
     stopped: bool = False
-    #: It fails until the owner changes something: a call changes nothing.
-    owner_acts: bool = False
     #: Why its list of tools is not whole (`mcp.client.PARTIAL_REASONS`).
     partial: str | None = None
     #: Its list of tools could not be read again: the last one stands.
@@ -133,7 +137,6 @@ def connectors_from(
                 group=text(row, "group"),
                 hint=text(row, "hint"),
                 stopped=row.get("stopped") is True,
-                owner_acts=row.get("owner_acts") is True,
                 partial=text(row, "partial"),
                 outdated=row.get("outdated") is True,
                 description=text(row, "description"),
@@ -176,6 +179,11 @@ def purpose(connector: Connector, *, with_instructions: bool = True) -> tuple[st
     if own is None and with_instructions and connector.instructions:
         own = _first_sentence(connector.instructions)
     return (_clip(own, MAX_PURPOSE), True) if own else None
+
+
+def needs_sign_in(hint: str | None) -> bool:
+    """Whether a failure is the server refusing who Rinari says it is."""
+    return hint in _SIGN_IN_HINTS
 
 
 def unavailable_reason(name: str, status: str, hint: str | None = None) -> str | None:
@@ -240,8 +248,10 @@ def _connector_lines(
         if connector.stopped:
             # Its tools stay known while it is away, unless it never connected.
             said = _STOPPED + (_STOPPED_CALL if tools else "") + _STOPPED_OWNER
-        elif connector.status == "error" and tools and not connector.owner_acts:
+        elif connector.status == "error" and tools:
             said = _FAILED
+        if connector.status == "error" and needs_sign_in(connector.hint):
+            said = f"{said} {SIGN_IN_AGAIN}"
         lines = [f"- {group} ({label}): {said}"]
     about = purpose(connector, with_instructions=not ready)
     if about is not None:

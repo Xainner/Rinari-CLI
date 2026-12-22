@@ -1562,11 +1562,10 @@ class McpService:
     ) -> list[dict[str, Any]]:
         """The servers a session in `project` can see, with their state now (C6).
 
-        `{name, group, status, hint, stopped, owner_acts, partial, outdated}`
+        `{name, group, status, hint, stopped, partial, outdated}`
         (`group`: what its tools are called by; `stopped`: it failed and
-        nothing tries it again on its own; `owner_acts`: it fails until the
-        owner changes something; `partial`: why its list of tools is not
-        whole; `outdated`: it could not be read again) plus what the server
+        nothing tries it again on its own; `partial`: why its list of tools
+        is not whole; `outdated`: it could not be read again) plus what the server
         said it is for at its last connection (`description`, `title`,
         `instructions`), sorted by name and never a secret. For the model's
         index of what is connected; one that is off, or nothing tried yet, is
@@ -1607,7 +1606,6 @@ class McpService:
             "status": state.status,
             "hint": hint,
             "stopped": self._stopped(state),
-            "owner_acts": state.status == STATUS_ERROR and hint in _OWNER_ACTION_HINTS,
         }
 
     def standing(self, name: str) -> dict[str, Any] | None:

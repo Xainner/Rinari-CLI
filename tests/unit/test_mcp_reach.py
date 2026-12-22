@@ -300,15 +300,39 @@ def test_a_server_that_failed_says_what_a_call_would_do(services, tmp_path) -> N
     server.call_error = None
     assert chat.call("read_thing").ok and chat.row("read_thing")["available"] is True
 
-    # One that waits for the owner is not offered: a call would fail the same way.
-    refused = TransportError("TRANSPORT_AUTH", "401", http_status=401, hint="check_credentials")
-    services.mcp._transport_for = lambda _row: FailingTransport(refused)
+
+@pytest.mark.parametrize(
+    "code,hint",
+    [
+        ("TRANSPORT_NOT_FOUND", "check_endpoint_path"),
+        ("TRANSPORT_PROTOCOL", "not_an_mcp_endpoint"),
+        ("TRANSPORT_AUTH", "check_credentials"),
+        ("TRANSPORT_START", "check_command_installed"),
+        ("TRANSPORT_TLS", "check_tls_certificate"),
+    ],
+)
+def test_a_failed_reconnection_a_call_would_try_again_is_offered(
+    services, tmp_path, code, hint
+) -> None:
+    server = _connected(services)
+    chat = Conversation(services, tmp_path)
+    services.mcp._transport_for = lambda _row: FailingTransport(
+        TransportError(code, "down", hint=hint)
+    )
     services.mcp.reconnect("tracker")
     assert wait_for(lambda: _status(services, "tracker") == "error")
-    stopped = chat.row("read_thing")
-    assert stopped["available"] is False and "check_credentials" in stopped["reason"]
-    assert "how_to_call" not in stopped
-    assert "Calling one of its tools" not in chat.index()
+
+    away = chat.row("read_thing")
+    assert away["available"] is None and hint in away["reason"]
+    assert "how_to_call" in away
+    assert chat.activate("mcp.tracker.read_thing").ok
+    assert "Calling one of its tools connects it again if it can" in chat.index()
+    signs = hint == "check_credentials"
+    assert ("sign in again" in away["reason"]) == signs
+    assert ("sign in again" in chat.index()) == signs
+
+    services.mcp._transport_for = server.transport  # it is back, nobody touched Rinari
+    assert chat.call("read_thing").ok
 
 
 def test_a_connector_that_is_off_is_said_instead_of_unknown(services, tmp_path) -> None:
