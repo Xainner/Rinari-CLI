@@ -370,6 +370,35 @@ def folders_in_use(ctx: AppContext, names: Collection[str], *, besides: str = ""
     return {name for name, mark in marks.items() if any(mark in text for text in texts)}
 
 
+def unused_folders(ctx: AppContext) -> list[Path]:
+    """The chat folders of deleted conversations that nothing uses (`storage.clean`).
+    One with a file that another conversation showed or changed is in use, whole."""
+    root = Path(ctx.home) / WORKSPACES
+    try:
+        found = sorted(inside(root))
+    except OSError:
+        return []
+    folders = {
+        path.name: path
+        for path, info in found
+        if is_folder(info) and CHAT_FOLDER.fullmatch(path.name)
+    }
+    if not folders:
+        return []
+    used = folders_in_use(ctx, folders)
+    base = os.path.normcase(root.resolve()) + os.sep
+    with_files_of_others = {
+        file.removeprefix(base).split(os.sep)[0]
+        for file in files_of_others(ctx, (WORKSPACES,))
+        if file.startswith(base) and os.path.exists(file)
+    }
+    return [
+        path
+        for name, path in folders.items()
+        if name not in used and os.path.normcase(name) not in with_files_of_others
+    ]
+
+
 def files_of_others(ctx: AppContext, names: Collection[str], *, besides: str = "") -> set[str]:
     """The files, in a folder with one of those names, that a conversation can open
     though it does not work there (`DesktopFiles.resolve_file`): it showed them to
@@ -482,4 +511,5 @@ __all__ = [
     "SessionFiles",
     "files_of_others",
     "folders_in_use",
+    "unused_folders",
 ]
