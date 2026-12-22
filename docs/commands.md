@@ -1008,6 +1008,11 @@ A line is judged by each command it runs, read as the shell that gets it does
 second line, in `$(...)` or in `bash -c "..."`. What it only carries (a commit
 message, a search, a document written with `<<EOF`) is text, so naming a
 command there is not running it, not even one that is refused in every mode.
+The variables a call sets (`env`) are part of it: the card shows them before the
+command, an answer for one command holds only with the same ones, and in
+read-only a command that only reads is asked with any but those of language,
+colour or time zone (`GIT_EXTERNAL_DIFF` makes `git diff` run a program). On
+Windows such a command takes no program from the project's folder.
 Once a turn has read
 external content (an internet page or API, an MCP result), sending data out
 asks even in full-access (`rule_id = external_content_send`). Approvals offer

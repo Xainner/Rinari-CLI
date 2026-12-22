@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import codecs
 import contextlib
+import errno
 import os
 import re
 import subprocess
@@ -87,26 +88,110 @@ def resolve_argv(command: Any, env: dict[str, str]) -> Any:
 
     Without a shell, CreateProcess only finds `.exe` files: `npm`, `npx` or
     `yarn` are `.cmd` scripts, so `argv: ["npm", "test"]` failed with
-    FileNotFoundError before running anything. `shutil.which` applies PATHEXT
-    against the PATH the process will get. Only PATH is searched, like
-    PowerShell: a `git.cmd` inside the project must not stand in for git. A
-    name with a directory, or one that is not found, is left alone and fails
-    exactly as before.
+    FileNotFoundError before running anything. PATHEXT is applied against the
+    PATH the process will get. The project is not searched, like PowerShell: a
+    `git.cmd` inside it must not stand in for git, nor with `rinari` running in
+    its terminal. A name with a directory is left alone.
 
-    Git's bash gets its script in `env`, which is changed for that.
+    Two kinds of program read their command line in their own way, and get their
+    words as they are: a `.cmd` or `.bat` in a line for cmd, and Git's bash its
+    script in `env`, which is changed for that. Raises `CannotStart` for words
+    that a `.cmd` cannot be given.
     """
     if sys.platform != "win32" or not isinstance(command, list) or not command:
         return command
     program = command[0]
-    if program and not os.path.dirname(program):
-        import shutil
+    if not os.path.dirname(program):
+        system = os.environ.get("SYSTEMROOT") or r"C:\Windows"
+        places = (
+            env.get("PATH") or env.get("Path") or "",
+            # Where Windows looks by itself, but for the folder this process is in.
+            os.environ.get("PATH", ""),
+            os.path.dirname(sys.executable),
+            os.path.join(system, "System32"),
+            system,
+        )
+        program = _on_path(program, os.pathsep.join(places))
+        if program is None:
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), command[0])
+    given = command[1:]
+    if program.lower().endswith((".cmd", ".bat")):
+        return _batch_line(program, given)
+    if _is_msys_shell(program):
+        from rinari.policy.command_line import sh_operand
 
-        search = env.get("PATH") or env.get("Path") or os.environ.get("PATH", "")
-        program = shutil.which(program, path=search) or program
-    if re.fullmatch("-[a-z]*c", "".join(command[1:2])) and command[2:] and _is_msys_shell(program):
-        env[_SCRIPT] = command[2]
-        return [program, command[1], f'export -n {_SCRIPT}; eval "${_SCRIPT}"', *command[3:]]
-    return [program, *command[1:]]
+        at, asked, _ = sh_operand(given)
+        if asked and at < len(given):
+            env[_SCRIPT] = given[at]
+            given[at] = f'export -n {_SCRIPT}; eval "${_SCRIPT}"'
+    return [program, *given]
+
+
+# cmd looks for a program in its folder before PATH, unless this is set: with a
+# command that only reads, which is never asked, that ran the project's `git.cmd`.
+NOT_FROM_ITS_FOLDER = {"NoDefaultCurrentDirectoryInExePath": "1"}
+
+
+def _on_path(program: str, path: str) -> str | None:
+    """`shutil.which` on Windows, but for the folder this process is in, which it
+    looks in first."""
+    pathext = os.environ.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD"
+    kinds = [kind for kind in pathext.split(";") if kind]
+    if program.lower().endswith(tuple(kind.lower() for kind in kinds)):
+        kinds = [""]
+    elif os.path.splitext(program)[1]:
+        kinds.append("")
+    for folder in path.split(os.pathsep):
+        folder = folder.strip().strip('"')
+        if not program or not os.path.isabs(folder):
+            continue
+        for kind in kinds:
+            found = os.path.join(folder, program + kind)
+            if os.path.isfile(found):
+                return found
+    return None
+
+
+class CannotStart(ValueError):
+    """Why a command cannot be given to its program, in words for the model."""
+
+
+def start_error(exc: Exception) -> str | None:
+    """What the model can put right when a command did not start, if anything."""
+    if isinstance(exc, CannotStart):
+        return str(exc)
+    # Windows says it as «file not found», as if the program were missing.
+    if getattr(exc, "winerror", None) == 206 or getattr(exc, "errno", None) == errno.E2BIG:
+        return (
+            "The command is too long for this system to start it, and nothing ran. "
+            "Write it to a file and run that file."
+        )
+    return None
+
+
+def _batch_line(script: str, given: list[str]) -> str:
+    """The line that gives a `.cmd` (npm, npx, yarn) its words as they are.
+
+    Windows starts one with cmd, which reads the words again: `react@^18` lost
+    its `^`, `react@>=18` wrote a file and `a&b` ran `b`. Nothing of that has a
+    meaning in quotes, where a quote is `""`; `%%cd:~,%` is a `%` and nothing
+    more. A word without any of it goes bare: scripts compare `"%1"`.
+    """
+    words = []
+    for word in (script, *given):
+        if "\r" in word or "\n" in word:
+            raise CannotStart(
+                f"{os.path.basename(script)} is a cmd script, and cmd ends a line at the first "
+                "line break: it cannot be given one inside an argument. Nothing ran. Write the "
+                "text to a file, or run the program that the script starts."
+            )
+        if word is script or not re.fullmatch(r"[\w#$*+\-./:?@\\]*[\w#$*+\-./:?@]", word):
+            word = re.sub(r'(\\*)"', r'\1\1""', word)
+            word = re.sub(r"(\\+)$", r"\1\1", word).replace("%", "%%cd:~,%")
+            word = f'"{word}"'
+        words.append(word)
+    cmd = os.environ.get("COMSPEC") or "cmd.exe"
+    return f'"{cmd}" /d /e:ON /v:OFF /s /c "{" ".join(words)}"'
 
 
 # Bash takes its command line apart by itself on Windows: it drops one of each
@@ -117,8 +202,8 @@ _SCRIPT = "RINARI_SCRIPT"
 
 def _is_msys_shell(program: str) -> bool:
     """Git's bash or MSYS2's or Cygwin's; not WSL's, which gets no variables."""
-    folder, name = os.path.split(program.lower())
-    return name in ("bash.exe", "sh.exe") and any(
+    folder, name = os.path.split(program)
+    return name.lower().removesuffix(".exe") in ("bash", "sh") and any(
         os.path.isfile(os.path.join(folder, *at))
         for at in (("msys-2.0.dll",), ("cygwin1.dll",), ("..", "usr", "bin", "msys-2.0.dll"))
     )
@@ -390,6 +475,8 @@ def shell_exec(input: dict, ctx: ToolContext) -> ToolResult:
         env.update({str(k): str(v) for k, v in input["env"].items()})
     if ctx.environment:
         env.update(ctx.environment)
+    if _only_reads(input):
+        env.update(NOT_FROM_ITS_FOLDER)
 
     cwd_arg = input.get("cwd")
     if cwd_arg:
@@ -435,6 +522,8 @@ def shell_exec(input: dict, ctx: ToolContext) -> ToolResult:
     try:
         process, job = popen_in_job(resolve_argv(command, env), **kwargs)
     except (OSError, ValueError) as exc:
+        if reason := start_error(exc):
+            return _fail(ToolErrorCode.INVALID_ARGUMENT, reason)
         return _fail(
             ToolErrorCode.DEPENDENCY_ERROR, f"Failed to start process: {exc.__class__.__name__}"
         )
@@ -619,10 +708,10 @@ def _follow_ups(ctx: ToolContext) -> dict:
 def _only_reads(input: dict) -> bool:
     """A command that only lists, reads or searches (the read-only profile's test)."""
     from rinari.policy.read_only_commands import reads_only
-    from rinari.tools.definition import command_shell, command_text
+    from rinari.tools.definition import command_env, command_shell, command_text
 
     try:
-        return reads_only(command_text(input), command_shell(input))
+        return not command_env(input) and reads_only(command_text(input), command_shell(input))
     except Exception:
         return False
 

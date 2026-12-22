@@ -7,6 +7,7 @@ envelope; error codes follow the standard error classes in tools.md 62.
 
 from __future__ import annotations
 
+import re
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -308,6 +309,7 @@ class ClassifiedAction:
         grant_key: str | None = None,
         bound_to: str | None = None,
         shell: str | None = None,
+        env: tuple[str, ...] = (),
     ) -> None:
         self.capability = capability
         self.target = target
@@ -327,6 +329,8 @@ class ClassifiedAction:
         # And what reads the command (policy.command_line): the same text is
         # not the same commands in cmd, PowerShell and bash. None: not known.
         self.shell = shell
+        # The variables the call sets for it (command_env).
+        self.env = env
         # What the card (or a grant) covered when it is a place that can change
         # before the action runs: the app an input on this PC goes to. The
         # handler checks right before acting that it is still that one.
@@ -702,6 +706,27 @@ def command_shell(arguments: dict) -> str:
     return shell
 
 
+# Variables of language, colour and time zone: no program is run for them.
+_ENV_OF_LOOKS = re.compile(
+    r"LANG|LANGUAGE|LC_\w+|TZ|TERM|COLUMNS|LINES|CI|NO_COLOR|FORCE_COLOR|CLICOLOR(?:_FORCE)?"
+    r"|PYTHON(?:IOENCODING|UTF8|UNBUFFERED)",
+    re.IGNORECASE,
+)
+
+
+def command_env(arguments: dict) -> tuple[str, ...]:
+    """The variables a shell-like call sets, as `NAME=value`: with `PATH` or
+    `GIT_EXTERNAL_DIFF` the same text runs another program."""
+    env = arguments.get("env")
+    if not isinstance(env, dict):
+        return ()
+    return tuple(
+        f"{name}={value}"
+        for name, value in sorted(env.items())
+        if not _ENV_OF_LOOKS.fullmatch(str(name))
+    )
+
+
 def command_text(arguments: dict) -> str:
     import subprocess
 
@@ -782,6 +807,7 @@ class ToolDefinition:
                 command_text(input),
                 cwd=command_cwd(input),
                 shell=command_shell(input),
+                env=command_env(input),
             )
         if self.name.startswith("git."):
             return ClassifiedAction("git.local", self.project_target(input))

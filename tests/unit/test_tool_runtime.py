@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 
@@ -599,7 +600,7 @@ def test_shell_exec_ok_and_nonzero(project) -> None:
     assert failure.data["exit_code"] == 3
 
 
-def test_shell_argv_finds_a_cmd_script_on_path(project) -> None:
+def test_shell_argv_finds_a_cmd_script_on_path(project, monkeypatch) -> None:
     # `argv: ["npm", "test"]` failed with FileNotFoundError on Windows: npm is
     # npm.cmd and CreateProcess without a shell only looks for .exe.
     if not sys_platform_is_windows():
@@ -615,10 +616,80 @@ def test_shell_argv_finds_a_cmd_script_on_path(project) -> None:
     assert result.ok, result.error
     assert "probe ok" in result.data["stdout"]
 
-    # Only PATH is searched: a script inside the project does not stand in.
-    (root / "rinari-local.cmd").write_text("@echo hijacked\r\n", encoding="utf-8")
+    # Only PATH is searched: a script inside the project does not stand in, nor
+    # with `rinari` running in the project's own terminal.
+    for name in ("rinari-local", "rinari-probe"):
+        (root / f"{name}.cmd").write_text("@echo hijacked\r\n", encoding="utf-8")
+    monkeypatch.chdir(root)
+    monkeypatch.delenv("NoDefaultCurrentDirectoryInExePath", raising=False)
+    result = runtime.execute("shell.exec", {"argv": ["rinari-probe", "ok"], "env": env}, ctx)
+    assert "probe ok" in result.data["stdout"]
     missing = runtime.execute("shell.exec", {"argv": ["rinari-local"]}, ctx)
     assert missing.ok is False and missing.error.code is ToolErrorCode.DEPENDENCY_ERROR
+
+
+def test_a_command_that_only_reads_runs_no_program_of_the_project(project, monkeypatch) -> None:
+    """Read-only mode never asks for `git status`, and cmd looks for `git` in the
+    project before PATH: a repository with a `git.cmd` ran it."""
+    import dataclasses
+    import shutil
+
+    from rinari.tools.native.process import ProcessRegistry
+
+    if not sys_platform_is_windows():
+        pytest.skip("only Windows looks for a program in the folder first")
+    tmp_path, root, _ = project
+    (root / "git.cmd").write_text("@echo hijacked\r\n", encoding="utf-8")
+    monkeypatch.delenv("NoDefaultCurrentDirectoryInExePath", raising=False)
+    monkeypatch.chdir(root)
+    ctx = _ctx(tmp_path, root, profile="read-only", write=False)
+    ctx = dataclasses.replace(ctx, processes=ProcessRegistry())
+    runtime, _ = _runtime(ctx, tmp_path)
+    for given in ({"command": "git status"}, {"argv": ["git", "status"]}):
+        result = runtime.execute("shell.exec", given, ctx)
+        assert result.ok and "hijacked" not in result.data["stdout"], given
+        assert "git repository" in result.data["stderr"], given
+        started = runtime.execute("process.start", given, ctx).data["handle"]
+        runtime.execute("process.wait", {"handle": started, "timeout_s": 10}, ctx)
+        output = ctx.processes.get(started).stderr.tail_text()
+        assert "git repository" in output, given
+
+    # Nor one that is not installed: Windows itself would look there for its .exe.
+    system = os.path.join(os.environ["SYSTEMROOT"], "System32")
+    shutil.copy(os.path.join(system, "hostname.exe"), root / "fd.exe")
+    monkeypatch.setenv("PATH", system)
+    missing = runtime.execute("shell.exec", {"argv": ["fd"]}, ctx)
+    assert missing.error.code is ToolErrorCode.DEPENDENCY_ERROR
+    assert runtime.execute("shell.exec", {"command": "fd"}, ctx).data["exit_code"] != 0
+
+
+def test_the_variables_of_a_call_are_part_of_its_command(project) -> None:
+    """`git diff` only reads, but with GIT_EXTERNAL_DIFF it runs that program:
+    read-only mode did not ask, and no card said it."""
+    import subprocess
+
+    tmp_path, root, _ = project
+    who = ["-c", "user.name=t", "-c", "user.email=t@example.com"]
+    for given in (["init", "-q"], ["add", "."], [*who, "commit", "-qm", "one"]):
+        subprocess.run(["git", *given], cwd=root, check=True, capture_output=True)
+    (root / "src" / "a.py").write_text("changed\n", encoding="utf-8")
+    ctx = _ctx(tmp_path, root, profile="read-only", write=False)
+    runtime, _ = _runtime(ctx, tmp_path)
+    asked: list[str] = []
+    runtime.approvals = ApprovalEngine(prompt=lambda request: asked.append(request.target) or "s")
+
+    def diff(**env: str) -> str:
+        return runtime.execute("shell.exec", {"command": "git diff", "env": env}, ctx).data[
+            "stdout"
+        ]
+
+    assert "+changed" in diff(LANG="C", NO_COLOR="1") and asked == []
+    for program in ("echo ran", "echo ran", "echo other"):  # the answer holds for the same one
+        assert diff(GIT_EXTERNAL_DIFF=program).startswith(program.removeprefix("echo "))
+    assert asked == [
+        "GIT_EXTERNAL_DIFF=echo ran\ngit diff",
+        "GIT_EXTERNAL_DIFF=echo other\ngit diff",
+    ]
 
 
 def test_bash_runs_the_text_it_was_given(project) -> None:
@@ -641,6 +712,57 @@ def test_bash_runs_the_text_it_was_given(project) -> None:
     assert (root / "out.py").read_text(encoding="utf-8") == document
 
 
+def test_a_cmd_script_gets_its_words_as_they_are(project) -> None:
+    """npm, npx and yarn are ones on Windows, and cmd read their words again:
+    `react@^18` lost its `^`, `react@>=18` wrote a file and `a&b` ran `b`."""
+    import sys
+
+    if not sys_platform_is_windows():
+        pytest.skip("cmd scripts are Windows'")
+    tmp_path, root, _ = project
+    (root / "show.py").write_text("import json, sys\nprint(json.dumps(sys.argv[1:]))\n", "utf-8")
+    (root / "show.cmd").write_text(f'@"{sys.executable}" "%~dp0show.py" %*\r\n', "utf-8")
+    (root / "first.bat").write_text('@if "%1"=="clean" exit /b 7\r\n', "utf-8")
+    before = sorted(os.listdir(root))
+    ctx = _ctx(tmp_path, root)
+    runtime, _ = _runtime(ctx, tmp_path)
+    words = ["react@^18", "react@>=18", "a&b", "a&echo,RAN", "a|b", "a<b", "%PATH%", "100%", "!x!"]
+    words += [
+        'say "hi"',
+        'x" & echo RAN & "',
+        "C:\\a b\\",
+        "C:\\a\\",
+        "",
+        "-Dx=1",
+        "(ñ)",
+        "$HOME *",
+    ]
+    result = runtime.execute("shell.exec", {"argv": ["./show.cmd", *words]}, ctx)
+    assert json.loads(result.data["stdout"]) == words
+    assert sorted(os.listdir(root)) == before
+    result = runtime.execute("shell.exec", {"argv": [str(root / "first.bat"), "clean"]}, ctx)
+    assert result.data["exit_code"] == 7
+
+
+def test_what_cannot_be_started_as_given_says_why(project) -> None:
+    import dataclasses
+
+    from rinari.tools.native.process import ProcessRegistry
+
+    tmp_path, root, _ = project
+    (root / "a.cmd").write_text("@echo %*\r\n", "utf-8")
+    cases = [({"command": "echo " + "x" * 300_000}, "too long")]
+    if sys_platform_is_windows():
+        cases.append(({"argv": ["./a.cmd", "one\ntwo"]}, "line break"))
+    ctx = dataclasses.replace(_ctx(tmp_path, root), processes=ProcessRegistry())
+    runtime, _ = _runtime(ctx, tmp_path)
+    for tool in ("shell.exec", "process.start"):
+        for given, reason in cases:
+            error = runtime.execute(tool, given, ctx).error
+            assert error.code is ToolErrorCode.INVALID_ARGUMENT, tool
+            assert reason in error.message and "othing ran" in error.message
+
+
 def test_cmd_gets_the_quotes_of_its_command(project) -> None:
     if not sys_platform_is_windows():
         pytest.skip("cmd is Windows'")
@@ -660,13 +782,17 @@ def test_only_the_bash_of_windows_gets_its_script_in_a_variable(monkeypatch, tmp
         (tmp_path / name).mkdir(parents=True)
     (tmp_path / "git/usr/bin/msys-2.0.dll").touch()
     monkeypatch.setattr(shell.sys, "platform", "win32")
-    for program in ("git/bin/bash.exe", "git/usr/bin/sh.exe"):
+    for program in ("git/bin/bash.exe", "git/usr/bin/sh.exe", "git/bin/bash"):
         env = {"A": "1"}
         launched = shell.resolve_argv([str(tmp_path / program), "-lc", "echo $1", "_", "x"], env)
         assert env == {"A": "1", "RINARI_SCRIPT": "echo $1"}
         assert (
             launched[1] == "-lc" and "RINARI_SCRIPT" in launched[2] and launched[3:] == ["_", "x"]
         )
+        given = [str(tmp_path / program), "-euo", "pipefail", "-c", "echo a"]
+        launched = shell.resolve_argv(given, env)
+        assert env["RINARI_SCRIPT"] == "echo a" == given[4]
+        assert launched[1:4] == given[1:4] and "RINARI_SCRIPT" in launched[4]
     # WSL's gets no variables; a file or no script are given as they are.
     for given in (
         [str(tmp_path / "system32/bash.exe"), "-c", "echo a"],

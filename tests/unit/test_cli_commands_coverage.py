@@ -465,4 +465,21 @@ def test_sandbox_status_and_test(env):
     assert "inside" in res.output
 
 
+def test_commands_of_the_terminal_find_a_cmd_script(env, tmp_path, monkeypatch):
+    """`npm test` is one on Windows: `rinari verify` failed with a traceback."""
+    import os
+    import sys
+
+    if sys.platform != "win32":
+        pytest.skip("cmd scripts are Windows'")
+    programs = tmp_path / "programs"
+    programs.mkdir()
+    (programs / "fake-npm.cmd").write_text("@echo ran %*\r\n", encoding="utf-8")
+    monkeypatch.setenv("PATH", f"{programs};{os.environ['PATH']}")
+    res = _call("sandbox", "exec", "--yes", "--", "fake-npm", "test")
+    assert res.exit_code == 0 and "ran test" in res.output, res.output
+    res = _call("verify", "fake-npm", "test")
+    assert res.exit_code == 0, res.output
+
+
 # --- update: tests/unit/test_update_rework.py ------------------------------

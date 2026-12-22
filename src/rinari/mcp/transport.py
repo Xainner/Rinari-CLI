@@ -27,6 +27,7 @@ import json
 import os
 import queue
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -130,9 +131,12 @@ class StdioTransport(McpTransport):
         env = dict(os.environ)
         if self._env:
             env.update(self._env)
+        # `npx`, as most servers are started, is a `.cmd` on Windows.
+        from rinari.tools.native.shell import resolve_argv
+
         try:
             self._process = subprocess.Popen(
-                self._command,
+                resolve_argv(self._command, env),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -289,7 +293,12 @@ class StdioTransport(McpTransport):
         try:
             process.wait(timeout=3)
         except subprocess.TimeoutExpired:
-            process.kill()
+            if sys.platform == "win32":
+                from rinari.tools.native.shell import _kill_tree
+
+                _kill_tree(process)  # `npx` runs the server as its child
+            else:
+                process.kill()
         self._process = None
 
 

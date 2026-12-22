@@ -2288,10 +2288,14 @@ the last 256 requests and are not durable exactly-once guarantees across restart
   `shell.exec(background=true)` starts the existing process service. Process cwd
   defaults to the session, stdin is closed, and `process.list(running_only=true)`
   filters completed handles.
-  The program that `shell` names gets the text of `command` as it is, whatever its
-  length. On Windows, Git's bash finds it in the variable `RINARI_SCRIPT`, which none
-  of its commands gets: on its command line it lost a `\` of each two and what came
-  after some 8 000 characters.
+  The program that `shell` names gets the text of `command` as it is, or it does not
+  start and says that the text is too long. On Windows, Git's bash finds it in the
+  variable `RINARI_SCRIPT`, which none of its commands gets: on its command line it
+  lost a `\` of each two and what came after some 8 000 characters.
+  A `.cmd` or `.bat` (npm, npx, yarn) gets the words of `argv` as they are too, but
+  for a line break, which cmd cannot give it: the call says so and runs nothing.
+  stdio MCP servers, language servers, `rinari verify` and `rinari sandbox exec`
+  start one the same way.
   For SSH, keep the remote program as one literal argv element so the local
   shell never expands remote variables. For example,
   `{"argv":["ssh","logs-host","awk '{print $1}' /var/log/app.log"]}` sends

@@ -529,6 +529,10 @@ def test_rinari_proposes_a_command_and_the_owner_confirms_it(services) -> None:
     assert services.schedules.list() == []  # nothing runs until the owner confirms
     [event] = announced
     assert event["created"] is False and event["proposal"]["command"]["command"] == "echo copia"
+    # The owner's form shows the command, not its variables: none is proposed unseen.
+    hidden = tool.handler(_command_task("git push", env={"GIT_SSH_COMMAND": "x"}), owner)
+    assert hidden.ok is False and "env is not shown" in hidden.error.message
+    assert len(announced) == 1
     agent = schedule_tools(
         ScheduleToolHost(service=services.schedules, project_id=None, agent_id="agt_1")
     )[0]

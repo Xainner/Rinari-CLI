@@ -376,6 +376,16 @@ def _script(program: str, given: list[str], rest: str) -> tuple[str | None, str 
             last = text.rfind('"')
             text = text[:last] + text[last + 1 :] if last >= 0 else text
         return text, None
+    at, asked, reads = sh_operand(given)
+    name = given[at] if at < len(given) else ""
+    if asked:
+        return name, None
+    return None, None if reads or name == "/dev/stdin" else name
+
+
+def sh_operand(given: list[str]) -> tuple[int, bool, bool]:
+    """Where the first word that is no option of a POSIX shell is, whether `-c`
+    makes it the script, and whether `-s` makes it read one."""
     asked = reads = False
     at = 0
     while at < len(given) and given[at][:1] in ("-", "+"):
@@ -389,10 +399,7 @@ def _script(program: str, given: list[str], rest: str) -> tuple[str | None, str 
         asked = asked or (option[0] == "-" and "c" in option)
         reads = reads or "s" in option
         at += len(re.findall("[oO]", option))  # `-o pipefail`
-    name = given[at] if at < len(given) else ""
-    if asked:
-        return name, None
-    return None, None if reads or name == "/dev/stdin" else name
+    return at, asked, reads
 
 
 def _powershell_script(program: str, given: list[str]) -> tuple[str | None, str | None]:

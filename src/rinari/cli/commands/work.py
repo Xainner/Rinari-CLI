@@ -10,6 +10,7 @@ so they cannot modify the working tree.
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import time
@@ -282,9 +283,13 @@ def verify(
                 "No verification command given and none detected",
                 hint="Pass a command: rinari verify pytest -q",
             )
-        result = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=600)
+        from rinari.tools.native.shell import resolve_argv
         from rinari.tools.native.verify import command_meta
 
+        env = dict(os.environ)
+        result = subprocess.run(
+            resolve_argv(cmd, env), cwd=root, env=env, capture_output=True, text=True, timeout=600
+        )
         record = s.verification.record(
             root,
             kind="test",

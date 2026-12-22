@@ -903,6 +903,39 @@ def test_shell_own_cwd_inside_the_project_stays_allowed() -> None:
     assert up.action is PolicyAction.ASK
 
 
+def test_the_variables_of_a_command_are_judged_with_it(tmp_path) -> None:
+    """The text alone says nothing of them: `cat "$KEY"` names no path, and
+    `git diff` runs what GIT_EXTERNAL_DIFF holds."""
+    root, other = tmp_path / "proj", tmp_path / "other"
+    home = tmp_path / "home"
+    for folder in (root, other, home / ".ssh"):
+        folder.mkdir(parents=True)
+    key = f"KEY={home / '.ssh' / 'id_rsa'}"
+    runs = "GIT_EXTERNAL_DIFF=anything"
+
+    def decide(command: str, *env: str, **scope):
+        given = SessionScope("PROJECT", root, root, user_home=home, command_env=env, **scope)
+        return PolicyEngine().decide(CAPABILITY_SHELL, given, command=command)
+
+    assert decide('cat "$KEY"').action is PolicyAction.ALLOW
+    assert decide('cat "$KEY"', key).rule_id == "system_secret"
+    assert decide("git diff", command_cwd=other).action is PolicyAction.ALLOW
+    assert decide("git diff", runs, command_cwd=other).rule_id == "shell_cwd_outside"
+    # The answer for one of them holds for that same one.
+    first, second = (
+        decide("npm test", env, command_cwd=home).grant_target for env in ("A=1", "A=2")
+    )
+    assert first != second and first == decide("npm test", "A=1", command_cwd=home).grant_target
+    # An agent of the Agency stays out of Rinari's folder, whatever its mode.
+    state = tmp_path / "rinari"
+    reach = decide('type "%F%"', f"F={state / 'state.db'}", engine_home=state)
+    assert reach.action is PolicyAction.DENY and reach.rule_id == "engine_home"
+    # With everything allowed nothing of this asks.
+    full = PermissionProfile.FULL_ACCESS
+    for command, env in (('cat "$KEY"', key), ("git diff", runs)):
+        assert decide(command, env, profile=full, command_cwd=other).action is PolicyAction.ALLOW
+
+
 def test_shell_read_only_command_elsewhere_still_runs() -> None:
     d = PolicyEngine().decide(CAPABILITY_SHELL, _ran_in(Path("/elsewhere")), command="git status")
     assert d.action is PolicyAction.ALLOW

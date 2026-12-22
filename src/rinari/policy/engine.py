@@ -161,6 +161,8 @@ class SessionScope:
     # The shell that reads it (policy.command_line): the same text is not the
     # same commands in cmd, PowerShell and a POSIX shell. None: not known.
     command_shell: str | None = None
+    # The variables the call sets for it (`NAME=value`): part of what runs.
+    command_env: tuple[str, ...] = ()
     # A project's other trusted working folders: inside them is inside the
     # project, exactly as the primary root. Untrusted ones are not listed.
     extra_roots: tuple[Path, ...] = ()
@@ -674,7 +676,7 @@ def engine_home_targets(command: str, scope: SessionScope) -> list[Path]:
             found.append(path)
 
     note(base)
-    text = command or ""
+    text = "\n".join((*scope.command_env, command or ""))
     # A quoted path may hold blanks: the whole quote is a piece too.
     quoted = [a or b for a, b in _QUOTED.findall(text)]
     for piece in [*quoted, *_PIECES.split(text)]:
@@ -1061,6 +1063,8 @@ def classify_shell_risk(command: str, scope: SessionScope) -> ShellRisk:
         for each in line.commands
         if each.program != "ssh"
     ]
+    # And what its variables hold: `cat "$KEY"`.
+    pieces += [words(each.partition("=")[2]) for each in scope.command_env]
     for piece in pieces:
         reads.update(dict.fromkeys(token for token in piece if not token.startswith("-")))
     if shell is None and os.sep == "\\":
@@ -1208,6 +1212,7 @@ class PolicyEngine:
             # asked.
             if (
                 reads_only(command or "", scope.command_shell)
+                and not scope.command_env
                 and self._command_cwd_outside(scope) is None
             ):
                 shell_risk = classify_shell_risk(command or "", scope)
@@ -2107,7 +2112,7 @@ class PolicyEngine:
                 ),
             )
         outside = self._command_cwd_outside(scope)
-        if outside is not None and not _is_inspection(command or "", shell):
+        if outside is not None and (scope.command_env or not _is_inspection(command or "", shell)):
             # Runs in another folder: `npm install`, `git commit`, a build...
             # change things there without any path token to check.
             folder = grant_folder(Path(outside), True, self._home(scope))
@@ -2240,7 +2245,8 @@ class PolicyEngine:
                 where = str(Path(cwd).resolve()) if cwd is not None else ""
             except (OSError, RuntimeError, ValueError):
                 where = str(cwd)
-            return {"binding_mode": "exact", "grant_target": exact_binding(where, command)}
+            exact = exact_binding(where, "\n".join((*scope.command_env, command or "")))
+            return {"binding_mode": "exact", "grant_target": exact}
         return {"grant_target": "\n".join(folders)}
 
     def _command_cwd_outside(self, scope: SessionScope) -> str | None:

@@ -523,7 +523,7 @@ def pty_terminate(input: dict, ctx: ToolContext) -> ToolResult:
 
 def _classify_shell_like(input: dict) -> ClassifiedAction:
     from rinari.policy.command_line import NO_SHELL
-    from rinari.tools.definition import command_cwd
+    from rinari.tools.definition import command_cwd, command_env
 
     return ClassifiedAction(
         "shell.exec",
@@ -531,6 +531,7 @@ def _classify_shell_like(input: dict) -> ClassifiedAction:
         cwd=command_cwd(input),
         # What `PtyRegistry.start` runs it with.
         shell=NO_SHELL if sys.platform == "win32" else "sh",
+        env=command_env(input),
     )
 
 

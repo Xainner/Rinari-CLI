@@ -771,15 +771,16 @@ class ToolRuntime:
         return run_and_mark
 
     def _decide(self, tool: ToolDefinition, action, ctx: ToolContext):
+        env = getattr(action, "env", ())
         scope = dataclasses.replace(
-            scope_from_context(ctx), command_shell=getattr(action, "shell", None)
+            scope_from_context(ctx), command_shell=getattr(action, "shell", None), command_env=env
         )
         if getattr(action, "cwd", None):
             with contextlib.suppress(Exception):  # the tool reports a bad cwd itself
                 scope = dataclasses.replace(
                     scope, command_cwd=ctx.sandbox.resolve(action.cwd, base=ctx.cwd)
                 )
-        return self.policy.decide(
+        decision = self.policy.decide(
             action.capability,
             scope,
             path=action.fs_path,
@@ -800,6 +801,11 @@ class ToolRuntime:
             cost_basis=getattr(action, "cost_basis", None),
             mcp=getattr(action, "mcp", None),
         )
+        if env and decision.action is PolicyAction.ASK:
+            # The owner sees, and an exact grant keeps, what the call sets for it.
+            shown = "\n".join((*env, decision.target or ""))
+            decision = dataclasses.replace(decision, target=shown)
+        return decision
 
     def _recheck(self, tool: ToolDefinition, action, ctx: ToolContext):
         """Why the session's permissions as they are now refuse this action
