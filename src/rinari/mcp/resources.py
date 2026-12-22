@@ -106,16 +106,16 @@ def _from_mcp_error(exc: Exception) -> ToolResult:
     return ToolResult(ok=False, error=tool_error(exc), origin="mcp")
 
 
-def _out_of_reach(service: Any, server: Any, ctx) -> ToolResult | None:
-    """Rinari Agency: an agent's conversation only reaches its own connectors."""
-    session_id = getattr(ctx, "session_id", None)
-    allowed, agent = service.session_scope(session_id)
-    if allowed is None and agent is None:
-        return None
-    if server in service.resource_servers(getattr(ctx, "project_root", None), session_id):
+def _out_of_reach(service: Any, server: str, ctx) -> ToolResult | None:
+    """A conversation reaches its connectors and no other: an agent's (Rinari
+    Agency), its own; any other, never an account that is an agent's. One that
+    is off or offers no resources is still its own, and the reading says so."""
+    project, session_id = getattr(ctx, "project_root", None), getattr(ctx, "session_id", None)
+    if any(row["name"] == server for row in service.connectors(project, session_id)):
         return None
     return _failure(
-        ToolErrorCode.NOT_FOUND, f"The MCP server {server} is not one of this agent's connectors."
+        ToolErrorCode.NOT_FOUND,
+        f"The MCP server {server} is not one of this conversation's connectors.",
     )
 
 

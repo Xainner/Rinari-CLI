@@ -1382,7 +1382,10 @@ whose outcome is unknown (no answer, a cut connection, a gateway's 5xx): of a
 tool that does more than read, the model is told that it may have happened.
 Connected servers that offer resources add two on-demand reads
 for the model, `mcp.resources.list {server?}` and `mcp.resources.read
-{server, uri}` (`mcp.read`); binary contents are described, not inlined.
+{server, uri}` (`mcp.read`); binary contents are described, not inlined. They
+reach the conversation's own connectors and no other, like its tools: an
+account that is an agent's only from that agent's conversations, and a
+sub-agent what its conversation reaches.
 Cancelling a turn cancels its MCP calls (`tools/call` and the resource
 reads): the call stops waiting at once, the server gets
 `notifications/cancelled` with the request id, and the tool result is

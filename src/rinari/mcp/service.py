@@ -653,14 +653,23 @@ class McpService:
         return allowed is None or mine or name in allowed
 
     def session_scope(self, session_id: str | None) -> tuple[frozenset[str] | None, str | None]:
-        """(allowed connectors, agent id) of a conversation, (None, None) if no agent's."""
+        """(allowed connectors, agent id) of a conversation, (None, None) if no agent's.
+
+        A sub-agent's work goes by its conversation's id and its own
+        (`agents.orchestrator.agent_session`), which no saved conversation has:
+        it reaches what its conversation does.
+        """
         hook = self.scope_of
         if hook is None or not session_id:
             return None, None
         try:
-            return hook(session_id)
-        except Exception:
-            return None, None
+            for asked in dict.fromkeys((session_id, session_id.split("-", 1)[0])):
+                scope = hook(asked)
+                if scope != (None, None):
+                    return scope
+        except Exception:  # what is not known of it is no agent's
+            pass
+        return None, None
 
     def reaches(
         self, name: str, allowed: frozenset[str] | None = None, agent: str | None = None
