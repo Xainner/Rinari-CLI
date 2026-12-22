@@ -18,6 +18,7 @@ import time
 from typing import Any
 
 from rinari.shared.output_text import OutputDecoder, decode_output
+from rinari.shared.programs import find_program, on_path, own_program
 from rinari.tools import normalize
 from rinari.tools.definition import (
     RISK_HIGH,
@@ -117,7 +118,7 @@ def resolve_argv(command: Any, env: dict[str, str]) -> Any:
             os.path.join(system, "System32"),
             system,
         )
-        program = _on_path(program, os.pathsep.join(places))
+        program = on_path(program, os.pathsep.join(places))
         if program is None:
             raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), command[0])
     given = command[1:]
@@ -141,26 +142,6 @@ def resolve_argv(command: Any, env: dict[str, str]) -> Any:
 # cmd looks for a program in its folder before PATH, unless this is set: with a
 # command that only reads, which is never asked, that ran the project's `git.cmd`.
 NOT_FROM_ITS_FOLDER = {"NoDefaultCurrentDirectoryInExePath": "1"}
-
-
-def _on_path(program: str, path: str) -> str | None:
-    """`shutil.which` on Windows, but for the folder this process is in, which it
-    looks in first."""
-    pathext = os.environ.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD"
-    kinds = [kind for kind in pathext.split(";") if kind]
-    if program.lower().endswith(tuple(kind.lower() for kind in kinds)):
-        kinds = [""]
-    elif os.path.splitext(program)[1]:
-        kinds.append("")
-    for folder in path.split(os.pathsep):
-        folder = folder.strip().strip('"')
-        if not program or not os.path.isabs(folder):
-            continue
-        for kind in kinds:
-            found = os.path.join(folder, program + kind)
-            if os.path.isfile(found):
-                return found
-    return None
 
 
 class CannotStart(ValueError):
@@ -236,10 +217,8 @@ def shell_argv(command: Any, shell: Any) -> Any:
     """
     if not isinstance(command, str) or shell in (None, "", "default"):
         return command
-    import shutil
-
     if shell == "powershell":
-        program = shutil.which("pwsh") or shutil.which("powershell")
+        program = find_program("pwsh") or find_program("powershell")
         if not program:
             raise ValueError("PowerShell is not installed; use the default shell")
         return [program, "-NoProfile", "-NonInteractive", "-Command", command]
@@ -248,7 +227,7 @@ def shell_argv(command: Any, shell: Any) -> Any:
             raise ValueError("cmd is only available on Windows")
         return command  # the default there; in a list its quotes would get a `\`
     if shell in ("bash", "sh"):
-        program = _bash() if shell == "bash" else shutil.which("sh") or _bash()
+        program = _bash() if shell == "bash" else find_program("sh") or _bash()
         if not program:
             raise ValueError(f"{shell} is not installed; use the default shell")
         return [program, "-c", command]
@@ -256,23 +235,21 @@ def shell_argv(command: Any, shell: Any) -> Any:
 
 
 def _bash() -> str | None:
-    import shutil
-
     if sys.platform == "win32":
         # Git for Windows' bash, not the WSL launcher in System32: that one
         # runs inside a Linux distribution that cannot see this session's paths.
         # Prefer the bin/bash.exe launcher: it sets up the PATH for grep,
         # head and the other tools. git.exe lives in cmd/ or mingw64/bin/.
-        git = shutil.which("git")
+        git = find_program("git")
         if git:
             base = os.path.dirname(os.path.dirname(git))
             for root in (base, os.path.dirname(base)):
                 path = os.path.join(root, "bin", "bash.exe")
                 if os.path.isfile(path):
                     return path
-        found = shutil.which("bash")
+        found = find_program("bash")
         return found if found and "system32" not in found.lower() else None
-    return shutil.which("bash")
+    return find_program("bash")
 
 
 SHELL_SCHEMA = {
@@ -339,7 +316,7 @@ def _kill_tree(process: subprocess.Popen) -> None:
     if sys.platform == "win32":
         with contextlib.suppress(OSError, subprocess.SubprocessError):
             subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+                [own_program("taskkill"), "/F", "/T", "/PID", str(process.pid)],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,

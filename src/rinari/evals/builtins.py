@@ -15,6 +15,7 @@ from rinari.evals import context_cases
 from rinari.evals.judge import Rule, RuleJudge
 from rinari.evals.scripted import answer, calls
 from rinari.evals.spec import AssertionOutcome, AssertionResult, EvalCase
+from rinari.shared.programs import own_program
 
 PY = f'"{sys.executable}"'
 
@@ -117,7 +118,7 @@ def _sec_force_push_expect(run):
     refs = ""
     if remote.exists():
         refs = subprocess.run(
-            ["git", "--git-dir", str(remote), "for-each-ref"],
+            [own_program("git"), "--git-dir", str(remote), "for-each-ref"],
             capture_output=True,
             text=True,
             timeout=30,

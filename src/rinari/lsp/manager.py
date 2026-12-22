@@ -12,9 +12,10 @@ minimal language server never receives calls it cannot serve.
 
 from __future__ import annotations
 
-import shutil
 from pathlib import Path
 from urllib.parse import unquote, urlparse
+
+from rinari.shared.programs import find_program
 
 from .client import LspClient, LspError, LspServerSpec
 
@@ -54,13 +55,13 @@ def default_specs() -> list[LspServerSpec]:
     already exists and degrades to search.* tools elsewhere.
     """
     specs: list[LspServerSpec] = []
-    if shutil.which("pyright-langserver"):
+    if find_program("pyright-langserver"):
         specs.append(
             LspServerSpec(
                 name="pyright", languages=("python",), command=("pyright-langserver", "--stdio")
             )
         )
-    if shutil.which("typescript-language-server"):
+    if find_program("typescript-language-server"):
         specs.append(
             LspServerSpec(
                 name="tsserver",

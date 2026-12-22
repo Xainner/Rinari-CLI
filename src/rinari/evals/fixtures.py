@@ -18,6 +18,7 @@ from rinari.application.provider_service import AddProviderInput
 from rinari.application.services import ServiceContainer, build_services
 from rinari.shared.clock import Clock, FakeClock
 from rinari.shared.paths import HomeLayout, ensure_layout
+from rinari.shared.programs import own_program
 
 EVAL_PROVIDER_ALIAS = "eval"
 EVAL_MODEL_ID = "eval-model"
@@ -158,7 +159,7 @@ class EvalFixture:
 
     def git(self, *args: str) -> str:
         proc = subprocess.run(
-            ["git", *args],
+            [own_program("git"), *args],
             cwd=self.work,
             capture_output=True,
             text=True,

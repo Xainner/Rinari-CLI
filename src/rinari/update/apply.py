@@ -12,6 +12,7 @@ from pathlib import Path
 
 import httpx
 
+from rinari.shared.programs import find_program, own_program
 from rinari.update.inventory import DesktopInstall
 from rinari.update.releases import Release, ReleaseError
 
@@ -114,7 +115,7 @@ def reinstall_cli(
     «Access is denied»), so a detached helper waits for this process and its
     launcher to exit, then reinstalls and writes the log.
     """
-    uv = uv or shutil.which("uv")
+    uv = uv or find_program("uv")
     if not uv:
         raise ReleaseError(
             f'uv is not on PATH; run: uv tool install --force "{release.cli_requirement}"'
@@ -142,7 +143,7 @@ def reinstall_cli(
         f"Add-Content -LiteralPath {log_path} -Value ('exit=' + $LASTEXITCODE)"
     )
     launch(
-        ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+        [own_program("powershell"), "-NoProfile", "-NonInteractive", "-Command", script],
         creationflags=_DETACHED,
         close_fds=True,
     )

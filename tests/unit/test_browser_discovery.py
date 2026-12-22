@@ -11,6 +11,7 @@ from rinari.browser.manager import BrowserError, BrowserManager
 
 def test_explicit_missing_browser_never_falls_back(monkeypatch, tmp_path):
     monkeypatch.setattr(discovery.shutil, "which", lambda name: None)
+    monkeypatch.setattr(discovery, "find_program", lambda name: pytest.fail("fallback"))
     monkeypatch.setattr(discovery, "windows_candidates", lambda: pytest.fail("fallback"))
     assert discovery.find_browser("missing.exe") is None
     manager = BrowserManager(session_id="test", home_root=tmp_path)
@@ -24,6 +25,7 @@ def test_edge_outside_path_with_spaces(monkeypatch, tmp_path):
     edge.parent.mkdir(parents=True)
     edge.write_bytes(b"fixture")
     monkeypatch.setenv("PROGRAMFILES", str(tmp_path / "Program Files"))
+    monkeypatch.setattr(discovery, "find_program", lambda name: None)
     monkeypatch.setattr(
         discovery.shutil,
         "which",

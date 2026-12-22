@@ -26,6 +26,7 @@ import time
 from typing import Any
 
 from rinari.shared.output_text import decode_output, program_text
+from rinari.shared.programs import own_program
 from rinari.tools import normalize
 from rinari.tools.definition import (
     RISK_HIGH,
@@ -602,7 +603,8 @@ def _port_owner(port: int) -> str | None:
     if sys.platform != "win32":
         return None
     with contextlib.suppress(Exception):
-        listing = subprocess.run(["netstat", "-ano", "-p", "TCP"], capture_output=True, timeout=3)
+        netstat = [own_program("netstat"), "-ano", "-p", "TCP"]
+        listing = subprocess.run(netstat, capture_output=True, timeout=3)
         for line in program_text(listing.stdout).splitlines():
             parts = line.split()
             # Whoever listens has nobody at the other end: the state is a word in
@@ -610,7 +612,7 @@ def _port_owner(port: int) -> str | None:
             if len(parts) >= 5 and parts[2].endswith(":0") and parts[1].endswith(f":{port}"):
                 pid = parts[-1]
                 task = subprocess.run(
-                    ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+                    [own_program("tasklist"), "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
                     capture_output=True,
                     timeout=3,
                 )

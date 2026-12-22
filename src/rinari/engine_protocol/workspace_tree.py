@@ -15,6 +15,7 @@ from typing import Any
 
 from rinari.engine_protocol.errors import INVALID_PARAMS, EngineProtocolError
 from rinari.shared.copies import COPIES_DIR, work_tree
+from rinari.shared.programs import own_program
 
 ALWAYS_SKIPPED = frozenset(
     {
@@ -47,7 +48,7 @@ def _root_of(services: Any, session_id: str) -> Path:
 def _git(root: Path, *args: str, stdin: bytes | None = None) -> bytes | None:
     try:
         done = subprocess.run(
-            ["git", "-C", str(root), *args],
+            [own_program("git"), "-C", str(root), *args],
             input=stdin,
             capture_output=True,
             timeout=10,

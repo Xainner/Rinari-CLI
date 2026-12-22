@@ -9,6 +9,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from rinari.shared.programs import own_program
+
 
 def scan(config):
     pattern = config["pattern"]
@@ -19,16 +21,15 @@ def scan(config):
         re.IGNORECASE if ignore_case else 0,
     )
     matches = []
-    backend = (
-        "ripgrep" if shutil.which("rg") and not config.get("force_python") else "python-worker"
-    )
+    rg = own_program("rg")
+    backend = "ripgrep" if shutil.which(rg) and not config.get("force_python") else "python-worker"
     paths = config["paths"]
     searched = 0
     if backend == "ripgrep":
         for start in range(0, len(paths), 32):
             batch = paths[start : start + 32]
             argv = [
-                "rg",
+                rg,
                 "--no-config",
                 "--json",
                 "--max-count",
