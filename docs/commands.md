@@ -3340,10 +3340,13 @@ mcp login
 mcp logout
 ```
 
-Project-local MCP definitions require project trust. `mcp enable` and `mcp
-disable` act on a global server; `--scope project` on a project's, and
-`--project PATH` says so too and refuses a server of another folder. An open
-app follows from the next message of each conversation.
+Project-local MCP definitions require project trust. `mcp add`, `remove`,
+`enable` and `disable` act on a global server; `--scope project` on the one of
+the current folder's project (`add` ties it to that folder), and `--project PATH`
+(`remove`, `enable`, `disable`) on another folder's. A server of another folder
+is never touched. Arguments and values that look like secrets are hidden in what
+these commands print. An open app follows from the next message of each
+conversation.
 
 Transports: `stdio` (a command) and `http` (Streamable HTTP; MCP 2025-06-18,
 following the server down to 2025-03-26 or 2024-11-05):

@@ -20,6 +20,7 @@ from rinari.shared.errors import (
     InvalidUsageError,
     RinariError,
 )
+from rinari.shared.redaction import REDACTED, redact_text, redact_value
 
 app = typer.Typer(help="Manage MCP servers (stdio and remote HTTP).", no_args_is_help=True)
 
@@ -30,22 +31,76 @@ def _project() -> Path | None:
     return detect_project(Path.cwd(), Path.home()).project_root
 
 
+def _folder() -> Path:
+    """The folder a project's server belongs to from here: the project's root,
+    or the current folder when no marker makes it part of one."""
+    return _project() or Path.cwd()
+
+
+def _safe_argv(argv: list[str]) -> list[str]:
+    """Program arguments with what looks like a secret hidden."""
+    shown: list[str] = []
+    for index, arg in enumerate(argv):
+        safe = redact_text(arg)
+        if safe == arg and index:
+            # `--api-key VALUE`: only the two together say the value is one.
+            before = redact_text(argv[index - 1])
+            if redact_text(f"{argv[index - 1]} {arg}") != f"{before} {arg}":
+                safe = REDACTED
+        shown.append(safe)
+    return shown
+
+
 def _safe_row(services_ctx, row: dict) -> dict:
-    """Row for --json output: the config as a view (flags, never secrets)."""
+    """The row a command shows: the config as a view, no secret-looking value."""
+    from rinari.mcp.config import redact_url
+
     data = {k: v for k, v in row.items() if k != "config_json"}
     data.update(services_ctx.mcp.view(row))
+    data["argv"] = _safe_argv(data.get("argv") or [])
+    data["command"] = " ".join(data["argv"]) if data["argv"] else data.get("command")
+    if data.get("url"):
+        data["url"] = redact_text(redact_url(data["url"]))
+    for header in data.get("headers") or []:
+        if header.get("value"):
+            line = redact_text(f"{header['name']}: {header['value']}")
+            hidden = line != f"{header['name']}: {header['value']}"
+            named = redact_value({header["name"]: header["value"]})[header["name"]]
+            header["value"] = REDACTED if hidden else named
+    params = data["auth"].get("authorize_params")
+    if params:
+        data["auth"]["authorize_params"] = redact_value(params)
     return data
 
 
-def _saved(services_ctx, name: str, scope: str | None, project: str | None) -> dict:
-    """The server a command acts on: a global one, unless --scope or --project says a project's."""
+def _of_folder(row: dict, folder: str | Path) -> bool:
+    """Whether a project's server is this folder's; one tied to none is every folder's."""
+    from rinari.mcp.service import canonical_root
+
+    root = row.get("project_root")
+    return not root or root == canonical_root(folder)
+
+
+def _saved(services_ctx, name: str, scope: str | None, project: str | None) -> dict | None:
+    """The server a command acts on: a global one, unless --scope or --project says a project's.
+
+    A project's is the one of --project, else of the current folder.
+    """
     if scope not in (None, "global", "project"):
         raise InvalidUsageError("--scope must be global or project")
     scope = scope or ("project" if project else "global")
-    row = services_ctx.mcp.show(name, scope, project)
-    if row is None:
-        raise RinariError(f"MCP server not found: {name} ({scope})")
+    row = services_ctx.mcp.show(name, scope)
+    if row is not None and scope == "project" and not _of_folder(row, project or _folder()):
+        return None
     return row
+
+
+def _not_here(name: str, scope: str | None, project: str | None) -> str:
+    """What to say when `_saved` found nothing."""
+    scope = scope or ("project" if project else "global")
+    if scope == "global":
+        return f"MCP server not found: {name} (global)"
+    return f"MCP server not found: {name} (in the project {project or _folder()})"
 
 
 def _say_missing(what: str, partial: str | None, left_out: list[dict] | None = None) -> None:
@@ -78,7 +133,8 @@ def mcp_list(ctx: typer.Context) -> None:
             return
         typer.echo(f"{'NAME':<18} {'SCOPE':<8} {'TRANSPORT':<8} {'ENABLED':<8} COMMAND/URL")
         for row in rows:
-            target = row.get("command") or row.get("url") or "-"
+            safe = _safe_row(s, row)
+            target = safe.get("command") or safe.get("url") or "-"
             typer.echo(
                 f"{row['name']:<18} {row['scope']:<8} {row['transport']:<8} "
                 f"{'yes' if row['enabled'] else 'no':<8} {target}"
@@ -208,13 +264,17 @@ def mcp_add(
                 auth["client_metadata_url"] = client_metadata_url
     elif bearer or bearer_env or header or secret_header or use_oauth:
         raise InvalidUsageError("--bearer/--header/--secret-header/--oauth apply to --url servers")
-    project = _project() if scope == "project" else None
+    project = _folder() if scope == "project" else None
     with services(ctx) as s:
-        if (
-            scope == "project"
-            and project is not None
-            and s.trust.status(project).state != "trusted"
-        ):
+        if project is not None:
+            other = s.mcp.show(name, "project")
+            if other is not None and not _of_folder(other, project):
+                # One name per scope: saving here would replace that folder's.
+                raise RinariError(
+                    f"{name} is the MCP server of another project ({other['project_root']}); "
+                    "nothing was saved, pick another name"
+                )
+        if project is not None and s.trust.status(project).state != "trusted":
             typer.echo(f"warning: {project} is not trusted; the server will stay inert")
         try:
             row = s.mcp.add(
@@ -226,6 +286,7 @@ def mcp_add(
                 auth=auth,
                 headers=headers or None,
                 timeout_s=timeout,
+                project_root=project,
             )
         except ValueError as exc:
             raise InvalidUsageError(str(exc)) from exc
@@ -240,15 +301,17 @@ def mcp_add(
 def mcp_remove(
     ctx: typer.Context,
     name: str = typer.Argument(...),
-    scope: str = typer.Option("global", "--scope"),
+    scope: str = typer.Option(None, "--scope", help="global (default) | project."),
+    project: str = typer.Option(None, "--project", help="The folder of a project's server."),
 ) -> None:
     """Remove a configured MCP server."""
     with services(ctx) as s:
-        removed = s.mcp.remove(name, scope)
+        row = _saved(s, name, scope, project)
+        removed = row is not None and s.mcp.remove(name, row["scope"])
         if is_json(ctx):
             emit_json(success_envelope("mcp.remove", {"removed": removed}))
             return
-        typer.echo(f"removed {name}" if removed else f"no such server: {name} ({scope})")
+        typer.echo(f"removed {name}" if removed else _not_here(name, scope, project))
 
 
 @app.command("enable")
@@ -261,9 +324,12 @@ def mcp_enable(
 ) -> None:
     """Enable an MCP server."""
     with services(ctx) as s:
-        row = s.mcp.enable(name, _saved(s, name, scope, project)["scope"])
+        row = _saved(s, name, scope, project)
+        if row is None:
+            raise RinariError(_not_here(name, scope, project))
+        row = s.mcp.enable(name, row["scope"])
         if is_json(ctx):
-            emit_json(success_envelope("mcp.enable", row))
+            emit_json(success_envelope("mcp.enable", _safe_row(s, row)))
             return
         typer.echo(f"enabled {name}")
 
@@ -278,9 +344,12 @@ def mcp_disable(
 ) -> None:
     """Disable an MCP server (its tools are not offered)."""
     with services(ctx) as s:
-        row = s.mcp.disable(name, _saved(s, name, scope, project)["scope"])
+        row = _saved(s, name, scope, project)
+        if row is None:
+            raise RinariError(_not_here(name, scope, project))
+        row = s.mcp.disable(name, row["scope"])
         if is_json(ctx):
-            emit_json(success_envelope("mcp.disable", row))
+            emit_json(success_envelope("mcp.disable", _safe_row(s, row)))
             return
         typer.echo(f"disabled {name}")
 
@@ -296,12 +365,12 @@ def mcp_show(ctx: typer.Context, name: str = typer.Argument(...)) -> None:
         if is_json(ctx):
             emit_json(success_envelope("mcp.show", _safe_row(s, row)))
             return
-        view = s.mcp.view(row)
+        view = _safe_row(s, row)
         typer.echo(f"name:      {row['name']}")
         typer.echo(f"scope:     {row['scope']}")
         typer.echo(f"transport: {row['transport']}")
-        typer.echo(f"command:   {row.get('command') or '-'}")
-        typer.echo(f"url:       {row.get('url') or '-'}")
+        typer.echo(f"command:   {view.get('command') or '-'}")
+        typer.echo(f"url:       {view.get('url') or '-'}")
         typer.echo(f"enabled:   {'yes' if row['enabled'] else 'no'}")
         if row["transport"] == "http":
             token = view["auth"].get("token") or {}
@@ -346,6 +415,8 @@ def _oauth_row(s, name: str) -> tuple[dict, Any, str | None]:
     from rinari.mcp.config import AUTH_OAUTH, TRANSPORT_HTTP, OAuthConfig, draft_from_row
 
     row = _row(s, name)
+    if row is not None and row["scope"] == "project" and not _of_folder(row, _folder()):
+        row = None
     if row is None:
         raise RinariError(f"MCP server not found: {name}")
     draft = draft_from_row(row)
