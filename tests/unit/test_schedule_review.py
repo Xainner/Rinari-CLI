@@ -164,3 +164,28 @@ def test_the_same_local_time_does_not_run_twice_after_a_zone_change(
 
 def _later() -> dict:
     return {"kind": "once", "after": {"minutes": 5}}
+
+
+@pytest.mark.parametrize(
+    "schedule",
+    [
+        {"kind": "daily", "time": "09:00"},
+        {"kind": "weekly", "time": "09:00", "days": [2]},
+        {"kind": "interval", "minutes": 60},
+        {"kind": "cron", "expr": "*/30 * * * *"},
+    ],
+)
+def test_a_clock_that_was_far_ahead_does_not_leave_a_task_waiting(server, schedule) -> None:
+    task = _ok(
+        _call(server, "schedule.create", {"task": _task(kind="reminder", schedule=schedule)})
+    )["task"]
+    due = task["next_run_at"]
+    server._schedule.tick(due + 400 * 86400)  # the wrong clock
+    server.drain_events()
+
+    now = due + 3600  # put right
+    server._schedule.tick(now)
+
+    after = server._services.schedules.get(task["id"])
+    assert after["enabled"] and now < after["next_run_at"] <= now + 7 * 86400
+    assert _ends(server) == []

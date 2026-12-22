@@ -1267,6 +1267,10 @@ next_runs, timezone}` does it for one that is being written, or refuses it with 
 reason that saving it would. Beside `last_run` (the newest, a skipped one too) a
 task gives its `active_run` (`queued`, `running` or `needs_you`, however many were
 skipped since) and its `last_result_run`, the last that did something and ended.
+A time runs once: a one-time task that ran has no other, and after the system's time
+zone moves, a daily or cron time that already ran is not run again by the same clock
+time. A next time further off than the schedule could give from now (the system's
+clock was far ahead once, by more than two days) is worked out again.
 `schedule.run_now {task_id}` is «Test now» for a saved task: it runs, for real and
 now, with what the task has (its permissions, its destinations), also when it is
 off, its folder has not changed, its rule reached `max_per_day` or Presencia is

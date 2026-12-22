@@ -22,6 +22,7 @@ from rinari.schedule.rules import (
     following,
     last_due,
     next_run,
+    out_of_reach,
     parse_schedule,
     resolve_after,
     time_zone,
@@ -633,6 +634,16 @@ class ScheduleService:
     @staticmethod
     def _schedule(task: dict[str, Any]) -> Schedule:
         return parse_schedule(task["schedule"], stored=True)
+
+    def rewind(self, now: float) -> None:
+        """Work out again the next time of a task left waiting for a date far ahead."""
+        for task in self._repo.list():
+            planned = task["next_run_at"]
+            if not task["enabled"] or planned is None:
+                continue
+            schedule = self._schedule(task)
+            if out_of_reach(schedule, planned, now):
+                self._repo.move_on(task["id"], planned, next_run(schedule, now), now)
 
     def passed(self, task: dict[str, Any], until: float) -> int:
         """How many of a due task's times nothing was open to run, before the one at `until`."""

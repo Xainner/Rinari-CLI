@@ -196,6 +196,7 @@ class ScheduleRunner:
                 self._recover(now)
             self._settle_gone_conversations()
             self._repo.forget_gone()
+            self.tasks.rewind(now)
             for task in self._repo.due(now):
                 due_at = self.tasks.last_due(task, now)
                 # Its times before this one, that nothing was open to run: one run for all.
