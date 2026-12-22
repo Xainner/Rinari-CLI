@@ -179,14 +179,26 @@ def test_activation_never_changes_the_list(tmp_path):
     from rinari.tools.exposure import ToolExposure
 
     registry = _registry()
-    ctx = replace(_ctx(tmp_path), exposure=ToolExposure())
+    ctx = replace(_ctx(tmp_path), exposure=ToolExposure(), browser=object())
     listed = ctx.exposure.for_model(registry)
-    result = capability_activation_tools(registry)[0].handler(
-        {"names": ["browser.open", "fs.read"]}, ctx
-    )
+    activate = capability_activation_tools(registry)[0].handler
+    result = activate({"names": ["browser.open", "fs.read"]}, ctx)
     assert result.ok and result.data["in_list"] == ["fs.read"]
     assert [row["name"] for row in result.data["outside_list"]] == ["browser.open"]
     assert ctx.exposure.for_model(registry) == listed
+
+
+def test_activation_offers_no_call_of_a_tool_that_cannot_run_here(tmp_path):
+    """The search said it could not run and the activation handed out its call."""
+    from rinari.capability_search import capability_activation_tools
+    from rinari.tools.exposure import ToolExposure
+
+    registry = _registry()
+    ctx = replace(_ctx(tmp_path), exposure=ToolExposure())  # no browser here
+    activate = capability_activation_tools(registry)[0].handler
+    data = activate({"names": ["browser.open", "fs.read"]}, ctx).data
+    assert data["in_list"] == ["fs.read"] and data["outside_list"] == []
+    assert data["unavailable"] == {"browser.open": "This session has no browser service."}
 
 
 def test_a_search_answers_one_line_per_match_and_the_schema_only_for_the_best() -> None:

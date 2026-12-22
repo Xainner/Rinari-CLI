@@ -852,7 +852,9 @@ class McpService:
             )
         if not row.get("enabled"):
             raise McpError(
-                "MCP_NOT_CONNECTED", f"server {name} is disabled", hint="server_disabled"
+                "MCP_NOT_CONNECTED",
+                f"server {name} is turned off; the owner can turn it on in Settings → Connectors",
+                hint="server_disabled",
             )
         if not self._trusted(row, project):
             raise McpError(
@@ -1387,37 +1389,56 @@ class McpService:
     ) -> list[dict[str, Any]]:
         """The servers a session in `project` can see, with their state now (C6).
 
-        `{name, group, status, hint, stopped, partial}` (`group`: what its
-        tools are called by; `stopped`: it failed and nothing tries it again
-        on its own; `partial`: why its list of tools is not whole) plus what
+        `{name, group, status, hint, stopped, owner_acts, partial}` (`group`:
+        what its tools are called by; `stopped`: it failed and nothing tries
+        it again on its own; `owner_acts`: it fails until the owner changes
+        something; `partial`: why its list of tools is not whole) plus what
         the server said it is for at its last connection (`description`,
         `title`, `instructions`), sorted by name and never a secret. For the
-        model's index of what is connected.
+        model's index of what is connected; one that is off, or nothing tried
+        yet, is there too with its status.
         An agent's conversation (by `session_id`, or `allowed`/`agent` given)
         sees only its connectors (Rinari Agency).
         """
         self._check_trust(project)
         if allowed is None and agent is None:
             allowed, agent = self.session_scope(session_id)
-        groups = self._groups()
+        rows = self.list()
+        groups = self._groups(rows)
         with self._lock:
+            states = {row["name"]: _untried(row) for row in rows} | self._states
             return [
                 {
                     "name": name,
                     "group": state.tools[0].namespace if state.tools else groups.get(name),
-                    "status": state.status,
-                    "hint": (
-                        (state.error.hint or _HINTS.get(state.error.code))
-                        if state.error is not None
-                        else None
-                    ),
-                    "stopped": self._stopped(state),
+                    **self._standing(state),
                     "partial": (state.catalog or {}).get("partial"),
                     **(state.about or {}),
                 }
-                for name, state in sorted(self._states.items())
+                for name, state in sorted(states.items())
                 if self._sees(name, state, project, allowed, agent)
             ]
+
+    def _standing(self, state: _ServerState) -> dict[str, Any]:
+        """How a server is for whoever would call it (under the lock)."""
+        error = state.error
+        hint = (error.hint or _HINTS.get(error.code)) if error is not None else None
+        return {
+            "status": state.status,
+            "hint": hint,
+            "stopped": self._stopped(state),
+            "owner_acts": state.status == STATUS_ERROR and hint in _OWNER_ACTION_HINTS,
+        }
+
+    def standing(self, name: str) -> dict[str, Any] | None:
+        """How `name` is now for a call to a tool of it that a conversation
+        already has, or None when it is no longer among the connectors."""
+        with self._lock:
+            state = self._states.get(name)
+            if state is not None:
+                return self._standing(state)
+        row = self._find_row(name)
+        return self._standing(_untried(row)) if row is not None else None
 
     def connectors_for(self, registry: Any) -> list[dict[str, Any]] | None:
         """`connectors` for a registry that follows the service, else None.
@@ -1449,10 +1470,11 @@ class McpService:
 
     # -- capabilities -------------------------------------------------------------
 
-    def _groups(self) -> dict[str, str]:
+    def _groups(self, rows: list[dict] | None = None) -> dict[str, str]:
         """What the tools of each saved server are called by (`mcp.<server>`)."""
-        rows = sorted(self.list(), key=lambda row: (row.get("created_at") or "", row["id"]))
-        return server_groups(row["name"] for row in rows)
+        saved = self.list() if rows is None else rows
+        saved = sorted(saved, key=lambda row: (row.get("created_at") or "", row["id"]))
+        return server_groups(row["name"] for row in saved)
 
     def _definitions(self, name: str, client: McpClient, infos: list[McpToolInfo]) -> list:
         definitions = mcp_tool_definitions(
@@ -1771,6 +1793,13 @@ def _adopt(state: _ServerState, row: Mapping[str, Any]) -> None:
     state.scope = row.get("scope") or "global"
     state.root = row.get("project_root") or ""
     state.owner = row.get("owner") or ""
+
+
+def _untried(row: Mapping[str, Any]) -> _ServerState:
+    """The state of a saved server this process has not tried."""
+    state = _ServerState(status=STATUS_IDLE if row.get("enabled") else STATUS_DISABLED)
+    _adopt(state, row)
+    return state
 
 
 def _failure(

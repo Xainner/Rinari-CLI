@@ -184,6 +184,7 @@ def test_activation_tools_give_the_call_and_leave_the_list(registry: ToolRegistr
 
     class Ctx:
         exposure = ToolExposure()
+        browser = object()
 
     listed = Ctx.exposure.for_model(registry)
     ok = tools["capability.activate"].handler({"names": ["browser.open", "fs.read"]}, Ctx())

@@ -1457,7 +1457,14 @@ connector going back to that connector ask nothing, and Allow does not lift
 this guard. Settings live in the server's `config_json` (`permissions
 {default?, tools {<tool> {decision?, annotations?}}}`), survive `mcp.update`
 and never hold a secret; changing them re-classifies the live tools without
-reconnecting.
+reconnecting. The model is told what a call would meet now, not only that the
+tool exists: one that is blocked, stopped by the conversation's mode or whose
+server is off or waits for a sign-in comes back from `capability.search` with
+`available: false`, its `reason` and what only the owner can do in `requires`
+(`permission`, `reconnect`, `turn_on`), and without its call;
+`capability.activate` gives it in `unavailable`, and the turn note's index
+names it apart from the tools that can be called. The call itself is judged
+when it runs, as before.
 - `mcp.tools.list {name, scope?}` → `{server {name, scope, status, catalog,
   default, tools[]}}` from the server's last `tools/list` (nothing connects). Each
   tool: `{name, tool, title, description, listed, annotations {server, owner,

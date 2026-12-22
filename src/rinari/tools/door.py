@@ -143,22 +143,17 @@ def _error(message: str, details: dict[str, Any]) -> ToolResult:
 def _not_connected(name: str, registry) -> ToolResult | None:
     """Why an MCP tool that is not registered cannot run yet (C6), or None.
 
-    A server still connecting, failing or waiting for a new sign-in has no
-    tools in the registry; the model is told that instead of "unknown tool".
+    A server that is off, still connecting, failing or waiting for a new
+    sign-in has no tools in the registry; the model is told that instead of
+    "unknown tool".
     """
-    from rinari.tools.index import server_of, unavailable_reason
+    from rinari.mcp.reach import absent_server
 
-    service = getattr(getattr(registry, "context", None), "mcp", None)
-    if not name.startswith("mcp.") or service is None or not hasattr(service, "connectors_for"):
+    absent = absent_server(name, registry)
+    if absent is None:
         return None
-    rows = {str(row["name"]): row for row in service.connectors_for(registry) or ()}
-    server = server_of(name, rows)
-    if server is None:
-        return None
-    row = rows[server]
-    reason = unavailable_reason(server, str(row.get("status")), row.get("hint"))
-    if reason is None:
-        return None
+    row, reason = absent
+    server = str(row["name"])
     reauth = row.get("status") == "reauth_required"
     return ToolResult(
         ok=False,
@@ -262,10 +257,10 @@ def _accepting(keys: set[str], registry) -> list[ToolDefinition]:
     """
     if not keys:
         return []
-    from rinari.tools.availability import availability
+    from rinari.tools.availability import Availability
     from rinari.tools.schema import declared_properties
 
-    ctx = getattr(registry, "context", None)
+    look = Availability(getattr(registry, "context", None))
     fits: list[tuple[int, str, ToolDefinition]] = []
     for name in registry.names():
         tool = registry.get(name)
@@ -275,7 +270,7 @@ def _accepting(keys: set[str], registry) -> list[ToolDefinition]:
         declared = declared_properties(schema)
         if declared is None or not keys <= declared or not _required_met(schema, keys):
             continue
-        if availability(name, ctx)["available"] is False:
+        if look.of(tool)["available"] is False:
             continue
         # The tightest fit first: the fewest parameters left unused.
         fits.append((len(declared - keys - _INCIDENTAL_KEYS), name, tool))
@@ -375,8 +370,11 @@ def unwrap(call: ToolCall, registry) -> tuple[ToolCall, ToolResult | None]:
     if tool is None and (absent := _not_here(requested, registry)) is not None:
         return failed, absent
     if tool is None or tool.name == DOOR_TOOL:
-        matches = _matches(requested, registry)
-        found = [registry.get(n) for n in matches if registry.get(n) is not None]
+        from rinari.tools.availability import Availability
+
+        look = Availability(getattr(registry, "context", None))
+        close = [registry.get(n) for n in _matches(requested, registry)]
+        found = [t for t in close if t is not None and look.of(t)["available"] is not False]
         return failed, _error(
             f"Unknown tool {requested!r} for tool.call. Closest: "
             + (", ".join(t.name for t in found) or "none")

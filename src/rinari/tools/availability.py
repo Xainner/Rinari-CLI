@@ -69,6 +69,28 @@ def availability(name: str, ctx=None) -> dict:
     }
 
 
+class Availability:
+    """`availability` of the registered tools in one conversation. A
+    connector's is what its call would meet now (`mcp.reach`), read once."""
+
+    def __init__(self, ctx=None) -> None:
+        self._ctx = ctx
+        self._reach = None
+
+    def of(self, tool) -> dict:
+        return self.met(tool) or availability(tool.name, self._ctx)
+
+    def met(self, tool) -> dict | None:
+        """What a call to a connector's tool meets before it runs, or None."""
+        if (tool.manifest or {}).get("source") != "mcp":
+            return None
+        if self._reach is None:
+            from rinari.mcp.reach import Reach
+
+            self._reach = Reach(self._ctx)
+        return self._reach.of(tool)
+
+
 # Tools only some conversations get, by what brings them (2026-12 review, A6).
 # A conversation without one heard «unknown tool», and a model took it for an
 # activation that had expired and gave the task up.
@@ -141,12 +163,18 @@ def absent_reason(name: str, ctx=None, registry=None) -> str | None:
     """Why a tool Rinari has is not in this conversation, or None for a name it has not.
 
     A sub-agent's registry says what it was not given (`registry.withheld`);
-    a tool only some conversations get says which; a built-in tool this
-    conversation lacks (a remote destination, a channel) says only that.
+    a tool only some conversations get says which; a connector that is off or
+    not connected says what brings it back; a built-in tool this conversation
+    lacks (a remote destination, a channel) says only that.
     """
     withheld = getattr(registry, "withheld", None) or {}
     if name in withheld:
         return withheld[name]
+    if name.startswith("mcp."):
+        from rinari.mcp.reach import absent_server
+
+        absent = absent_server(name, registry)
+        return absent[1] if absent is not None else None
     pack = _scoped().get(name)
     if pack is not None:
         return SCOPED_REASONS[pack]

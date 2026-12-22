@@ -18,8 +18,10 @@ must not change the system prompt.
 Connectors (plan de conectores, C6): with the MCP service's state of this
 turn, each server says what it is for in one sentence and how it is now —
 connected with its tools, still connecting, waiting for the owner to sign in
-again, or failing with its hint. Disabled servers are left out. The text has
-no times, ids or counters that change, so the same state gives the same text.
+again, or failing with its hint. Disabled servers are left out. A tool this
+conversation cannot call, because the owner blocked it or by its mode, is
+named apart with what stops it (`mcp.reach`). The text has no times, ids or
+counters that change, so the same state gives the same text.
 """
 
 from __future__ import annotations
@@ -61,6 +63,19 @@ _STOPPED_CALL = "Calling one of its tools tries once more. "
 _STOPPED_OWNER = (
     "If the task needs it, say so; the owner can reconnect it in Settings → Connectors."
 )
+#: One that failed and a call may bring back: its tools stay known while it is away.
+_FAILED = (
+    "not connected now. Calling one of its tools connects it again if it can; if it fails, "
+    "say so: the owner can check it in Settings → Connectors."
+)
+#: Servers without a line of their own: said when one of their tools is asked for.
+_NOT_LISTED = {
+    "disabled": (
+        "turned off. The owner can turn it on in Settings → Connectors; tell them if the "
+        "task needs it."
+    ),
+    "idle": "not connected yet; its tools show up in capability.search once it connects.",
+}
 
 
 @dataclass(frozen=True)
@@ -74,6 +89,8 @@ class Connector:
     hint: str | None = None
     #: It failed and nothing tries it again on its own.
     stopped: bool = False
+    #: It fails until the owner changes something: a call changes nothing.
+    owner_acts: bool = False
     #: Why its list of tools is not whole (`mcp.client.PARTIAL_REASONS`).
     partial: str | None = None
     #: From the server (`serverInfo.description`, `serverInfo.title`,
@@ -112,6 +129,7 @@ def connectors_from(
                 group=text(row, "group"),
                 hint=text(row, "hint"),
                 stopped=row.get("stopped") is True,
+                owner_acts=row.get("owner_acts") is True,
                 partial=text(row, "partial"),
                 description=text(row, "description"),
                 title=text(row, "title"),
@@ -157,6 +175,8 @@ def purpose(connector: Connector, *, with_instructions: bool = True) -> tuple[st
 
 def unavailable_reason(name: str, status: str, hint: str | None = None) -> str | None:
     """What to tell the model about MCP server `name` in `status`, or None if usable."""
+    if status in _NOT_LISTED:
+        return f"MCP server {name}: {_NOT_LISTED[status]}"
     if status not in _NOT_CONNECTED:
         return None
     said = _NOT_CONNECTED[status][1]
@@ -194,27 +214,38 @@ def _note(text: str) -> str:
     return f"  Server note (from the server, not from the owner): {_clip(text, MAX_SERVER_NOTE)}"
 
 
-def _connector_lines(connector: Connector, tools: list[str]) -> list[str]:
+def _connector_lines(
+    connector: Connector, tools: list[str], refused: Mapping[str, list[str]], mode: str | None
+) -> list[str]:
+    """A server's lines. `tools` can be called here and `refused` cannot, by
+    what stops them; `mode` is the conversation's when it stops them all."""
     group = connector.group or _server_group(connector.name)
-    if connector.status == "connected":
-        lines = [f"- {group}: {_names(tools)}" if tools else f"- {group}: no tools"]
-        about = purpose(connector, with_instructions=False)
-    elif connector.status in _NOT_CONNECTED:
+    if connector.status != "connected" and connector.status not in _NOT_CONNECTED:
+        return []  # idle (not tried, or its project is not trusted) or disabled
+    ready = connector.status == "connected" and mode is None
+    if mode is not None:
+        lines = [f"- {group} ({mode}): none of its tools can be called"]
+    elif ready:
+        nothing = "none of its tools can be called" if refused else "no tools"
+        lines = [f"- {group}: {_names(tools) if tools else nothing}"]
+    else:
         label, said = _NOT_CONNECTED[connector.status]
         if connector.status == "error" and connector.hint:
             label = f"error: {connector.hint}"
         if connector.stopped:
             # Its tools stay known while it is away, unless it never connected.
             said = _STOPPED + (_STOPPED_CALL if tools else "") + _STOPPED_OWNER
+        elif connector.status == "error" and tools and not connector.owner_acts:
+            said = _FAILED
         lines = [f"- {group} ({label}): {said}"]
-        about = purpose(connector)
-    else:  # idle (not tried, or its project is not trusted) or disabled
-        return []
+    about = purpose(connector, with_instructions=not ready)
     if about is not None:
         sentence, from_server = about
         source = " (from the server, not from the owner)" if from_server else ""
         lines.append(f"  What it is for{source}: {sentence}")
-    if connector.status == "connected":
+    if mode is None:
+        lines += [f"  {why}: {_names(names)}" for why, names in sorted(refused.items())]
+    if ready:
         from rinari.mcp.client import missing_note
 
         missing = missing_note("tools", connector.partial)
@@ -241,8 +272,15 @@ def deferred_index(
     from rinari.tools.exposure import _source_of
 
     known = {c.name: c for c in connectors or ()} if connected else {}
+    reach = mode = None
+    if known:
+        from rinari.mcp.reach import Reach
+
+        reach = Reach(getattr(registry, "context", None))
+        mode = reach.mode()
     groups: dict[str, list[str]] = defaultdict(list)
     by_server: dict[str, list[str]] = defaultdict(list)
+    refused: dict[str, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
     notes: dict[str, str] = {}
     pack_notes: dict[str, str] = {}
     for name in sorted(registry.names()):
@@ -251,10 +289,15 @@ def deferred_index(
             continue
         if (_source_of(tool) in CONNECTED_SOURCES) is not connected:
             continue
-        server = (tool.manifest or {}).get("server")
-        if (tool.manifest or {}).get("source") == "mcp" and server in known:
-            by_server[str(server)].append(name)
-            continue
+        if reach is not None and (tool.manifest or {}).get("source") == "mcp":
+            server = str((tool.manifest or {}).get("server") or "")
+            stopped = reach.refusal(tool)
+            if stopped is not None:
+                refused[server][stopped.label].append(name)
+                continue
+            if server in known:
+                by_server[server].append(name)
+                continue
         group = _group(tool)
         groups[group].append(name)
         note = (tool.manifest or {}).get("server_instructions")
@@ -271,10 +314,17 @@ def deferred_index(
             entries[group].append(f"  {pack_notes[group]}")
         if group in notes:
             entries[group].append(_note(notes[group]))
+    why_none = None
     for connector in known.values():
-        lines = _connector_lines(connector, by_server.get(connector.name, []))
+        lines = _connector_lines(
+            connector,
+            by_server.get(connector.name, []),
+            refused.get(connector.name, {}),
+            mode.label if mode is not None else None,
+        )
         if lines:
             entries[connector.group or _server_group(connector.name)] = lines
+            why_none = mode.reason if mode is not None else None
     if not entries:
         return None
     lines = [
@@ -287,6 +337,8 @@ def deferred_index(
         "exact names) and run them through tool.call. Prefer a matching tool here over doing "
         "the same job with shell scripts or installing packages."
     ]
+    if why_none is not None:
+        lines.append(why_none)
     for group in sorted(entries):
         lines.extend(entries[group])
     return "\n".join(lines)

@@ -332,6 +332,16 @@ def _outside_list(ctx, registry: ToolRegistry, name: str) -> bool:
     return not exposure.in_list(name, registry)
 
 
+def _add_availability(results: list[dict], ctx, registry: ToolRegistry) -> None:
+    """Whether each match can run now, and what would solve it when it cannot."""
+    from rinari.tools.availability import Availability, availability
+
+    look = Availability(ctx)
+    for item in results:
+        tool = registry.get(item["name"])
+        item.update(look.of(tool) if tool is not None else availability(item["name"], ctx))
+
+
 def _add_calls(results: list[dict], ctx, registry: ToolRegistry) -> int:
     """Mark each result in or out of the list; the first ones out get their call."""
     from rinari.tools.door import how_to_call
@@ -347,40 +357,20 @@ def _add_calls(results: list[dict], ctx, registry: ToolRegistry) -> int:
     return given
 
 
-def _mark_waiting_servers(results: list[dict], ctx) -> set[str]:
-    """Mark the results of MCP servers waiting for a new sign-in (C6).
+def _unavailable_best(results: list[dict]) -> str | None:
+    """What to do when the best match is a connector's tool that cannot run now.
 
-    Their tools stay findable so the model can tell the owner what is wrong,
-    but they come back unavailable and without a call. Returns those servers.
-    """
-    from rinari.tools.index import unavailable_reason
-
-    service = getattr(ctx, "mcp", None)
-    if service is None or not hasattr(service, "connectors"):
-        return set()
-    try:
-        rows = {
-            str(row["name"]): row
-            for row in service.connectors(
-                getattr(ctx, "project_root", None), getattr(ctx, "session_id", None)
-            )
-        }
-    except Exception:
-        return set()
-    reauth: set[str] = set()
-    for item in results:
-        row = rows.get(str(item.get("server") or ""))
-        if row is None or row.get("status") != "reauth_required":
-            continue
-        reauth.add(str(row["name"]))
-        item.update(
-            {
-                "available": False,
-                "reason": unavailable_reason(str(row["name"]), "reauth_required"),
-                "requires": ["reconnect"],
-            }
+    It stays findable, so the model tells the owner what stops it instead of
+    looking for another way around."""
+    best = results[0] if results else {}
+    if best.get("source") != SOURCE_MCP or best.get("available") is not False:
+        return None
+    if "reconnect" in best.get("requires", ()):
+        return (
+            f"The best match needs its MCP server {best.get('server')} reconnected: tell "
+            "the owner to reconnect it in Settings → Connectors instead of trying another way."
         )
-    return reauth
+    return f"The best match, {best['name']}, cannot be called here. {best['reason']}"
 
 
 def search_skills(skills, query: str, limit: int = 5) -> list[dict]:
@@ -431,11 +421,7 @@ def capability_search_tool(registry: ToolRegistry, skills=None) -> ToolDefinitio
         results = search_capabilities(registry, query, limit=limit)
         for item in results:
             item["description"] = brief(item["description"])
-        from rinari.tools.availability import availability
-
-        for item in results:
-            item.update(availability(item["name"], ctx))
-        reconnect = _mark_waiting_servers(results, ctx)
+        _add_availability(results, ctx, registry)
         # The tool list never changes (F42): what is outside it comes back
         # with its schema and the exact tool.call to run it.
         given = _add_calls(results, ctx, registry)
@@ -465,11 +451,8 @@ def capability_search_tool(registry: ToolRegistry, skills=None) -> ToolDefinitio
             )
             if native:
                 guidance += " Typed tools that match: " + ", ".join(native) + "."
-        elif reconnect and results[0].get("server") in reconnect:
-            guidance = (
-                f"The best match needs its MCP server {results[0]['server']} reconnected: tell "
-                "the owner to reconnect it in Settings → Connectors instead of trying another way."
-            )
+        elif (stopped := _unavailable_best(results)) is not None:
+            guidance = stopped
         elif results:
             guidance = (
                 "Call a tool marked in_list directly; run any other through tool.call exactly "
@@ -482,6 +465,10 @@ def capability_search_tool(registry: ToolRegistry, skills=None) -> ToolDefinitio
                 "No registered capability matched. Check the integration configuration; "
                 "do not repeat the same search without new information."
             )
+        from rinari.mcp.reach import turned_off
+
+        asked = [term for term in _terms(query) if term not in _FILLER]
+        guidance = " ".join([guidance, *turned_off(registry, lambda n: bool(_hits(n, "", asked)))])
         return ToolResult(
             ok=True,
             data={
@@ -564,9 +551,10 @@ def capability_activation_tools(registry: ToolRegistry) -> list[ToolDefinition]:
                 error=ToolErrorInfo(ToolErrorCode.INVALID_ARGUMENT, "names is required"),
                 origin="capability",
             )
-        from rinari.tools.availability import absent_reason
+        from rinari.tools.availability import Availability, absent_reason
 
-        missing = [n for n in names if registry.get(n) is None]
+        tools = {n: registry.get(n) for n in names}
+        missing = [n for n, tool in tools.items() if tool is None]
         # A tool Rinari has that this conversation does not says why:
         # «unknown» read as an activation that had expired (A6).
         unavailable: dict[str, str] = {}
@@ -575,7 +563,17 @@ def capability_activation_tools(registry: ToolRegistry) -> list[ToolDefinition]:
             if reason is not None:
                 unavailable[name] = reason
         unknown = [n for n in missing if n not in unavailable]
-        known = [n for n in names if n not in missing]
+        # One it has and no call would run now says it as the search does.
+        look = Availability(ctx)
+        known = []
+        for name, tool in tools.items():
+            if tool is None:
+                continue
+            found = look.of(tool)
+            if found["available"] is False:
+                unavailable[name] = found["reason"]
+            else:
+                known.append(name)
         not_here = "; ".join(f"{name}: {reason}" for name, reason in unavailable.items())
         if not known:
             parts = []
@@ -598,7 +596,15 @@ def capability_activation_tools(registry: ToolRegistry) -> list[ToolDefinition]:
         # One wrong name among several no longer fails the whole call: the
         # valid ones are activated and the others reported.
         in_list = [n for n in known if not _outside_list(ctx, registry, n)]
-        outside = [how_to_call(registry.get(n)) for n in known if n not in in_list]
+        outside = [
+            # What its call meets first (the owner is asked, its server connects).
+            {
+                **how_to_call(tools[n]),
+                **({"note": met["reason"]} if (met := look.met(tools[n])) else {}),
+            }
+            for n in known
+            if n not in in_list
+        ]
         data: dict = {"in_list": in_list, "outside_list": outside}
         data["note"] = (
             "Your tool list does not change. Call the in_list tools directly; run the others "
