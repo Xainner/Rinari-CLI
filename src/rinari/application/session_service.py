@@ -1027,8 +1027,9 @@ class SessionService:
 
         The one deletion, for the terminal and for the protocol: messages,
         events, changes, list, goal and grants, what memory took from it, its
-        pins and baseline, its lock and its state file. Refused for Presencia's
-        conversation and while a turn runs in it, here or in another process.
+        pins and baseline, its lock and its state file, with what its subagents
+        left. Refused for Presencia's conversation and while a turn runs in it,
+        here or in another process.
 
         Tasks belong to the project and stay. So do its checkpoints and its
         artifacts, addressable by id, unless `cascade`.
@@ -1049,6 +1050,9 @@ class SessionService:
                 "Presencia's conversation cannot be deleted; turn the mode off instead."
             )
         db, checkpoints = self._ctx.db, CheckpointService(self._ctx)
+        artifacts = ArtifactStore(self._ctx)
+        # Its own id, and the ones its subagents work by (`agent_session`).
+        ids = (record.id, f"{record.id}-*")
         lock = lock_path(self._ctx.layout.dir("sessions"), record.id)
         with ExitStack() as held:
             try:
@@ -1065,14 +1069,15 @@ class SessionService:
                         checkpoints.remove(checkpoint_id)
                 memory = MemoryService(self._ctx).delete_conversation(record.id)
                 for table, column in (_OWN_ROWS + _ARTIFACT_ROWS) if cascade else _OWN_ROWS:
-                    db.execute(f"DELETE FROM {table} WHERE {column} = ?", (record.id,))
+                    db.execute(f"DELETE FROM {table} WHERE {column} = ? OR {column} GLOB ?", ids)
                 # The rest goes with this row (ON DELETE CASCADE).
                 db.execute("DELETE FROM sessions WHERE id = ?", (record.id,))
         # After the rows: no turn can start in a session that is gone. A lock
         # taken again meanwhile is left for the engine-start sweep.
         discard_lock(lock, record.id)
-        artifacts_removed = ArtifactStore(self._ctx).gc(session_id=record.id) if cascade else 0
-        kept = db.query("SELECT id FROM artifacts WHERE session_ref = ?", (record.id,))
+        whose = "SELECT session_ref FROM artifacts WHERE session_ref = ? OR session_ref GLOB ?"
+        owners = {row["session_ref"] for row in db.query(whose, ids)} if cascade else ()
+        artifacts_removed = sum(artifacts.gc(session_id=owner) for owner in owners)
         return {
             "id": record.id,
             "cascade": {
@@ -1080,7 +1085,7 @@ class SessionService:
                 "checkpoints_removed": len(checkpoint_ids) if cascade else 0,
                 "checkpoints_kept": 0 if cascade else len(checkpoint_ids),
                 "artifacts_removed": artifacts_removed,
-                "artifacts_kept": len(kept),
+                "artifacts_kept": len(db.query(whose, ids)),
             },
             "memory": memory,
         }

@@ -414,8 +414,10 @@ class MemoryRepository:
         self._db.execute("DELETE FROM memory_candidates WHERE session_id = ?", (session_id,))
 
     def delete_episodic_for_session(self, session_id: str) -> int:
+        """Its episodes, its subagents' too: they go by `<session>-<agent>`."""
         cursor = self._db.execute(
-            "DELETE FROM episodic_memory WHERE session_ref = ?", (session_id,)
+            "DELETE FROM episodic_memory WHERE session_ref = ? OR session_ref GLOB ?",
+            (session_id, f"{session_id}-*"),
         )
         return int(cursor.rowcount)
 

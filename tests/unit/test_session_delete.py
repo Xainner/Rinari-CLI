@@ -14,6 +14,7 @@ import pytest
 from typer.testing import CliRunner
 
 from rinari import presence
+from rinari.agents.orchestrator import agent_session
 from rinari.application.provider_service import AddProviderInput
 from rinari.application.services import build_services
 from rinari.cli import deps as cli_deps
@@ -259,6 +260,37 @@ def test_both_clients_leave_the_same_of_a_used_conversation(
         "artifacts_kept": int(not cascade),
     }
     assert files == (set() if cascade else {"artifacts/ID/notes/plan.md"})
+
+
+@pytest.mark.parametrize("client", ["terminal", "protocol"])
+def test_what_its_subagents_left_goes_with_it(client, services, server, tmp_path) -> None:
+    """They work by an id of their own, and what they noted stayed for ever."""
+    gone, other = _chat(services, tmp_path), _chat(services, tmp_path)
+    for session_id in (gone, other):
+        agent = agent_session(session_id, "agt_001")
+        services.memory.record_episodic(agent, "", "Read the papers")
+        services.artifacts.create_text(agent, "notes", "plan.md", "hello")
+        services.retrieval.pin(agent, "term", "papers", "")
+
+    kept, _ = _delete(client, server, gone)
+    assert kept["memory"]["episodic_removed"] == 1
+    assert kept["cascade"]["artifacts_kept"] == 1
+    removed, _ = _delete(client, server, other, cascade=True)
+    assert removed["cascade"]["artifacts_removed"] == 1
+
+    left = {
+        table: [row[column] for row in services.ctx.db.query(f"SELECT {column} FROM {table}")]
+        for table, column in (
+            ("episodic_memory", "session_ref"),
+            ("context_pins", "session_ref"),
+            ("artifacts", "session_ref"),
+        )
+    }
+    assert left == {
+        "episodic_memory": [],
+        "context_pins": [],
+        "artifacts": [agent_session(gone, "agt_001")],
+    }
 
 
 @pytest.mark.parametrize("client", ["terminal", "protocol"])
