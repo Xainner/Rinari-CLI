@@ -1845,7 +1845,8 @@ account hint
 capabilities
 default model
 last-used model
-saved model aliases
+saved models, and how many of them can be chosen
+how old its list of models is, and why it is not newer
 created/updated timestamps
 ```
 
@@ -2109,12 +2110,16 @@ rinari models list
 Example:
 
 ```text
-ALIAS       PROVIDER           MODEL ID         STATUS      DEFAULT
-main        openai-personal    ...              available   *
-fast        openai-personal    ...              available
+ALIAS       PROVIDER           MODEL ID         STATUS             ACTIVE
+main        openai-personal    ...              available          *
+fast        openai-personal    ...              no longer listed
 opus        anthropic-work     ...              available
-qwen        local-ollama       qwen3-coder      available
+qwen        local-ollama       qwen3-coder      not verified
 ```
+
+STATUS is the reason above: `available` (`listed`), `works` (`answered`),
+`works, unlisted`, `not verified`, `no longer listed` (`unlisted`) or
+`provider off`. `--json` gives it in `selection.reason`, with `selectable`.
 
 Options:
 
@@ -2128,7 +2133,8 @@ rinari models list --json
 
 ## `models available`
 
-Query provider model discovery without saving models automatically.
+Query provider model discovery without saving models automatically. The ones
+already saved learn the answer, as with `models refresh`.
 
 ```bash
 rinari models available --provider openai-personal
@@ -2173,7 +2179,8 @@ Flow:
 ```
 
 Models already saved are marked `*`; picking one re-activates it without
-duplicating. `--non-interactive` fails instead of prompting (pass
+duplicating. One picked from the list is the provider's; an ID it does not list
+is kept as added by hand. `--non-interactive` fails instead of prompting (pass
 `--provider` + `--model` via `models add`/`model use` for scripting). With
 `--json` it behaves like `models available`.
 
@@ -2186,9 +2193,19 @@ rinari models refresh
 rinari models refresh --provider openai-personal
 ```
 
-Refresh discovery metadata.
+Reads the list of each provider again and says what changed apart from the
+totals:
 
-A model missing temporarily from discovery should be marked unavailable/unknown rather than deleting its saved alias.
+```text
+openai-personal: 11/12 available, 1 marked unavailable · 1 no longer listed
+anthropic-work: 4/4 available, 0 marked unavailable (partial list: a later page could not be read)
+local-ollama: could not be read, its saved models stay as they were (error: ...)
+```
+
+A model that is missing from a whole list is marked, never deleted: its alias,
+its settings and its history stay, and it is itself again when it comes back. A
+list in part adds and updates, and marks nothing. One that would drop every
+model at once is asked for again first.
 The desktop refresh also saves the models a provider started offering
 (`model.refresh` with `add_new`); the command keeps the saved list as is.
 
@@ -2296,6 +2313,9 @@ provider
 provider model ID
 capabilities
 availability
+whether it can be chosen and why, and what it serves for
+where it came from and when its provider last listed it
+the last test or call that reached the provider, and the last that answered
 model-specific settings
 provider-specific options
 created/updated timestamps
@@ -2313,6 +2333,8 @@ Use the smallest meaningful request to validate access and expected capabilities
 An empty reply (no text, no reasoning, no output tokens) fails the test (0.4.6):
 a model that answers nothing does not pass, nor does one whose only output is
 an empty message item. The Engine's `model.test` applies the same rule.
+The result is kept with the model, apart from what the provider's list says: one
+that answers can be chosen even when it is no longer listed.
 
 ---
 

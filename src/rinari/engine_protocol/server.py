@@ -19,9 +19,8 @@ from pathlib import Path
 from typing import Any
 
 from rinari import presence, presence_messages
-from rinari.application import model_selection
+from rinari.application import model_selection, vision
 from rinari.application.model_catalog import CatalogUpdate, why_no_list
-from rinari.application.model_service import RefreshResult
 from rinari.application.project_service import default_permission
 from rinari.application.provider_service import AddProviderInput
 from rinari.application.services import ServiceContainer
@@ -30,7 +29,7 @@ from rinari.application.session_service import (
     SESSION_STATE_ARCHIVED,
     SESSION_STATE_CLOSED,
 )
-from rinari.cli.serializers import model_dict, provider_models_dict
+from rinari.cli.serializers import list_update_dict, model_dict, provider_models_dict
 from rinari.engine_protocol import protocol
 from rinari.engine_protocol.diagnostics import RequestLog
 from rinari.engine_protocol.diagnostics import collect as collect_diagnostics
@@ -3784,7 +3783,12 @@ class EngineServer:
             "provider_model_id": provider_model_id,
             "alias": record.alias,
             "availability": record.availability,
-            **model_selection.described(self._services.ctx, record, provider),
+            **model_selection.described(
+                self._services.ctx,
+                record,
+                provider,
+                seen=vision.readable_settings(self._services),
+            ),
             **router.capability_matrix(provider, record.id),
         }
 
@@ -5768,7 +5772,6 @@ class EngineServer:
     def _model_views(self, models: list[Any]) -> list[dict[str, Any]]:
         """Saved models as the clients show them. What they share (the one in
         use, the owner's word on what each one sees) is read once."""
-        from rinari.application import vision
         from rinari.providers.metadata import effective_metadata
 
         services = self._services
@@ -5776,20 +5779,17 @@ class EngineServer:
         active_id = current.model.id if current is not None and current.model is not None else None
         providers = {provider.id: provider for provider in services.providers.list()}
         router = ModelRouter(services.providers, services.models)
-        seen: dict[str, Any] = {}
-        with contextlib.suppress(OSError, ValueError):
-            seen = vision.settings(services)
+        seen = vision.readable_settings(services)
         views = []
         for model in models:
             provider = providers[model.provider_id]
             facts = effective_metadata(provider, model)
-            sees, _said_by = vision.model_vision(seen, model.id, facts.get("vision"))
             view = model_dict(
                 model,
                 provider_alias=provider.alias,
                 active=(model.id == active_id),
                 selection=model_selection.described(
-                    services.ctx, model, provider, facts=facts, sees=sees
+                    services.ctx, model, provider, facts=facts, seen=seen
                 ),
             )
             effective = router.capabilities(provider, model.id)
@@ -6025,23 +6025,11 @@ class EngineServer:
         # What the provider offers is saved (#93): nothing stays «por guardar».
         return self._discovered(self._services.models.discover(self._opt_str(params, "provider")))
 
-    @staticmethod
-    def _told(read: CatalogUpdate | RefreshResult) -> dict[str, Any]:
-        """What reading a list really changed, apart from its totals, and how
-        much of the list it was."""
-        return {
-            "coverage": read.coverage,
-            "detail": read.detail,
-            "changes": read.changes.ids(),
-            "counts": read.changes.counts(),
-            "revision": read.revision,
-        }
-
     def _discovered(self, update: CatalogUpdate) -> dict[str, Any]:
         alias = update.provider.alias
         return {
             "added": {alias: list(update.added)} if update.added else {},
-            "updates": {alias: self._told(update)},
+            "updates": {alias: list_update_dict(update)},
             "providers": {
                 alias: [
                     {
@@ -6162,7 +6150,7 @@ class EngineServer:
                 "added": list(result.added),
                 "error": result.error,
                 "error_kind": result.error_kind,
-                **self._told(result),
+                **list_update_dict(result),
             }
         if provider is None and self._services.models.last_catalog_refresh is not None:
             return {"providers": providers, "catalog": self._services.models.last_catalog_refresh}

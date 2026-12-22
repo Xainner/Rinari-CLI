@@ -30,7 +30,7 @@ from rinari.application.provider_service import (
     KEY_ACTIVE_PROVIDER,
     ProviderService,
 )
-from rinari.providers.adapters.base import DiscoveredModel, ModelListing
+from rinari.providers.adapters.base import ESTIMATED, DiscoveredModel, ModelListing
 from rinari.providers.registry import adapter_for
 from rinari.shared.clock import now_iso
 from rinari.shared.errors import (
@@ -207,10 +207,10 @@ class ModelService:
         return updated
 
     def available(self, provider_ref: str | None = None) -> dict[str, list[DiscoveredModel]]:
-        """Query provider discovery without saving anything."""
-        provider = self.selected_provider(provider_ref)
-        self._providers.ensure_enabled(provider)
-        return {provider.alias: self.described(provider, self._read_listing(provider))}
+        """What a provider offers now. No model is added: the ones already
+        saved learn the answer, so one it lists again can be chosen."""
+        update = self.catalog.refresh(self.selected_provider(provider_ref).id)
+        return {update.provider.alias: self.described(update.provider, update.listing)}
 
     def discover(self, provider_ref: str | None = None) -> CatalogUpdate:
         """Ask a provider for its models and save what is new or different (#93)."""
@@ -258,7 +258,8 @@ class ModelService:
         *,
         origin: str | None = "manual",
     ) -> ModelRecord:
-        """Save a model by hand. The provider's own go through `catalog`."""
+        """Save one model. With the capabilities of an entry of the provider's
+        list it is the provider's, else one the owner added by hand."""
         provider = self._providers.get(provider_ref)
         transport = (settings or {}).get("transport")
         if transport is not None and transport not in ("chat", "responses", "anthropic"):
@@ -276,12 +277,18 @@ class ModelService:
             )
         now = self._now()
         settings = dict(settings or {})
+        listed = None
         if capabilities and capabilities.get("source"):
             settings["discovered_capabilities"] = capabilities.get(
                 "endpoint_capabilities", capabilities
             )
             settings["discovered_at"] = now
             capabilities = None
+            origin = "discovered"
+            if self._ctx.catalog_repo.state(provider.id).coverage == ESTIMATED:
+                origin = "estimated"  # A documented name is no list.
+            else:
+                listed = True
         record = ModelRecord(
             id=self._ctx.ids.new("mdl"),
             alias=alias,
@@ -289,10 +296,12 @@ class ModelService:
             provider_model_id=provider_model_id,
             settings=dict(settings or {}),
             capabilities=capabilities,
-            availability="unknown",
+            availability="available" if listed else "unknown",
             created_at=now,
             updated_at=now,
             origin=origin,
+            listed=listed,
+            listed_at=now if listed else None,
         )
         hidden = self._hidden_ids(provider.id)
         with self._ctx.db.transaction():

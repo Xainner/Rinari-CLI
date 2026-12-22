@@ -127,10 +127,15 @@ def described(
     provider: ProviderRecord,
     *,
     facts: dict[str, Any] | None = None,
-    sees: bool | None = None,
+    seen: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """The rule for every use at once, the way the clients read it."""
+    """The rule for every use at once, the way the clients read it. `seen` are
+    the vision settings, where the owner says what each model sees."""
+    from rinari.application.vision import model_vision
+
     reason = standing(ctx, model, provider)
+    facts = effective_metadata(provider, model) if facts is None else facts
+    sees, _said_by = model_vision(seen or {}, model.id, facts.get("vision"))
     return {
         "selectable": reason not in _REFUSED,
         "selection": {

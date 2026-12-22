@@ -2,12 +2,35 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from rinari.application.model_selection import selectable
+from rinari.application.model_selection import (
+    ANSWERED,
+    LISTED,
+    NOT_VERIFIED,
+    PROVIDER_OFF,
+    UNLISTED,
+    WORKS_UNLISTED,
+    described,
+    selectable,
+)
 from rinari.providers.adapters.base import DiscoveredModel
 from rinari.shared.copies import work_tree
 from rinari.storage.records import ModelRecord, ProviderRecord, SessionRecord
+
+if TYPE_CHECKING:
+    from rinari.application.model_catalog import CatalogUpdate
+    from rinari.application.model_service import RefreshResult
+
+#: What the terminal calls each reason of `model_selection`.
+MODEL_STATUS = {
+    LISTED: "available",
+    ANSWERED: "works",
+    WORKS_UNLISTED: "works, unlisted",
+    NOT_VERIFIED: "not verified",
+    UNLISTED: "no longer listed",
+    PROVIDER_OFF: "provider off",
+}
 
 
 def provider_dict(
@@ -58,6 +81,37 @@ def model_dict(
         "active": active,
         "created_at": model.created_at,
         "updated_at": model.updated_at,
+    }
+
+
+def model_views(services: Any, models: list[ModelRecord]) -> list[dict[str, Any]]:
+    """Saved models with whether each one can be chosen, for the terminal."""
+    from rinari.application.vision import readable_settings
+
+    current = services.providers.current()
+    active = current.model.id if current is not None and current.model is not None else None
+    providers = {provider.id: provider for provider in services.providers.list()}
+    seen = readable_settings(services)
+    return [
+        model_dict(
+            model,
+            provider_alias=providers[model.provider_id].alias,
+            active=model.id == active,
+            selection=described(services.ctx, model, providers[model.provider_id], seen=seen),
+        )
+        for model in models
+    ]
+
+
+def list_update_dict(read: CatalogUpdate | RefreshResult) -> dict[str, Any]:
+    """What reading a provider's list really changed, apart from its totals, and
+    how much of the list it was."""
+    return {
+        "coverage": read.coverage,
+        "detail": read.detail,
+        "changes": read.changes.ids(),
+        "counts": read.changes.counts(),
+        "revision": read.revision,
     }
 
 
