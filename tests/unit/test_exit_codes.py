@@ -13,6 +13,8 @@ from types import SimpleNamespace
 import pytest
 
 from rinari.application.context import build_app_context
+from rinari.cli import deps as cli_deps
+from rinari.cli import main as cli_main
 from rinari.evals.reports import save_report
 from rinari.runtime.agent import TurnResult
 from rinari.shared.paths import ENV_HOME
@@ -42,6 +44,24 @@ def _exits(*command) -> tuple[int, dict]:
 def test_a_check_that_fails(work, ends, result, code) -> None:
     exits, data = _exits("verify", "--", sys.executable, "-c", f"raise SystemExit({ends})")
     assert (exits, data["result"], data["exit"]) == (code, result, ends)
+
+
+@pytest.mark.parametrize("place", ["before", "after"])
+def test_an_option_of_the_program_that_is_checked_is_its_own(
+    work, monkeypatch, capsys, place
+) -> None:
+    """`rinari verify -- jest --json` ran `jest`, and recorded that it passed."""
+    monkeypatch.setattr(cli_deps, "_global_json", False)
+    check = ["--", sys.executable, "-c", "import sys; print(sys.argv[1:])", "--json"]
+    asked = ["--json", "verify"] if place == "before" else ["verify", "--json"]
+    for args, as_json in (([*asked, *check], True), (["verify", *check], False)):
+        monkeypatch.setattr(cli_deps, "_global_json", False)
+        monkeypatch.setattr(sys, "argv", ["rinari", *args])
+        with pytest.raises(SystemExit) as ended:
+            cli_main.main()
+        said = capsys.readouterr().out
+        assert ended.value.code == 0 and "['--json']" in said, said
+        assert said.startswith("{") is as_json
 
 
 @pytest.mark.parametrize(
