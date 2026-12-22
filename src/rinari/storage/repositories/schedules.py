@@ -445,7 +445,8 @@ class ScheduleRepository:
         """Drop the runs of a task past its last `KEEP_RUNS`, with what they made.
 
         Never one in progress, one of the last `KEEP_RUNS` whose problem the owner has not seen
-        (of one from before 0.4.6 it is not known), one whose result is still on its way, the last that did
+        (of one from before 0.4.6 it is not known), one whose result is still on its way, the
+        last that did
         something, the last ones that went well (the next may go on from them) or, from
         `counted_from` on, the ones that count for the limit of a day. The last as they were
         made: a clock set back changes nothing."""
@@ -522,7 +523,8 @@ class ScheduleRepository:
 
     def unseen(self, task_id: str) -> int:
         row = self._db.query_one(
-            "SELECT COUNT(*) AS n FROM scheduled_runs WHERE task_id = ? AND unseen = 1 AND problem = 1",
+            "SELECT COUNT(*) AS n FROM scheduled_runs "
+            "WHERE task_id = ? AND unseen = 1 AND problem = 1",
             (task_id,),
         )
         return row["n"] if row else 0

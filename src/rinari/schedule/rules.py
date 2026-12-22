@@ -41,6 +41,8 @@ CATCH_UP_WINDOW_S = 12 * 3600
 # The furthest a change of zone is looked for in a time worked out before it (`following`).
 _ZONE_SHIFT_S = 12 * 3600
 _CLOCK_SLACK_S = 48 * 3600
+# A clock that reads before 2020 has been reset: it says nothing about what is far ahead.
+_EARLIEST_CLOCK = 1_577_836_800
 
 _TIME = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 KINDS = ("once", "interval", "daily", "weekly", "cron")
@@ -226,10 +228,13 @@ def following(schedule: Schedule, planned: float, after: float) -> float | None:
         return None
     if schedule.kind != "interval" and next_run(schedule, planned - 1) != planned:
         ahead = next_run(schedule, planned)
-        if ahead is not None and ahead - planned <= _ZONE_SHIFT_S:
+        if (
+            ahead is not None
+            and ahead - planned <= _ZONE_SHIFT_S
             # Unless a time of the rule is just as near behind.
-            if next_run(schedule, planned - (ahead - planned)) == ahead:
-                after = max(after, ahead)
+            and next_run(schedule, planned - (ahead - planned)) == ahead
+        ):
+            after = max(after, ahead)
     return next_run(schedule, after, planned)
 
 
@@ -237,7 +242,7 @@ def out_of_reach(schedule: Schedule, next_at: float, now: float) -> bool:
     """Whether a task's next time is one the rule could not have given by now: the system's
     clock was far ahead when it was worked out. The one after the first ahead is within
     reach (`following`), and so are a few hours of a clock or a zone set back."""
-    if schedule.kind == "once" or next_at - now <= _CLOCK_SLACK_S:
+    if schedule.kind == "once" or next_at - now <= _CLOCK_SLACK_S or now < _EARLIEST_CLOCK:
         return False
     first = next_run(schedule, now)
     second = None if first is None else next_run(schedule, first, first)

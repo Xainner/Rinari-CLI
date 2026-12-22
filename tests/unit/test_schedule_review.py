@@ -1,5 +1,7 @@
 """Scheduled tasks: closing, late news, zones, clocks and what a history keeps."""
 
+# ruff: noqa: F811
+
 from __future__ import annotations
 
 import io
@@ -88,16 +90,16 @@ def test_nothing_is_told_as_soon_as_the_engine_starts(server, monkeypatch) -> No
 
 def test_a_reminder_told_late_stays_to_be_shown_until_seen(server) -> None:
     once = {"kind": "once", "after": {"minutes": 5}}
-    task = _ok(
-        _call(server, "schedule.create", {"task": _task(kind="reminder", schedule=once)})
-    )["task"]
+    task = _ok(_call(server, "schedule.create", {"task": _task(kind="reminder", schedule=once)}))[
+        "task"
+    ]
     [run_id] = server._schedule.tick(task["next_run_at"] + 3600)
 
     repo = server._services.ctx.schedule_repo
     assert (repo.run(run_id)["unseen"], repo.run(run_id)["problem"]) == (True, False)
-    assert _ok(_call(server, "schedule.get", {"task_id": task["id"]}))["task"][
-        "unseen_problems"
-    ] == 0
+    assert (
+        _ok(_call(server, "schedule.get", {"task_id": task["id"]}))["task"]["unseen_problems"] == 0
+    )
     _ok(_call(server, "schedule.seen", {"run_id": run_id}))
     assert repo.run(run_id)["unseen"] is False
 
@@ -108,11 +110,12 @@ def test_a_task_that_always_fails_does_not_grow_without_end(server, monkeypatch)
     monkeypatch.setattr(history, "FULL_PROBLEMS", 3, raising=False)
     repo = server._services.ctx.schedule_repo
     command = {"command": "make"}
-    task = _ok(
-        _call(server, "schedule.create", {"task": _task(kind="command", command=command)})
-    )["task"]
+    task = _ok(_call(server, "schedule.create", {"task": _task(kind="command", command=command)}))[
+        "task"
+    ]
     monkeypatch.setattr(
-        engine, "run_scheduled_command",
+        engine,
+        "run_scheduled_command",
         lambda spec, cwd: {"exit_code": 1, "output": said, "error": None, "duration_s": 0.1},
     )
     for _ in range(30):
@@ -219,3 +222,12 @@ def test_a_run_here_that_ends_while_it_is_being_started_stays_ended(server, monk
     repo = server._services.ctx.schedule_repo
     assert repo.run(run_id)["status"] == "completed"
     assert repo.run(run_id)["turn_id"] and repo.active_run(task["id"]) is None
+
+
+def test_a_clock_that_was_reset_moves_no_task(server) -> None:
+    every = {"kind": "daily", "time": "09:00"}
+    task = _ok(_call(server, "schedule.create", {"task": _task(kind="reminder", schedule=every)}))[
+        "task"
+    ]
+    server._schedule.tick(1.0)  # the machine lost its date
+    assert server._services.schedules.get(task["id"])["next_run_at"] == task["next_run_at"]

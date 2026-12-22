@@ -1,5 +1,7 @@
 """A team's routines: asked for again, and switched on when the setup ends."""
 
+# ruff: noqa: F811
+
 from __future__ import annotations
 
 from tests.unit.test_agency_team_builder import _plan, _with_pieces
@@ -34,9 +36,11 @@ def test_a_one_time_routine_asked_for_again_is_on(server, turns) -> None:
         "name": "Report",
         "prompt": "Write the report",
     }
-    ask = lambda hours: _ok(
-        _call(server, "agency.routine.create", {**params, "schedule": _once(hours)})
-    )["routine"]
+
+    def ask(hours: int) -> dict:
+        routine = {**params, "schedule": _once(hours)}
+        return _ok(_call(server, "agency.routine.create", routine))["routine"]
+
     first = ask(1)
     schedules = server._services.schedules
     schedules.advance(schedules.get(first["id"]), first["next_run_at"])
