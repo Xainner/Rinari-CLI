@@ -759,7 +759,9 @@ class ToolRuntime:
         return run_and_mark
 
     def _decide(self, tool: ToolDefinition, action, ctx: ToolContext):
-        scope = scope_from_context(ctx)
+        scope = dataclasses.replace(
+            scope_from_context(ctx), command_shell=getattr(action, "shell", None)
+        )
         if getattr(action, "cwd", None):
             with contextlib.suppress(Exception):  # the tool reports a bad cwd itself
                 scope = dataclasses.replace(

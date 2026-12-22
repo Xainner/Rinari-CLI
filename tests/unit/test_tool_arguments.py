@@ -176,7 +176,7 @@ def test_a_reading_command_cut_by_its_timeout_stays_retryable(project, monkeypat
     ctx = _ctx(tmp_path, root, profile="full-access")
     runtime, _ = _runtime(ctx, tmp_path, answer="y")
     # The read-only profile's own test decides what only reads.
-    monkeypatch.setattr(read_only_commands, "reads_only", lambda command: True)
+    monkeypatch.setattr(read_only_commands, "reads_only", lambda command, shell: True)
     slow_read = [sys.executable, "-c", "import time; time.sleep(30)"]
 
     result = runtime.execute("shell.exec", {"argv": slow_read, "timeout_s": 1}, ctx)

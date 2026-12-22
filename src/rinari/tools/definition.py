@@ -307,6 +307,7 @@ class ClassifiedAction:
         mcp: Any = None,
         grant_key: str | None = None,
         bound_to: str | None = None,
+        shell: str | None = None,
     ) -> None:
         self.capability = capability
         self.target = target
@@ -323,6 +324,9 @@ class ClassifiedAction:
         # Shell-like actions: the folder the command runs in, when the call
         # names one (`cwd` argument). Policy judges paths from there.
         self.cwd = cwd
+        # And what reads the command (policy.command_line): the same text is
+        # not the same commands in cmd, PowerShell and bash. None: not known.
+        self.shell = shell
         # What the card (or a grant) covered when it is a place that can change
         # before the action runs: the app an input on this PC goes to. The
         # handler checks right before acting that it is still that one.
@@ -627,6 +631,20 @@ def command_cwd(input: dict[str, Any]) -> str | None:
     return value if isinstance(value, str) and value.strip() else None
 
 
+def command_shell(arguments: dict) -> str:
+    """What reads the command of a shell-like call: none of the shells an `argv`."""
+    import sys
+
+    from rinari.policy.command_line import NO_SHELL
+
+    if isinstance(arguments.get("argv"), list):
+        return NO_SHELL
+    shell = str(arguments.get("shell") or "default")
+    if shell == "default":
+        return "cmd" if sys.platform == "win32" else "sh"
+    return shell
+
+
 def command_text(arguments: dict) -> str:
     import subprocess
 
@@ -702,7 +720,12 @@ class ToolDefinition:
         if self.name in ("fs.write", "fs.patch"):
             return ClassifiedAction("fs.write", str(input.get("path") or ""))
         if self.name == "shell.exec":
-            return ClassifiedAction("shell.exec", command_text(input), cwd=command_cwd(input))
+            return ClassifiedAction(
+                "shell.exec",
+                command_text(input),
+                cwd=command_cwd(input),
+                shell=command_shell(input),
+            )
         if self.name.startswith("git."):
             return ClassifiedAction("git.local", self.project_target(input))
         if "network.outbound" in self.capabilities or self.namespace in ("web", "http", "browser"):

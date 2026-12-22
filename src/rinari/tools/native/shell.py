@@ -590,10 +590,10 @@ def _follow_ups(ctx: ToolContext) -> dict:
 def _only_reads(input: dict) -> bool:
     """A command that only lists, reads or searches (the read-only profile's test)."""
     from rinari.policy.read_only_commands import reads_only
-    from rinari.tools.definition import command_text
+    from rinari.tools.definition import command_shell, command_text
 
     try:
-        return reads_only(command_text(input))
+        return reads_only(command_text(input), command_shell(input))
     except Exception:
         return False
 

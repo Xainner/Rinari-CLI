@@ -889,8 +889,9 @@ action, app or folder asks again.
   bound to that file, never to the folder. A later call is covered only when
   every folder it writes to (or runs in) is inside one the grant names. A
   command with a target that cannot be read (a variable or anything the shell
-  expands), or that writes into the home folder itself, is bound to exactly
-  that command in that folder. A delete outside the project asks every time.
+  expands), that writes into the home folder itself, or that also deletes a
+  folder and everything in it, is bound to exactly that command in that
+  folder. A delete outside the project asks every time.
 - The card says what it binds to in `grant_target`: `send|outlook`, or the
   folders, one per line; an exact one has `binding_mode: "exact"` and no
   `grant_target`. A desktop action's card carries its `target` as
@@ -1001,7 +1002,13 @@ there, and outside the project only plain inspection (`ls`, `cat`,
 full-access asks for none of that. Every profile
 asks for the hard list (force push, deleting outside the project; never granted
 for good) and for system secrets (`~/.ssh`, GPG/cloud keys, OS and browser
-credential stores; project `.env` files are ordinary work). Once a turn has read
+credential stores; project `.env` files are ordinary work).
+A line is judged by each command it runs, read as the shell that gets it does
+(cmd, PowerShell, a POSIX shell, or none for `argv`): after `&&` or `|`, on a
+second line, in `$(...)` or in `bash -c "..."`. What it only carries (a commit
+message, a search, a document written with `<<EOF`) is text, so naming a
+command there is not running it, not even one that is refused in every mode.
+Once a turn has read
 external content (an internet page or API, an MCP result), sending data out
 asks even in full-access (`rule_id = external_content_send`). Approvals offer
 `allow_project`: "always" for this project, or for every loose chat, kept in
