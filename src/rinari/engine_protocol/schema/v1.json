@@ -4497,8 +4497,83 @@
         "object",
         "null"
       ],
-      "description": "mcp_catalog_state_v1. What the server's list of tools is, from its last tools/list. null: none read yet.",
+      "description": "mcp_catalog_state_v1. What the server's list of tools is, from its last tools/list that could be read. null: none read yet.",
       "properties": {
+        "read_at": {
+          "type": "string",
+          "description": "When that list was read (ISO 8601)."
+        },
+        "received": {
+          "type": "integer",
+          "description": "How many tools the server sent, over every page read."
+        },
+        "registered": {
+          "type": "integer",
+          "description": "How many of them are tools here: received minus what `left_out` counts."
+        },
+        "left_out": {
+          "type": "array",
+          "description": "The rest, by reason. Empty: every tool is here.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "reason": {
+                "type": "string",
+                "enum": [
+                  "no_name",
+                  "repeated_name"
+                ],
+                "description": "no_name: it cannot be called. repeated_name: listed again under a name already there; the last one is the tool."
+              },
+              "count": {
+                "type": "integer"
+              },
+              "names": {
+                "type": "array",
+                "description": "The server's own names of them, twenty at most; none for no_name.",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "required": [
+              "reason",
+              "count",
+              "names"
+            ]
+          }
+        },
+        "refresh_error": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "The server is connected but its list could not be read again: everything else here, and its tools, are from the last time it was, and may be out of date. null: the last reading worked.",
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "hint": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "message": {
+              "type": "string",
+              "description": "Never carries a secret."
+            },
+            "at": {
+              "type": "string",
+              "description": "When it failed (ISO 8601)."
+            }
+          },
+          "required": [
+            "code",
+            "message",
+            "at"
+          ]
+        },
         "partial": {
           "type": [
             "string",
@@ -4513,6 +4588,11 @@
         }
       },
       "required": [
+        "read_at",
+        "received",
+        "registered",
+        "left_out",
+        "refresh_error",
         "partial"
       ]
     },

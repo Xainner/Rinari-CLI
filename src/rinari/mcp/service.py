@@ -28,7 +28,7 @@ import queue
 import threading
 import time
 import weakref
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -41,7 +41,13 @@ from rinari.trust import TrustService
 
 from . import oauth
 from . import permissions as tool_permissions
-from .adapter import mcp_tool_definitions, server_groups, with_permissions
+from .adapter import (
+    left_out,
+    left_out_note,
+    mcp_tool_definitions,
+    server_groups,
+    with_permissions,
+)
 from .client import TOOLS_LIST_CHANGED, McpClient, McpError, McpToolInfo, missing_note
 from .config import (
     AUTH_BEARER,
@@ -140,6 +146,12 @@ RETRY_BASE_S = 2.0
 RETRY_MAX_S = 300.0
 #: Timer retries before the Engine waits for a call or «Reconectar».
 MAX_AUTO_RETRIES = 6
+#: Tries at a list of tools that its connected server fails to give.
+MAX_LIST_TRIES = 3
+#: A list read longer ago than this is asked for again when a call is refused.
+LIST_IS_OLD_S = 60.0
+#: Conversations whose schemas are remembered, the last ones used.
+MAX_READERS = 256
 #: Margin over the server's timeouts when a call joins an attempt in flight.
 _JOIN_MARGIN_S = 5.0
 
@@ -167,6 +179,13 @@ class _ServerState:
     timer: threading.Timer | None = None
     # Set when the attempt in flight ends; None when none runs.
     attempt: threading.Event | None = None
+    # The list of tools is read again while calls run: how many times it was
+    # asked for and the newest of them answered (an answer that comes after a
+    # newer one is dropped), and when that was (monotonic), None while it is
+    # being read.
+    lists_asked: int = 0
+    list_answered: int = 0
+    list_read_at: float | None = None
     # Bumped by disconnect/reconfigure: an older attempt's result is dropped.
     generation: int = 0
     # What the server says it is for (`serverInfo`, `instructions`) at its
@@ -177,7 +196,7 @@ class _ServerState:
 class _Follower:
     """A registry that receives the live servers' tools (a turn's runtime)."""
 
-    __slots__ = ("__weakref__", "agent", "allowed", "project", "registry")
+    __slots__ = ("__weakref__", "agent", "allowed", "given", "project", "registry")
 
     def __init__(
         self,
@@ -185,6 +204,7 @@ class _Follower:
         project: Path | None,
         allowed: frozenset[str] | None = None,
         agent: str | None = None,
+        given: dict[str, str] | None = None,
     ) -> None:
         self.registry = registry
         self.project = project
@@ -192,6 +212,9 @@ class _Follower:
         # (None = no agent, every visible server) and the agent's id.
         self.allowed = allowed
         self.agent = agent
+        # A sub-agent's copy of its parent's registry: the only tools it may
+        # have, each with its server.
+        self.given = given
 
 
 def _unavailable(name: str, state: _ServerState, now: float, *, stopped: bool) -> McpError:
@@ -285,6 +308,10 @@ class McpService:
         # (`_check_trust`: git runs) and read under it by `_visible`.
         self._trust_seen: dict[str, bool] = {}
         self._followers: weakref.WeakSet[_Follower] = weakref.WeakSet()
+        # Connections whose changed tools somebody is reading (`_read_changes`).
+        self._reading: set[McpClient] = set()
+        # What each conversation read of the tools (`schemas_read`), the last used last.
+        self._readers: dict[str, dict[str, tuple[str, str]]] = {}
         # Rinari Agency: (allowed connectors, agent id) of a conversation, set by
         # the services; None means no conversation is an agent's.
         self.scope_of: Any = None
@@ -892,14 +919,24 @@ class McpService:
         resources = "resources" in (client.capabilities or {})
         return client, listed, resources, (scope, root, owner)
 
-    def _read_tools(self, name: str, client: McpClient) -> tuple[list, dict[str, Any]]:
+    def _read_tools(
+        self, name: str, client: McpClient, cancellation: Any = None
+    ) -> tuple[list, dict[str, Any]]:
         """The server's tools as it lists them now, and what that list was."""
-        infos = client.list_tools()
+        infos = client.list_tools(cancellation=cancellation)
         definitions = self._definitions(name, client, infos)
-        note = missing_note("tools", infos.partial)
-        if note is not None:
-            self._log_entry(name, "warning", note)
-        return definitions, {"partial": infos.partial}
+        missing = left_out(infos)
+        for note in (missing_note("tools", infos.partial), left_out_note(missing)):
+            if note is not None:
+                self._log_entry(name, "warning", note)
+        return definitions, {
+            "read_at": _now(self._ctx),
+            "received": infos.received,
+            "registered": len(definitions),
+            "left_out": missing,
+            "partial": infos.partial,
+            "refresh_error": None,
+        }
 
     def _attempt(
         self, name: str, project: Path | None, generation: int, done: threading.Event
@@ -937,11 +974,14 @@ class McpService:
                     state.about = _about(client)
                     state.attempts = 0
                     state.retry_at = None
+                    state.list_read_at = self._monotonic()
                     self._set(name, state, STATUS_CONNECTED, None)
                     client.add_listener(
-                        lambda method, _params: self._on_notice(name, generation, method)
+                        lambda method, _params: self._on_notice(name, client, method)
                     )
                     self._sync(name)
+                    if client.tools_changed.is_set():  # said before anyone listened
+                        self._on_notice(name, client, TOOLS_LIST_CHANGED)
         finally:
             done.set()
             if stale is not None:
@@ -1269,40 +1309,123 @@ class McpService:
 
     # -- notifications -------------------------------------------------------
 
-    def _on_notice(self, name: str, generation: int, method: str) -> None:
+    def _on_notice(self, name: str, client: McpClient, method: str) -> None:
         """A server notification, on its transport's thread: never block here."""
         if method != TOOLS_LIST_CHANGED:
             return
+        with self._lock:
+            if client in self._reading:
+                return  # whoever reads them looks again before it ends
+            self._reading.add(client)
         threading.Thread(
-            target=self._refresh_tools,
-            args=(name, generation),
-            name=f"mcp-tools-{name}",
-            daemon=True,
+            target=self._read_changes, args=(name, client), name=f"mcp-tools-{name}", daemon=True
         ).start()
 
-    def _refresh_tools(self, name: str, generation: int) -> None:
+    def _read_changes(self, name: str, client: McpClient) -> None:
+        """Read a server's tools until no change is left to read.
+
+        One reader for each connection: a server that says it once per tool is
+        not asked once per tool, and one that says it every time it is asked
+        waits longer each time. In a serving Engine a list that cannot be read
+        is tried a few times; after that the one it had stands, marked.
+        """
+        times = failed = 0
+        while True:
+            times += 1
+            failed = 0 if self._refresh_tools(name, client) else failed + 1
+            with self._lock:
+                again = client.tools_changed.is_set() or (
+                    self._autoconnect and 0 < failed < MAX_LIST_TRIES
+                )
+                if not again or self._clients.get(name) is not client:
+                    self._reading.discard(client)
+                    return
+            if failed or times > 1:
+                time.sleep(min(RETRY_BASE_S * 2 ** min(times - 2, 10), RETRY_MAX_S))
+
+    def _refresh_tools(self, name: str, client: McpClient, cancellation: Any = None) -> bool:
+        """Read a connected server's tools again; whether that worked.
+
+        While they cannot be read, the last ones that were stand and
+        `connection.catalog.refresh_error` says so. Neither an older answer nor
+        another connection's takes the place of what there is.
+        """
         with self._lock:
             state = self._states.get(name)
-            client = self._clients.get(name)
-            if state is None or client is None or state.generation != generation:
-                return
+            if state is None or self._clients.get(name) is not client:
+                return False
+            state.lists_asked += 1
+            turn = state.lists_asked
+            state.list_read_at = None
+        failure: McpError | None = None
         try:
-            definitions, catalog = self._read_tools(name, client)
+            listed = self._read_tools(name, client, cancellation)
         except McpError as exc:
-            self._log_entry(name, "error", f"tools refresh failed: {exc.message}")
-            with self._lock:
-                if state.generation == generation and not client.connected:
-                    self._dropped(name, state, exc)
-            self._flush()
-            return
+            failure = exc
+        except Exception as exc:  # the thread that reads them never dies silently
+            failure = McpError("MCP_PROTOCOL", f"its tools could not be read: {type(exc).__name__}")
+        if failure is not None:
+            self._failed_call(name, client, failure)  # the connection itself may be gone
+            if failure.code == "MCP_CANCELLED":
+                # Whoever asked is gone, and what it was asking is still not known.
+                client.tools_changed.set()
+                self._on_notice(name, client, TOOLS_LIST_CHANGED)
+                return False
+            self._log_entry(name, "error", f"tools refresh failed: {failure.message}")
         with self._lock:
-            if state.generation != generation:
-                return
-            state.tools, state.catalog = definitions, catalog
+            if self._clients.get(name) is not client or turn < state.list_answered:
+                return failure is None
+            state.list_answered = turn
+            state.list_read_at = self._monotonic()
+            if failure is None:
+                state.tools, state.catalog = listed
+                self._sync(name)
+            else:
+                state.catalog = {
+                    **(state.catalog or {}),
+                    "refresh_error": {
+                        "code": failure.code,
+                        "hint": failure.hint or _HINTS.get(failure.code),
+                        "message": failure.message,
+                        "at": _now(self._ctx),
+                    },
+                }
             self._outbox.append(name)
-            self._sync(name)
-        self._log_entry(name, "info", f"tools refreshed ({len(definitions)})")
+        if failure is None:
+            self._log_entry(name, "info", f"tools refreshed ({len(listed[0])})")
         self._flush()
+        return failure is None
+
+    def listed_now(self, name: str, raw: str, *, cancellation: Any = None) -> tuple[Any, bool]:
+        """(a tool as its server lists it, or None; whether that list is whole and
+        was read well). Asked for after the server refused a call: a list read
+        long ago, or not read yet since it changed, is read again first."""
+        with self._lock:
+            state, client = self._states.get(name), self._clients.get(name)
+            read_at = state.list_read_at if state is not None else None
+            old = read_at is None or self._monotonic() - read_at >= LIST_IS_OLD_S
+        if client is not None and (old or client.tools_changed.is_set()):
+            self._refresh_tools(name, client, cancellation)
+        with self._lock:
+            state = self._states.get(name)
+            tools, catalog = (state.tools, state.catalog) if state is not None else (None, None)
+        found = next((t for t in tools or () if (t.manifest or {}).get("raw_name") == raw), None)
+        whole = bool(catalog) and not (catalog.get("partial") or catalog.get("refresh_error"))
+        return found, whole
+
+    def schemas_read(self, session_id: str) -> dict[str, tuple[str, str]]:
+        """What a conversation read of the connectors' tools (`mcp.versions`):
+        {tool: (server, version)}, for the caller to read and write.
+
+        Kept in this process, for the conversations used last. Without it, a
+        call that no longer fits is an argument error like any other.
+        """
+        with self._lock:
+            read = self._readers.pop(session_id, {})
+            self._readers[session_id] = read
+            while len(self._readers) > MAX_READERS:
+                del self._readers[next(iter(self._readers))]
+            return read
 
     # -- registries that follow the live servers --------------------------------
 
@@ -1327,6 +1450,33 @@ class McpService:
                 self._sync_one(follower, name)
             self._sync_resources(follower)
 
+    def follow_copy(self, registry: Any, project: Path | None = None) -> dict[str, str]:
+        """Keep the connectors' tools of a copied registry as they are now.
+
+        A sub-agent gets a copy of its parent's tools: one that its server
+        changed, or the owner blocked, stayed there as it was when the agent
+        started. It follows the servers like its parent, with the tools it was
+        given and never one more: {tool: server}, returned the first time and
+        empty for a registry that already follows.
+        """
+        with self._lock:
+            if any(isinstance(follower, _Follower) for follower in registry.followers):
+                return {}
+            tools = [registry.get(name) for name in registry.names()]
+            manifests = {tool.name: tool.manifest or {} for tool in tools if tool is not None}
+            given = {
+                name: str(manifest.get("server"))
+                for name, manifest in manifests.items()
+                if manifest.get("source") == "mcp" and manifest.get("server") in self._states
+            }
+            if given:
+                follower = _Follower(registry, project, given=given)
+                self._followers.add(follower)
+                registry.followers.append(follower)
+                for name in set(given.values()):
+                    self._sync_one(follower, name)
+            return given
+
     def available_tools(self, project: Path | None = None, session_id: str | None = None) -> list:
         """The tools known right now for a session in `project` (no waiting)."""
         self._check_trust(project)
@@ -1350,12 +1500,15 @@ class McpService:
 
     def _sync_one(self, follower: _Follower, name: str) -> None:
         state = self._states.get(name)
-        tools = (
-            list(state.tools or ())
-            if state is not None
-            and self._sees(name, state, follower.project, follower.allowed, follower.agent)
-            else []
-        )
+        given = follower.given
+        if state is None:
+            tools = []
+        elif given is not None:  # what its parent saw is what it sees
+            tools = [tool for tool in state.tools or () if given.get(tool.name) == name]
+        elif self._sees(name, state, follower.project, follower.allowed, follower.agent):
+            tools = list(state.tools or ())
+        else:
+            tools = []
         follower.registry.replace_where(
             lambda tool: (
                 (tool.manifest or {}).get("source") == "mcp"
@@ -1365,6 +1518,8 @@ class McpService:
         )
 
     def _sync_resources(self, follower: _Follower) -> None:
+        if follower.given is not None:
+            return
         wanted = bool(
             self._resource_servers_locked(follower.project, follower.allowed, follower.agent)
         )
@@ -1394,19 +1549,22 @@ class McpService:
         *,
         allowed: frozenset[str] | None = None,
         agent: str | None = None,
+        only: Collection[str] | None = None,
     ) -> list[dict[str, Any]]:
         """The servers a session in `project` can see, with their state now (C6).
 
-        `{name, group, status, hint, stopped, owner_acts, partial}` (`group`:
-        what its tools are called by; `stopped`: it failed and nothing tries
-        it again on its own; `owner_acts`: it fails until the owner changes
-        something; `partial`: why its list of tools is not whole) plus what
-        the server said it is for at its last connection (`description`,
-        `title`, `instructions`), sorted by name and never a secret. For the
-        model's index of what is connected; one that is off, or nothing tried
-        yet, is there too with its status.
+        `{name, group, status, hint, stopped, owner_acts, partial, outdated}`
+        (`group`: what its tools are called by; `stopped`: it failed and
+        nothing tries it again on its own; `owner_acts`: it fails until the
+        owner changes something; `partial`: why its list of tools is not
+        whole; `outdated`: it could not be read again) plus what the server
+        said it is for at its last connection (`description`, `title`,
+        `instructions`), sorted by name and never a secret. For the model's
+        index of what is connected; one that is off, or nothing tried yet, is
+        there too with its status.
         An agent's conversation (by `session_id`, or `allowed`/`agent` given)
-        sees only its connectors (Rinari Agency).
+        sees only its connectors (Rinari Agency), and a sub-agent `only` those
+        it was given tools of.
         """
         self._check_trust(project)
         if allowed is None and agent is None:
@@ -1421,10 +1579,15 @@ class McpService:
                     "group": state.tools[0].namespace if state.tools else groups.get(name),
                     **self._standing(state),
                     "partial": (state.catalog or {}).get("partial"),
+                    "outdated": bool((state.catalog or {}).get("refresh_error")),
                     **(state.about or {}),
                 }
                 for name, state in sorted(states.items())
-                if self._sees(name, state, project, allowed, agent)
+                if (
+                    name in only
+                    if only is not None
+                    else self._sees(name, state, project, allowed, agent)
+                )
             ]
 
     def _standing(self, state: _ServerState) -> dict[str, Any]:
@@ -1465,7 +1628,12 @@ class McpService:
             )
         if follower is None:
             return None
-        return self.connectors(follower.project, allowed=follower.allowed, agent=follower.agent)
+        return self.connectors(
+            follower.project,
+            allowed=follower.allowed,
+            agent=follower.agent,
+            only=set(follower.given.values()) if follower.given is not None else None,
+        )
 
     def resource_servers(
         self, project: Path | None = None, session_id: str | None = None

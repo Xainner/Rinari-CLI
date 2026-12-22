@@ -68,6 +68,8 @@ _FAILED = (
     "not connected now. Calling one of its tools connects it again if it can; if it fails, "
     "say so: the owner can check it in Settings → Connectors."
 )
+#: One whose list of tools could not be read again.
+_OUTDATED = "Its list of tools could not be read again, so some may have changed since."
 #: Servers without a line of their own: said when one of their tools is asked for.
 _NOT_LISTED = {
     "disabled": (
@@ -93,6 +95,8 @@ class Connector:
     owner_acts: bool = False
     #: Why its list of tools is not whole (`mcp.client.PARTIAL_REASONS`).
     partial: str | None = None
+    #: Its list of tools could not be read again: the last one stands.
+    outdated: bool = False
     #: From the server (`serverInfo.description`, `serverInfo.title`,
     #: `instructions`): the model is told it is not the owner's word.
     description: str | None = None
@@ -131,6 +135,7 @@ def connectors_from(
                 stopped=row.get("stopped") is True,
                 owner_acts=row.get("owner_acts") is True,
                 partial=text(row, "partial"),
+                outdated=row.get("outdated") is True,
                 description=text(row, "description"),
                 title=text(row, "title"),
                 instructions=text(row, "instructions"),
@@ -251,6 +256,8 @@ def _connector_lines(
         missing = missing_note("tools", connector.partial)
         if missing is not None:
             lines.append(f"  {missing}")
+        if connector.outdated:
+            lines.append(f"  {_OUTDATED}")
         if connector.instructions:
             lines.append(_note(connector.instructions))
     return lines

@@ -164,7 +164,8 @@ def absent_reason(name: str, ctx=None, registry=None) -> str | None:
 
     A sub-agent's registry says what it was not given (`registry.withheld`);
     a tool only some conversations get says which; a connector that is off or
-    not connected says what brings it back; a built-in tool this conversation
+    not connected says what brings it back, and one whose tools changed says
+    so of a tool this conversation read; a built-in tool this conversation
     lacks (a remote destination, a channel) says only that.
     """
     withheld = getattr(registry, "withheld", None) or {}
@@ -172,9 +173,10 @@ def absent_reason(name: str, ctx=None, registry=None) -> str | None:
         return withheld[name]
     if name.startswith("mcp."):
         from rinari.mcp.reach import absent_server
+        from rinari.mcp.versions import no_longer_there
 
         absent = absent_server(name, registry)
-        return absent[1] if absent is not None else None
+        return absent[1] if absent is not None else no_longer_there(name, ctx)
     pack = _scoped().get(name)
     if pack is not None:
         return SCOPED_REASONS[pack]

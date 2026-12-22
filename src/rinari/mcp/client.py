@@ -64,6 +64,7 @@ class McpError(Exception):
         hint: str | None = None,
         uncertain: bool = False,
         unsent: bool = False,
+        answered: bool = False,
     ) -> None:
         super().__init__(message)
         # MCP_NOT_CONNECTED | MCP_PROTOCOL | MCP_TIMEOUT | MCP_DEPENDENCY
@@ -85,6 +86,9 @@ class McpError(Exception):
         # It never left: the connection had been closed by then (another
         # conversation reconnected it), so it can go on the one there is now.
         self.unsent = unsent
+        # The server answered, and its answer is the failure: it refused the
+        # call or its tool failed. Its tools may have changed (mcp.versions).
+        self.answered = answered
 
     @staticmethod
     def from_transport(exc: TransportError, *, after_request: bool = False) -> McpError:
@@ -95,11 +99,7 @@ class McpError(Exception):
             http_status=exc.http_status,
             hint=exc.hint or _DEFAULT_HINTS.get(exc.code),
             unsent=after_request and exc.sent is False,
-            uncertain=(
-                after_request
-                and exc.code in _UNANSWERED
-                and getattr(exc, "sent", None) is not False
-            ),
+            uncertain=after_request and _may_have_arrived(exc),
         )
 
 
@@ -132,9 +132,10 @@ class McpToolInfo:
 
 
 class Listing(list):
-    """What a paginated list gave, with why it may not be whole (a key of
-    `PARTIAL_REASONS`), or None."""
+    """What a paginated list gave, how many items the server sent for it, and
+    why it may not be whole (a key of `PARTIAL_REASONS`), or None."""
 
+    received: int = 0
     partial: str | None = None
 
 
@@ -160,6 +161,8 @@ class McpClient:
         # Who hears the notifications the server sends on its own (C2:
         # `notifications/tools/list_changed` refreshes that server's tools).
         self._listeners: list[Callable[[str, dict[str, Any]], None]] = []
+        # The server said its tools changed after the last time they were asked for.
+        self.tools_changed = threading.Event()
         transport.on_notification = self._on_notification
 
     # -- lifecycle -----------------------------------------------------------
@@ -254,6 +257,8 @@ class McpClient:
         method = message.method
         if not method:
             return
+        if method == TOOLS_LIST_CHANGED:
+            self.tools_changed.set()
         for listener in list(self._listeners):
             with contextlib.suppress(Exception):
                 listener(method, message.params)
@@ -294,8 +299,9 @@ class McpClient:
         if message.has_error:
             error = message.error or {}
             if int(error.get("code") or 0) == -32601:
-                raise McpError("MCP_NOT_FOUND", f"unknown method: {method}")
-            raise McpError("MCP_PROTOCOL", f"{method} failed: {error.get('message', error)}")
+                raise McpError("MCP_NOT_FOUND", f"unknown method: {method}", answered=True)
+            said = f"{method} failed: {error.get('message', error)}"
+            raise McpError("MCP_PROTOCOL", said, answered=True)
         return message.result
 
     def _tell_cancelled(self, request_id: Any) -> None:
@@ -328,7 +334,9 @@ class McpClient:
         for _page in range(MAX_LIST_PAGES):
             params = {"cursor": cursor} if cursor else None
             result = self._call(method, params, cancellation)
-            kept = (read(item) for item in _as_list(result, key) if isinstance(item, dict))
+            page = _as_list(result, key)
+            items.received += len(page)
+            kept = (read(item) for item in page if isinstance(item, dict))
             items.extend(item for item in kept if item is not None)
             cursor = result.get("nextCursor") if isinstance(result, dict) else None
             if not isinstance(cursor, str) or not cursor:
@@ -340,10 +348,12 @@ class McpClient:
         items.partial = "page_limit"
         return items
 
-    def list_tools(self) -> Listing:
+    def list_tools(self, *, cancellation: Any = None) -> Listing:
+        self.tools_changed.clear()  # a change from here on may not be in this list
         return self._list_all(
             METHOD_TOOLS_LIST,
             "tools",
+            cancellation,
             read=lambda tool: McpToolInfo.from_raw(tool) if tool.get("name") else None,
         )
 
@@ -367,7 +377,7 @@ class McpClient:
             return {"content": [], "raw": result}
         if result.get("isError"):
             text = _content_text(result.get("content"))
-            raise McpError("MCP_TOOL_FAILED", text or "MCP tool returned an error")
+            raise McpError("MCP_TOOL_FAILED", text or "MCP tool returned an error", answered=True)
         return result
 
     def list_resources(self, *, cancellation: Any = None) -> Listing:
@@ -398,14 +408,25 @@ _TRANSPORT_CODES = {
     "TRANSPORT_UNSUPPORTED": "MCP_TRANSPORT_UNSUPPORTED",
 }
 _RETRYABLE = frozenset({"TRANSPORT_TIMEOUT", "TRANSPORT_UNREACHABLE", "TRANSPORT_SESSION_EXPIRED"})
-# The request was out and the answer never came: the server may have done it.
-_UNANSWERED = frozenset({"TRANSPORT_TIMEOUT", "TRANSPORT_IO"})
+# The request was out and what came back, if anything, does not say what the
+# server did with it.
+_UNANSWERED = frozenset({"TRANSPORT_TIMEOUT", "TRANSPORT_IO", "TRANSPORT_PROTOCOL"})
 _DEFAULT_HINTS = {
     "TRANSPORT_START": "check_command_installed",
     "TRANSPORT_TIMEOUT": "server_slow_or_unresponsive",
     "TRANSPORT_IO": "server_exited",
     "TRANSPORT_CLOSED": "server_exited",
 }
+
+
+def _may_have_arrived(exc: TransportError) -> bool:
+    """Whether the server may have done what a failed request asked for.
+
+    An HTTP 5xx too: a proxy gives it when the server behind it took the
+    request and did not answer in time."""
+    if exc.sent is False:
+        return False
+    return exc.code in _UNANSWERED or (exc.http_status or 0) >= 500
 
 
 def _call_cancelled(method: str, *, sent: bool) -> McpError:

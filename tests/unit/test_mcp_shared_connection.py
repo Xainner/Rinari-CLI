@@ -2,7 +2,8 @@
 or loses its call to it.
 
 Deterministic: a local HTTP server on 127.0.0.1 whose `hang` tool answers when
-it is let to, a temporary RINARI_HOME (app_ctx), no network.
+it is let to, a local process that speaks stdio, a temporary RINARI_HOME
+(app_ctx), no network.
 """
 
 # ruff: noqa: F811
@@ -18,6 +19,7 @@ import pytest
 
 from rinari.mcp.client import McpClient, McpError
 from rinari.mcp.http_transport import StreamableHttpTransport
+from rinari.mcp.transport import StdioTransport
 from rinari.runtime.cancellation import CancellationToken
 
 from .test_mcp_background import FakeServer, _status
@@ -27,10 +29,11 @@ from .test_mcp_cancel import (
     _handler,
     call_cancelled,
     services,  # noqa: F401
+    stdio_server,  # noqa: F401
     wait_for,
 )
 
-RENEWAL_FAILED = McpError(
+RENEWAL_FAILED = McpError(  # what a call gets then
     "MCP_AUTH_REJECTED",
     "the server needs you to sign in again (HTTP 401)",
     http_status=401,
@@ -138,10 +141,18 @@ def test_a_sign_in_that_cannot_be_renewed_does_not_cut_a_call_in_flight(
     assert _text(long.result(5)) == "late"
 
 
+class Counted(FakeServer):
+    calls = 0
+
+    def handle(self, frame: str) -> str | None:
+        self.calls += '"tools/call"' in frame
+        return super().handle(frame)
+
+
 @pytest.mark.parametrize("meanwhile", ["reconnected", "sign-in lost"])
 def test_a_call_whose_connection_another_ended_before_it_left(services, meanwhile) -> None:
     """It was never sent: it goes on the connection there is now, or says why there is none."""
-    server = FakeServer()
+    server = Counted()
     services.mcp.add("tracker", ["fake"])
     services.mcp._transport_for = server.transport
     services.mcp.connect("tracker")
@@ -162,7 +173,21 @@ def test_a_call_whose_connection_another_ended_before_it_left(services, meanwhil
     if meanwhile == "reconnected":
         assert _text(services.mcp.invoke("tracker", "read_thing", {})) == "done"
         assert services.mcp._clients["tracker"] is not before[0]
+        assert server.calls == 1
     else:
         with pytest.raises(McpError) as asked:
             services.mcp.invoke("tracker", "read_thing", {})
         assert asked.value.hint == "reauth_required" and "Connectors" in asked.value.message
+        assert server.calls == 0
+
+
+def test_a_call_that_finds_its_server_ended_goes_on_a_new_one(services, stdio_server) -> None:
+    """A process that ended between two calls: the first call after it always failed."""
+    services.mcp.add("slow", ["slow-server"])
+    services.mcp._transport_for = lambda _row: StdioTransport(stdio_server)
+    services.mcp.connect("slow")
+    ended = services.mcp.client("slow")._transport
+    ended._process.kill()
+    assert wait_for(lambda: ended._eof)
+    assert _text(services.mcp.invoke("slow", "echo", {})) == "echo"
+    assert _status(services, "slow") == "connected"

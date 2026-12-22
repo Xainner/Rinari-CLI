@@ -208,7 +208,9 @@ CAPABILITIES: dict[str, bool] = {
     "mcp_connection_state_v1": True,
     # `connection.catalog` (also in mcp.tools.list): what the server's list of
     # tools is; `partial` says why it may lack some (page_limit or
-    # repeated_cursor). mcp.test / mcp.probe: `partial {tools?, resources?,
+    # repeated_cursor), `received`, `registered` and `left_out` how many it sent
+    # and what became of them, and `refresh_error` that it could not be read
+    # again since `read_at`. mcp.test / mcp.probe: `partial {tools?, resources?,
     # prompts?}`, the lists whose count is a minimum.
     "mcp_catalog_state_v1": True,
     # mcp.get / update / remove / enable / disable take `scope` (global, the

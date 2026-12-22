@@ -48,12 +48,13 @@ def _saved(services_ctx, name: str, scope: str | None, project: str | None) -> d
     return row
 
 
-def _say_missing(what: str, partial: str | None) -> None:
+def _say_missing(what: str, partial: str | None, left_out: list[dict] | None = None) -> None:
+    from rinari.mcp.adapter import left_out_note
     from rinari.mcp.client import missing_note
 
-    note = missing_note(what, partial)
-    if note is not None:
-        typer.echo(note, err=True)
+    for note in (missing_note(what, partial), left_out_note(left_out or [])):
+        if note is not None:
+            typer.echo(note, err=True)
 
 
 def _row(services_ctx, name: str, scope: str = "global") -> dict | None:
@@ -469,8 +470,8 @@ def mcp_tools(ctx: typer.Context, name: str = typer.Argument(...)) -> None:
     with services(ctx) as s:
         rows = s.mcp.tools(name, _project())
         row = _row(s, name)
-        catalog = s.mcp.status(row)["connection"]["catalog"] if row is not None else None
-        partial = (catalog or {}).get("partial")
+        catalog = (s.mcp.status(row)["connection"]["catalog"] if row is not None else None) or {}
+        partial, left_out = catalog.get("partial"), catalog.get("left_out") or []
         if is_json(ctx):
             emit_json(
                 success_envelope(
@@ -486,6 +487,8 @@ def mcp_tools(ctx: typer.Context, name: str = typer.Argument(...)) -> None:
                             }
                             for d in rows
                         ],
+                        "received": catalog.get("received", len(rows)),
+                        "left_out": left_out,
                         "partial": partial,
                     },
                 )
@@ -493,7 +496,7 @@ def mcp_tools(ctx: typer.Context, name: str = typer.Argument(...)) -> None:
             return
         for d in rows:
             typer.echo(f"{d.name}  [{','.join(d.capabilities)}] {d.description[:80]}")
-        _say_missing("tools", partial)
+        _say_missing("tools", partial, left_out)
 
 
 @app.command("resources")

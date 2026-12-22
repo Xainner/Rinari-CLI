@@ -69,13 +69,15 @@ class Tracker(FakeServer):
 class Conversation:
     """A conversation's registry, context and runtime, as a turn has them."""
 
-    def __init__(self, services, tmp_path, profile=PermissionProfile.WORKSPACE, **ctx) -> None:
+    def __init__(
+        self, services, tmp_path, profile=PermissionProfile.WORKSPACE, *, session="s-reach", **ctx
+    ) -> None:
         root = tmp_path / "work"
         root.mkdir(exist_ok=True)
         self.mcp = services.mcp
         self.registry = ToolRegistry()
         self.ctx = ToolContext(
-            session_id="s-reach",
+            session_id=session,
             kind="CHAT",
             cwd=root,
             project_root=None,
@@ -329,7 +331,7 @@ def test_a_connector_that_is_off_is_said_instead_of_unknown(services, tmp_path) 
 
 
 def test_a_sub_agent_is_told_about_its_own_reach(services, tmp_path) -> None:
-    """Its registry is a copy of the parent's: nothing takes a tool out of it."""
+    """Its registry is a copy of the parent's, and its mode may be narrower."""
     server = _connected(services)
     parent = Conversation(services, tmp_path)
     child = ToolRegistry()
@@ -337,17 +339,21 @@ def test_a_sub_agent_is_told_about_its_own_reach(services, tmp_path) -> None:
         if name.startswith("mcp."):
             child.register(parent.registry.get(name))
     search = capability_search_tool(child)
-    ctx = dataclasses.replace(parent.ctx, session_id="agent-1")
+    child.context = dataclasses.replace(
+        parent.ctx, session_id="s-reach-agt_001", exposure=ToolExposure()
+    )
 
-    def row(context) -> dict:
-        found = search.handler({"query": "mcp.tracker.read_thing"}, context).data["results"]
-        return found[0]
+    def found(**changes) -> dict:
+        ctx = dataclasses.replace(child.context, **changes)
+        return search.handler({"query": "mcp.tracker.read_thing"}, ctx).data
 
-    assert row(ctx)["available"] is True
-    reviewer = dataclasses.replace(ctx, profile=PermissionProfile.READ_ONLY)
-    assert row(reviewer)["available"] is False
+    assert found()["results"][0]["available"] is True
+    assert found(profile=PermissionProfile.READ_ONLY)["results"][0]["available"] is False
     services.mcp.disable("tracker")
-    assert row(ctx)["available"] is False and "turned off" in row(ctx)["reason"]
+    off = found()
+    assert off["results"] == [] and "turned off" in off["guidance"]
     services.mcp.remove("tracker")
-    assert "no longer among the connectors" in row(ctx)["reason"]
+    door = ToolCall("c1", "tool.call", {"name": "mcp.tracker.read_thing", "arguments": {}})
+    _real, error = unwrap(door, child)
+    assert "no longer among the connectors" in error.error.message
     assert server.calls == []

@@ -344,6 +344,7 @@ def _add_availability(results: list[dict], ctx, registry: ToolRegistry) -> None:
 
 def _add_calls(results: list[dict], ctx, registry: ToolRegistry) -> int:
     """Mark each result in or out of the list; the first ones out get their call."""
+    from rinari.mcp.versions import shown
     from rinari.tools.door import how_to_call
 
     given = 0
@@ -353,6 +354,7 @@ def _add_calls(results: list[dict], ctx, registry: ToolRegistry) -> int:
         item["in_list"] = not outside
         if outside and given < _CALLS_IN_SEARCH and item.get("available") is not False:
             item["how_to_call"] = how_to_call(tool)
+            shown(ctx, tool)
             given += 1
     return given
 
@@ -418,6 +420,9 @@ def capability_search_tool(registry: ToolRegistry, skills=None) -> ToolDefinitio
                 limit = 10
         else:
             limit = 10
+        from rinari.mcp.versions import keep_current
+
+        keep_current(registry, ctx)
         results = search_capabilities(registry, query, limit=limit)
         for item in results:
             item["description"] = brief(item["description"])
@@ -541,6 +546,7 @@ def capability_activation_tools(registry: ToolRegistry) -> list[ToolDefinition]:
         return [str(n).strip() for n in raw if str(n).strip()]
 
     def activate_handler(arguments: dict, ctx) -> object:
+        from rinari.mcp.versions import keep_current, shown
         from rinari.tools.definition import ToolErrorCode, ToolErrorInfo, ToolResult
         from rinari.tools.door import how_to_call
 
@@ -553,6 +559,7 @@ def capability_activation_tools(registry: ToolRegistry) -> list[ToolDefinition]:
             )
         from rinari.tools.availability import Availability, absent_reason
 
+        keep_current(registry, ctx)
         tools = {n: registry.get(n) for n in names}
         missing = [n for n, tool in tools.items() if tool is None]
         # A tool Rinari has that this conversation does not says why:
@@ -605,6 +612,9 @@ def capability_activation_tools(registry: ToolRegistry) -> list[ToolDefinition]:
             for n in known
             if n not in in_list
         ]
+        for name in known:
+            if name not in in_list:
+                shown(ctx, tools[name])
         data: dict = {"in_list": in_list, "outside_list": outside}
         data["note"] = (
             "Your tool list does not change. Call the in_list tools directly; run the others "

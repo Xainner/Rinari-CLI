@@ -1342,10 +1342,10 @@ model's tool list (F42). The connection, its client and its `tools/list`
 live in the Engine process and are shared by every session. Their requests
 run at the same time: one that is long, or fails, holds or cuts no other, and
 one that had not left when the connection was closed goes on the next one.
-`tools/list` is read again only when the server sends
+`tools/list` is read again when the server sends
 `notifications/tools/list_changed` (over Streamable HTTP, only when it arrives
-on a POST's event stream: the standalone GET stream is not opened). Views add
-`status` (`idle` before any
+on a POST's event stream: the standalone GET stream is not opened) and when it
+refuses a call (below). Views add `status` (`idle` before any
 attempt, `connecting`, `connected`, `reauth_required`, `error`, `disabled`)
 and `connection {code, hint, message, tools, catalog, resources, attempts,
 retry_in_s, retries_stopped, changed_at}`; `mcp.status.changed {name, status, connection}`
@@ -1365,6 +1365,21 @@ repeats or the fiftieth. Cut short, it is not taken for whole
 `page_limit` instead of null (also in `mcp.tools.list`), `mcp.test` and
 `mcp.probe` say it by list in `partial {tools?, resources?, prompts?}`, and the
 model reads it in the index of what is connected and in `mcp.resources.list`.
+The same `catalog` counts the tools: `received`, `registered` and `left_out
+[{reason, count, names}]` (`no_name`, or `repeated_name`: listed again under a
+name already there, and the last one is the tool), as of `read_at`; `rinari mcp
+tools` says it too. When a connected server's list cannot be read again, its
+tools stay as they were and `catalog.refresh_error {code, hint, message, at}`
+says so, also to the model; a serving Engine tries three times, and the next
+reading that works clears it.
+A conversation that read a tool's schema and calls it after the server changed
+it gets the new schema instead of an argument error, and nothing is sent; a
+call that still fits goes on. Not every server announces its changes, so when
+one refuses a call its list is read again first, at most once a minute, and the
+refusal comes with what changed. A sub-agent's tools are kept as they are now
+like its conversation's, never more than it was given. Nothing repeats a call
+whose outcome is unknown (no answer, a cut connection, a gateway's 5xx): of a
+tool that does more than read, the model is told that it may have happened.
 Connected servers that offer resources add two on-demand reads
 for the model, `mcp.resources.list {server?}` and `mcp.resources.read
 {server, uri}` (`mcp.read`); binary contents are described, not inlined.

@@ -132,6 +132,15 @@ def _matches(name: str, registry) -> list[str]:
     return list(dict.fromkeys([*close, *(n for n in searched if n != DOOR_TOOL)]))[:_MATCHES]
 
 
+def _calls_of(tools: list[ToolDefinition], registry) -> list[dict[str, Any]]:
+    """`how_to_call` of each tool offered here, which the model has read from now on."""
+    from rinari.mcp.versions import shown
+
+    for tool in tools:
+        shown(getattr(registry, "context", None), tool)
+    return [how_to_call(tool) for tool in tools]
+
+
 def _error(message: str, details: dict[str, Any]) -> ToolResult:
     return ToolResult(
         ok=False,
@@ -285,7 +294,7 @@ def _by_arguments(keys: set[str], registry) -> tuple[str, dict[str, Any]]:
     if found:
         return (
             f" Tools here that take {listed}: {', '.join(t.name for t in found)}.",
-            {"matches": [how_to_call(t) for t in found]},
+            {"matches": _calls_of(found, registry)},
         )
     if keys:
         return (
@@ -328,10 +337,16 @@ def unwrap(call: ToolCall, registry) -> tuple[ToolCall, ToolResult | None]:
     Any other call comes back unchanged. The id stays the same, so the
     result still answers the model's own call. Unwrapping only changes what
     is called: the real call then goes through policy and approvals as if the
-    model had named it.
+    model had named it. A call to a connector's tool, wrapped or not, that no
+    longer fits the schema its server has now comes back with that schema.
     """
+    from rinari.mcp.versions import for_an_old_schema, keep_current
+
+    context = getattr(registry, "context", None)
+    keep_current(registry, context)
     if not _is_door(call.name, registry):
-        return call, None
+        named = None if call.arguments_invalid else _lookup(call.name, registry)
+        return call, for_an_old_schema(named, call.arguments, context) if named else None
     arguments = call.arguments if isinstance(call.arguments, dict) else {}
     doors = 1
     while True:
@@ -379,7 +394,7 @@ def unwrap(call: ToolCall, registry) -> tuple[ToolCall, ToolResult | None]:
             f"Unknown tool {requested!r} for tool.call. Closest: "
             + (", ".join(t.name for t in found) or "none")
             + ". Use one of them as shown, or search with capability.search.",
-            {"matches": [how_to_call(t) for t in found]},
+            {"matches": _calls_of(found, registry)},
         )
     raw = arguments.get("arguments")
     if raw is None or raw == "":
@@ -400,7 +415,8 @@ def unwrap(call: ToolCall, registry) -> tuple[ToolCall, ToolResult | None]:
             f"arguments for {tool.name} must be a JSON object, not {type(parsed).__name__}.",
             how_to_call(tool),
         )
-    return ToolCall(id=call.id, name=tool.name, arguments=parsed), None
+    real = ToolCall(id=call.id, name=tool.name, arguments=parsed)
+    return real, for_an_old_schema(tool, parsed, context)
 
 
 def replace_name(call: ToolCall, name: str) -> ToolCall:

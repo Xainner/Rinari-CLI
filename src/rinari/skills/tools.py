@@ -39,6 +39,7 @@ def _door_calls(ctx, names) -> str:
     registry = getattr(exposure, "registry", None)
     if exposure is None or registry is None or registry.get("tool.call") is None:
         return ""
+    from rinari.mcp.versions import shown
     from rinari.tools.door import door_text
 
     tools = [
@@ -46,6 +47,8 @@ def _door_calls(ctx, names) -> str:
         for name in dict.fromkeys(names or ())
         if registry.get(name) is not None and not exposure.in_list(name, registry)
     ]
+    for tool in tools:
+        shown(ctx, tool)
     return door_text(tools) if tools else ""
 
 
