@@ -210,3 +210,11 @@ def test_an_agent_and_a_task_refuse_a_model_that_is_gone_only_when_choosing_it(
             choose()
     assert services.agency.update(agent["id"], {"role": "watch"})["model"] == a.id
     assert services.schedules.update(task["id"], {"name": "day"})["model"] == "mx-a"
+
+
+# -- added by hand ------------------------------------------------------------------
+
+
+def test_a_model_can_be_added_with_the_google_protocol(services) -> None:
+    model = services.models.add("main", "mx-g", "g", settings={"transport": "google"})
+    assert model.settings["transport"] == "google"

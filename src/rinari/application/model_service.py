@@ -262,10 +262,10 @@ class ModelService:
         list it is the provider's, else one the owner added by hand."""
         provider = self._providers.get(provider_ref)
         transport = (settings or {}).get("transport")
-        if transport is not None and transport not in ("chat", "responses", "anthropic"):
+        if transport is not None and transport not in ("chat", "responses", "anthropic", "google"):
             raise InvalidUsageError(
                 f"unknown transport {transport!r}",
-                hint="Expected one of: chat, responses.",
+                hint="Expected one of: chat, responses, anthropic, google.",
             )
         existing = self._ctx.model_repo.get_by_provider_model_id(provider.id, provider_model_id)
         if existing is not None:
