@@ -828,7 +828,9 @@ Runs the verification planner and records structured validation results.
 `rinari verify -- pytest -q` runs that program (its options go after `--`). One
 that is not found ends in a line that names it, with exit code 7, and records
 nothing; `sandbox exec` says it the same way. One that takes over ten minutes is
-stopped and recorded as unfinished, which proves nothing either way.
+stopped and recorded as unfinished, which proves nothing either way. It runs in the
+current folder, and its record is the project's, or that of the copy the folder is in.
+Without a program it is the check of the folder, else that of its project, run there.
 
 ---
 
@@ -2652,6 +2654,12 @@ rinari project permission [read-only|workspace|full-access|none] [--path DIR]
 start in (none: Proyecto/workspace). A conversation keeps the mode it has;
 asking for one when creating it wins over the default.
 
+What Rinari keeps of a project is found from any folder of it: `tasks`, `verify`,
+`agents`, `cache`, `index`, `flow` and `plugins --source project` work on the project
+the current folder is in, as a session started there does, and `--project <folder>`
+names one the same way in `tasks`, `agents`, `memory`, `artifacts`, `context retrieve`,
+`trace` and `flow`. A folder of no project stands for itself.
+
 Instruction chain example:
 
 ```text
@@ -2812,9 +2820,9 @@ tasks blockers
 ```
 
 Every subcommand takes `--project <dir>` (default: the current directory) and
-the global `--json`. It works on the tasks of that project only: the ID of a task of
-another project is answered as not in this project (`NOT_FOUND`), and so is it in
-`verify.evaluate`.
+the global `--json`. Any folder of the project names it (§28). It works on the tasks of
+that project only: the ID of a task of another project is answered as not in this
+project (`NOT_FOUND`), and so is it in `verify.evaluate`.
 
 | Command | What it does |
 |---|---|
@@ -3475,7 +3483,7 @@ persisted turns, changesets, tasks and verification records; unknown values
 print as `—`, never as an estimate.
 
 ```bash
-rinari flow                     # registered project in the current directory
+rinari flow                     # registered project the current directory is in
 rinari flow --project ../api    # another registered project
 rinari flow --session ses_123   # a single session (chat or project)
 rinari --json flow --session ses_123
@@ -3608,6 +3616,8 @@ Examples:
 rinari index build .
 rinari index search "authentication middleware"
 ```
+
+The current directory stands for its project; a folder that is named is indexed on its own.
 
 ---
 

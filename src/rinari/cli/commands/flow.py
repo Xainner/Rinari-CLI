@@ -7,16 +7,14 @@ every number comes from persisted facts. Unknown values print as `—`.
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import typer
 from rich.console import Console
 from rich.table import Table
 
-from rinari.cli.deps import is_json, services, with_error_handling
+from rinari.cli.deps import is_json, known_project, services, with_error_handling
 from rinari.cli.output import emit_json, success_envelope
 from rinari.engine_protocol.flow import collect_flow
-from rinari.shared.errors import InvalidUsageError, NotFoundError
+from rinari.shared.errors import InvalidUsageError
 
 STAGE_LABEL = {"planning": "PLAN", "implementation": "BUILD", "review": "REVIEW"}
 STATUS_STYLE = {
@@ -41,17 +39,6 @@ def _duration(ms: int | None) -> str:
     return f"{seconds // 60}m {seconds % 60}s"
 
 
-def _resolve_project_id(s, project: str) -> str:
-    canonical = str(Path(project).expanduser().resolve())
-    record = s.ctx.project_repo.get_by_root(canonical)
-    if record is None:
-        raise NotFoundError(
-            f"No registered project at {canonical}",
-            hint="Register it first with `rinari project add <path>`.",
-        )
-    return record.id
-
-
 @with_error_handling("flow")
 def flow(
     ctx: typer.Context,
@@ -67,7 +54,7 @@ def flow(
         if session_id:
             payload = collect_flow(s, session_id=session_id)
         else:
-            payload = collect_flow(s, project_id=_resolve_project_id(s, project or "."))
+            payload = collect_flow(s, project_id=known_project(s, project))
         if is_json(ctx):
             emit_json(success_envelope("flow", payload))
             return

@@ -10,10 +10,12 @@ A folder belongs to one project only.
 from __future__ import annotations
 
 import os
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from rinari.projects.detector import detect_project
 from rinari.shared.clock import now_iso
 
 MAX_FOLDERS = 16
@@ -102,6 +104,28 @@ class ProjectFolders:
             if _inside(candidate, folder) and (best is None or len(folder) > best[0]):
                 best = (len(folder), str(row["project_id"]))
         return best[1] if best else None
+
+    def root_of(self, path: str | Path) -> Path:
+        """The folder that keys what is kept of the project `path` is in (its tasks,
+        its memory, its index), as a session started there takes it: the primary one
+        of the known project, else the root its markers give. Else `path` itself."""
+        here = Path(path).expanduser().resolve()
+        owner = self.owner_of(here)
+        project = self._ctx.project_repo.get(owner) if owner else None
+        if project is not None:
+            return Path(project.canonical_root)
+        found = detect_project(here, self._user_home).project_root if here.exists() else None
+        return found or here
+
+    def of_project(self, root: str | Path, saved: Iterable[str]) -> list[str]:
+        """Those of `saved`, folders that key something, that are of the project of `root`."""
+        owner = self.owner_of(root)
+        folders = [str(root), *(folder["path"] for folder in (self.list(owner) if owner else []))]
+        return [
+            path
+            for path in saved
+            if any(_inside(path, folder) for folder in folders) and self.root_of(path) == Path(root)
+        ]
 
     def exact_owner(self, path: str | Path) -> str | None:
         candidate = _key(str(Path(path).expanduser().resolve()))

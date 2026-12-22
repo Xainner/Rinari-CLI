@@ -6,7 +6,7 @@ from pathlib import Path
 
 import typer
 
-from rinari.cli.deps import is_json, services, with_error_handling
+from rinari.cli.deps import is_json, project_folder, services, with_error_handling
 from rinari.shared.errors import ExitCode, InvalidUsageError, NotFoundError
 
 from ..output import emit_json, success_envelope
@@ -37,7 +37,7 @@ def list_cmd(
 ) -> None:
     """List agent definitions (built-ins + project, trust-gated)."""
     with services(ctx) as s:
-        root = Path(project).resolve() if project else Path.cwd()
+        root = project_folder(s, project)
         agents = s.agents.list(root)
         rows = [_row(a) for name, a in sorted(agents.items())]
         if is_json(ctx):
@@ -71,7 +71,7 @@ def show(
 ) -> None:
     """Show one agent definition."""
     with services(ctx) as s:
-        root = Path(project).resolve() if project else Path.cwd()
+        root = project_folder(s, project)
         agent = s.agents.get(name, root)
         if agent is None:
             raise NotFoundError(f"Agent not found: {name}")
@@ -111,7 +111,7 @@ def validate(
 ) -> None:
     """Validate agent definitions (profiles, tool allowlists)."""
     with services(ctx) as s:
-        root = Path(project).resolve() if project else Path.cwd()
+        root = project_folder(s, project)
         rows = s.agents.validate(name, root)
         bad = [r for r in rows if not r["ok"]]
         if is_json(ctx):
@@ -141,7 +141,8 @@ def create(
     """Scaffold a project agent definition file (.rinari/agents/<name>.md)."""
     if not _NAME_RE.match(name):
         raise InvalidUsageError("Agent names must match ^[a-z0-9][a-z0-9-]*$")
-    root = Path(project).resolve()
+    with services(ctx) as s:
+        root = project_folder(s, project)
     if not root.is_dir():
         raise NotFoundError(f"Project directory not found: {root}")
     from rinari.agents.registry import builtin_agents
@@ -191,7 +192,6 @@ def run(
     timeout: float = typer.Option(600.0, "--timeout"),
 ) -> None:
     """Run a single agent in a throwaway session (spends model calls)."""
-    from pathlib import Path
 
     from rinari.cli import agent_runtime
     from rinari.shared.errors import RinariError

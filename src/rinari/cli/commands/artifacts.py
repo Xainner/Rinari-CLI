@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import typer
 
-from rinari.cli.deps import is_json, services, with_error_handling
+from rinari.cli.deps import is_json, project_folder, services, with_error_handling
 from rinari.cli.output import emit_json, success_envelope
 
 app = typer.Typer(help="Inspect and manage artifacts (file-backed spill store).")
@@ -15,12 +15,13 @@ app = typer.Typer(help="Inspect and manage artifacts (file-backed spill store)."
 def artifacts_list(
     ctx: typer.Context,
     session: str = typer.Option(None, "--session", help="Filter by session ID."),
-    project: str = typer.Option(None, "--project", help="Filter by project root."),
+    project: str = typer.Option(None, "--project", help="Those of the project of this folder."),
     limit: int = typer.Option(50, "--limit", min=1, max=500),
 ) -> None:
     """List artifacts (newest first)."""
     with services(ctx) as s:
-        items = s.artifacts.list(session_id=session, project_root=project, limit=limit)
+        root = str(project_folder(s, project)) if project else None
+        items = s.artifacts.list(session_id=session, project_root=root, limit=limit)
         if is_json(ctx):
             emit_json(success_envelope("artifacts.list", [r.to_dict() for r in items]))
             return

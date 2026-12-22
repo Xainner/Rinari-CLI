@@ -54,12 +54,18 @@ class TaskRepository:
         self._db.execute(f"UPDATE tasks SET {assignments} WHERE id = ?", params)
         return self.get(task_id)
 
-    def list(self, project_root: str) -> list[dict]:
+    def list(self, *project_roots: str) -> list[dict]:
         rows = self._db.query(
-            "SELECT * FROM tasks WHERE project_root = ? ORDER BY created_at, id",
-            (project_root,),
+            f"SELECT * FROM tasks WHERE project_root IN ({','.join('?' * len(project_roots))}) "
+            "ORDER BY created_at, id",
+            project_roots,
         )
         return [dict(row) for row in rows]
+
+    def roots(self) -> list[str]:
+        """The folders that tasks are kept under."""
+        rows = self._db.query("SELECT DISTINCT project_root FROM tasks ORDER BY project_root")
+        return [str(row["project_root"]) for row in rows]
 
     def delete(self, task_id: str) -> bool:
         cursor = self._db.execute("DELETE FROM tasks WHERE id = ?", (task_id,))

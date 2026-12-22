@@ -20,10 +20,17 @@ from rich.markdown import Markdown
 from rich.text import Text
 
 from rinari.cli import agent_runtime, render, repl
-from rinari.cli.deps import get_params, is_json, services, with_error_handling
+from rinari.cli.deps import (
+    get_params,
+    is_json,
+    project_folder,
+    services,
+    with_error_handling,
+)
 from rinari.cli.output import emit_json, success_envelope
 from rinari.policy.engine import PermissionProfile
 from rinari.shared.clock import now_iso
+from rinari.shared.copies import work_tree
 from rinari.shared.errors import InvalidUsageError, NotFoundError
 
 from .sandbox import run_program
@@ -271,9 +278,13 @@ def verify(
     """Run a verification command and record the result (no model call)."""
     with services(ctx) as s:
         root = Path.cwd()
+        # Where who works here looks for what was checked: the project, or its copy.
+        tree = work_tree(project_folder(s), root) or root
         cmd = [c for c in (command or []) if c]
         if not cmd:
             cmd = _default_verify_command(root, s)
+        if not cmd:
+            root, cmd = tree, _default_verify_command(tree, s)
         if not cmd:
             raise InvalidUsageError(
                 "No verification command given and none detected",
@@ -292,7 +303,7 @@ def verify(
             run, code, result, ended = exc, None, "error", f"timed out after {exc.timeout}s"
         stdout, stderr = program_text(run.stdout or b""), program_text(run.stderr or b"")
         record = s.verification.record(
-            root,
+            tree,
             kind="test",
             result=result,
             command=" ".join(cmd),
