@@ -416,6 +416,96 @@ def test_stale_and_overlapping_runs_are_skipped_and_restarts_recovered(server) -
     assert repo.run(run_id)["status"] == "skipped" and repo.run(run_id)["reason"] == "missed"
 
 
+IMPOSSIBLE = {"kind": "cron", "expr": "0 9 31 2 *"}
+
+
+@pytest.mark.parametrize(
+    ("expr", "runs"),
+    [
+        ("0 9 31 2 *", False),
+        ("0 9 31 4,6,9,11 *", False),
+        ("0 9 30,31 2 *", False),
+        ("0 9 29 2 *", True),
+        ("0 9 31 2,3 *", True),
+        # A day of the month or a weekday: Mondays of February are enough.
+        ("0 9 31 2 1", True),
+        ("0 9 * 2 1", True),
+    ],
+)
+def test_a_cron_for_a_day_that_does_not_exist_is_refused(expr, runs) -> None:
+    schedule = {"kind": "cron", "expr": expr}
+    if runs:
+        assert next_run(parse_schedule(schedule), 1_700_000_000.0) is not None
+        return
+    with pytest.raises(ScheduleError, match=r"would never run: day 3\d does not exist in month"):
+        parse_schedule(schedule)
+    assert next_run(parse_schedule(schedule, stored=True), 1_700_000_000.0) is None
+
+
+def test_29_february_is_found_across_a_century_without_one() -> None:
+    after = datetime(2096, 3, 1).timestamp()
+    due = next_run(parse_schedule({"kind": "cron", "expr": "0 9 29 2 *"}), after)
+    assert due == datetime(2104, 2, 29, 9, 0).timestamp()
+
+
+def test_a_task_that_would_never_run_is_refused_when_created_or_edited(server) -> None:
+    """It was saved as on, without a next date, and nothing ever ran."""
+    refused = _call(server, "schedule.create", {"task": _task(schedule=IMPOSSIBLE)})
+    assert refused["ok"] is False
+    assert "day 31 does not exist in month 2" in refused["error"]["message"]
+    assert _ok(_call(server, "schedule.list"))["tasks"] == []
+    task = _ok(_call(server, "schedule.create", {"task": _task()}))["task"]
+    for patch in ({"schedule": IMPOSSIBLE}, {"schedule": IMPOSSIBLE, "enabled": False}):
+        edited = _call(server, "schedule.update", {"task_id": task["id"], "patch": patch})
+        assert edited["ok"] is False
+    [kept] = _ok(_call(server, "schedule.list"))["tasks"]
+    assert kept["schedule"] == task["schedule"] and kept["enabled"] and kept["next_run_at"]
+    assert kept["off_reason"] is None
+
+
+def test_a_saved_task_that_never_runs_shows_off_and_why(server) -> None:
+    from typer.testing import CliRunner
+
+    from rinari.cli.main import app as cli
+
+    repo = server._services.ctx.schedule_repo
+    task = _ok(_call(server, "schedule.create", {"task": _task()}))["task"]
+    # As an older version left it: on, with no date to run at.
+    repo.save(task["id"], {**task, "schedule": IMPOSSIBLE, "next_run_at": None})
+
+    def shown() -> tuple:
+        [item] = _ok(_call(server, "schedule.list"))["tasks"]
+        return item["name"], item["enabled"], item["next_run_at"], item["off_reason"]
+
+    assert shown() == ("Resumen diario", False, None, "never_runs")
+    on = _call(server, "schedule.update", {"task_id": task["id"], "patch": {"enabled": True}})
+    assert on["ok"] is False and "would never run" in on["error"]["message"]
+    terminal = CliRunner()
+    assert "[off: its schedule has no date]" in terminal.invoke(cli, ["schedule", "list"]).output
+    refused = terminal.invoke(cli, ["schedule", "enable", task["id"]])
+    assert refused.exit_code == 2 and "would never run" in refused.output
+    # It can still be renamed, and works again with a schedule that has dates.
+    _ok(_call(server, "schedule.update", {"task_id": task["id"], "patch": {"name": "Cierre"}}))
+    assert shown() == ("Cierre", False, None, "never_runs")
+    patch = {"schedule": {"kind": "daily", "time": "08:30"}, "enabled": True}
+    _ok(_call(server, "schedule.update", {"task_id": task["id"], "patch": patch}))
+    assert shown()[1] is True and shown()[3] is None
+
+
+def test_an_off_task_says_whether_it_was_paused_or_its_time_passed(server) -> None:
+    paused = _ok(_call(server, "schedule.create", {"task": _task(enabled=False)}))["task"]
+    assert (paused["enabled"], paused["off_reason"]) == (False, "paused")
+    once = {"kind": "once", "after": {"minutes": 5}}
+    task = _ok(_call(server, "schedule.create", {"task": _task(kind="reminder", schedule=once)}))[
+        "task"
+    ]
+    clock = server._services.ctx.clock
+    clock.advance(400)
+    server._schedule.tick(clock.current)
+    fired = next(t for t in _ok(_call(server, "schedule.list"))["tasks"] if t["id"] == task["id"])
+    assert (fired["enabled"], fired["off_reason"]) == (False, "time_passed")
+
+
 def test_methods_validate_and_run_now(server) -> None:
     bad = _call(server, "schedule.create", {"task": _task(schedule={"kind": "daily"})})
     assert bad["ok"] is False and bad["error"]["code"] == "INVALID_PARAMS"

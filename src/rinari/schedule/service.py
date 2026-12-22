@@ -269,7 +269,7 @@ class ScheduleService:
             # Relative to now only when the schedule itself is being set.
             if "schedule" in raw:
                 merged["schedule"] = resolve_after(raw["schedule"], self._clock.now())
-            schedule = parse_schedule(merged.get("schedule"))
+            schedule = parse_schedule(merged.get("schedule"), stored="schedule" not in raw)
         except ScheduleError as exc:
             raise ScheduledTaskError(str(exc)) from None
         prompt = merged.get("prompt") or ""
@@ -430,12 +430,23 @@ class ScheduleService:
         return self._project_name(project_id)
 
     def view(self, task: dict[str, Any]) -> dict[str, Any]:
-        schedule = parse_schedule(task["schedule"])
+        schedule = self._schedule(task)
+        # Without a next date it is off, whoever saved it: it cannot run by itself.
+        enabled = bool(task["enabled"]) and task.get("next_run_at") is not None
         return {
             **task,
+            "enabled": enabled,
+            "off_reason": None if enabled else self._off_reason(schedule),
             "description": describe(schedule),
             "last_run": self._repo.last_run(task["id"]),
         }
+
+    def _off_reason(self, schedule: Schedule) -> str:
+        """Why a task that is off does not run: no date matches its schedule, its only
+        time went by, or somebody switched it off (`paused_by` says who, if not the owner)."""
+        if next_run(schedule, self._clock.now()) is not None:
+            return "paused"
+        return "time_passed" if schedule.kind == "once" else "never_runs"
 
     def list(self) -> list[dict[str, Any]]:
         return [self.view(task) for task in self._repo.list()]
@@ -452,11 +463,14 @@ class ScheduleService:
         task_id = self._ids.new("sch")
         task.update(created_at=now, updated_at=now)
         task["next_run_at"] = self._first_run(task, now)
-        self._refuse_past(task)
+        self._refuse_never(task)
         return self.view(self._repo.save(task_id, task))
 
     def update(self, task_id: str, patch: dict[str, Any]) -> dict[str, Any]:
         current = self.get(task_id)
+        if current["next_run_at"] is None:
+            # Off, as it is shown: switching it on has to give it a date.
+            current = {**current, "enabled": False}
         task = self._normalize(patch, current)
         now = self._clock.now()
         task.update(created_at=current["created_at"], updated_at=now)
@@ -467,7 +481,7 @@ class ScheduleService:
         # missed while it was off are not caught up.
         task["next_run_at"] = self._first_run(task, now) if rescheduled else current["next_run_at"]
         if rescheduled:
-            self._refuse_past(task)
+            self._refuse_never(task)
         if "enabled" not in patch and not task["enabled"]:
             # Still off, and not by the owner's hand now: who paused it stays known
             # («Detener a todos» switches back on only what it switched off).
@@ -502,14 +516,17 @@ class ScheduleService:
         return self.update(task_id, {"grants": grants})
 
     @staticmethod
-    def _refuse_past(task: dict[str, Any]) -> None:
-        """A one-time task at a time that already passed would never run and stay on:
-        an agent did that to «stop» its rules (22-oct). Stopping is cancelling."""
-        if (
-            task.get("enabled")
-            and task["schedule"].get("kind") == "once"
-            and not task.get("next_run_at")
-        ):
+    def _refuse_never(task: dict[str, Any]) -> None:
+        """A task that is on has a next date. A one-time task at a time that already
+        passed would never run and stay on: an agent did that to «stop» its rules
+        (22-oct). Stopping is cancelling."""
+        if not task.get("enabled") or task.get("next_run_at") is not None:
+            return
+        try:
+            parse_schedule(task["schedule"])
+        except ScheduleError as exc:
+            raise ScheduledTaskError(f"{exc} Give it another schedule.") from None
+        if task["schedule"].get("kind") == "once":
             raise ScheduledTaskError(
                 "That time already passed, so it would never run. To stop a task, cancel it "
                 "(schedule.cancel) or switch it off; to run it once, give a time ahead or "
@@ -521,7 +538,7 @@ class ScheduleService:
 
     @staticmethod
     def _schedule(task: dict[str, Any]) -> Schedule:
-        return parse_schedule(task["schedule"])
+        return parse_schedule(task["schedule"], stored=True)
 
     def advance(self, task: dict[str, Any], after: float) -> dict[str, Any]:
         """Move a task past a run (done, skipped or started by hand)."""
@@ -530,6 +547,4 @@ class ScheduleService:
         if upcoming is None:
             # A one-time task that ran is kept (with its history), switched off.
             fields["enabled"] = False
-        fields.pop("description", None)
-        fields.pop("last_run", None)
         return self._repo.save(task["id"], fields)

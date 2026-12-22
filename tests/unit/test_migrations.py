@@ -848,3 +848,22 @@ def test_scheduled_runs_from_before_say_which_ends_were_a_problem(db, tmp_path):
     }
     # What each run said stays as it was.
     assert {run_id: (run["status"], run["reason"]) for run_id, run in runs.items()} == ends
+
+
+def test_a_task_saved_as_on_without_a_next_date_is_off(db, tmp_path):
+    """0088 (0.4.6): a cron for 31 February looked on and never ran."""
+    from rinari.storage.repositories.schedules import ScheduleRepository
+
+    MigrationRunner(db, FakeClock(), directory=_previous_home_migrations(tmp_path, 83)).migrate()
+    for task_id, expr, next_run_at in (
+        ("sch_never", "0 9 31 2 *", None),
+        ("sch_ok", "0 9 * * *", 9),
+    ):
+        db.execute(
+            "INSERT INTO scheduled_tasks (id, name, kind, schedule_json, prompt, enabled, "
+            "next_run_at, created_at, updated_at) VALUES (?, ?, 'reminder', ?, 'Hola', 1, ?, 0, 0)",
+            (task_id, task_id, f'{{"kind": "cron", "expr": "{expr}"}}', next_run_at),
+        )
+    MigrationRunner(db, FakeClock()).migrate()
+    tasks = {task["id"]: task["enabled"] for task in ScheduleRepository(db).list()}
+    assert tasks == {"sch_never": False, "sch_ok": True}

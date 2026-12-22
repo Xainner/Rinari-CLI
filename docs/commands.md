@@ -1197,6 +1197,13 @@ not delivered: the work ran (`completed` keeps that meaning) and its `reason`
 says why nobody got it (`not delivered: …`), so such a run is never `quiet`.
 A result posted in its office that woke nobody (`not delivered: posted, but
 not woken: …`) is a problem only when it was for one teammate.
+When a task runs (`schedule_times_v1`, 0.4.6). A task that is on always has a
+next date: a cron for a day that does not exist (31 February) is refused when
+created or edited, as a one-time schedule in the past is, and one saved by an
+older version is off. `off_reason` says why a task does not run by itself:
+`never_runs` (its schedule matches no date), `time_passed` (its only time went
+by) or `paused` (switched off; `paused_by` says by whom when it was not the
+owner). It is null while the task is on.
 Rinari Agency audit (`agency_audit_v1`, 2026-10-21). A chain of work stops
 at 8 hops (D-31; 5 mentions per message, 20 deliveries per chain). Whatever
 stops it (`too_many_hops`, `too_many_mentions`, `too_many_deliveries`,
@@ -3225,6 +3232,8 @@ rinari schedule enable|disable|remove ID
 rinari schedule runs ID [--limit N]
 ```
 
+`list` says why a task that is off does not run when nobody paused it (its time
+passed, or its schedule has no date), and `enable` refuses those.
 Tasks run in the desktop app's Engine (open or in the system tray), not in
 this command. `--allow` approves a capability in advance for every run;
 anything else a run needs asks in the app. Days of `--weekly` are 0 (Monday)

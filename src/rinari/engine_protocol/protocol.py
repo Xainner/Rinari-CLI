@@ -536,6 +536,10 @@ CAPABILITIES: dict[str, bool] = {
     # its end is something to tell a task that tells only problems. `completed`
     # still means that the work ran: with a failed delivery it is a problem.
     "schedule_delivery_v1": True,
+    # When a task runs, whole: one that cannot run by itself is never `enabled`
+    # and `off_reason` says why (paused | time_passed | never_runs, a cron for a
+    # day that does not exist: refused when created or edited).
+    "schedule_times_v1": True,
 }
 
 

@@ -92,6 +92,7 @@ def schedule_tools(host: ScheduleToolHost):
             "kind": task.get("kind"),
             "when": task.get("description"),
             "enabled": bool(task.get("enabled")),
+            **({} if task.get("enabled") else {"off_reason": task.get("off_reason")}),
             "next_run_local": _local(task.get("next_run_at")) if task.get("enabled") else None,
             "here": task.get("target") == "this_conversation",
             "notify": task.get("notify") or "all",

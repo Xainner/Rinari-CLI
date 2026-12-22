@@ -17,6 +17,9 @@ from rinari.shared.errors import InvalidUsageError, NotFoundError
 
 app = typer.Typer(help="Scheduled tasks (run by the desktop app's Engine).", no_args_is_help=True)
 
+#: Why a task that is off does not run, when nobody paused it.
+_OFF = {"time_passed": "off: its time passed", "never_runs": "off: its schedule has no date"}
+
 
 def _when(epoch: float | None) -> str:
     return datetime.fromtimestamp(epoch).strftime("%Y-%m-%d %H:%M") if epoch else "-"
@@ -66,7 +69,7 @@ def schedule_list(ctx: typer.Context) -> None:
             typer.echo("No scheduled tasks (rinari schedule add ...).")
             return
         for task in tasks:
-            state = "on " if task["enabled"] else "off"
+            state = "on " if task["enabled"] else _OFF.get(task["off_reason"], "off")
             last = task["last_run"]
             last_text = f"last {last['status']}" if last else "never ran"
             typer.echo(
@@ -125,7 +128,11 @@ def schedule_add(
 def _set_enabled(ctx: typer.Context, task_id: str, enabled: bool, command: str) -> None:
     with services(ctx) as s:
         _task(s, task_id)
-        task = s.schedules.update(task_id, {"enabled": enabled})
+        try:
+            task = s.schedules.update(task_id, {"enabled": enabled})
+        except ScheduledTaskError as exc:
+            # Its time passed, or its schedule has no date.
+            raise InvalidUsageError(str(exc)) from None
         if is_json(ctx):
             emit_json(success_envelope(command, task))
             return

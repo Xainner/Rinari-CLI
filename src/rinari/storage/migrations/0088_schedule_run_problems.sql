@@ -15,3 +15,8 @@ UPDATE scheduled_runs
         AND reason LIKE 'not delivered: %'
         AND reason NOT LIKE 'not delivered: posted, but not woken: %'
     );
+
+-- A task without a next date never runs by itself. A cron for a day that does
+-- not exist (31 February) was saved as on and stayed so: it is off, and what
+-- reads it says why.
+UPDATE scheduled_tasks SET enabled = 0 WHERE enabled = 1 AND next_run_at IS NULL;

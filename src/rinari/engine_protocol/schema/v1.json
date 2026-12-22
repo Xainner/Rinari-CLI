@@ -38,6 +38,7 @@
     "toolResultDelivery",
     "messageOrigin",
     "queuedPromptEntry",
+    "scheduledTask",
     "scheduledRun",
     "browserTarget",
     "browserContext",
@@ -2948,6 +2949,196 @@
         "error": {
           "type": [
             "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "scheduledTask": {
+      "type": "object",
+      "description": "A scheduled task as schedule.list/get/create/update give it. Times are epoch seconds; its schedule is in the local time of the machine the Engine runs on.",
+      "required": [
+        "id",
+        "name",
+        "kind",
+        "schedule",
+        "enabled"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "agent",
+            "reminder",
+            "command",
+            "tool",
+            "flow"
+          ]
+        },
+        "schedule": {
+          "type": "object"
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Its schedule in short English; clients word their own."
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "Whether it runs by itself. Never true without a next_run_at."
+        },
+        "off_reason": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "paused",
+            "time_passed",
+            "never_runs",
+            null
+          ],
+          "description": "schedule_times_v1: why it does not run by itself: its schedule matches no date (never_runs), its only time went by (time_passed) or it was switched off (paused, see paused_by). Null while it is on."
+        },
+        "paused_by": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Who switched it off when it was not the owner."
+        },
+        "next_run_at": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "prompt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "project_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "agent_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "target": {
+          "type": "string",
+          "enum": [
+            "new_session",
+            "this_conversation"
+          ]
+        },
+        "session_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mode": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "permission_profile": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "skills": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "grants": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "command": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "tool": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "flow": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "watch": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "deliver_to": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "notify": {
+          "type": "string",
+          "enum": [
+            "all",
+            "problems",
+            "none"
+          ]
+        },
+        "last_run": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/scheduledRun"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "created_at": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "updated_at": {
+          "type": [
+            "number",
             "null"
           ]
         }

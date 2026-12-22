@@ -96,8 +96,8 @@ FIELDS = {
     ),
     "schedule.list": "tasks:a",
     "schedule.update": (
-        "status:s id:s name:s project:s? when:s? enabled:b next_run_local:s? here:b notify:s "
-        "prompt:s"
+        "status:s id:s name:s project:s? when:s? enabled:b off_reason:s? next_run_local:s? "
+        "here:b notify:s prompt:s"
     ),
     "schedule.cancel": "status:s id:s name:s",
     "rinari.status": (

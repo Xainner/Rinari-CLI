@@ -43,8 +43,9 @@ KINDS = ("once", "interval", "daily", "weekly", "cron")
 #: Units of a relative one-time schedule, in seconds.
 AFTER_UNITS = {"minutes": 60, "hours": 3600, "days": 86400}
 MAX_AFTER_S = 366 * 86400
-# How far ahead a cron expression is searched for its next match.
-_CRON_HORIZON_DAYS = 366 * 4
+# How far ahead a cron expression is searched for its next match: 29 February
+# can be eight years away (2096 to 2104). One with no date there has none.
+_CRON_HORIZON_DAYS = 366 * 8
 
 
 class ScheduleError(ValueError):
@@ -109,7 +110,12 @@ def resolve_after(raw: Any, now: float) -> Any:
     return {key: value for key, value in raw.items() if key != "after"} | {"at": at}
 
 
-def parse_schedule(raw: Any) -> Schedule:
+def parse_schedule(raw: Any, *, stored: bool = False) -> Schedule:
+    """The schedule `raw` says, or ScheduleError.
+
+    `stored`: a task's own, read as it is even when no date matches it: versions
+    before 0.4.6 saved those, and the task still has to be shown and removed.
+    """
     if not isinstance(raw, dict):
         raise ScheduleError("The schedule must be an object.")
     kind = raw.get("kind")
@@ -118,6 +124,8 @@ def parse_schedule(raw: Any) -> Schedule:
     if kind == "cron":
         expr = " ".join(str(raw.get("expr") or "").split())
         _cron_fields(expr)
+        if not stored:
+            _refuse_dateless(expr)
         return Schedule("cron", expr=expr)
     if kind == "once":
         at = raw.get("at")
@@ -218,6 +226,8 @@ def describe(schedule: Schedule) -> str:
 
 _CRON_RANGES = ((0, 59), (0, 23), (1, 31), (1, 12), (0, 7))
 _CRON_NAMES = ("minute", "hour", "day of month", "month", "day of week")
+#: The most days each month has.
+_MONTH_DAYS = (31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
 
 
 def _cron_field(text: str, low: int, high: int, name: str) -> frozenset[int]:
@@ -262,6 +272,20 @@ def _cron_fields(expr: str) -> tuple[frozenset[int], ...]:
     # 7 is Sunday too.
     weekdays = frozenset(0 if day == 7 else day for day in fields[4])
     return (*fields[:4], weekdays)
+
+
+def _refuse_dateless(expr: str) -> None:
+    """31 February has the right shape and never comes: such a task looked on forever."""
+    _, _, days, months, _ = _cron_fields(expr)
+    parts = expr.split()
+    if parts[2] != "*" and parts[4] != "*":
+        return  # either one is enough (`_cron_next`), and every week has the weekday
+    if any(min(days) <= _MONTH_DAYS[month - 1] for month in months):
+        return
+    where = ", ".join(str(month) for month in sorted(months))
+    raise ScheduleError(
+        f"This cron expression would never run: day {min(days)} does not exist in month {where}."
+    )
 
 
 def _cron_next(expr: str, after: float) -> float | None:
