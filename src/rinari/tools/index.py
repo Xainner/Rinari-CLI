@@ -340,7 +340,8 @@ def deferred_index(
             mode.label if mode is not None else None,
         )
         if lines:
-            entries[connector.group or _server_group(connector.name)] = lines
+            # Two connectors can share a group: each keeps its own lines.
+            entries.setdefault(connector.group or _server_group(connector.name), []).extend(lines)
             why_none = mode.reason if mode is not None else None
     if not entries:
         return None

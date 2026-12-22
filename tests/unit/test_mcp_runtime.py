@@ -277,7 +277,7 @@ def test_two_servers_whose_names_come_out_the_same_are_both_there(mcp_service, t
     raw = RO_TOOL["name"]
     # The oldest keeps the name it had, whichever connects first.
     assert tools["メモ"] == f"mcp.__.{raw}"
-    assert tools["予定"].startswith("mcp.___") and tools["予定"].endswith(f".{raw}")
+    assert tools["予定"].startswith(f"mcp.__.{raw}_")  # only the colliding tool is marked
     index = connected_index(registry, mcp)
     assert tools["メモ"] in index and tools["予定"] in index
     for server, name in tools.items():

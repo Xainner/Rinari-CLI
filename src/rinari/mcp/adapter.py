@@ -75,19 +75,31 @@ def _tool_parts(raws: Iterable[str]) -> dict[str, str]:
 
 
 def server_groups(servers: Iterable[str]) -> dict[str, str]:
-    """What each server's tools are called by, `mcp.<server>`, no two the same.
+    """What each server's tools are called by, `mcp.<server>`.
 
-    Two names in letters an identifier does not take come out alike when they
-    are as long. `servers` go from the oldest: it keeps the name it has, and
-    the conversations that use it do not notice the new one.
+    Two saved names can come out as one group (`my server`, `my_server`): they
+    share it, as their permissions in a custom agent's list do, and only the
+    tools that collide are told apart (`apart`).
     """
-    groups: dict[str, str] = {}
-    for server in servers:
-        part = _safe_tool_name(server)
-        if f"mcp.{part}" in groups.values():
-            part = _marked(server)
-        groups[server] = f"mcp.{part}"
-    return groups
+    return {server: f"mcp.{_safe_tool_name(server)}" for server in servers}
+
+
+def apart(definitions: list[ToolDefinition], taken: set[str]) -> list[ToolDefinition]:
+    """A server's tools, the ones named like an older server's in `taken` marked."""
+    renamed = []
+    for tool in definitions:
+        manifest = tool.manifest or {}
+        plain = str(manifest.get("plain_name") or tool.name)
+        name = plain
+        if plain in taken:
+            whole = f"{manifest.get('server')}\0{manifest.get('raw_name')}"
+            mark = hashlib.sha256(whole.encode("utf-8", "backslashreplace")).hexdigest()[:8]
+            part = _safe_tool_name(str(manifest.get("raw_name")))[:54]
+            name = f"{tool.namespace}.{part}_{mark}"
+        if name != tool.name:
+            tool = replace(tool, name=name, manifest={**manifest, "plain_name": plain})
+        renamed.append(tool)
+    return renamed
 
 
 #: Names of a tool that was left out, shown by reason; the rest are counted.
@@ -372,6 +384,7 @@ class _Keeper:
 
 
 __all__ = [
+    "apart",
     "facts_of",
     "left_out",
     "left_out_note",

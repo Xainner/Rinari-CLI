@@ -42,6 +42,7 @@ from rinari.trust import TrustService
 from . import oauth
 from . import permissions as tool_permissions
 from .adapter import (
+    apart,
     left_out,
     left_out_note,
     mcp_tool_definitions,
@@ -988,6 +989,7 @@ class McpService:
                     state.retry_at = None
                     state.list_read_at = self._monotonic()
                     self._set(name, state, STATUS_CONNECTED, None)
+                    self._settle(state)
                     client.add_listener(
                         lambda method, _params: self._on_notice(name, client, method)
                     )
@@ -1416,6 +1418,7 @@ class McpService:
             state.list_read_at = self._monotonic()
             if failure is None:
                 state.tools, state.catalog = listed
+                self._settle(state)
                 self._sync(name)
             else:
                 state.catalog = {
@@ -1528,6 +1531,27 @@ class McpService:
             if self._resource_servers_locked(project, allowed, agent):
                 tools.extend(resource_tools())
         return tools
+
+    def _settle(self, changed: _ServerState) -> None:
+        """Servers that share a group: a tool name is the oldest one's (under the lock)."""
+        if not changed.tools:
+            return
+        group = changed.tools[0].namespace
+        sharing = [
+            (name, state)
+            for name in self._groups()  # oldest first
+            if (state := self._states.get(name)) is not None
+            and state.tools
+            and state.tools[0].namespace == group
+        ]
+        taken: set[str] = set()
+        for name, state in sharing:
+            tools = apart(state.tools, taken)
+            taken |= {tool.name for tool in tools}
+            if [tool.name for tool in tools] != [tool.name for tool in state.tools]:
+                state.tools = tools
+                if state is not changed:  # the caller syncs the one that changed
+                    self._sync(name)
 
     def _sync(self, name: str) -> None:
         for follower in list(self._followers):
