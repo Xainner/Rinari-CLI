@@ -12,7 +12,7 @@ import httpx
 import pytest
 
 from rinari.context import windows
-from rinari.context.settings import summarizer
+from rinari.context.settings import forget_deleted_summarizer, summarizer
 from rinari.models.router import ModelRouter
 from rinari.runtime.model_caller import ModelCaller
 from rinari.shared.errors import ModelNotListedError
@@ -218,3 +218,19 @@ def test_an_agent_and_a_task_refuse_a_model_that_is_gone_only_when_choosing_it(
 def test_a_model_can_be_added_with_the_google_protocol(services) -> None:
     model = services.models.add("main", "mx-g", "g", settings={"transport": "google"})
     assert model.settings["transport"] == "google"
+
+
+# -- the summary model was deleted ----------------------------------------------------
+
+
+def test_a_deleted_summary_model_is_said_once_and_the_conversation_writes(
+    services, server, lists
+) -> None:
+    _offer(services, lists, "mx-a", "mx-sum")
+    _call(server, "context.settings.set", enabled=True, compact_at_percent=80, model_id="mx-sum")
+    services.models.remove("mx-sum")
+    main = _main(services, "mx-a")
+    assert summarizer(services.ctx, main) is main
+    assert forget_deleted_summarizer(services.ctx) is True
+    assert forget_deleted_summarizer(services.ctx) is False
+    assert _call(server, "context.settings.get")["model_id"] is None

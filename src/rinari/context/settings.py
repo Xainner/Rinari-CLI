@@ -207,6 +207,21 @@ def input_budget(ctx, caller, request, resolved):
     return min(resolved["window_tokens"], resolved["total_window_tokens"] - (output or 0))
 
 
+def forget_deleted_summarizer(ctx) -> bool:
+    """Take out a chosen summary model that no longer exists. A deleted model
+    does not come back, so this answers True once and the caller says it."""
+    path = ctx.home / "context-policy.json"
+    try:
+        stored = json.loads(path.read_text(encoding="utf-8"))
+        ref = stored.get("model_id")
+        if not ref or ctx.model_repo.get(ref) is not None:
+            return False
+        path.write_text(json.dumps({**stored, "model_id": None}), encoding="utf-8")
+    except (OSError, ValueError, AttributeError):
+        return False
+    return True
+
+
 def summarizer(ctx, caller):
     main = destination(caller)
     ref = load(ctx)["model_id"]
@@ -224,9 +239,7 @@ def summarizer(ctx, caller):
 
     model = ctx.model_repo.get(ref)
     if model is None:
-        raise ConfigurationError(
-            "Configured context summarizer is unavailable. Select a model in Settings."
-        )
+        return main
     provider = ctx.provider_repo.get(model.provider_id)
     if not selectable(ctx, model, provider):
         # Gone from its provider, or turned off: the conversation's own writes it.

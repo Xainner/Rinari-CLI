@@ -2457,6 +2457,10 @@
         "status"
       ],
       "properties": {
+        "summary_model_missing": {
+          "type": "boolean",
+          "description": "The chosen summary model was deleted: the conversation's own model writes this one and the choice was cleared."
+        },
         "compaction_id": {
           "type": "string"
         },

@@ -540,6 +540,9 @@ CAPABILITIES: dict[str, bool] = {
     # snapshot (models_revision) carry the revision of all that: model.list with
     # known_revision answers `unchanged` when nothing did.
     "model_catalog_v1": True,
+    # governor.compact carries summary_model_missing: true in the one
+    # compaction that found the chosen summary model deleted and took it out.
+    "compaction_model_missing_v1": True,
 }
 
 

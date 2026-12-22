@@ -24,7 +24,12 @@ from rinari.context.projection import (
     render,
     select_tail,
 )
-from rinari.context.settings import compact_limit, input_budget, summarizer
+from rinari.context.settings import (
+    compact_limit,
+    forget_deleted_summarizer,
+    input_budget,
+    summarizer,
+)
 from rinari.context.settings import window as resolve_window
 from rinari.context.tokens import estimate_message_tokens, estimate_tokens
 from rinari.models.types import ChatMessage, ModelRequest, StopReason
@@ -197,6 +202,10 @@ def prepare(service, ctx, request, caller, rebuild, emit, cancel):
         "images": sum(len(m.images) for m in request.messages),
         "pressure": used / window,
     }
+
+    if forget_deleted_summarizer(service._ctx):
+        # The conversation's own model writes it, and that is said this once.
+        payload["summary_model_missing"] = True
 
     def status(value, **extra):
         event = {**payload, "status": value, **extra}
