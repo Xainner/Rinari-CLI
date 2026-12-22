@@ -1165,8 +1165,9 @@ of memory still runs. In Presencia's conversation while she is turned off
 (`presence_off_v1`) the run does not start: it ends `blocked` with reason
 `presence_off`, announced like any other problem. A run whose turn stopped on
 its own (`turn.stopped`) ends `failed`, not `cancelled`, with the stop's
-`reason` (`loop`, `stagnation`, `emergency_limit`, `empty_response`); it takes
-the change of a watched folder, so the same change does not start it again.
+`reason` (`loop`, `stagnation`, `emergency_limit`, `empty_response`), or
+`blocked` when an approval nobody answered came first; it takes the change of a
+watched folder, so the same change does not start it again.
 Rinari Agency audit (`agency_audit_v1`, 2026-10-21). A chain of work stops
 at 8 hops (D-31; 5 mentions per message, 20 deliveries per chain). Whatever
 stops it (`too_many_hops`, `too_many_mentions`, `too_many_deliveries`,
@@ -6252,7 +6253,10 @@ another PC. Conversations live in one; devices and chats are only windows.
   waiting (a scheduled run, a team's work, an errand of another environment,
   Presencia on her own, a subagent) goes on without that step and says so: no
   `paused` there, and a scheduled run ends `blocked` with the reason
-  `nobody answered in time: <what it wanted>`.
+  `nobody answered in time: <what it wanted>` (several, separated by `; `).
+  That includes the approval of a subagent stopped at its own limit, closed with
+  `reason: "turn_cancelled"`. A run whose turn fails says its error instead, and
+  a cancelled one says neither.
 - **Channels**: a binding may grant the chat's native tools
   (`channel_native_tools_v1`): `channel.info`, `channel.send` (buttons),
   `channel.edit`, `channel.react` and `channel.poll`, on demand: out of the

@@ -475,10 +475,11 @@ class SessionEventRepository:
         return int(getattr(cursor, "rowcount", 0) or 0)
 
     def latest(self, session_id: str, types: Sequence[str]) -> SessionEventRecord | None:
-        """The most recent event of these types, if any."""
+        """The most recent event of these types, if any; a subagent's do not count."""
         marks = ", ".join("?" for _ in types)
         row = self._db.query_one(
             f"SELECT * FROM session_events WHERE session_id = ? AND type IN ({marks}) "
+            "AND json_extract(payload_json, '$.agent_session') IS NULL "
             "ORDER BY seq DESC LIMIT 1",
             [session_id, *types],
         )

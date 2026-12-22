@@ -101,8 +101,10 @@ class ScheduleRunner:
         # session_id -> the run its queue just admitted: if its row is gone when
         # its turn starts (deleted with its task in between), the turn is cut.
         self._admitted_runs: dict[str, str] = {}
-        # run_id -> what an expired approval wanted (the run ends blocked).
-        self._blocked: dict[str, str] = {}
+        # run_id -> {approval_id: what it wants}: the approvals it waits for.
+        self._asked: dict[str, dict[str, str]] = {}
+        # run_id -> what the approvals nobody answered wanted (the run ends blocked).
+        self._unanswered: dict[str, list[str]] = {}
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._recovered = False
@@ -995,7 +997,9 @@ class ScheduleRunner:
             return
         if name == "approval.requested":
             reason = _wanted(payload)
-            self._repo.save_run(run_id, status="needs_you", reason=reason)
+            with self._lock:  # a turn and its subagents ask from their own threads
+                self._asked.setdefault(run_id, {})[str(payload.get("approval_id"))] = reason
+                self._repo.save_run(run_id, status="needs_you", reason=reason)
             self._emit(
                 "schedule.run.needs_you",
                 task,
@@ -1006,39 +1010,64 @@ class ScheduleRunner:
                 target=payload.get("target"),
                 reason=reason,
             )
-        elif name == "approval.resolved":
-            if run["status"] == "needs_you":
-                self._repo.save_run(run_id, status="running")
-        elif name == "approval.expired" and payload.get("reason") != "turn_cancelled":
-            wanted = run.get("reason")
-            with self._lock:
-                self._blocked[run_id] = f"{UNANSWERED}: {wanted}" if wanted else UNANSWERED
+        elif name in ("approval.resolved", "approval.expired"):
+            self._approval_over(run_id, payload, unanswered=name == "approval.expired")
         elif name in _TERMINAL:
             with self._lock:
                 self._live.pop(session_id, None)
-                blocked = self._blocked.pop(run_id, None)
-            status = _TERMINAL[name]
-            summary = None
-            content = payload.get("content") if name == "turn.completed" else None
+                self._asked.pop(run_id, None)
+                unanswered = self._unanswered.pop(run_id, None)
+            status, reason, summary, content = _TERMINAL[name], None, None, None
             if name == "turn.completed":
+                content = payload.get("content")
                 summary = content[:SUMMARY_CHARS] if isinstance(content, str) else None
             elif name == "turn.failed":
                 error = payload.get("error") or {}
-                blocked = blocked or (error.get("message") if isinstance(error, dict) else None)
+                reason = error.get("message") if isinstance(error, dict) else None
             elif name == "turn.stopped":
-                blocked = blocked or payload.get("reason")
-            if blocked and status == "completed":
-                status = "blocked"
+                reason = payload.get("reason")
+            if unanswered and status != "cancelled":
+                # What nobody allowed is why it is not done, also when its turn then
+                # stopped on its own. A run that broke says its error: that is worse.
+                lapse = f"{UNANSWERED}: {'; '.join(unanswered)}"[:500]
+                if name == "turn.failed":
+                    reason = reason or lapse
+                else:
+                    status, reason = "blocked", lapse
             self._finish(
                 task,
                 run_id,
                 status,
                 summary=summary,
-                reason=blocked,
+                reason=reason,
                 deliver_text=content if isinstance(content, str) else None,
                 deliver_external=self._turns.last_turn_external(session_id),
                 again=name != "turn.stopped",
             )
+
+    def _approval_over(self, run_id: str, payload: dict[str, Any], *, unanswered: bool) -> None:
+        """One of the approvals a run waited for is over; another may still wait.
+
+        One closed because who asked was cut counts as unanswered too: a subagent
+        stopped at its own limit leaves its step undone, and the run goes on. When
+        the whole run was cancelled, its end says that and forgets this.
+        """
+        with self._lock:
+            waiting = self._asked.get(run_id) or {}
+            wanted = waiting.pop(str(payload.get("approval_id")), None)
+            if wanted is None:
+                return
+            if unanswered:
+                lapsed = self._unanswered.setdefault(run_id, [])
+                if wanted not in lapsed:
+                    lapsed.append(wanted)
+            left = list(waiting.values())
+            if (self._repo.run(run_id) or {}).get("status") == "needs_you":
+                self._repo.save_run(
+                    run_id,
+                    status="needs_you" if left else "running",
+                    reason=left[-1] if left else None,
+                )
 
     def _queued_run_started(self, session_id: str, payload: dict[str, Any]) -> None:
         """A «Repetir aquí» run that waited in the queue: its turn began.

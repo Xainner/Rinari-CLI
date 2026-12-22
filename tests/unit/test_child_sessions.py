@@ -137,6 +137,29 @@ def test_a_child_reports_and_a_free_mother_goes_on_once(server, tmp_path, routed
     assert listed["ok"] and listed["result"]["children"][0]["title"] == "Revisar la documentación"
 
 
+def test_a_child_that_stopped_on_its_own_is_not_told_as_cancelled(server, tmp_path, routed) -> None:
+    mother = _create_chat(server, tmp_path, tag="m")
+    silent = ModelResponse(content="", stop_reason=StopReason.END_TURN)
+    real = routed.caller
+
+    def caller(session_id: str):
+        if session_id != mother:
+            routed.scripts.setdefault(session_id, [silent] * 4)
+        return real(session_id)
+
+    routed.caller = caller
+    opened = server._turns.children.create(
+        mother, title="Revisar", prompt="Revisa docs/.", origin="start", done_when="hay lista"
+    )
+    child = opened["child_session_id"]
+    assert _wait(lambda: routed.requests.get(mother))
+    assert _wait(lambda: _idle(server, mother) and _idle(server, child))
+    stored = ChildStore(server._services.ctx.db).get(child)
+    assert stored.state == "cancelled" and stored.report["terminal"] == "stopped"
+    heard = _text(routed.requests[mother][0])
+    assert f"({child}): stopped on its own, unfinished" in heard and "cancelled" not in heard
+
+
 def test_a_granddaughter_reports_to_her_own_mother(server, tmp_path, routed) -> None:
     """Root → daughter → granddaughter (0.4.6, as in Claude Code): each one
     answers to the session that opened it, never past it to the root."""

@@ -143,6 +143,7 @@ class _Turn:
     approvals_requested: int = 0
     approvals_resolved: int = 0
     approvals_expired: int = 0
+    approvals_cut: int = 0
     loop_detected: bool = False
     changes: dict | None = None
     events: list[Any] = field(default_factory=list)
@@ -346,6 +347,8 @@ class Introspection:
         rows = self._ctx.db.query(
             f"SELECT session_id, type, COUNT(*) AS n FROM session_events "
             f"WHERE session_id IN ({marks}) AND type IN ('turn.started', 'AgentTurnStarted') "
+            # A subagent's work is part of the turn that sent it.
+            f"AND json_extract(payload_json, '$.agent_session') IS NULL "
             f"GROUP BY session_id, type",
             session_ids,
         )
@@ -452,6 +455,12 @@ class Introspection:
         current: _Turn | None = None
         for event in events:
             payload = event.payload if isinstance(event.payload, dict) else {}
+            if payload.get("agent_session"):
+                # A subagent writes in the conversation that sent it: it shows among
+                # the turn's events, and is neither another turn nor this one's end.
+                if current is not None:
+                    current.events.append(event)
+                continue
             turn_id = event.turn_id or payload.get("turn_id")
             if event.type == "turn.started":
                 current = _Turn(
@@ -660,7 +669,7 @@ def _apply(turn: _Turn, kind: str, payload: dict, created_at: str) -> None:
     elif kind == "approval.resolved":
         turn.approvals_resolved += 1
     elif kind == "approval.expired" and payload.get("reason") == "turn_cancelled":
-        turn.approvals_resolved += 1  # closed with its turn, not left unanswered
+        turn.approvals_cut += 1  # closed with who asked: the turn, or only a subagent
     elif kind == "approval.expired":
         turn.approvals_expired += 1
     elif kind == "LoopDetected":
@@ -715,9 +724,12 @@ def _anomalies(turn: _Turn, outcome: str, failed_tools: int) -> list[str]:
         found.append("The turn has no end event: the engine stopped or crashed mid-turn.")
     if failed_tools:
         found.append(f"{failed_tools} tool call(s) failed.")
-    if turn.approvals_requested > turn.approvals_resolved + turn.approvals_expired:
+    unanswered = turn.approvals_expired + turn.approvals_cut
+    if turn.approvals_requested > turn.approvals_resolved + unanswered:
         found.append("An approval was requested and never resolved.")
-    if turn.approvals_expired and outcome != "paused":
+    if outcome == "cancelled":
+        unanswered = turn.approvals_expired  # the others were closed by cancelling it
+    if unanswered and outcome != "paused":
         found.append("Nobody answered an approval in time: that step was not done.")
     if turn.loop_detected:
         found.append("The loop detector intervened.")

@@ -7,20 +7,29 @@ subagent) goes on without that step and says so.
 
 from __future__ import annotations
 
+import threading
 import time
 from dataclasses import replace
 
 import pytest
 
-from rinari.agents.orchestrator import Returned
+from rinari.agents.orchestrator import AgentOrchestrator, Returned
+from rinari.application.introspection import Introspection
 from rinari.children import ChildStore
 from rinari.cli import agent_runtime
 from rinari.engine_protocol import turns as turns_module
 from rinari.engine_protocol.turns import _attended
 from rinari.goals.service import TurnOutcome
-from rinari.models.types import ChatMessage, ModelResponse, ToolCall
+from rinari.models.types import (
+    ChatMessage,
+    ModelResponse,
+    ProviderCapabilities,
+    StopReason,
+    ToolCall,
+)
 from rinari.policy.approvals import ApprovalEngine
 from rinari.runtime.agent import AgentLoop
+from rinari.shared.errors import NetworkError
 from rinari.tools.definition import ToolErrorCode, TurnState
 
 from . import test_agent_loop as loop_base
@@ -281,6 +290,123 @@ def test_a_run_cancelled_while_it_waits_is_not_one_nobody_answered(
     assert _wait(lambda: runs.run(run_id)["status"] not in ("queued", "running", "needs_you"))
     run = runs.run(run_id)
     assert run["status"] == "cancelled" and run["reason"] is None
+
+
+class _MotherAndChild:
+    """Answers the turn (it can delegate) and its subagent apart."""
+
+    def __init__(self, mother, child):
+        self._scripts = {"mother": list(mother), "child": list(child)}
+
+    def capabilities(self):
+        return ProviderCapabilities(streaming=False, tool_calls=True, structured_output=True)
+
+    def invoke(self, request):
+        names = {tool.name for tool in request.tools or ()}
+        item = self._scripts["mother" if "agent.spawn" in names else "child"].pop(0)
+        return item() if callable(item) else item
+
+
+def _delegate(*more):
+    objective = {"agent": "implementer", "objective": "escribe la nota"}
+    return _calls(ToolCall("spawn1", "agent.spawn", objective), *more)
+
+
+def _scheduled(server, monkeypatch, model, on_event=lambda evt: None):
+    """Run a task with this model to its end: its row, and how it was told."""
+    monkeypatch.setattr(agent_runtime, "_caller_for", lambda *args: model)
+    created = server.handle_line(_req("run-s", "schedule.create", {"task": _task()}))
+    assert created["ok"], created
+    due = server._services.schedules.get(created["result"]["task"]["id"])["next_run_at"] + 1
+    [run_id] = server._schedule.tick(due)
+    told: list[dict] = []
+
+    def ended() -> bool:
+        for evt in server.drain_events():
+            on_event(evt)
+            if evt["event"] == "schedule.run.completed":
+                told.append(evt["payload"])
+        return bool(told)
+
+    assert _wait(ended)
+    run = server._services.ctx.schedule_repo.run(run_id)
+    assert (run["status"], run["reason"]) == (told[0]["status"], told[0].get("reason"))
+    return run
+
+
+def test_a_scheduled_run_whose_subagent_was_cut_while_it_asked_ends_blocked(
+    server, services, tmp_path, monkeypatch
+) -> None:
+    """A subagent has less time than an approval waits: it is cut with its approval
+    still open, and the run goes on to its answer without that step."""
+    monkeypatch.setattr(turns_module, "APPROVAL_TIMEOUT_S", 60)
+    limits = AgentOrchestrator.spawn.__kwdefaults__
+    monkeypatch.setattr(AgentOrchestrator.spawn, "__kwdefaults__", {**limits, "timeout_s": 1.0})
+    outside = _outside(tmp_path)
+    wait = ToolCall("wait1", "agent.wait", {"agent_id": "agt_001", "timeout_s": 300})
+    model = _MotherAndChild(
+        [_delegate(), _calls(wait), _answer(), _answer()], [_calls(_write("c1", outside))]
+    )
+    run = _scheduled(server, monkeypatch, model)
+    assert run["status"] == "blocked" and not outside.exists()
+    assert run["reason"].startswith("nobody answered in time: ") and "note.txt" in run["reason"]
+    # Read by Rinari herself: one turn, that says so, and not another one for the subagent.
+    [turn] = Introspection(services).session(run["session_id"])["turns"]
+    assert turn["outcome"] == "answered"
+    assert "Nobody answered an approval in time: that step was not done." in turn["anomalies"]
+
+
+def test_of_two_approvals_at_once_the_one_nobody_answered_is_named(
+    server, tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setattr(turns_module, "APPROVAL_TIMEOUT_S", 3)
+    lapses, granted = _outside(tmp_path, "lapses.txt"), _outside(tmp_path, "granted.txt")
+    asked, runs, waits_for = threading.Event(), server._services.ctx.schedule_repo, []
+
+    def after_the_other():
+        assert asked.wait(20)
+        return _calls(_write("c1", granted))
+
+    def answer(evt):
+        if evt["event"] == "approval.requested" and "lapses" in evt["payload"]["target"]:
+            asked.set()
+        elif evt["event"] == "approval.requested":
+            choice = {"approval_id": evt["payload"]["approval_id"], "decision": "allow_once"}
+            assert server.handle_line(_req("yes", "approval.resolve", choice))["ok"]
+        elif evt["event"] == "approval.resolved":
+            waits_for.extend((run["status"], run["reason"]) for run in runs.unfinished_runs())
+
+    model = _MotherAndChild(
+        [_delegate(), _calls(_write("m1", lapses)), _answer(), _answer()],
+        [after_the_other, _answer()],
+    )
+    run = _scheduled(server, monkeypatch, model, answer)
+    assert run["status"] == "blocked" and granted.exists() and not lapses.exists()
+    assert "lapses.txt" in run["reason"] and "granted.txt" not in run["reason"]
+    [(status, wanted)] = waits_for  # with one answered it still waited for the other
+    assert status == "needs_you" and "lapses.txt" in wanted
+
+
+def _provider_down():
+    raise NetworkError("the provider is down", details={"retryable": False})
+
+
+@pytest.mark.parametrize(
+    ("then", "status", "said"),
+    [
+        # It goes round without answering: still, what is missing is that permission.
+        ([ModelResponse(content="", stop_reason=StopReason.END_TURN)] * 4, "blocked", "note.txt"),
+        # It broke: its error, which was hidden behind the permission.
+        ([_provider_down] * 4, "failed", "the provider is down"),
+    ],
+)
+def test_a_run_that_lapsed_and_then_stopped_or_broke(
+    server, tmp_path, monkeypatch, then, status, said
+) -> None:
+    model = _MotherAndChild([_calls(_write("out1", _outside(tmp_path))), *then], [])
+    run = _scheduled(server, monkeypatch, model)
+    assert run["status"] == status and said in run["reason"]
+    assert run["reason"].startswith("nobody answered in time: ") is (status == "blocked")
 
 
 def test_a_subagents_approval_does_not_pause_the_turn(env) -> None:

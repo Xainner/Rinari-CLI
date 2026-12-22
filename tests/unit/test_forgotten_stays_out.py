@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime
+from types import SimpleNamespace
 
 import pytest
 from typer.testing import CliRunner
@@ -18,6 +19,7 @@ from rinari.application.introspection import Introspection
 from rinari.cli import agent_runtime
 from rinari.cli.session_export import export_session, import_session
 from rinari.engine_protocol.review_export import review_files
+from rinari.memory.forgotten import readable
 from rinari.models.types import ModelResponse, StopReason, ToolCall
 from tests.unit.test_engine_turns import (  # noqa: F401 - fixtures
     FakeModel,
@@ -218,6 +220,28 @@ def test_the_apps_events_without_a_turn_id_leave_with_their_turn(
         e["payload"]["preview"] for e in document["events"] if e["type"] == "AgentTurnStarted"
     ]
     assert started == ["hola", KEPT]
+
+
+def test_what_a_subagent_records_goes_or_stays_with_the_turn_that_sent_it() -> None:
+    def at(second: int, **fields) -> SimpleNamespace:
+        return SimpleNamespace(created_at=f"2026-01-01T00:00:0{second}Z", **fields)
+
+    def said(second: int, text: str, turn: str) -> SimpleNamespace:
+        return at(second, id=text, role="user", content=text, turn_id=turn, origin=None)
+
+    def recorded(second: int, text: str, turn: str) -> list[SimpleNamespace]:
+        sent = {"preview": f"TASK: {text}", "agent_session": "ses-agt_001"}
+        return [
+            at(second, type="turn.started", payload={}, turn_id=turn),
+            at(second, type="AgentTurnStarted", payload={"preview": text}, turn_id=None),
+            at(second + 1, type="AgentTurnStarted", payload=sent, turn_id=None),
+            at(second + 2, type="AgentTurnCompleted", payload={}, turn_id=None),
+        ]
+
+    records = [said(1, FORGOTTEN, "t1"), said(5, KEPT, "t2")]
+    kept = recorded(5, KEPT, "t2")
+    view = readable(records, [*recorded(1, FORGOTTEN, "t1"), *kept], {FORGOTTEN})
+    assert view.events == kept
 
 
 def test_without_text_no_phrase_of_the_conversation_is_left(server, services, monkeypatch) -> None:

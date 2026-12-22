@@ -95,7 +95,8 @@ def _visible_events(
             continue
         if event.type == "turn.started":
             app_turn, out = turn, turn in hidden
-        elif event.type == "AgentTurnStarted":
+        elif event.type == "AgentTurnStarted" and not payload.get("agent_session"):
+            # (A subagent's belongs to the turn that sent it.)
             message = _started_by(event, payload, records)
             out = (
                 app_turn in hidden
