@@ -716,7 +716,7 @@ class ToolRuntime:
                     tool_call_id,
                     mcp=getattr(action, "mcp", None),
                     recheck=recheck,
-                    grant_target=getattr(action, "grant_key", None),
+                    grant_target=getattr(action, "grant_key", None) or decision.grant_target,
                 )
                 if granted is None:
                     paused = getattr(ctx.turn_state, "unanswered", None) is not None
@@ -725,16 +725,20 @@ class ToolRuntime:
                         ToolErrorCode.APPROVAL_EXPIRED,
                         APPROVAL_PAUSED_TEXT if paused else APPROVAL_EXPIRED_TEXT,
                     )
+                # Judged again with the permissions the owner has now: they may
+                # have changed after the call was judged, even before its card
+                # was shown (nothing withdrew it then). Still «ask» is what
+                # was just answered: never asked twice.
+                refused = recheck() if recheck is not None else None
+                if refused:
+                    # Withdrawn, or refused, under the owner's new permissions.
+                    return self._error(
+                        ctx,
+                        ToolErrorCode.POLICY_DENIED,
+                        "The conversation's permissions changed while this waited for "
+                        f"approval: {refused}",
+                    )
                 if not granted:
-                    refused = recheck() if recheck is not None else None
-                    if refused:
-                        # Withdrawn, or refused, under the owner's new permissions.
-                        return self._error(
-                            ctx,
-                            ToolErrorCode.POLICY_DENIED,
-                            "The conversation's permissions changed while this waited for "
-                            f"approval: {refused}",
-                        )
                     return self._error(ctx, ToolErrorCode.APPROVAL_DENIED, decision.reason)
                 approved.append(decision.reason)
 
@@ -742,8 +746,11 @@ class ToolRuntime:
         # cannot claim it needed no extra permission.
         approval_notes = tuple(f"approved_by_owner: {reason}" for reason in approved)
 
+        # What was judged goes with the call: a handler checks it still holds.
+        judged = dataclasses.replace(ctx, actions=tuple(actions))
+
         def run():
-            result = self._execute_authorized(tool, arguments, ctx, tool_call_id)
+            result = self._execute_authorized(tool, arguments, judged, tool_call_id)
             return self._with_notes(result, approval_notes) if approval_notes else result
 
         # A call the owner approved does not reuse a run started before (function 8).
@@ -764,7 +771,9 @@ class ToolRuntime:
         return run_and_mark
 
     def _decide(self, tool: ToolDefinition, action, ctx: ToolContext):
-        scope = scope_from_context(ctx)
+        scope = dataclasses.replace(
+            scope_from_context(ctx), command_shell=getattr(action, "shell", None)
+        )
         if getattr(action, "cwd", None):
             with contextlib.suppress(Exception):  # the tool reports a bad cwd itself
                 scope = dataclasses.replace(
@@ -1069,6 +1078,7 @@ class ToolRuntime:
             on_always=on_always,
             recheck=recheck,
             grant_target=grant_target,
+            user_home=str(ctx.user_home) if ctx.user_home is not None else None,
             pauses=(lambda: pauses(ctx.session_id)) if callable(pauses) else None,
         )
         outcome = self.approvals.check(request)

@@ -537,13 +537,12 @@ def test_rinari_proposes_a_command_and_the_owner_confirms_it(services) -> None:
 
 
 def test_a_command_rinari_never_runs_is_refused_at_its_run(server, tmp_path) -> None:
-    # On the catastrophic list («formats a disk») yet harmless if it ever ran: an echo.
+    import sys
+
+    # On the catastrophic list («formats a disk») yet harmless if it ever ran: it prints.
+    command = f'"{sys.executable}" -c "print(\'mkfs.ext4 nada\')"'
     task = _ok(
-        _call(
-            server,
-            "schedule.create",
-            {"task": _command_task("echo mkfs.ext4 nada", cwd=str(tmp_path))},
-        )
+        _call(server, "schedule.create", {"task": _command_task(command, cwd=str(tmp_path))})
     )["task"]
     run = _ok(_call(server, "schedule.run_now", {"task_id": task["id"]}))["run"]
     payload = _finished(server, run["id"])

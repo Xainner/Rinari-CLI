@@ -47,7 +47,6 @@ from typing import Any
 from rinari import presence
 from rinari.engine_protocol import errors
 from rinari.engine_protocol.errors import EngineProtocolError
-from rinari.engine_protocol.message_desk import NOT_CONFIRMED
 from rinari.engine_protocol.messages import event
 from rinari.shared.clock import iso_utc, now_iso
 from rinari.shared.errors import InvalidUsageError, NotFoundError
@@ -261,11 +260,7 @@ class Autonomy:
                 (now_iso(self._ctx.clock),),
             )
         with contextlib.suppress(Exception):
-            self._ctx.db.execute(
-                "UPDATE presence_messages SET status = 'unconfirmed', error = ?, updated_at = ? "
-                "WHERE status = 'sending'",
-                (NOT_CONFIRMED["restarted"], now_iso(self._ctx.clock)),
-            )
+            self.messages.recover(self._ctx.clock.now())
 
     # -- taking events ----------------------------------------------------------
 
@@ -400,6 +395,10 @@ class Autonomy:
 
     def _own_event(self, name: str, payload: dict[str, Any], now: float) -> None:
         turn_id = str(payload.get("turn_id") or "")
+        if name in TERMINAL and turn_id:
+            # Any turn of hers, also one the owner's own message started: a
+            # reply its check said ready, and nothing recorded, may have gone.
+            self.messages.turn_ended(turn_id, name, now)
         if name == "turn.started":
             origin = payload.get("origin") or {}
             if isinstance(origin, dict) and origin.get("kind") == "schedule":
@@ -459,7 +458,7 @@ class Autonomy:
     ) -> None:
         self._running.pop(turn_id, None)
         if running.get("reply_id"):
-            self.messages.reply_turn_ended(str(running["reply_id"]), name, now)
+            self.messages.reply_turn_ended(str(running["reply_id"]), turn_id, name, now)
         note = running.get("note") or {}
         attention = note.get("attention") or "later"
         summary = note.get("summary") or running.get("answer") or ""

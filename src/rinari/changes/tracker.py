@@ -78,7 +78,7 @@ class TurnChangeTracker:
             return ToolObservation(tool, {str(target): state}, ())
         if tool not in {"shell.exec", "process.start"}:
             return None
-        from rinari.tools.definition import command_text
+        from rinari.tools.definition import command_shell, command_text
 
         command = command_text(arguments)
         scope = SessionScope(
@@ -89,6 +89,7 @@ class TurnChangeTracker:
             user_home=ctx.user_home,
             worktree=ctx.worktree,
             private_roots=ctx.private_roots,
+            command_shell=command_shell(arguments),
         )
         risk = classify_shell_risk(command, scope)
         if not risk.local_mutation:

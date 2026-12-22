@@ -21,6 +21,14 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
+from pathlib import Path
+from typing import Any
+
+#: Rules whose grants are bound to where the call writes or runs: the folders
+#: (one per line), or a file in a folder as wide as the home folder, or an
+#: exact command (`exact_binding`) when nothing narrower can be named.
+PATH_BOUND = frozenset({"write_outside_root", "shell_external_mutation", "shell_cwd_outside"})
+_EXACT = "exact|"
 
 
 class GrantScope(StrEnum):
@@ -54,9 +62,13 @@ class ApprovalRequest:
     # approval the owner's new permissions refuse is withdrawn.
     recheck: Callable[[], str | None] | None = field(default=None, repr=False, compare=False)
     # What «allow for this conversation» binds to when narrower than the
-    # rule: `effect|app` for an irreversible action on this PC (see
-    # session_binding, which also binds a write outside the project to its folder).
+    # rule: `effect|app` for an irreversible action on this PC, the folders a
+    # write or a command outside the project writes to or runs in (one per
+    # line), or for an exact request what makes it that exact call.
     grant_target: str | None = None
+    # The owner's home folder: a folder as wide as it never covers a path-bound
+    # call (a grant kept from before calls were bound narrower than that).
+    user_home: str | None = None
     # Whether the turn pauses if nobody answers in time (asked at that
     # moment); without it, or False, the turn goes on without the step.
     pauses: Callable[[], bool] | None = field(default=None, repr=False, compare=False)
@@ -216,6 +228,23 @@ class ApprovalEngine:
                     continue
                 if scope_filter is GrantScope.SESSION and grant.session_id != request.session_id:
                     continue
+                if (
+                    scope_filter is not GrantScope.SESSION
+                    and grant.target is None
+                    and request.rule_id in PATH_BOUND
+                ):
+                    # Kept «always» before it was bound to a folder: which one
+                    # it was for cannot be told, so it asks once again.
+                    continue
+                if (
+                    grant.target is None
+                    and request.capability == "desktop.commit"
+                    and _effect(request) != "send"
+                ):
+                    # Kept from before grants named an effect: it keeps
+                    # covering a send (a scheduled task that sends still runs),
+                    # never a delete, a purchase or a publication.
+                    continue
                 if self._matches(grant, request):
                     if scope_filter is GrantScope.SESSION and grant.target is None:
                         return self._claim(grant, request)
@@ -250,8 +279,14 @@ class ApprovalEngine:
         if request.binding_mode == "exact":
             # A wildcard grant never covers an exact request; the target must
             # match byte for byte.
-            return grant.target is not None and grant.target == request.target
-        if grant.target is None or grant.target in (request.target, request.grant_target):
+            return grant.target is not None and grant.target == (
+                request.grant_target or request.target
+            )
+        if grant.target is None:
+            return True
+        if request.rule_id in PATH_BOUND:
+            return _covers(grant.target, request)
+        if grant.target in (request.target, request.grant_target):
             return True
         # A folder granted for writes covers what is inside it.
         return (
@@ -281,7 +316,9 @@ class ApprovalEngine:
             # one app, one folder. Exact-bound requests keep their target on
             # every scope. Policy and sandbox still apply before approval.
             target=(
-                request.target if scope is not GrantScope.SESSION else session_binding(request)
+                session_binding(request)
+                if scope is GrantScope.SESSION or request.rule_id in PATH_BOUND
+                else request.target
             ),
             session_id=request.session_id,
             project_id=request.project_id,
@@ -312,12 +349,18 @@ def session_binding(request: ApprovalRequest) -> str | None:
     action on this PC, the folder of a write outside the project; None (the
     whole rule) otherwise."""
     if request.binding_mode == "exact":
-        return request.target
+        return request.grant_target or request.target
     if request.grant_target:
         return request.grant_target
     if request.rule_id == "write_outside_root" and request.target:
-        return _lasting_target(request)
+        return str(Path(request.target).resolve().parent)
     return None
+
+
+def _effect(request: ApprovalRequest) -> str:
+    """The effect an irreversible action on this PC names (`effect|...`)."""
+    key = request.grant_target or request.target or ""
+    return key.split("|", 1)[0] if "|" in key else ""
 
 
 def _has_project(request: ApprovalRequest) -> bool:
@@ -325,9 +368,53 @@ def _has_project(request: ApprovalRequest) -> bool:
     return bool(request.project_id) and request.project_id != "chats"
 
 
-def _inside(child: str, parent: str) -> bool:
-    from pathlib import Path
+def exact_binding(cwd: Any, command: str | None) -> str:
+    """What binds a grant to exactly one command run in one folder."""
+    return f"{_EXACT}{cwd or ''}|{command or ''}"
 
+
+def too_wide(folder: Any, home: Any = None) -> bool:
+    """A folder no grant may cover whole: a drive or filesystem root, the
+    owner's home folder or one that holds it."""
+    try:
+        path = Path(folder).resolve()
+        home_path = Path(home).resolve() if home else Path.home().resolve()
+    except (OSError, RuntimeError, ValueError):
+        return True
+    return path == Path(path.anchor) or path == home_path or path in home_path.parents
+
+
+def grant_folder(target: Path, directory: bool, home: Any = None) -> Path | None:
+    """What a grant for a write to `target` (a folder when `directory`) covers:
+    the folder written to, or the file itself when that folder is too wide
+    (a note in the home folder must not open all of it). None when the target
+    is a folder too wide itself: nothing narrower than it can be named."""
+    folder = target if directory else target.parent
+    if not too_wide(folder, home):
+        return folder
+    return None if directory else target
+
+
+def _covers(granted: str, request: ApprovalRequest) -> bool:
+    """A path-bound grant covers a call when every folder (or file) the call
+    writes to or runs in is inside one it names. A grant for an exact command
+    covers only that command (see _matches), and a folder too wide covers
+    nothing."""
+    if granted.startswith(_EXACT):
+        return False
+    folders = granted.split("\n")
+    if not all(Path(folder).is_absolute() for folder in folders):
+        return False
+    folders = [folder for folder in folders if not too_wide(folder, request.user_home)]
+    paths = [path for path in (request.grant_target or request.target or "").split("\n") if path]
+    return (
+        bool(folders)
+        and bool(paths)
+        and all(any(_inside(path, folder) for folder in folders) for path in paths)
+    )
+
+
+def _inside(child: str, parent: str) -> bool:
     try:
         child_path, parent_path = Path(child).resolve(), Path(parent).resolve()
     except (OSError, RuntimeError, ValueError):
@@ -338,10 +425,10 @@ def _inside(child: str, parent: str) -> bool:
 def _lasting_target(request: ApprovalRequest) -> str | None:
     """What an "always" grant keeps: the host or destination for exact rules,
     the folder for writes outside the project, nothing (the rule) otherwise."""
+    if request.rule_id in PATH_BOUND:
+        return session_binding(request)
     if request.binding_mode == "exact":
         return request.target
     if request.capability == "fs.write" and request.target:
-        from pathlib import Path
-
         return str(Path(request.target).resolve().parent)
     return None

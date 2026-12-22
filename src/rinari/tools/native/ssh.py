@@ -18,6 +18,7 @@ import threading
 import time
 from pathlib import Path
 
+from rinari.policy.engine import REMOTE_SCRIPT
 from rinari.tools.definition import (
     RISK_HIGH,
     SIDE_EFFECT_REMOTE_DESTRUCTIVE,
@@ -492,7 +493,9 @@ def ssh_tools(store, bound=None):
             # And it is a command: every shell rule applies (read-only asks,
             # peer turns are denied), never less than `shell.exec "ssh ..."`.
             # The quoted payload runs remotely, as policy reads `ssh host '...'`.
-            ClassifiedAction("shell.exec", f"ssh {host} '" + str(args.get("script") or "")),
+            ClassifiedAction(
+                "shell.exec", f"ssh {host} '" + str(args.get("script") or ""), shell=REMOTE_SCRIPT
+            ),
         ]
 
     def precheck_run(args, ctx):

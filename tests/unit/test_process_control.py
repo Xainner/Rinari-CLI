@@ -147,7 +147,8 @@ def test_session_interruption_state() -> None:
         ctx=SimpleNamespace(
             clock=FakeClock(start=1_700_000_000.0, step=0.01),
             session_repo=SimpleNamespace(
-                update=lambda r: calls.append(r.state), get=lambda _: None
+                update_fields=lambda _id, **fields: calls.append(fields["state"]),
+                get=lambda _: None,
             ),
         )
     )

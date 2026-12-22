@@ -187,8 +187,10 @@ def test_after_a_stop_the_next_turn_reads_that_the_message_may_be_out(
     _until(lambda: not server.has_active_turns())
 
     _ok(server, "session.turn.start", {"session_id": sid, "message": "¿Le llegó?"})
-    _until(lambda: len(fake.requests) >= 3)
-    told = [m.content for m in fake.requests[2].messages if m.role == "tool"]
+    # The turn's own request: the chat keeps its first title through the Stop,
+    # and a better one is asked for again.
+    asked = _until(lambda: [r for r in fake.requests[2:] if r.tools])
+    told = [m.content for m in asked[0].messages if m.role == "tool"]
     assert any('"outcome": "unknown"' in text and MAY_HAVE_HAPPENED in text for text in told), told
 
 

@@ -1988,9 +1988,8 @@ class MemoryService:
         record = self._ctx.session_repo.get(session_id)
         if record is None or record.compact_state is None:
             return
-        record.compact_state = None
-        record.updated_at = self._now()
-        self._ctx.session_repo.update(record)
+        # Only these: the owner may be changing the rest of it meanwhile.
+        self._ctx.session_repo.update_fields(session_id, compact_state=None, updated_at=self._now())
 
     # -- backup/recovery privacy ledger ---------------------------------------
 

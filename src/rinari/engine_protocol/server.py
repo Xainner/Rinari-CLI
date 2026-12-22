@@ -5037,7 +5037,9 @@ class EngineServer:
             return self._plan_turn_start(
                 session_id, plan_origin, reasoning_effort, image_refs, attachment_metadata, params
             )
-        request, command_name = self._expand_command(session_id, params.get("command"), message)
+        request, command_name, effects = self._expand_command(
+            session_id, params.get("command"), message
+        )
         origin = None
         if command_name:
             from rinari.commands import find_command
@@ -5066,6 +5068,7 @@ class EngineServer:
             command=command_name,
             origin=origin,
             via=parse_via(params.get("via")),
+            start_effects=effects,
         )
 
     def _plan_turn_start(
@@ -5089,12 +5092,8 @@ class EngineServer:
         record = self._services.sessions.show(session_id)
         plan = plan_turns.find_plan(self._services.ctx.db, record.id, origin["plan_turn_id"])
         implement = origin["source"] == "plan_implement"
+        # Its mode applies when its turn starts: never to a turn still running.
         mode = SESSION_MODE_BUILD if implement else SESSION_MODE_PLAN
-        if record.mode != mode:
-            record = self._services.sessions.set_mode(record.id, mode)
-            self._turns.emit_external(
-                event("session.mode.changed", {"session_id": record.id, "mode": record.mode})
-            )
         origin = {**origin, "plan_title": plan.title}
         if implement:
             steps = plan_turns.plan_steps(plan.content)
@@ -5116,6 +5115,7 @@ class EngineServer:
             allow_unconfirmed_vision=params.get("allow_unconfirmed_vision") is True,
             origin=origin,
             seed_checklist=seed,
+            start_effects={"mode": mode},
         )
 
     def _command_list(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -5135,12 +5135,17 @@ class EngineServer:
             commands = [item for item in commands if item.get("name") != "fork"]
         return {"commands": commands}
 
-    def _expand_command(self, session_id: str, command: Any, typed: str) -> tuple[str, str]:
+    def _expand_command(
+        self, session_id: str, command: Any, typed: str
+    ) -> tuple[str, str, dict[str, Any] | None]:
         """`/review x`, `/test`, `/pdf-tools x`: the Engine turns the command the
-        owner typed into the model's message, switching the mode or pinning
-        the skill first. The typed text stays the message shown in the chat."""
+        owner typed into the model's message. The typed text stays the message
+        shown in the chat. The mode it switches to and the skill it pins are
+        checked here and returned, to apply when ITS turn starts: a command
+        sent while another turn runs, queued or refused, changes nothing in
+        the turn that runs."""
         if command is None:
-            return typed, ""
+            return typed, "", None
         if not isinstance(command, dict) or not isinstance(command.get("name"), str):
             raise EngineProtocolError(INVALID_PARAMS, "Param 'command' must be {name, text?}.")
         text = command.get("text") or ""
@@ -5157,17 +5162,17 @@ class EngineServer:
             raise EngineProtocolError(
                 INVALID_PARAMS, exc.message, details={"command_code": exc.code}
             ) from exc
-        if expanded.mode and expanded.mode != record.mode:
-            record = self._services.sessions.set_mode(record.id, expanded.mode)
-            self._turns.emit_external(
-                event("session.mode.changed", {"session_id": record.id, "mode": record.mode})
-            )
         if expanded.skill:
             try:
-                self._services.skills.activate(expanded.skill, record.id, project)
+                self._services.skills.activatable(expanded.skill, project)
             except SkillError as exc:
                 raise EngineProtocolError(INVALID_PARAMS, exc.message) from exc
-        return expanded.message, command["name"]
+        effects = {
+            key: value
+            for key, value in (("mode", expanded.mode), ("skill", expanded.skill))
+            if value
+        }
+        return expanded.message, command["name"], effects or None
 
     def _target_list(self, params: dict[str, Any]) -> dict[str, Any]:
         from rinari.application.ssh_targets import TargetStore, TargetStoreUnavailable
@@ -5240,7 +5245,9 @@ class EngineServer:
         # A chat message can pin a skill or run a command (`/learn`, a skill by
         # name) and keep its durable operation and its channel, as a desktop
         # turn does with session.turn.start (operation_command_v1).
-        request, command_name = self._expand_command(session_id, params.get("command"), message)
+        request, command_name, effects = self._expand_command(
+            session_id, params.get("command"), message
+        )
         origin = None
         if command_name:
             from rinari.commands import find_command
@@ -5269,6 +5276,7 @@ class EngineServer:
             origin=origin,
             via=via,
             when_busy=when_busy,
+            start_effects=effects,
         )
 
     def _operation_get(self, params: dict[str, Any]) -> dict[str, Any]:

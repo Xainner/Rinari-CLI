@@ -617,6 +617,7 @@ def _type(host: Any, args: dict, ctx: Any) -> ToolResult:
             if control.password:
                 raise DesktopError("password", _PASSWORD)
             window_id = _window_id(host)
+            _still_bound(host, ctx, window_id)
             if "set_value" in control.actions and str(args.get("via") or "auto") != "keyboard":
                 replace = args.get("replace", True) is not False
                 value = text if replace else control.value + text
@@ -643,6 +644,7 @@ def _type(host: Any, args: dict, ctx: Any) -> ToolResult:
                     "The window in front is Rinari's own app: look at the app to type in "
                     "(desktop.snapshot window:…) and type by ref.",
                 )
+            _still_bound(host, ctx, target)
         focused = backend.focused_control()
         if focused.get("password"):
             raise DesktopError("password", _PASSWORD)
@@ -697,6 +699,7 @@ def _key(host: Any, args: dict, ctx: Any) -> ToolResult:
                     "The window in front is Rinari's own app: say which window (window: an id "
                     "or a piece of its title).",
                 )
+        _still_bound(host, ctx, target)
         _real(host, ctx, target, lambda: backend.press(keys, times))
         focused = backend.focused_control()
     except DesktopError as exc:
@@ -781,7 +784,7 @@ def _clipboard(host: Any, args: dict, _ctx: Any) -> ToolResult:
 # -- what each call is, for the policy ----------------------------------------
 
 
-def _describe(host: Any, verb: str, args: dict, prefix: str = "") -> str:
+def _describe(host: Any, verb: str, args: dict, prefix: str = "", app: str | None = None) -> str:
     """«click «Enviar» (button) — Outlook»: the approval names the control and the app."""
     look = getattr(_hands(host), "look", None)
     target = ""
@@ -793,7 +796,7 @@ def _describe(host: Any, verb: str, args: dict, prefix: str = "") -> str:
         target = f"cell {args.get(f'{prefix}cell')}"
     elif args.get(f"{prefix}x") is not None:
         target = f"point {args.get(f'{prefix}x')},{args.get(f'{prefix}y')}"
-    app = _app_of(host)
+    app = _app_of(host) if app is None else app
     return " ".join(part for part in (verb, target) if part) + (f" — {app}" if app else "")
 
 
@@ -818,25 +821,73 @@ def _classified(
         # «For this chat» covers this effect in this app; without a known app,
         # exactly what the card showed.
         key = f"{effect}|{app.casefold()}" if app else target
-        return ClassifiedAction("desktop.commit", target, grant_key=key)
+        return ClassifiedAction("desktop.commit", target, grant_key=key, bound_to=app or None)
     return ClassifiedAction("desktop.act", description)
+
+
+def _app_name(window: WindowInfo | None) -> str:
+    return str(window.app or window.title or "") if window is not None else ""
+
+
+def _receiver(host: Any, args: dict) -> WindowInfo | None:
+    """The window an input really goes to: the one looked at for a control by
+    ref, the window named (by id or a piece of its title), else the one in
+    front. None when it cannot be known."""
+    if args.get("ref") not in (None, ""):
+        look = getattr(_hands(host), "look", None)
+        return look.window if look is not None else None
+    backend = host.backend
+    with contextlib.suppress(Exception):
+        if str(args.get("window") or "").strip():
+            return _pick_window(host, args.get("window"))
+        front = backend.foreground()
+        if front is not None:
+            return backend.window_info(front)
+    return None
+
+
+def _still_bound(host: Any, ctx: Any, window_id: int | None) -> None:
+    """Right before the input: the window getting it is still in the app the
+    card (or the grant) was for. It may have changed while the card waited."""
+    bound = next(
+        (
+            action.bound_to
+            for action in getattr(ctx, "actions", ()) or ()
+            if getattr(action, "capability", "") == "desktop.commit"
+            and getattr(action, "bound_to", None)
+        ),
+        None,
+    )
+    if not bound or window_id is None:
+        return
+    now = ""
+    with contextlib.suppress(Exception):
+        now = _app_name(host.backend.window_info(window_id))
+    if now.casefold() != bound.casefold():
+        raise DesktopError(
+            "focus",
+            f"The window that would get this is in «{now or 'another app'}» now, not «{bound}» "
+            f"as when it was approved: nothing was done. Call it again to ask for «{now or 'it'}».",
+        )
 
 
 def _classify_type(host: Any, args: dict) -> ClassifiedAction:
     text = " ".join(str(args.get("text") or "").split())
     preview = text if len(text) <= 80 else text[:79] + "…"
     verb = f'type "{preview}"' + (" and press Enter" if args.get("submit") else "")
+    app = _app_name(_receiver(host, args))
     description = _describe(
-        host, verb + (" into" if args.get("ref") not in (None, "") else ""), args
+        host, verb + (" into" if args.get("ref") not in (None, "") else ""), args, app=app
     )
-    return _classified(host, args, description)
+    return _classified(host, args, description, app)
 
 
 def _classify_key(host: Any, args: dict) -> ClassifiedAction:
+    app = _app_name(_receiver(host, {"window": args.get("window")}))
     description = f"press {args.get('keys') or ''}"
-    if args.get("window"):
-        description += f" — {args.get('window')}"
-    return _classified(host, args, description, _app_of(host, args) if args.get("window") else "")
+    if app or args.get("window"):
+        description += f" — {app or args.get('window')}"
+    return _classified(host, args, description, app)
 
 
 _POINT = {

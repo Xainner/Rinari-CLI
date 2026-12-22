@@ -12,8 +12,9 @@ a known reader with arguments that cannot write or run something else:
 - no output redirection (only to the null device), no command or process
   substitution, no subexpressions or script blocks;
 - each part starts with a verb on the list below, by its bare name;
-- the verbs that can write or run (`find -exec`, `sort -o`, `fd -x`, git's
-  `--output`, `--ext-diff`, `--textconv`) are refused with those options.
+- the verbs that can write or run (`find -exec`, `sort -o`, `fd -x`, `rg
+  --pre`, git's `--output`, `--ext-diff`, `--textconv`) are refused with those
+  options, however they are shortened or joined to others.
 
 It never decides about secrets or the Engine's own files: the policy still
 asks for a command that touches them.
@@ -22,6 +23,8 @@ asks for a command that touches them.
 from __future__ import annotations
 
 import re
+
+from rinari.policy.command_line import read_line, without_quoted, words
 
 # Verbs that only read what they are given (lower case, without `.exe`).
 _READERS = frozenset(
@@ -97,91 +100,43 @@ _GIT_READS = frozenset(
 # Options that make a reader write a file or run a program.
 _WRITING_OPTIONS = {
     "find": re.compile(r"^-(?:exec|execdir|ok|okdir|delete|fprint|fprint0|fprintf|fls)$"),
-    "fd": re.compile(r"^(?:-x|-X|--exec|--exec-batch)$"),
+    "fd": re.compile(r"^(?:-[a-zA-Z]*[xX].*|--exec.*)$"),
+    # Programs ripgrep runs on each file, or to know the machine's name.
+    "rg": re.compile(r"^--(?:pre|hostname-bin)(?:=.*)?$"),
     # GNU `sort -o` and Windows `sort /o` write the sorted file.
-    "sort": re.compile(r"^(?:-o.*|--output.*|/o.*)$", re.IGNORECASE),
-    "git": re.compile(r"^--(?:output|ext-diff|textconv)(?:=.*)?$", re.IGNORECASE),
+    "sort": re.compile(r"^(?:-[bcdfghimnrsuvz]*o.*|--(?:o|comp).*|/o.*)$", re.IGNORECASE),
+    "tree": re.compile(r"^-[a-z]*o", re.IGNORECASE),
+    # `file -C` writes its compiled rules.
+    "file": re.compile(r"^(?:-[a-zA-Z]*C.*|--comp.*)$"),
+    "git": re.compile(r"^--(?:out|ext-|textc).*$", re.IGNORECASE),
 }
 
-# Redirections to the null device change nothing.
-_NULL_REDIRECT = re.compile(
-    r"(?:\d?>>?|&>)\s*(?:/dev/null|nul|\$null)(?=\s|$|[;&|])|\d>&\d", re.IGNORECASE
-)
-# Separators between commands, outside quotes.
-_SEPARATORS = ("&&", "||", "|", ";", "&", "\n")
+# What the shell writes again before the program gets it: a list in braces
+# (`{--pre,rm}`) or `$'\x2d-pre'`. What they say there is not looked into.
+_WRITTEN_AGAIN = re.compile(r"[{}`]|\$'")
 
 
-def reads_only(command: str) -> bool:
+def reads_only(command: str, shell: str | None = None) -> bool:
     """True only when every part of `command` is a reader (see module doc)."""
-    text = _NULL_REDIRECT.sub(" ", command or "")
-    parts = _split(text)
-    if parts is None or not parts:
+    line = read_line(command, shell)
+    return (
+        line.plain
+        and not line.outputs
+        and bool(line.commands)
+        and all(_reads(text) for text in line.commands)
+    )
+
+
+def _reads(command: str) -> bool:
+    if _WRITTEN_AGAIN.search(without_quoted(command)):
         return False
-    return all(_reader(tokens) for tokens in parts)
+    tokens = words(command)
+    # `--p\re` is `--pre` for the shell that reads it.
+    return is_reader(tokens) and is_reader([re.sub(r"[\\^]", "", token) for token in tokens])
 
 
-def _split(text: str) -> list[list[str]] | None:
-    """Commands as token lists, or None when something could write or run.
-
-    Quotes keep their content as one token; outside quotes a redirection,
-    a substitution, a subexpression or a script block refuses the whole
-    command.
-    """
-    parts: list[list[str]] = []
-    tokens: list[str] = []
-    word: list[str] = []
-    quote: str | None = None
-    started = False
-    index = 0
-    while index < len(text):
-        char = text[index]
-        if quote is not None:
-            if char == quote:
-                quote = None
-            elif char == "`" or (quote == '"' and text.startswith("$(", index)):
-                # Command substitution inside double quotes (POSIX) or an
-                # escape that PowerShell expands: not worth guessing.
-                return None
-            else:
-                word.append(char)
-            index += 1
-            continue
-        if char in "\"'":
-            quote, started = char, True
-            index += 1
-            continue
-        if char in "<>`(){}" or text.startswith("$(", index) or text.startswith("@(", index):
-            if char == "<" and not text.startswith("<(", index):
-                # Reading a file into the command is still reading.
-                index += 1
-                continue
-            return None
-        separator = next((s for s in _SEPARATORS if text.startswith(s, index)), None)
-        if separator is not None or char.isspace():
-            if started:
-                tokens.append("".join(word))
-                word, started = [], False
-            if separator is not None:
-                if tokens:
-                    parts.append(tokens)
-                tokens = []
-                index += len(separator)
-            else:
-                index += 1
-            continue
-        word.append(char)
-        started = True
-        index += 1
-    if quote is not None:
-        return None
-    if started:
-        tokens.append("".join(word))
-    if tokens:
-        parts.append(tokens)
-    return parts
-
-
-def _reader(tokens: list[str]) -> bool:
+def is_reader(tokens: list[str]) -> bool:
+    """One command, as its words: it only reads and runs none of them."""
     verb = tokens[0].lower()
     if verb.endswith(".exe"):
         verb = verb[:-4]

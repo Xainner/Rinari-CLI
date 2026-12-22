@@ -1024,7 +1024,9 @@ class SessionService:
         now = self._now()
         record.updated_at = now
         record.last_active_at = now
-        self._ctx.session_repo.update(record)
+        # Only the timestamps: a turn starts with this, while the owner may be
+        # changing the session from another request.
+        self._ctx.session_repo.update_fields(record.id, updated_at=now, last_active_at=now)
         return record
 
     def set_mode(self, ref: str, mode: str) -> SessionRecord:

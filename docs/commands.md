@@ -868,15 +868,41 @@ waiting that the new permissions refuse is withdrawn with
 `approval.resolved {approval_id, decision: "deny", reason: "permission_changed"}`
 (`reason` is new and only present then), and the model reads that the
 permissions changed. One they would allow, or still ask for, keeps waiting.
+An approved call is judged again with the permissions as they are when the
+answer comes: if they changed after it was judged (even before its card was
+shown) and now refuse it, it does not run and the model reads the same text.
 With `grant_binding_v1`, «allow for this conversation» binds where the rule
 is: an irreversible action on this PC (`desktop.commit`, rule
-`desktop_commit`) to its effect and app, and a write outside the project
-(`fs.write`, rule `write_outside_root`) to its folder. A different action, app
-or folder asks again. The card says what it binds to in `grant_target`
-(`send|outlook`, or the folder); a desktop action's card carries its `target`
-as `effect|what — app` (`send|click «Enviar» (button) — Outlook`), risk `high`,
-choices `deny`, `allow_once`, `allow_session`. A session grant kept from
-before (no target) is bound, without asking, to the first call it covers.
+`desktop_commit`) to its effect and app, a write outside the project
+(`fs.write`, rule `write_outside_root`) to its folder, a command that writes
+outside (`shell_external_mutation`) to every folder it writes to, and one that
+runs in a folder outside (`shell_cwd_outside`) to that folder. A different
+action, app or folder asks again.
+
+- The app is that of the window that gets the input: the one looked at for a
+  control by `ref`, the `window` named (an id or any piece of its title is its
+  app), else the one in front. If another app is in front when the approved
+  call runs, nothing is done and the call fails with `reason: focus`; made
+  again, it asks for that app. When no app can be known, the grant covers
+  exactly what the card showed.
+- A file whose folder is the home folder, one that holds it or a drive root is
+  bound to that file, never to the folder. A later call is covered only when
+  every folder it writes to (or runs in) is inside one the grant names. A
+  command with a target that cannot be read (a variable or anything the shell
+  expands), that writes into the home folder itself, or that also deletes a
+  folder and everything in it, is bound to exactly that command in that
+  folder. A delete outside the project asks every time.
+- The card says what it binds to in `grant_target`: `send|outlook`, or the
+  folders, one per line; an exact one has `binding_mode: "exact"` and no
+  `grant_target`. A desktop action's card carries its `target` as
+  `effect|what — app` (`send|click «Enviar» (button) — Outlook`), risk `high`,
+  choices `deny`, `allow_once`, `allow_session`.
+- A session grant kept from before (no target) is bound, without asking, to
+  the first call it covers. One for an irreversible action on this PC (also
+  a task's, with no rule) covers only a send: a delete, a purchase or a
+  publication asks. A grant kept «always» from before that names no folder,
+  or one as wide as the home folder, asks once again.
+
 `workspace.file.resolve` (`session_id`, `path`, `turn_id`) authorizes a file
 exactly like `workspace.file.read` (session root, turn provenance, private
 paths) but never reads it as text: it returns `path`, `name`, `size`, `kind`
@@ -976,7 +1002,13 @@ there, and outside the project only plain inspection (`ls`, `cat`,
 full-access asks for none of that. Every profile
 asks for the hard list (force push, deleting outside the project; never granted
 for good) and for system secrets (`~/.ssh`, GPG/cloud keys, OS and browser
-credential stores; project `.env` files are ordinary work). Once a turn has read
+credential stores; project `.env` files are ordinary work).
+A line is judged by each command it runs, read as the shell that gets it does
+(cmd, PowerShell, a POSIX shell, or none for `argv`): after `&&` or `|`, on a
+second line, in `$(...)` or in `bash -c "..."`. What it only carries (a commit
+message, a search, a document written with `<<EOF`) is text, so naming a
+command there is not running it, not even one that is refused in every mode.
+Once a turn has read
 external content (an internet page or API, an MCP result), sending data out
 asks even in full-access (`rule_id = external_content_send`). Approvals offer
 `allow_project`: "always" for this project, or for every loose chat, kept in
@@ -3620,7 +3652,14 @@ composer (`command.list`); `/help` prints it. Kinds:
 
 The Engine expands `mode`, `turn` and `skill` commands itself
 (`session.turn.start` with `command: {name, text}`), so the terminal and the
-desktop behave the same.
+desktop behave the same. The mode a command switches to and the skill it pins
+apply when its own turn starts (`session.mode.changed` comes right before
+that turn's `turn.started`): one queued while another turn runs
+(`operation.start` with `when_busy: "queue"`) changes nothing in the turn that
+runs, and one refused with `TURN_RUNNING` changes nothing at all. A skill that
+cannot run here refuses the send. Implementing or adjusting a plan works the
+same way. `session.mode.set` and `session.permission.set` still reach a turn
+that is running (`permission_live_v1`).
 
 ---
 
@@ -5663,6 +5702,12 @@ when it looks important). A group is answered only by a rule that names it.
   `presence.attention {kind: proposal}`, except in quiet hours.
 - **Sending.** An approved reply wakes her again to send exactly that text,
   through the page or the connector's own tools. She records what she sent.
+  It stays `approved` until her check says ready, and is `sending` from then
+  on: it may have gone. A turn of hers that ends with no check that said ready
+  sent nothing if all she did was look (open or read a page, her own notes):
+  she is woken once more, and after that it is back with the owner as
+  `pending` (reason `not_reached`). If she did anything else in it, it is
+  `unconfirmed`.
 - **Where it goes** (`presence_reply_check_v1`). A reply keeps where it was
   proposed: the site (or the connector), its tab, and who it answers. Right
   before she sends an approved one, `messages.check` with its `proposal_id`
@@ -5671,19 +5716,31 @@ when it looks important). A group is answered only by a rule that names it.
   {kind: proposal}`: one tap approves it again. The page reloaded, opened in a
   new tab or on another computer is still that conversation. Another tab while
   the one it was proposed in is open only sends her to that one: two tabs of
-  a site can be two accounts. `presenceReply.destination` (`url`, `origin`,
-  `target_id`, `environment`, `server`, `tool`; null once it is sent,
-  discarded or failed) says where to look.
+  a site can be two accounts. Its tab at another address than the one it was
+  approved at (another conversation, where the site gives each its own
+  address) sends her to that address to check again, once; another address at
+  the next check of that reply sends it back to the owner
+  (`conversation_changed`). A trailing slash, an empty fragment or an address
+  below that one (the conversation opened from the list it was proposed at) is
+  not another. Approved again, the address it is at is where it goes.
+  `presenceReply.destination` (`url`, `origin`, `target_id`, `environment`,
+  `server`, `tool`; null once it is sent, discarded or failed) says where to
+  look.
 - **Not confirmed.** A send whose outcome is not known is `unconfirmed`, with
-  `error` saying why and `presence.attention {kind: proposal}`. It is never
+  `error` saying why and `presence.attention {kind: proposal}`: one still
+  `sending` when any turn of hers ends (the desk's, or one the owner's own
+  message started), when the Engine restarts or when she moves, and one still
+  `approved` when the desk's turn for it did more than look. It is never
   sent again on its own and never pruned; the owner decides with
   `presence.proposal.resolve`.
 - **Why it waits again.** `presenceReply.reason` is a code to translate, null
-  when there is none: `conversation_changed` (it came back), or for an
+  when there is none: `conversation_changed` (it came back), `not_reached`
+  (her turns to send it ended before a check said ready), or for an
   `unconfirmed` one `not_recorded` (her turn ended without recording it),
   `turn_failed`, `turn_stopped`, `restarted` (the Engine closed meanwhile),
   `moved` (she moved to another computer), `elsewhere` (she says she sent it
-  somewhere that did not look like the approved conversation) or
+  somewhere that did not look like the approved conversation, or like the one
+  her check said ready for) or
   `after_return` (she says she sent it after it came back). `seen_who` is who
   that other conversation was with, when it was someone else. A client that
   does not know a code shows its own general text, never `error` alone.
@@ -5701,7 +5758,7 @@ desk starts):
   tab) in `messages.propose` keeps where a reply goes, and `messages.check`
   with `proposal_id` and `target_id` returns `ready` (send now) or `ready:
   false`, with `changed` (it went back to the owner) or only `do` (look in the
-  tab it names and check again).
+  tab, or open the address, it names and check again).
 
 ## Conversation by voice (`voice_conversation_v1`, idea-conversacion.md)
 

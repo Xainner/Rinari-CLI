@@ -66,16 +66,19 @@ _TERMINAL = {
 _ENDED = ("completed", "failed", "cancelled", "blocked", "skipped")
 
 
-def _command_refused(command: str, cwd: str) -> str | None:
+def _command_refused(spec: dict[str, Any], cwd: str) -> str | None:
     """Why a scheduled command must not run, by the same rules as a turn's shell.exec.
 
     The owner confirmed the task, which answers what a turn would ask; what the
     rules refuse outright (the catastrophic list, Rinari's private state) never runs."""
     from rinari.policy.engine import CAPABILITY_SHELL, PolicyAction, PolicyEngine, SessionScope
+    from rinari.tools.definition import command_shell
 
     here = Path(cwd)
     decision = PolicyEngine().decide(
-        CAPABILITY_SHELL, SessionScope(kind="CHAT", root=here, cwd=here), command=command
+        CAPABILITY_SHELL,
+        SessionScope(kind="CHAT", root=here, cwd=here, command_shell=command_shell(spec)),
+        command=str(spec.get("command") or ""),
     )
     if decision.action is PolicyAction.DENY:
         return f"Not run: {decision.reason}"
@@ -555,7 +558,7 @@ class ScheduleRunner:
         """
         spec = task.get("command") or {}
         cwd = self._command_cwd(task, spec)
-        refused = _command_refused(str(spec.get("command") or ""), cwd)
+        refused = _command_refused(spec, cwd)
         if refused:
             # M-7: what permissions never allow does not run on a schedule either.
             self._finish(task, run_id, "failed", reason=refused[:500])

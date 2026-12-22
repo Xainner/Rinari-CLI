@@ -2422,6 +2422,150 @@ def _tool_texts(request: ModelRequest, call_id: str) -> str:
     return "\n".join(m.content or "" for m in request.messages if m.tool_call_id == call_id)
 
 
+class _FailsAfterGate(FakeModel):
+    """A provider that fails once the test has changed the session meanwhile."""
+
+    def __init__(self, gate: threading.Event) -> None:
+        super().__init__([])
+        self._gate = gate
+
+    def invoke(self, request: ModelRequest) -> ModelResponse:
+        self.requests.append(request)
+        assert self._gate.wait(10)
+        raise RuntimeError("synthetic provider failure")
+
+
+@pytest.mark.parametrize("ending", ["stop", "failure", "complete"])
+def test_what_the_owner_sets_while_a_turn_runs_survives_its_stop_or_failure(
+    server, services, tmp_path, monkeypatch, ending
+) -> None:
+    session_id = _create_chat(server, tmp_path, tag=f"keep-{ending}")
+    services.sessions.set_permission(session_id, "full-access")
+    services.models.add("fake", "fake-model-2", "fake-two")
+    second = services.models.resolve("fake-two").id
+    gate, abort = threading.Event(), threading.Event()
+    fake = (
+        _FailsAfterGate(gate)
+        if ending == "failure"
+        else FakeBlockingModel([_answer()], gate, abort)
+    )
+    monkeypatch.setattr(agent_runtime, "_caller_for", lambda *_args: fake)
+    started = server.handle_line(
+        _req("k-t", "session.turn.start", {"session_id": session_id, "message": "hola"})
+    )
+    assert started["ok"], started
+    deadline = time.time() + 10
+    while not fake.requests and time.time() < deadline:
+        time.sleep(0.02)
+    assert fake.requests
+    elsewhere = tmp_path / "moved"
+    elsewhere.mkdir()
+    for line in (
+        _req(
+            "k-p", "session.permission.set", {"ref": session_id, "permission_profile": "read-only"}
+        ),
+        _req("k-m", "session.mode.set", {"ref": session_id, "mode": "plan"}),
+        _req("k-r", "session.rename", {"ref": session_id, "title": "Lo que el dueño puso"}),
+        _req("k-o", "session.model.set", {"ref": session_id, "model": second}),
+    ):
+        answer = server.handle_line(line)
+        assert answer["ok"], answer
+    services.ctx.db.execute(
+        "UPDATE sessions SET current_cwd = ? WHERE id = ?", (str(elsewhere), session_id)
+    )
+    if ending == "stop":
+        assert server.handle_line(_req("k-x", "session.turn.cancel", {"session_id": session_id}))[
+            "ok"
+        ]
+        abort.set()
+    else:
+        gate.set()
+    events = _collect_until(server, session_id)
+    ended = {"stop": "turn.cancelled", "failure": "turn.failed", "complete": "turn.completed"}
+    assert events[-1]["event"] == ended[ending]
+    after = services.sessions.show(session_id)
+    assert after.permission_profile == "read-only"
+    assert after.mode == "plan"
+    assert after.title == "Lo que el dueño puso"
+    assert after.model_id == second
+    assert after.current_cwd == str(elsewhere)
+    assert (after.state == "interrupted") is (ending != "complete")
+
+
+@pytest.mark.parametrize("how", ["queued", "refused"])
+@pytest.mark.parametrize("command", ["build", "research"])
+def test_a_command_sent_while_a_turn_runs_applies_when_its_own_turn_starts(
+    server, services, tmp_path, monkeypatch, how, command
+) -> None:
+    """A `/build` queued while a PLAN turn runs must not let that turn write, a
+    skill a command pins is pinned for its own turn, and a send refused
+    because a turn runs changes nothing."""
+    from rinari.models.types import ToolCall
+
+    sid, work = _work_chat(server, tmp_path, f"cmd-{how}-{command}")
+    services.sessions.set_permission(sid, "workspace")
+    services.sessions.set_mode(sid, "plan")
+    fake = _SecondCallGate(
+        [
+            ModelResponse(content="", tool_calls=(ToolCall("l", "fs.list", {"path": str(work)}),)),
+            ModelResponse(
+                content="",
+                tool_calls=(ToolCall("w", "fs.write", {"path": "two.txt", "content": "2"}),),
+            ),
+            _answer(),
+            _answer(),
+        ]
+    )
+    monkeypatch.setattr(agent_runtime, "_caller_for", lambda *args: fake)
+    first = server.handle_line(
+        _req("cmd-t", "session.turn.start", {"session_id": sid, "message": "trabaja"})
+    )
+    assert first["ok"], first
+    assert fake.second.wait(10)
+    body = {
+        "session_id": sid,
+        "message": f"/{command} algo más",
+        "command": {"name": command, "text": "algo más"},
+    }
+    if how == "queued":
+        params = {**body, "operation_id": f"op-{command}", "when_busy": "queue"}
+        reply = server.handle_line(_req("cmd-o", "operation.start", params))
+        assert reply["ok"] and reply["result"]["state"] == "queued", reply
+    else:
+        reply = server.handle_line(_req("cmd-o", "session.turn.start", body))
+        assert reply["error"]["code"] == "TURN_RUNNING", reply
+    meanwhile = services.sessions.show(sid)
+    assert meanwhile.mode == "plan"
+    assert "research" not in dict(meanwhile.active_skills or ())
+    fake.gate.set()
+    terminal = {"turn.completed", "turn.cancelled", "turn.failed"}
+    seen: list = []
+    deadline = time.time() + 30
+    while sum(evt["event"] in terminal for evt in seen) < (2 if how == "queued" else 1):
+        assert time.time() < deadline, seen
+        seen += [
+            evt for evt in server.drain_events() if evt.get("payload", {}).get("session_id") == sid
+        ]
+        time.sleep(0.02)
+    ended = next(i for i, evt in enumerate(seen) if evt["event"] in terminal)
+    running, own = seen[: ended + 1], seen[ended + 1 :]
+    assert running[-1]["event"] == "turn.completed"
+    assert not any(evt["event"] == "session.mode.changed" for evt in running)
+    assert not (work / "two.txt").exists()
+    if how == "queued":
+        assert own[-1]["event"] == "turn.completed"
+        after = services.sessions.show(sid)
+        if command == "build":
+            assert after.mode == "build"
+            changed = [evt for evt in own if evt["event"] == "session.mode.changed"]
+            assert changed and changed[0]["payload"]["mode"] == "build"
+        else:
+            assert "research" in dict(after.active_skills or ())
+    else:
+        after = services.sessions.show(sid)
+        assert after.mode == "plan" and "research" not in dict(after.active_skills or ())
+
+
 def test_a_permission_lowered_mid_turn_blocks_the_next_write(
     server, services, tmp_path, monkeypatch
 ) -> None:
@@ -2462,6 +2606,59 @@ def test_a_permission_lowered_mid_turn_blocks_the_next_write(
     assert (work / "one.txt").read_text(encoding="utf-8") == "1"
     assert not (work / "two.txt").exists()
     assert "POLICY_DENIED" in _tool_texts(fake.requests[2], "w2")
+
+
+def test_a_permission_lowered_before_the_card_shows_refuses_the_approved_call(
+    server, services, tmp_path, monkeypatch
+) -> None:
+    """Read-only lands after the call was judged but before its card is
+    registered, so nothing withdraws the card: approving it must not write."""
+    from rinari.models.types import ToolCall
+
+    sid, _work = _work_chat(server, tmp_path, "race")
+    services.sessions.set_permission(sid, "workspace")
+    outside = tmp_path / "elsewhere" / "note.txt"
+    outside.parent.mkdir()
+    fake = FakeModel(
+        [
+            ModelResponse(
+                content="",
+                tool_calls=(ToolCall("w", "fs.write", {"path": str(outside), "content": "x"}),),
+            ),
+            _answer(),
+        ]
+    )
+    monkeypatch.setattr(agent_runtime, "_caller_for", lambda *args: fake)
+    original = server._turns._answer_approval
+
+    def lowered_first(request, token=None):
+        changed = server.handle_line(
+            _req(
+                "race-p", "session.permission.set", {"ref": sid, "permission_profile": "read-only"}
+            )
+        )
+        assert changed["ok"], changed
+        return original(request, token)
+
+    monkeypatch.setattr(server._turns, "_answer_approval", lowered_first)
+    started = server.handle_line(
+        _req("race-t", "session.turn.start", {"session_id": sid, "message": "anota"})
+    )
+    assert started["ok"], started
+    asked = _wait_event(server, sid, "approval.requested")["payload"]
+    resolved = server.handle_line(
+        _req(
+            "race-y",
+            "approval.resolve",
+            {"approval_id": asked["approval_id"], "decision": "allow_once"},
+        )
+    )
+    assert resolved["ok"], resolved
+    events = _collect_until(server, sid)
+    assert events[-1]["event"] == "turn.completed"
+    assert not outside.exists()
+    said = _tool_texts(fake.requests[1], "w")
+    assert "POLICY_DENIED" in said and "permissions changed while this waited" in said
 
 
 def test_a_permission_raised_mid_turn_lifts_the_next_question(

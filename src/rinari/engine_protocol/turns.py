@@ -142,6 +142,8 @@ class _QueuedPrompt:
     remote_target: dict | None = None
     via: dict | None = None
     command: str = ""
+    # What its command brings (mode, skill): applied when it starts.
+    start_effects: dict | None = None
     allow_unconfirmed_vision: bool = False
 
 
@@ -1174,7 +1176,11 @@ class TurnManager:
         read_only: bool = False,
         activate_tools: tuple[str, ...] = (),
         via: dict | None = None,
+        start_effects: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        """`start_effects` (`mode`, `skill`): what a command brings, applied
+        once this turn owns the conversation, so never to a turn already
+        running, and not at all when this one cannot start."""
         if self._closing:
             # A turn that ends while the Engine closes must not start another on
             # services that are closing: its thread would outlive close().
@@ -1260,9 +1266,13 @@ class TurnManager:
             # turning her off finds this turn and stops it before its first
             # model call (`presence_stopped`).
             self._refuse_while_asleep(record.id, channel, memory_origin, origin)
-        except EngineProtocolError:
+            if start_effects:
+                record = self._apply_start_effects(record, start_effects)
+                turn.mode = record.mode
+        except Exception:
             with self._lock:
                 self._turns.pop(turn_id, None)
+            turn.done.set()
             raise
         self._activity_cb(turn)(
             "turn.started",
@@ -1289,6 +1299,26 @@ class TurnManager:
             thread.start()
         return {"status": "started", "turn_id": turn_id, "session_id": record.id}
 
+    def _apply_start_effects(self, record: Any, effects: dict[str, Any]) -> Any:
+        """The skill a command pins and the mode it switches to, as its turn
+        starts. A skill that cannot be pinned any more refuses the turn."""
+        from rinari.skills.manifest import SkillError
+
+        skill = effects.get("skill")
+        if skill:
+            project = Path(record.project_root_snapshot) if record.project_root_snapshot else None
+            try:
+                self._services.skills.activate(skill, record.id, project)
+            except SkillError as exc:
+                raise EngineProtocolError(errors.INVALID_PARAMS, exc.message) from exc
+        mode = effects.get("mode")
+        if mode and mode != record.mode:
+            record = self._services.sessions.set_mode(record.id, mode)
+            self.emit_external(
+                event("session.mode.changed", {"session_id": record.id, "mode": record.mode})
+            )
+        return self._services.sessions.show(record.id)
+
     def start_operation(
         self,
         operation_id: str,
@@ -1307,6 +1337,7 @@ class TurnManager:
         origin: dict[str, Any] | None = None,
         via: dict | None = None,
         when_busy: str = "refuse",
+        start_effects: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """`when_busy` "queue": when another turn runs in the conversation (a
         conversation several chats share, such as Presencia's), the operation
@@ -1339,6 +1370,7 @@ class TurnManager:
                         via=via,
                         command=command,
                         allow_unconfirmed_vision=allow_unconfirmed_vision,
+                        start_effects=start_effects,
                     ),
                     session_id,
                     attachment_metadata or attachments,
@@ -1372,6 +1404,7 @@ class TurnManager:
                         command=command,
                         origin=origin,
                         via=via,
+                        start_effects=start_effects,
                     )
                 except Exception:
                     # Dispatch may have reached a worker: never label this retryable.
@@ -2915,6 +2948,7 @@ class TurnManager:
                 command=item.command,
                 origin=item.origin,
                 via=item.via,
+                start_effects=item.start_effects,
             )
         except EngineProtocolError as exc:
             if exc.code == errors.TURN_RUNNING:

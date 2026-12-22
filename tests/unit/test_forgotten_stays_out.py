@@ -407,3 +407,24 @@ def test_another_home_tells_a_deletion_from_what_was_forgotten(terminal, tmp_pat
     other.memory.import_privacy_ledger(ledger)
     assert ids["hola"] in other.memory.repo.suppressed_message_ids(record.id)
     assert other.memory.repo.forgotten_before_deletion(record.id) == {ids[FORGOTTEN]}
+
+
+def test_forgetting_does_not_undo_what_the_owner_changes_meanwhile(terminal, monkeypatch) -> None:
+    """The summary is dropped on its own: with the whole record, the permissions
+    changed between reading and writing it came back."""
+    services, record = terminal
+    repo = services.ctx.session_repo
+    repo.update_fields(record.id, compact_state={"constraints": ["x"]})
+    read = repo.get
+
+    def read_and_change(session_id):
+        found = read(session_id)
+        monkeypatch.setattr(repo, "get", read)
+        services.sessions.set_permission(session_id, "read-only")
+        return found
+
+    monkeypatch.setattr(repo, "get", read_and_change)
+    services.memory.invalidate_compact_state(record.id)
+    after = repo.get(record.id)
+    assert after.compact_state is None
+    assert after.permission_profile == "read-only"
