@@ -334,7 +334,7 @@ def test_an_agents_account_has_its_owner_before_it_connects(server, monkeypatch)
     monkeypatch.setattr(
         server._services.mcp,
         "_restart",
-        lambda name: seen.append(repo.find(name, "global")["owner"]),
+        lambda name, project=None: seen.append(repo.find(name, "global")["owner"]),
     )
     _ok(
         _call(
