@@ -25,6 +25,7 @@ is used as it is and stays archived.
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import json
 import logging
@@ -133,8 +134,9 @@ class ScheduleRunner:
         # session_id -> the run its queue just admitted: if its row is gone when
         # its turn starts (deleted with its task in between), the turn is cut.
         self._admitted_runs: dict[str, str] = {}
-        # run_id -> {approval_id: what it wants}: the approvals it waits for.
+        # run_id -> {approval_id: what it wants}: the approvals it waits for, and since when.
         self._asked: dict[str, dict[str, str]] = {}
+        self._waiting: dict[str, float] = {}
         # run_id -> what its turn left so far (files, checks, what is still open).
         self._facts: dict[str, dict[str, Any]] = {}
         self._stop = threading.Event()
@@ -192,22 +194,33 @@ class ScheduleRunner:
             if not self._recovered:
                 self._recover(now)
             self._settle_gone_conversations()
+            self._repo.forget_gone()
             for task in self._repo.due(now):
                 due_at = self.tasks.last_due(task, now)
+                # Its times before this one, that nothing was open to run: one run for all.
+                missed = self.tasks.passed(task, due_at)
                 self._settle_gone_conversation(task)
                 # A reminder is only a message: it is never too late to say it.
                 if now - due_at > CATCH_UP_WINDOW_S and task["kind"] != "reminder":
-                    created.append(self._record_skipped(task, due_at, MISSED))
+                    created.append(self._record_skipped(task, due_at, MISSED, missed))
                 elif self._repo.active_run(task["id"]) is not None:
                     if task["schedule"]["kind"] == "once":
                         # It has no other time: it waits for the one in progress (the
                         # owner's own, by hand) and runs after it.
                         continue
-                    created.append(self._record_skipped(task, due_at, "previous_run_active"))
+                    created.append(
+                        self._record_skipped(task, due_at, "previous_run_active", missed)
+                    )
                 else:
                     late = now - due_at > LATE_S
                     created.append(
-                        self._run(task, trigger="schedule", scheduled_for=due_at, late=late)
+                        self._run(
+                            task,
+                            trigger="schedule",
+                            scheduled_for=due_at,
+                            late=late,
+                            missed=missed,
+                        )
                     )
                 self.tasks.advance(task, now)
         return created
@@ -253,7 +266,7 @@ class ScheduleRunner:
             self._repo.save_run(run["id"], status="failed", finished_at=now, reason="task_deleted")
             return
         if now - (run["scheduled_for"] or now) > CATCH_UP_WINDOW_S:
-            self._finish(task, run["id"], "skipped", reason=MISSED)
+            self._finish(task, run["id"], "skipped", reason=MISSED, missed=run["missed"] + 1)
             return
         self._start_or_queue(
             task, run["id"], session_id=run["session_id"], trigger=run.get("trigger") or "schedule"
@@ -361,9 +374,11 @@ class ScheduleRunner:
         run = self._repo.run(run_id) if run_id else None
         return run is not None and run.get("trigger") == "manual"
 
-    def _record_skipped(self, task: dict[str, Any], due_at: float, reason: str) -> str:
+    def _record_skipped(self, task: dict[str, Any], due_at: float, reason: str, missed: int) -> str:
         run_id = self._services.ctx.ids.new("run")
         problem = reason == MISSED
+        since = task["next_run_at"] if missed else None
+        missed += problem  # nothing ran for this one either
         self._repo.save_run(
             run_id,
             task_id=task["id"],
@@ -373,8 +388,11 @@ class ScheduleRunner:
             finished_at=self._clock.now(),
             reason=reason,
             problem=problem,
+            missed=missed,
+            since=since,
             record={},
         )
+        self._keep_short(task, run_id, "skipped")
         self._emit(
             "schedule.run.completed",
             task,
@@ -383,8 +401,16 @@ class ScheduleRunner:
             reason=reason,
             scheduled_for=due_at,
             problem=problem,
+            missed=missed or None,
         )
         return run_id
+
+    def _keep_short(self, task: dict[str, Any], run_id: str, status: str) -> None:
+        """A run is over: a task that runs every few seconds does not grow without end."""
+        if status == "skipped":
+            self._repo.fold_skip(run_id)
+        limited = (task.get("tool") or {}).get("max_per_day")
+        self._repo.prune(task["id"], self._today() if limited else None)
 
     # -- runs ------------------------------------------------------------------
 
@@ -476,9 +502,11 @@ class ScheduleRunner:
         trigger: str,
         scheduled_for: float | None,
         late: bool = False,
+        missed: int = 0,
     ) -> str:
         run_id = self._services.ctx.ids.new("run")
         started = self._clock.now()
+        since = task["next_run_at"] if missed else None
         if trigger == "schedule":
             unchanged, fingerprint = self._unchanged(task)
             if fingerprint is not None:
@@ -491,6 +519,8 @@ class ScheduleRunner:
                     trigger=trigger,
                     scheduled_for=scheduled_for,
                     started_at=started,
+                    missed=missed,
+                    since=since,
                 )
                 self._finish(task, run_id, "skipped", reason=unchanged, quiet=True)
                 return run_id
@@ -501,6 +531,8 @@ class ScheduleRunner:
             trigger=trigger,
             scheduled_for=scheduled_for,
             started_at=started,
+            missed=missed,
+            since=since,
         )
         if task["kind"] == "reminder":
             text = task["prompt"]
@@ -911,10 +943,12 @@ class ScheduleRunner:
         return payload_text(payload)
 
     def _completed_today(self, task: dict[str, Any]) -> int:
+        return self._repo.completed_since(task["id"], self._today())
+
+    def _today(self) -> float:
         # The Engine's clock, as the runs' started_at, never the wall clock.
         now = datetime.fromtimestamp(self._clock.now())
-        start = now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
-        return self._repo.completed_since(task["id"], start)
+        return now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
 
     def _command_cwd(self, task: dict[str, Any], spec: dict[str, Any]) -> str:
         if spec.get("cwd"):
@@ -1029,7 +1063,7 @@ class ScheduleRunner:
         prompt = task["prompt"]
         if not task.get("use_last_result"):
             return prompt, None
-        for run in self._repo.completed_runs(task["id"], limit=20):
+        for run in self._repo.completed_runs(task["id"]):
             if records.trouble(run["record"] or {}) is None:
                 break
         else:
@@ -1155,6 +1189,7 @@ class ScheduleRunner:
             record=record,
             **fields,
         )
+        self._keep_short(task, run_id, status)
         run = self._repo.run(run_id) or {}
         delivery = records.delivery_of({**run, "record": record}, task, sent)
         self._emit(
@@ -1167,6 +1202,7 @@ class ScheduleRunner:
             reason=run.get("reason"),
             scheduled_for=run.get("scheduled_for"),
             problem=problem,
+            missed=run.get("missed") or None,
             delivery=delivery if delivery != records.NOT_NEEDED else None,
             # A command task that went well (or never tells) is not announced (#50).
             quiet=quiet,
@@ -1436,6 +1472,8 @@ class ScheduleRunner:
                     )
             if run["status"] in _ENDED:
                 self._redelivered(task, run["id"], set())
+                # They said how it ended: what else went wrong in it, they saw.
+                self._repo.seen(task["id"], run["id"])
         return {"run": self.tasks.run(run["id"])}
 
     # -- following the turn ----------------------------------------------------
@@ -1474,8 +1512,13 @@ class ScheduleRunner:
         elif name == "approval.requested":
             reason = _wanted(payload)
             with self._lock:  # a turn and its subagents ask from their own threads
-                self._asked.setdefault(run_id, {})[str(payload.get("approval_id"))] = reason
-                self._repo.save_run(run_id, status="needs_you", reason=reason)
+                asked = self._asked.setdefault(run_id, {})
+                now = {"status": "needs_you", "reason": reason}
+                if not asked:
+                    self._waiting[run_id] = self._clock.now()
+                    now["waits"] = (self._repo.run(run_id) or run)["waits"] + 1
+                asked[str(payload.get("approval_id"))] = reason
+                self._repo.save_run(run_id, **now)
             self._emit(
                 "schedule.run.needs_you",
                 task,
@@ -1492,6 +1535,7 @@ class ScheduleRunner:
             with self._lock:
                 self._live.pop(session_id, None)
                 self._asked.pop(run_id, None)
+                self._waited(run_id)
             status, reason, summary, content = _TERMINAL[name], None, None, None
             if name == "turn.completed":
                 content = payload.get("content")
@@ -1534,12 +1578,22 @@ class ScheduleRunner:
             if waiting.pop(str(payload.get("approval_id")), None) is None:
                 return
             left = list(waiting.values())
+            if not left:
+                self._waited(run_id)
             if (self._repo.run(run_id) or {}).get("status") == "needs_you":
                 self._repo.save_run(
                     run_id,
                     status="needs_you" if left else "running",
                     reason=left[-1] if left else None,
                 )
+
+    def _waited(self, run_id: str) -> None:
+        """A run waits for no permission any more: how long it did is added to its own."""
+        since = self._waiting.pop(run_id, None)
+        run = self._repo.run(run_id) if since is not None else None
+        if run is not None:
+            waited = run["waited_s"] + self._clock.now() - since
+            self._repo.save_run(run_id, waited_s=round(waited, 3))
 
     def _queued_run_started(self, session_id: str, payload: dict[str, Any]) -> None:
         """A «Repetir aquí» run that waited in the queue: its turn began.
@@ -1614,6 +1668,7 @@ class ScheduleRunner:
         return {
             "task": self.tasks.view(task),
             "runs": self.tasks.runs(task["id"], limit=20),
+            "stats": self.tasks.stats(task["id"]),
             "timezone": self.tasks.time_zone(),
         }
 
@@ -1667,7 +1722,21 @@ class ScheduleRunner:
         limit = params.get("limit", 50)
         if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 200:
             raise EngineProtocolError(INVALID_PARAMS, "Param 'limit' must be an int in 1..200.")
-        return {"runs": self.tasks.runs(task["id"], limit=limit)}
+        runs, following = self.tasks.page(task["id"], limit, _place(params.get("cursor")))
+        return {"runs": runs, "next_cursor": _cursor(following) if following else None}
+
+    def seen(self, params: dict[str, Any]) -> dict[str, Any]:
+        """The owner was shown how a task's runs ended (all of them, or one): only then may
+        a problem leave its history. Asking for the runs is not seeing them."""
+        run_id = params.get("run_id")
+        if run_id is not None:
+            run, task, _ = self._chosen({"run_id": run_id})
+            run_id = run["id"]
+        else:
+            task = self._task(params.get("task_id"))
+        if self._repo.seen(task["id"], run_id):
+            self._changed(task["id"], "seen")
+        return {"task": self.tasks.view(task)}
 
     def run_get(self, params: dict[str, Any]) -> dict[str, Any]:
         """One run with the whole of what it made (its row only has a summary)."""
@@ -1704,8 +1773,13 @@ class ScheduleRunner:
         if task_id is None and isinstance(session_id, str) and session_id:
             run = self._repo.run_for_session(session_id)
             if run is None:
+                # Its run may be too old to be in the history: the conversation still says
+                # whose it is.
+                record = self._services.ctx.session_repo.get(session_id)
+                run = record.brief if record and record.lineage_kind == "schedule" else None
+            task_id = (run or {}).get("task_id")
+            if not task_id:
                 raise NotFoundError(f"Session {session_id} is not a scheduled run.")
-            task_id = run["task_id"]
         task = self._task(task_id)
         try:
             updated = self.tasks.add_grant(task["id"], capability, target, rule_id)
@@ -1713,6 +1787,21 @@ class ScheduleRunner:
             raise EngineProtocolError(INVALID_PARAMS, str(exc)) from None
         self._changed(task["id"], "updated")
         return {"task": updated}
+
+
+def _cursor(place: tuple[float, int]) -> str:
+    return base64.urlsafe_b64encode(json.dumps(place).encode("ascii")).decode("ascii")
+
+
+def _place(cursor: Any) -> tuple[float, int] | None:
+    """Where a page of a task's history begins: a cursor is one `_cursor` gave."""
+    if cursor is None:
+        return None
+    try:
+        at, number = json.loads(base64.urlsafe_b64decode(str(cursor).encode("ascii")))
+        return float(at), int(number) % 2**63
+    except (ValueError, TypeError, OverflowError):
+        raise EngineProtocolError(INVALID_PARAMS, "Param 'cursor' is not valid.") from None
 
 
 #: A watched folder is fingerprinted by at most this many entries.

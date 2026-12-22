@@ -134,7 +134,6 @@ def test_a_run_that_waits_is_not_hidden_by_the_ones_skipped_since(server) -> Non
     for at in range(22):
         server._schedule.tick(_due(server, task["id"]) + at)
     found = _ok(_call(server, "schedule.get", {"task_id": task["id"]}))
-    assert "run_asks" not in [run["id"] for run in found["runs"]]
     [listed] = _ok(_call(server, "schedule.list"))["tasks"]
     for shown in (found["task"], listed):
         assert (shown["last_run"]["status"], shown["last_run"]["reason"]) == (

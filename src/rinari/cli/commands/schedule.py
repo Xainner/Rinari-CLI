@@ -193,6 +193,11 @@ def schedule_runs(
             when = _when(run["started_at"] or run["scheduled_for"])
             detail = run["reason"] or (run["summary"] or "").splitlines()[0:1]
             text = detail if isinstance(detail, str) else " ".join(detail)
+            if run["times"] > 1:
+                text += f" ({run['times']} times since {_when(run['since'])})"
+            # Beside its own time: the ones before it that nothing was open to run.
+            if earlier := run["missed"] - (run["reason"] == "missed"):
+                text += f" ({earlier} earlier missed)"
             # What it did and where it got to are two things: said when it did not.
             lost = run["delivery"] in ("failed", "unknown", "pending")
             delivery = f" · delivery {run['delivery']}" if lost else ""

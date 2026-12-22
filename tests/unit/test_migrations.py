@@ -855,6 +855,9 @@ def test_scheduled_runs_from_before_say_which_ends_were_a_problem(db, tmp_path):
     # What each run said stays as it was, and what it did not write down is not known (0089).
     assert {run_id: (run["status"], run["reason"]) for run_id, run in runs.items()} == ends
     assert all(run["record"] is None for run in runs.values())
+    # Nobody knows whether the owner saw them, and only the one skipped as missed was.
+    assert not any(run["unseen"] for run in runs.values())
+    assert {run_id for run_id, run in runs.items() if run["missed"]} == {"run_late"}
 
 
 def test_a_task_saved_as_on_without_a_next_date_is_off(db, tmp_path):

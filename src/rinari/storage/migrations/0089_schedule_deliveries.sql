@@ -40,3 +40,19 @@ CREATE INDEX idx_scheduled_deliveries_task ON scheduled_deliveries(task_id, stat
 -- A task whose runs go on from the last one: each is given, as data, what the last
 -- that went well made. Off for every task there was.
 ALTER TABLE scheduled_tasks ADD COLUMN use_last_result INTEGER NOT NULL DEFAULT 0;
+
+-- The history of a short interval stays short and still says all that happened. times:
+-- how many times in a row it was skipped for the same reason (one row, the last of
+-- them) and since: when the first was for. missed: how many of the task's times had
+-- passed with nothing open to run them. waits and waited_s: how often and how long it
+-- waited for a permission. unseen: it ended in a problem the owner was not shown yet,
+-- so it is not dropped. A run from before says none of it, but for one that was skipped
+-- as missed: that one time was.
+ALTER TABLE scheduled_runs ADD COLUMN times INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE scheduled_runs ADD COLUMN since REAL;
+ALTER TABLE scheduled_runs ADD COLUMN missed INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE scheduled_runs ADD COLUMN waits INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE scheduled_runs ADD COLUMN waited_s REAL NOT NULL DEFAULT 0;
+ALTER TABLE scheduled_runs ADD COLUMN unseen INTEGER NOT NULL DEFAULT 0;
+
+UPDATE scheduled_runs SET missed = 1 WHERE status = 'skipped' AND reason = 'missed';

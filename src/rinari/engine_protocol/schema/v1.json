@@ -45,6 +45,7 @@
     "scheduledPhase",
     "scheduledFile",
     "scheduledDelivery",
+    "scheduleStats",
     "browserTarget",
     "browserContext",
     "browserControl",
@@ -705,6 +706,7 @@
         "schedule.run_now",
         "schedule.grant",
         "schedule.rehearse",
+        "schedule.seen",
         "schedule.preview",
         "schedule.run.get",
         "schedule.delivery.retry",
@@ -3142,6 +3144,10 @@
           "type": "boolean",
           "description": "schedule_continuity_v1: each run is given, as data and at most 4000 characters, what the last one that went well made. Only for a task that runs a turn (kind agent, or on_result agent); false in the rest."
         },
+        "unseen_problems": {
+          "type": "integer",
+          "description": "schedule_history_v1: how many of its runs ended in a problem the owner was not shown yet (schedule.seen)."
+        },
         "last_run": {
           "anyOf": [
             {
@@ -3308,6 +3314,33 @@
         "problem": {
           "type": "boolean",
           "description": "schedule_delivery_v1: its end is something the owner has to hear of, also from a task that tells only problems. A completed run whose result was not delivered is one."
+        },
+        "unseen": {
+          "type": "boolean",
+          "description": "schedule_history_v1: it ended in a problem and no client said yet that the owner saw it (schedule.seen). It stays in the history until then."
+        },
+        "times": {
+          "type": "integer",
+          "description": "schedule_history_v1: how many times in a row it was skipped for this reason: they are one run, the last of them. 1 in any other."
+        },
+        "missed": {
+          "type": "integer",
+          "description": "schedule_history_v1: how many of its task's times had passed with nothing open to run them, this one too when its reason is missed. At most 1000 are counted."
+        },
+        "since": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "schedule_history_v1: when the first of those times was, or the first of the times it was skipped. Null when there was only this one."
+        },
+        "waits": {
+          "type": "integer",
+          "description": "schedule_history_v1: how often it waited for a permission."
+        },
+        "waited_s": {
+          "type": "number",
+          "description": "schedule_history_v1: for how long, in all."
         },
         "phases": {
           "type": "array",
@@ -3567,6 +3600,120 @@
             "number",
             "null"
           ]
+        }
+      }
+    },
+    "scheduleStats": {
+      "type": "object",
+      "description": "schedule_history_v1: how a task's last runs went, 200 at most (schedule.get, as stats). Numbers only.",
+      "required": [
+        "since",
+        "completed",
+        "failed",
+        "blocked",
+        "cancelled",
+        "missed",
+        "overlaps",
+        "skipped_other",
+        "waits",
+        "deliveries"
+      ],
+      "properties": {
+        "since": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "The first time these runs were for. Null without runs."
+        },
+        "completed": {
+          "type": "integer"
+        },
+        "failed": {
+          "type": "integer"
+        },
+        "blocked": {
+          "type": "integer"
+        },
+        "cancelled": {
+          "type": "integer"
+        },
+        "missed": {
+          "type": "integer",
+          "description": "Times that passed with nothing open to run them."
+        },
+        "overlaps": {
+          "type": "integer",
+          "description": "Times skipped because the run before was still in progress."
+        },
+        "skipped_other": {
+          "type": "integer",
+          "description": "Times skipped for anything else: nothing new, no changes, the limit of the day."
+        },
+        "waits": {
+          "type": "integer",
+          "description": "How often its runs waited for a permission."
+        },
+        "waited_s": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "For how long, in all."
+        },
+        "delay_avg_s": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "How late its own runs began."
+        },
+        "delay_max_s": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "duration_avg_s": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "How long its runs took, their waits included."
+        },
+        "duration_max_s": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "deliveries": {
+          "type": "object",
+          "description": "Of every run it keeps: how many are in each state, and how many were tried more than once.",
+          "required": [
+            "pending",
+            "delivered",
+            "failed",
+            "unknown",
+            "repeated"
+          ],
+          "properties": {
+            "pending": {
+              "type": "integer"
+            },
+            "delivered": {
+              "type": "integer"
+            },
+            "failed": {
+              "type": "integer"
+            },
+            "unknown": {
+              "type": "integer"
+            },
+            "repeated": {
+              "type": "integer"
+            }
+          }
         }
       }
     },

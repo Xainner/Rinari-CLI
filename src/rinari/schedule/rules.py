@@ -211,6 +211,17 @@ def next_run(schedule: Schedule, after: float, planned: float | None = None) -> 
     return None  # unreachable for valid daily/weekly schedules
 
 
+def times_before(schedule: Schedule, first: float, until: float, most: int = 1000) -> int:
+    """How many times a schedule came round from `first`, one of them, up to `until`, which
+    is not counted. Never says more than `most`: by then the number tells nothing new."""
+    if schedule.kind == "interval":
+        return min(most, round((until - first) / schedule.seconds))
+    count, due = 0, first
+    while due is not None and due < until and count < most:
+        count, due = count + 1, next_run(schedule, due)
+    return count
+
+
 def upcoming(schedule: Schedule, first: float, now: float, count: int) -> list[float]:
     """A task's next `count` times: `first`, the one it waits for (it may have passed, if
     nothing was open to run it), and the ones after it that are still ahead."""

@@ -24,6 +24,7 @@ from rinari.schedule.rules import (
     parse_schedule,
     resolve_after,
     time_zone,
+    times_before,
     upcoming,
     wall_clock,
 )
@@ -470,6 +471,7 @@ class ScheduleService:
             "description": describe(schedule),
             "next_run_at": upcoming_at,
             "next_runs": self._next_runs(schedule, upcoming_at),
+            "unseen_problems": self._repo.unseen(task["id"]),
             **{name: told[run["id"]] if run else None for name, run in runs.items()},
         }
 
@@ -501,6 +503,17 @@ class ScheduleService:
     def runs(self, task_id: str, limit: int = 50) -> list[dict[str, Any]]:
         """A task's runs as clients read them, the newest first."""
         return self._runs(self._repo.get(task_id), self._repo.runs(task_id, limit=limit))
+
+    def page(
+        self, task_id: str, limit: int, after: tuple[float, int] | None
+    ) -> tuple[list[dict[str, Any]], tuple[float, int] | None]:
+        """The same in parts: from `after` on, and where the next part begins."""
+        runs, following = self._repo.page(task_id, limit, after)
+        return self._runs(self._repo.get(task_id), runs), following
+
+    def stats(self, task_id: str | None = None) -> dict[str, Any]:
+        """How the last runs went (a task's, or every task's), in numbers."""
+        return self._repo.stats(task_id)
 
     def run(self, run_id: str) -> dict[str, Any]:
         run = self._repo.run(run_id)
@@ -612,6 +625,10 @@ class ScheduleService:
     @staticmethod
     def _schedule(task: dict[str, Any]) -> Schedule:
         return parse_schedule(task["schedule"], stored=True)
+
+    def passed(self, task: dict[str, Any], until: float) -> int:
+        """How many of a due task's times nothing was open to run, before the one at `until`."""
+        return times_before(self._schedule(task), task["next_run_at"], until)
 
     def last_due(self, task: dict[str, Any], now: float) -> float:
         """The last time a due task had to run: how late it is counts from it."""

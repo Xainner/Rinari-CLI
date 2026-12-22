@@ -357,6 +357,7 @@ def test_a_run_that_waited_too_long_in_a_lost_queue_is_told_as_a_problem(server)
     server._schedule.tick(now)
     run = _run(server, "run_waiting")
     assert (run["status"], run["reason"], run["problem"]) == ("skipped", "missed", True)
+    assert (run["missed"], run["unseen"]) == (1, True)
     [told] = [e for e in server.drain_events() if e["event"] == "schedule.run.completed"]
     assert told["payload"]["problem"] is True and "quiet" not in told["payload"]
 

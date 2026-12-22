@@ -667,7 +667,9 @@ def test_after_a_weekend_off_the_run_of_this_morning_still_runs(server, monkeypa
     )
     today = task["next_run_at"] + 3 * 86400
     server._schedule.tick(today + 3600)
-    assert started == [{"trigger": "schedule", "scheduled_for": today, "late": True}]
+    [how] = started
+    assert (how["trigger"], how["scheduled_for"], how["late"]) == ("schedule", today, True)
+    assert how["missed"] == 3  # the days before, that this one run stands for
     assert server._services.schedules.get(task["id"])["next_run_at"] == today + 86400
 
 

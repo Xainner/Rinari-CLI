@@ -555,6 +555,13 @@ CAPABILITIES: dict[str, bool] = {
     # schedule.preview gives the times of a schedule before it is saved.
     # schedule.run_now always runs and moves nothing.
     "schedule_times_v1": True,
+    # A task's history stays short and says all of it: times skipped in a row for
+    # the same reason are one run (`times`, `since`), one after a gap says how many
+    # it `missed`, and past the last 200 only the runs that may still be needed are
+    # kept. A problem (`unseen`, `unseen_problems` on the task) is, until a client
+    # says with schedule.seen that the owner was shown it. schedule.runs goes back
+    # with `cursor`; schedule.get gives how the last ones went, in numbers (`stats`).
+    "schedule_history_v1": True,
 }
 
 

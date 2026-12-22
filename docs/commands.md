@@ -1275,6 +1275,26 @@ It answers the run as it is by then: `running`, `queued` (its conversation is
 busy), `completed` (a reminder) or `failed` with its `reason`; with one in progress
 it is refused (`SCHEDULE_RUN_ACTIVE`). `schedule.rehearse` is not a run: it reads
 with the first tool of a rule and sends nothing.
+The history of a task (`schedule_history_v1`, 0.4.6). Its times skipped one after
+the other for the same reason, when that is no problem (nothing new, the run before
+still in progress), are one run, the last of them: `times` says how many and `since`
+from when. A run that comes after times that passed with nothing open to run them
+says how many in `missed` (its event too), a run skipped as `missed` counting itself.
+`waits` and `waited_s` are how often and how long it waited for a permission. The
+last 200 runs of a task are kept. Of the older ones, those in progress, those that
+ended in a problem the owner has not seen (`unseen`), those with a result still on
+its way, the last that did something and the last 20 that went well; the rest go,
+with the result they kept. Reading the runs is not seeing them: `schedule.seen
+{task_id}` (or `{run_id}`, for one) → `{task}` is a client saying that the owner was
+shown how they ended. Until then the task counts them in `unseen_problems`, and
+`schedule.changed` with `change: "seen"` tells the other clients. A run from before
+0.4.6 reads `unseen: false`. `schedule.runs {task_id, limit?, cursor?}` → `{runs,
+next_cursor}` goes back to the first one there is (`next_cursor` null at the end). A
+result kept beside its run goes when the conversation it was made in is deleted.
+`schedule.get` gives in `stats` how the last 200 went, in numbers only: how each
+ended, `missed`, `overlaps`, `skipped_other`, the delay they really began with, how
+long they took and waited for a permission, and how many `deliveries` are pending,
+failed, unknown or `repeated` (tried more than once).
 Rinari Agency audit (`agency_audit_v1`, 2026-10-21). A chain of work stops
 at 8 hops (D-31; 5 mentions per message, 20 deliveries per chain). Whatever
 stops it (`too_many_hops`, `too_many_mentions`, `too_many_deliveries`,
@@ -3309,7 +3329,9 @@ that was skipped only when there was no other), and why a task that is off does
 not run when nobody paused it (its time passed, or its schedule has no date);
 `enable` refuses those. `runs` says
 beside each run when its result did not get where it had to go (`delivery
-failed`) or it is not known (`delivery unknown`).
+failed`) or it is not known (`delivery unknown`), how many times in a row it was
+skipped for the same reason, and how many of its times had passed with nothing open
+to run them. How a task's runs go, in numbers: `rinari metrics schedules`.
 Tasks run in the desktop app's Engine (open or in the system tray), not in
 this command. `--allow` approves a capability in advance for every run;
 anything else a run needs asks in the app. Days of `--weekly` are 0 (Monday)
@@ -3590,7 +3612,13 @@ metrics agents
 metrics cost
 metrics latency
 metrics success
+metrics schedules
 ```
+
+`schedules` is of the last runs of each scheduled task, by its id: how they ended,
+the delay they really began with, missed times, overlaps, how long they took and
+waited for a permission, and the deliveries that are pending, failed, unknown or
+were tried again. No name, prompt or result.
 
 Examples:
 
