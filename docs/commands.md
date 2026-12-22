@@ -1281,10 +1281,12 @@ still in progress), are one run, the last of them: `times` says how many and `si
 from when. A run that comes after times that passed with nothing open to run them
 says how many in `missed` (its event too), a run skipped as `missed` counting itself.
 `waits` and `waited_s` are how often and how long it waited for a permission. The
-last 200 runs of a task are kept. Of the older ones, those in progress, those that
-ended in a problem the owner has not seen (`unseen`), those with a result still on
+last 200 runs of a task are kept. Of the older ones, those in progress, the last 200
+that ended in a problem the owner has not seen (`unseen`), those with a result still on
 its way, the last that did something and the last 20 that went well; the rest go,
-with the result they kept. Reading the runs is not seeing them: `schedule.seen
+with the result they kept. The whole result of the last 10 runs that ended in a
+problem is kept; of an older one without destinations, its start and its end (its
+`result` says `cut`). Reading the runs is not seeing them: `schedule.seen
 {task_id}` (or `{run_id}`, for one) → `{task}` is a client saying that the owner was
 shown how they ended. A reminder told late, because nothing was open at its time, is
 no problem and reads `unseen: true` too, so a client that starts slowly can still show

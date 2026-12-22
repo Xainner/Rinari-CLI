@@ -10,6 +10,7 @@ import pytest
 from rinari.cli import agent_runtime
 from rinari.engine_protocol import schedule as engine
 from rinari.shared.errors import CancelledError
+from rinari.storage.repositories import schedules as history
 from tests.unit.test_schedule_here import (  # noqa: F401  (fixtures)
     FakeModel,
     _call,
@@ -97,3 +98,28 @@ def test_a_reminder_told_late_stays_to_be_shown_until_seen(server) -> None:
     ] == 0
     _ok(_call(server, "schedule.seen", {"run_id": run_id}))
     assert repo.run(run_id)["unseen"] is False
+
+
+def test_a_task_that_always_fails_does_not_grow_without_end(server, monkeypatch) -> None:
+    said = "start\n" + "line of a verbose build that fails\n" * 600 + "the error"
+    monkeypatch.setattr(history, "KEEP_RUNS", 8)
+    monkeypatch.setattr(history, "FULL_PROBLEMS", 3, raising=False)
+    repo = server._services.ctx.schedule_repo
+    command = {"command": "make"}
+    task = _ok(
+        _call(server, "schedule.create", {"task": _task(kind="command", command=command)})
+    )["task"]
+    monkeypatch.setattr(
+        engine, "run_scheduled_command",
+        lambda spec, cwd: {"exit_code": 1, "output": said, "error": None, "duration_s": 0.1},
+    )
+    for _ in range(30):
+        _call(server, "schedule.run_now", {"task_id": task["id"]})
+        _wait(lambda: repo.active_run(task["id"]) is None)
+
+    runs = repo.runs(task["id"], limit=100)
+    assert len(runs) <= 2 * 8 and all(run["unseen"] for run in runs)
+    kept = [repo.result(run["id"]) for run in runs]
+    assert all("the error" in item["text"] for item in kept)
+    assert all(len(item["text"]) > 10_000 for item in kept[:3])
+    assert all(item["cut"] and len(item["text"]) < 2100 for item in kept[3:])

@@ -73,6 +73,10 @@ _RUN_DEFAULTS = {
 KEEP_RUNS = 200
 #: How many of the last runs that went well a task may go on from.
 GOOD_RUNS = 20
+# Problems whose result is kept whole; an older one keeps its start and its end.
+FULL_PROBLEMS = 10
+EXTRACT_HEAD, EXTRACT_TAIL = 500, 1500
+_GAP = "\n[...]\n"
 #: The most that is dropped at once: a history from before goes little by little.
 _DROP = 500
 #: Where a run goes in its task's history: when it began, or was to begin. One started by
@@ -440,14 +444,15 @@ class ScheduleRepository:
     def prune(self, task_id: str, counted_from: float | None = None) -> None:
         """Drop the runs of a task past its last `KEEP_RUNS`, with what they made.
 
-        Never one in progress, one whose problem the owner has not seen (of one from before
-        0.4.6 it is not known), one whose result is still on its way, the last that did
+        Never one in progress, one of the last `KEEP_RUNS` whose problem the owner has not seen
+        (of one from before 0.4.6 it is not known), one whose result is still on its way, the last that did
         something, the last ones that went well (the next may go on from them) or, from
         `counted_from` on, the ones that count for the limit of a day. The last as they were
         made: a clock set back changes nothing."""
         rows = self._db.query(
             f"SELECT id FROM scheduled_runs WHERE task_id = ? AND NOT {_ACTIVE} "
-            "AND COALESCE(unseen, problem) = 0 "
+            "AND id NOT IN (SELECT id FROM scheduled_runs WHERE task_id = ? "
+            "AND COALESCE(unseen, problem) = 1 ORDER BY rowid DESC LIMIT ?) "
             "AND NOT (status = 'completed' AND trigger = 'schedule' "
             "AND COALESCE(started_at, 0) >= ?) "
             "AND NOT EXISTS (SELECT 1 FROM scheduled_deliveries "
@@ -461,6 +466,8 @@ class ScheduleRepository:
             "ORDER BY finished_at DESC, rowid DESC LIMIT ?) ORDER BY rowid LIMIT ?",
             (
                 task_id,
+                task_id,
+                KEEP_RUNS,
                 9e15 if counted_from is None else counted_from,
                 task_id,
                 KEEP_RUNS,
@@ -472,6 +479,28 @@ class ScheduleRepository:
         )
         if rows:
             self._drop([row["id"] for row in rows])
+        self._shorten(task_id)
+
+    def _shorten(self, task_id: str) -> None:
+        """A task that keeps failing says much the same each time: past the last few, the
+        start and the end of it. Not of one with a destination, which may be sent again."""
+        self._db.execute(
+            "UPDATE scheduled_results SET cut = 1, "
+            "text = substr(text, 1, ?) || ? || substr(text, -?) "
+            "WHERE LENGTH(text) > ? AND run_id IN (SELECT id FROM scheduled_runs "
+            f"WHERE task_id = ? AND problem = 1 AND NOT {_ACTIVE} "
+            "ORDER BY rowid DESC LIMIT -1 OFFSET ?) "
+            "AND NOT EXISTS (SELECT 1 FROM scheduled_deliveries "
+            "WHERE run_id = scheduled_results.run_id)",
+            (
+                EXTRACT_HEAD,
+                _GAP,
+                EXTRACT_TAIL,
+                EXTRACT_HEAD + len(_GAP) + EXTRACT_TAIL,
+                task_id,
+                FULL_PROBLEMS,
+            ),
+        )
 
     def _drop(self, run_ids: list[str]) -> None:
         these = f"({', '.join('?' for _ in run_ids)})"
