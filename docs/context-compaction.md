@@ -102,7 +102,9 @@ behind it (`context/keep.py`):
   request; a note is rewritten once per change and records the digest of what it now
   carries. The exports (`session.review.export`, `rinari session export`) apply the
   same filter to the stored notes, so a memory shown in one turn and forgotten later
-  does not leave the Engine either; the stored messages are not rewritten.
+  does not leave the Engine either; the stored messages are not rewritten. The turn a
+  forgotten fact came from is left out of the next requests and of every export
+  (`harness.md` §73, «What was forgotten»).
 - Active skills. Every active skill's procedure is in the request, in its current
   version: when trimming, compaction or a new version leaves it missing, a harness
   note sends it again once. A delivery is recognized by the digest of the procedure as

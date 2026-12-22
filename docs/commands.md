@@ -3517,6 +3517,8 @@ rinari export profile workspace
 
 Secrets are not exported by default.
 
+A session leaves without the turns that a forgotten memory came from.
+
 Secret references may optionally be exported, never secret values unless a separate explicitly privileged mechanism exists.
 
 ---
