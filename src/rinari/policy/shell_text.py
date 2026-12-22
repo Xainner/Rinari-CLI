@@ -101,6 +101,12 @@ def program_at(given: list[str], at: int = 0) -> int:
 Feed = tuple[list["Run"], int, int] | None
 
 
+class ListItem(str):
+    """A word that goes on with the list before it: `b` in `Copy-Item a, b c`."""
+
+    __slots__ = ()
+
+
 class Run:
     """A command while its line is read, or a group of them: `(a; b) > c`."""
 
@@ -291,8 +297,14 @@ _REDIRECT = re.compile(
 _ASSIGNED = re.compile(r"[A-Za-z_]\w*(?:\[[^\]]*\])?\+?=")
 _BRACES = re.compile(r"\{[^{}]*(?:,|\.\.)[^{}]*\}")
 _FUNCTION = re.compile(r"\([ \t\n]*\)")
-_TAG = re.compile(r"(?:\\[\s\S]|'[^']*'|\"[^\"]*\"|[^\s;&|<>()'\"\\])+")
-_TAG_QUOTES = re.compile(r"'([^']*)'|\"([^\"]*)\"|\\([\s\S])")
+_TAG = re.compile(
+    r"(?:\\[\s\S]|\$'(?:[^'\\]|\\[\s\S])*'|'[^']*'|\"[^\"]*\"|\$(?!')|[^\s;&|<>()'\"\\$])+"
+)
+_TAG_QUOTES = re.compile(r"\$'((?:[^'\\]|\\[\s\S])*)'|'([^']*)'|\$?\"([^\"]*)\"|\\([\s\S])")
+# An operator in two lines, as `<\` and then `<`: this takes it for two.
+_IN_TWO_LINES = re.compile(
+    r"<\\\n[<>&(]|>\\\n[>|&(]|&\\\n[&>]|\|\\\n[|&]|;\\\n[;&]|\$\\\n[\w({\[\"']"
+)
 _PARENTHESES = re.compile(r"\\[\s\S]|'[^']*'|\"(?:[^\"\\]|\\[\s\S])*\"|[()]")
 _BACKTICKS = re.compile(r"`((?:[^`\\]|\\[\s\S])*)`")
 _ANSI_QUOTE = re.compile(r"((?:[^'\\]|\\[\s\S])*)'")
@@ -333,6 +345,11 @@ class _Text:
 class _Posix(Reader):
     def __init__(self, text: str, nested: int = 0) -> None:
         super().__init__(text.replace("\r", ""), nested)
+        self.closed = _IN_TWO_LINES.search(self.text) is None
+        # The `<<EOF` whose text is still to come: the tag, whether it has
+        # quotes, whether it is `<<-`, and what reads it.
+        self._waiting: list[tuple[str, bool, bool, list[Run]]] = []
+        self._places = 0  # the `$(...)` that are open
         self._never_close: set[tuple[str, bool, bool]] = set()
         self._closings: dict[int, int] = {}
 
@@ -348,7 +365,6 @@ class _Posix(Reader):
         first = len(self.runs)  # of the pipe being read
         run = Run(feed)
         patterns = False  # those of `case x in`, up to their `)`
-        documents: list[tuple[str, bool, bool, list[Run]]] = []
         while self.at < len(text):
             char = text[self.at]
             if blank := _BLANK.match(text, self.at):
@@ -360,7 +376,7 @@ class _Posix(Reader):
             redirect = _REDIRECT.match(text, self.at)
             if redirect and not (redirect[0] in "<>" and text.startswith("(", redirect.end())):
                 self.at = redirect.end()
-                self._redirect(run, redirect, documents)
+                self._redirect(run, redirect)
                 continue
             if separator := _SEPARATOR.match(text, self.at):
                 self.at = separator.end()
@@ -377,7 +393,7 @@ class _Posix(Reader):
                         else feed
                     )
                 if line:
-                    self._documents(documents)
+                    self._documents()
                 elif separator[0][0] == ";" and len(separator[0]) > 1:
                     patterns = bool(opened) and opened[-1][0] == "esac"
                     run.words = ["case"] if patterns else []
@@ -474,12 +490,22 @@ class _Posix(Reader):
         self.comments.append(self.text[self.at : end])
         self.at = end
 
-    def _redirect(
-        self,
-        run: Run,
-        redirect: re.Match[str],
-        documents: list[tuple[str, bool, bool, list[Run]]],
-    ) -> None:
+    def _place(self, closes: str) -> int:
+        """Commands in a place of their own, as `$(...)`: where they begin."""
+        first, line = len(self.runs), self._waiting
+        self._waiting = []
+        if self._enter():
+            self._places += 1
+            self._commands(closes)
+            self._places -= 1
+            self.nested -= 1
+        # A `<<EOF` in it has its text there. bash complains when it does not,
+        # and looks for it after the line.
+        self.closed = self.closed and not self._waiting
+        self._waiting += line
+        return first
+
+    def _redirect(self, run: Run, redirect: re.Match[str]) -> None:
         text, how = self.text, redirect["how"] or ">"
         runs = [run] if run.first is None else self.runs[run.first :]
         if blank := _BLANK.match(text, self.at):
@@ -488,8 +514,8 @@ class _Posix(Reader):
             if tag := _TAG.match(text, self.at):
                 self.at = tag.end()
                 written = tag[0].replace("\\\n", "")
-                said = _TAG_QUOTES.sub(lambda q: q[1] or q[2] or q[3] or "", written)
-                documents.append((said, said != written, how == "<<-", runs))
+                said = _TAG_QUOTES.sub(_unquoted, written)
+                self._waiting.append((said, said != written, how == "<<-", runs))
             return
         if how in (">", ">>", ">|") and text.startswith(">(", self.at):
             self.at += 2
@@ -514,11 +540,13 @@ class _Posix(Reader):
         ):
             self.write(name, runs if redirect["stream"] in (None, "1") else ())
 
-    def _documents(self, waiting: list[tuple[str, bool, bool, list[Run]]]) -> None:
+    def _documents(self) -> None:
         """The texts of `<<EOF` begin after the line that asks for them."""
+        waiting, self._waiting = self._waiting, []
         for tag, quoted, tabs, runs in waiting:
             end = self._document_end(tag, quoted, tabs)
             if end is None:
+                self.closed = False
                 break  # those lines are read as commands
             body = self.text[self.at : end.start()]
             self.at = end.end()
@@ -529,7 +557,6 @@ class _Posix(Reader):
             said = body if quoted else self._expanded(body)
             for each in runs:
                 each.stdin.append(said)
-        waiting.clear()
 
     def _document_end(self, tag: str, quoted: bool, tabs: bool) -> re.Match[str] | None:
         """The line that closes it: just its tag. When there is none, one that
@@ -542,10 +569,12 @@ class _Posix(Reader):
             return None  # no one writes one so long, and it is slow to look for
         joined = r"(?:\\\n)*" if joins else ""
         tag_ = joined.join(map(re.escape, tag)) + joined
-        exact = rf"^\t*{tag_}$" if tabs else rf"^{tag_}$"
+        exact = rf"^\t*{tag_}" if tabs else rf"^{tag_}"
+        exact += r"(?=\)|$)" if self._places else "$"  # `EOF)` closes both
         for line in (exact, rf"^[ \t]*{tag_}[ \t]*(?=\)|$)"):
             for end in re.compile(line, re.MULTILINE).finditer(self.text, self.at):
                 if not joins or self._begins(end.start(), "\t" if tabs else ""):
+                    self.closed = self.closed and line is exact
                     return end
         self._never_close.add((tag, quoted, tabs))
         return None
@@ -697,11 +726,7 @@ class _Posix(Reader):
             self.at = end
             word.add(text[start:end])
         elif after == "(" or (after == "{" and re.match(r"[\s|]", text[self.at : self.at + 1])):
-            first = len(self.runs)
-            if self._enter():
-                self._commands(")" if after == "(" else "}")
-                self.nested -= 1
-            word.add(self._given(first))
+            word.add(self._given(self._place(")" if after == "(" else "}")))
         elif after and after in "{[":
             if self._enter():
                 self._parameter("}" if after == "{" else "]")
@@ -758,10 +783,7 @@ class _Posix(Reader):
 
     def _process(self, kind: str, run: Run) -> str:
         """`<(...)`, `>(...)`: a file that is what other commands do."""
-        first = len(self.runs)
-        if self._enter():
-            self._commands(")")
-            self.nested -= 1
+        first = self._place(")")
         if kind == ">":
             self.plain = False
             self.sinks.append((self.runs[first:], run))
@@ -808,6 +830,13 @@ class _Posix(Reader):
             else:
                 self._word(run)
         self.closed = False
+
+
+def _unquoted(quoted: re.Match[str]) -> str:
+    """What is in quotes in the tag of a `<<'EOF'`."""
+    if quoted[1] is not None:
+        return _ANSI_ESCAPE.sub(_ansi, quoted[1])
+    return quoted[2] or quoted[3] or quoted[4] or ""
 
 
 def _ansi(found: re.Match[str]) -> str:
@@ -971,7 +1000,7 @@ class _PowerShell(Reader):
 
     def _command(self, run: Run) -> None:
         """The words of a command."""
-        text = self.text
+        text, listed = self.text, False
         while True:
             self._skip()
             char = text[self.at : self.at + 1]
@@ -980,13 +1009,18 @@ class _PowerShell(Reader):
             if char == ",":  # the items of a list go apart
                 self.at += 1
                 self._skip(lines=True)
+                listed = True
             elif char == "<":
                 self.refused = True
                 self.at += 1
             elif redirect := _PS_REDIRECT.match(text, self.at):
                 self._redirect(run, redirect)
             else:
+                first = len(run.words)
                 self._argument(run)
+                if listed:
+                    run.words[first:] = map(ListItem, run.words[first:])
+                    listed = False
 
     def _value(self, run: Run) -> bool:
         """A value: its texts are the words of `run`. Whether what follows is

@@ -71,6 +71,7 @@ from rinari.policy.mcp_tools import (
     McpToolFacts,
 )
 from rinari.policy.read_only_commands import is_reader, reads_only
+from rinari.policy.shell_text import ListItem
 
 if TYPE_CHECKING:
     from rinari.policy.network import NetworkPolicy
@@ -262,6 +263,8 @@ _IN_A_TEXT = (
 _FORMAT_THIS = re.compile(
     r"[A-Z]:(?:[\\/]?|(?:/(?:[qlcxrd]|(?:[aifnpstv]|fs|l|dax|txf):[^\\/]*))+)", re.IGNORECASE
 )
+# A quote that opens inside a path: `~/"My files"` is not the home folder.
+_OPENS_IN_A_PATH = re.compile(r"(?<=[\\/])[\"'](?=[^\s\"'])")
 _APART = re.compile(r"(?:[;&|\n(){}`\"'!]|::)+")
 _JOINED_TEXT = re.compile(r"\A-[A-Za-z](?=[^-])")
 
@@ -287,7 +290,12 @@ def _wipes(given: Sequence[str]) -> str | None:
 def _named(text: str) -> list[str]:
     """What a text names of the catastrophic list, wherever it is in it."""
     found = [why for pattern, why in _IN_A_TEXT for _ in pattern.finditer(text)]
-    for piece in _APART.split(text):
+
+    def opens(quote: re.Match[str]) -> str:
+        line = text.rfind("\n", 0, quote.start()) + 1
+        return quote[0] if text.count(quote[0], line, quote.start()) % 2 else ""
+
+    for piece in _APART.split(_OPENS_IN_A_PATH.sub(opens, text)):
         given = piece.split()
         seen: set[str] = set()
         for index, word in enumerate(given):
@@ -770,6 +778,8 @@ def _paths(command: Command) -> tuple[list[str], list[str]]:
     ]
     if program not in _COPY_VERBS:
         return arguments, []
+    if command.shell == "powershell" and program in ("cp", "copy", "cpi"):
+        program = "copy-item"
     written = _copy_destination(program, given, arguments)
     return written, [token for token in arguments if token not in written]
 
@@ -809,9 +819,23 @@ def _copy_destination(verb: str, raw: list[str], positional: list[str]) -> list[
             return [token.split("=", 1)[1]]
     if verb == "robocopy":
         return positional[1:2]
-    if verb in ("copy-item", "cpi") and len(positional) >= 2:
-        return [positional[1]]
+    if verb in ("copy-item", "cpi") and (written := _second_argument(raw)):
+        return written
     return positional[-1:]
+
+
+def _second_argument(given: list[str]) -> list[str]:
+    """What `Copy-Item a, b c` is given after its sources, which are one."""
+    found: list[str] = []
+    option = ""
+    for token in given:
+        if re.match(r"-[A-Za-z]", token):
+            option = token[1:].lower()
+            continue
+        if not isinstance(token, ListItem) and not (option and f" {option}" in _NO_PATHS):
+            found.append(token)
+        option = ""
+    return found[1:2]
 
 
 def _local_part(command: str) -> str:

@@ -88,8 +88,14 @@ _BY_NAME = {".ps1": "powershell", ".bat": "cmd", ".cmd": "cmd"}
 # A line that is not understood, taken apart.
 _PIECES = (re.compile(r"[;&|\n]+"), re.compile(r"[;&|\n(){}`\"']+"))
 _WRITTEN = re.compile(r">>?[ \t]*((?:\"[^\"]*\"|'[^']*'|[^\s;&|()<>`\"'])+)")
+# What a batch file does nothing with.
+_NO_COMMAND = re.compile(r"\s*(?:$|:|@?\s*rem\b)", re.IGNORECASE)
 _MAX_DEPTH = 5
-_LOOK_BACK = 20
+# The texts of a file, or of a pipe, that are kept apart.
+_APART = 20
+# How much is read of the scripts of a line, in characters, and what each one
+# costs before its first.
+_MOST, _EACH = 200_000, 100
 
 
 @dataclass(frozen=True, slots=True)
@@ -177,6 +183,7 @@ class _Whole:
     files: dict[str, list[str]] = field(default_factory=dict)
     # The scripts already read: `echo bash | bash` would never end.
     read: set[tuple] = field(default_factory=set)
+    left: int = _MOST
 
 
 def _read(text: str, shell: str, depth: int, stdin: tuple[str, ...], whole: _Whole) -> CommandLine:
@@ -214,6 +221,8 @@ class _Found:
         self._commands: list[Command] = []
         self._reader, self._family, self._shell = reader, family, shell
         self._depth, self._stdin, self._whole = depth, stdin, whole
+        # What each pipe has said so far, and up to which of its commands.
+        self._said: dict[tuple[int, int], tuple[int, list[str]]] = {}
         whole.files.update((_file(text), [text]) for text in reader.pipes)
 
     def line(self) -> CommandLine:
@@ -222,15 +231,11 @@ class _Found:
             for each in inner:
                 each.stdin += run.says()
         if not reader.closed:
-            # Its shell runs nothing of it, or this does not read it well: each
-            # piece of it may be a command.
-            reader.closed = reader.plain = False
-            reader.outputs += [words(name)[0] for name in _WRITTEN.findall(reader.text)]
-            for apart in _PIECES:
-                for piece in dict.fromkeys(apart.split(reader.text)):
-                    self._add(Run(words=words(piece)))
+            self._pieces()
         for run in reader.runs:
             self._add(run)
+        if reader.closed and not self._depth and self._whole.left <= 0:
+            self._pieces()
         return CommandLine(
             _once(self._commands),
             *(
@@ -240,6 +245,20 @@ class _Found:
             closed=reader.closed,
             plain=reader.plain,
         )
+
+    def _pieces(self) -> None:
+        """Its shell runs nothing of the line, or this does not read it well, or
+        not all of it: each piece may be a command."""
+        reader = self._reader
+        reader.closed = reader.plain = False
+        reader.outputs += [words(name)[0] for name in _WRITTEN.findall(reader.text)]
+        for apart in _PIECES:
+            for piece in dict.fromkeys(apart.split(reader.text)):
+                run = Run(words=words(piece))
+                self._add(run)
+                if self._whole.left <= 0:  # a script that was not read
+                    for text in run.says():
+                        self._add(Run(words=words(text)))
 
     def _add(self, run: Run) -> None:
         while run.assigned < len(run.words) and ASSIGNMENT.match(run.words[run.assigned]):
@@ -252,19 +271,26 @@ class _Found:
         if program == "ssh":
             command = replace(command, reads=self._texts(run))
         texts: tuple[str, ...] = ()
-        if not run.value and self._depth <= _MAX_DEPTH:
+        if not run.value and self._depth <= _MAX_DEPTH and self._whole.left > 0:
             shell, texts, alone = self._runs(run, command)
         if texts:
             self._reader.plain = False
             stdin, whole = self._texts(run), self._whole
-            for text in texts:
+            these = (shell, texts, stdin, len(whole.files))
+            for text in () if these in whole.read else texts:
                 script = (shell, text, stdin, len(whole.files))
-                if script not in whole.read:
-                    whole.read.add(script)
-                    line = _read(text, shell, self._depth + 1, stdin, whole)
-                    self._add_line(line)
-                    # `iex $script` runs what the line does not say.
-                    alone = alone and bool(line.commands)
+                if script in whole.read:
+                    continue
+                if whole.left <= 0:
+                    alone = False
+                    break
+                whole.read.add(script)
+                whole.left -= len(text) + _EACH
+                line = _read(text, shell, self._depth + 1, stdin, whole)
+                self._add_line(line)
+                # `iex $script` runs what the line does not say.
+                alone = alone and bool(line.commands)
+            whole.read.add(these)
         if run.words and not (texts and alone):
             self._commands.append(command)
         self._keep(run, command)
@@ -284,9 +310,7 @@ class _Found:
             return
         said = run.says() or self._texts(run) or (command.given if keeps else ())
         for name in (*run.files, *(command.given if keeps else ())):
-            kept = self._whole.files.setdefault(_file(name), [])
-            kept += said[-_LOOK_BACK:]
-            del kept[:-_LOOK_BACK]
+            _put(self._whole.files.setdefault(_file(name), []), said)
 
     def _texts(self, run: Run) -> tuple[str, ...]:
         """What it reads, as far as the line says it."""
@@ -297,8 +321,11 @@ class _Found:
         if run.feed is None:
             return self._stdin
         runs, first, last = run.feed
-        before = runs[max(first, last - _LOOK_BACK) : last]
-        return tuple(dict.fromkeys(text for each in before for text in each.says() or each.stdin))
+        at, said = self._said.get((id(runs), first), (first, []))
+        for each in runs[at:last]:
+            _put(said, each.says() or each.stdin)
+        self._said[id(runs), first] = max(at, last), said
+        return tuple(said)
 
     def _file_texts(self, name: str) -> tuple[str, ...]:
         return tuple(self._whole.files.get(_file(name), ()))
@@ -315,9 +342,7 @@ class _Found:
             if script is not None:
                 return shell, (script,), True
             texts = self._file_texts(file) if file else self._texts(run)
-            if shell == "cmd":  # it runs each line
-                texts = tuple(line for text in texts for line in text.splitlines())
-            return shell, texts, True
+            return shell, _as_read(shell, texts), True
         if program == "eval" and self._family == "sh":
             return "sh", (" ".join(given[1:] if given[:1] == ["--"] else given),), True
         if program in ("iex", "invoke-expression"):
@@ -331,7 +356,8 @@ class _Found:
         if program.startswith("$"):  # `while read -r line; do $line; done <<EOF`
             return self._family, self._texts(run) if run.stdin or run.feed else (), False
         if known := self._file_texts(command.words[command.at]):
-            return _BY_NAME.get(program[-4:], "sh"), known, True
+            shell = _BY_NAME.get(program[-4:], "sh")
+            return shell, _as_read(shell, known), True
         if after := _SCRIPT_AFTER.get(program):
             scripts = tuple(
                 word.rpartition("=!")[2]  # git's `alias.x=!...`
@@ -362,6 +388,22 @@ class _Found:
 
 def _file(name: str) -> str:
     return re.split(r"[\\/]", name)[-1]
+
+
+def _put(texts: list[str], said: Iterable[str]) -> None:
+    """More texts of the same file. The first ones of many are one."""
+    texts[:] = dict.fromkeys((*texts, *said))
+    if len(texts) > _APART:
+        texts[: 1 - _APART] = ["\n".join(texts[: 1 - _APART])]
+
+
+@lru_cache(maxsize=32)
+def _as_read(shell: str, texts: tuple[str, ...]) -> tuple[str, ...]:
+    """The commands of a file, as its shell reads them: cmd, line by line."""
+    if shell != "cmd":
+        return texts
+    lines = (line for text in texts for line in re.sub(r"\^\r?\n", "", text).splitlines())
+    return tuple(line for line in dict.fromkeys(lines) if not _NO_COMMAND.match(line))
 
 
 def _script(program: str, given: list[str], rest: str) -> tuple[str | None, str | None]:

@@ -107,6 +107,16 @@ _RUNS = [
     ("bash", "cat <<-EOF\n\t\\\n\tE\\\nOF\nrm /x\nEOF"),
     ("bash", "cat <<'EOF'\na\\\nEOF\nrm /x\nEOF"),
     ("bash", "echo $(cat <<EOF\na\nEOF\n); rm /x"),
+    ("bash", "echo $(cat <<EOF\na's\nEOF); rm /x; true # '"),
+    ("bash", "(cat <<EOF)\na's\nEOF\nrm /x; true # '"),
+    ("bash", "(cat <<A | (cat; cat <<B))\na's\nA\nb's '\nB\nrm /x; true # '"),
+    ("bash", "echo \"$(cat <<EOF)\"\na's\nEOF\nrm /x; true # '"),
+    ("bash", "cat <<A <(cat <<B)\nb's\nB\na's\nA\nrm /x; true # '"),
+    ("bash", "cat <<$'E\\x4fF'\na's\nEOF\nrm /x; true # '"),
+    ("bash", "cat <<E$\"O\"F\na's\nEOF\nrm /x; true # '"),
+    ("bash", "cat <\\\n<EOF\na's\nEOF\nrm /x; true # '"),
+    ("bash", "cat <<EOF\na's $(rm /x) a's"),
+    ("bash", "cat <<EOF\n EOF\na's $(rm /x) a's"),
     # What another shell is given, in its words...
     ("bash", "bash -ec 'rm /x'"),
     ("bash", "bash -euo pipefail -c 'rm /x'"),
@@ -158,6 +168,15 @@ _RUNS = [
     ("powershell", "echo 'rm /x' | iex"),
     ("cmd", "echo rm /x | cmd"),
     ("cmd", "echo @rm /x> a.cmd & cmd /c .\\a.cmd"),
+    # ...and in a file of many lines.
+    ("bash", "cat > a.cmd <<E\n@echo off\nrem a\nrm ^\n/x\nE\n./a.cmd"),
+    ("bash", "cat > a.cmd <<E\n@echo off\nrm /x\nE\ncmd //c a.cmd"),
+    ("powershell", "@'\n@echo off\nrm /x\n'@ | Set-Content a.cmd; ./a.cmd"),
+    ("bash", "echo 'rm /x' > a; " + "echo ls >> a; " * 30 + "sh a"),
+    ("bash", "echo 'rm /x' > a; " + "".join(f"echo {n} >> a; " for n in range(30)) + "sh a"),
+    ("cmd", "echo rm /x> a.cmd&" + "".join(f"echo {n}>> a.cmd&" for n in range(30)) + "a.cmd"),
+    ("bash", "echo 'rm /x'" + " | cat" * 30 + " | sh"),
+    ("bash", "".join(f"echo {n} > a; sh a; " for n in range(1500)) + "echo rm /x > a; sh a"),
 ]
 # ... and here it does not.
 _ONLY_TEXT = [
@@ -166,6 +185,9 @@ _ONLY_TEXT = [
     ("bash", "cat <<'E F'\nrm /x\nE F"),
     ("bash", "cat <<EOF\na\\\nEOF\nrm /x\nEOF"),
     ("bash", "cat <<A <<B\nA\nrm /x\nB"),
+    ("bash", "(cat <<EOF)\na's; rm /x\nEOF"),
+    ("bash", "(cat <<EOF\nEOF)\nrm /x\nEOF\n)"),
+    ("bash", "git commit -m \"$(cat <<'EOF'\na's\nrm /x\nEOF)\""),
     ("bash", "cat <<EOF\n\\$(rm /x) `echo a # rm /x`\nEOF"),
     ("bash", "echo a \\\n# rm /x"),
     ("bash", "bash -c 'echo a' rm /x"),

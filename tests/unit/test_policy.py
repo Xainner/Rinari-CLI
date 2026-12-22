@@ -641,6 +641,8 @@ _RUN = (
     ("cmd", "echo rd /s /q C:\\ | cmd /k"),
     ("cmd", "format D:/fs:ntfs/q"),
     ("sh", "mkfs.hfsplus /dev/sda1"),
+    ("sh", 'rm -rf ~/""'),
+    ("sh", "python -c \"import subprocess; subprocess.run('rm -rf /'.split())\""),
 )
 
 
@@ -668,6 +670,10 @@ def test_a_text_that_only_names_a_catastrophic_command_stays_text() -> None:
         ("sh", "x='rm -rf /'; echo \"$x\"; ssh host uptime"),
         ("cmd", "echo format D:/q >> notes.md"),
         ("cmd", "dotnet format D:/src/app/app.sln"),
+        # Not the home folder: one in it.
+        ("sh", 'rm -rf ~/"My files"'),
+        ("sh", "cd a; rm -rf ~/'.cache/x y'"),
+        ("powershell", 'Remove-Item -Recurse C:\\"Program Files"\\x'),
     ):
         scope = _replace(_scope(profile="full-access"), command_shell=shell)
         d = PolicyEngine().decide(CAPABILITY_SHELL, scope, command=command)
@@ -1069,6 +1075,10 @@ def test_the_runtime_judges_a_command_as_its_shell_reads_it(tmp_path) -> None:
         ("cmd", "xcopy src ../../out/src /e /i /exclude:C:\\a.txt", "shell_external_mutation"),
         ("cmd", "robocopy src ../../out/src /mir /r:3", "shell_external_mutation"),
         ("powershell", "if ($x) { Remove-Item ../../out/x }", "delete_outside_root"),
+        ("powershell", "Copy-Item a, b ../../out", "shell_external_mutation"),
+        ("powershell", "cp a,b ../../out -Exclude *.log,*.tmp", "shell_external_mutation"),
+        ("powershell", "Copy-Item -Filter *.txt a ../../out", "shell_external_mutation"),
+        ("powershell", "Copy-Item ../../out/a, ../../out/b src", "default"),
         ("powershell", "Get-Date | Tee-Object ../../out/x", "shell_external_mutation"),
         ("argv", 'bash -c "rm -rf /srv/x"', "delete_outside_root"),
         # ...what is given to another shell too, in any of the ways to do it...
