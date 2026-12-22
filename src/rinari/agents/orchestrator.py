@@ -70,24 +70,45 @@ class OrchestratorError(Exception):
         self.message = message
 
 
-# The words of the validation block's contract, as an agent may write them, and
-# a count of none: "8 passed, 0 failed", "failed: 0".
-_CHECK = r"\b(pass|fail|skip)(?:p?ed)?\b"
-_NONE_OF_THEM = (rf"\b0\s+{_CHECK}", rf"{_CHECK}\W+0\b")
+# The words of the validation block's contract, as an agent may write them in
+# English. First what says there was no failure: "8 passed, 0 failed", "failed: 0",
+# "no failed tests", "none failed".
+_FAILING = r"(?:fail(?:s|ed|ing|ures?)?|errors?)\b"
+_NONE_OF_THEM = (
+    rf"\b(?:0|zero|no|none|nothing|without)\b(?:\s+[\w']+){{0,2}}?\s+{_FAILING}",
+    rf"\b{_FAILING}\W+(?:0|zero|none)\b",
+    r"\b0\s+(?:pass|skip)(?:p?ed)?\b",
+    r"\b(?:pass|skip)(?:p?ed)?\W+0\b",
+)
+# A failure, or a count or a label of errors ("error handling" is neither).
+_FAILED = (
+    r"\bfail(?:s|ed|ing|ures?)?\b",
+    r"\b[1-9]\d*\s+errors?\b",
+    r"\berrors?\s*[:=]",
+    r"^\W*error(?:s|ed)?\W*$",
+)
+# A "pass" that the words before it take back, in the same clause.
+_NOT_SAID = (
+    r"(?:\b(?:not|never|no|none|nothing|cannot|unable|should|would|will|might|may|could|"
+    r"expected|assumed|presumably|probably|likely)\b|n't\b)[^.;,()]*?\bpass"
+)
 _ANOTHER_CHECK = re.compile(r"(passed|failed|skipped|unknown)\s*([^\w\s].*)?", re.S)
 
 
 def check_result(value: Any) -> str | None:
     """`passed`, `failed` or `skipped` for one check of a validation block, which
-    may come with details ("2 failed, 8 passed"); None when it says none of them."""
+    may come with details ("2 failed, 8 passed"); None when it does not say: what
+    is unclear is never `passed`."""
     if isinstance(value, bool):
         return "passed" if value else "failed"
     text = str(value).lower()
     for none in _NONE_OF_THEM:
         text = re.sub(none, "", text)
-    said = re.findall(_CHECK, text)
-    results = (("fail", "failed"), ("pass", "passed"), ("skip", "skipped"))
-    return next((result for word, result in results if word in said), None)
+    if any(re.search(failed, text.strip()) for failed in _FAILED):
+        return "failed"
+    if re.search(r"\bpass(?:ed|es|ing)?\b", text) and not re.search(_NOT_SAID, text):
+        return "passed"
+    return "skipped" if re.search(r"\bskip(?:ped)?\b", text) else None
 
 
 @dataclass(frozen=True, slots=True)
