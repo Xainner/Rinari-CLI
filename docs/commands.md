@@ -5611,9 +5611,11 @@ when it looks important). A group is answered only by a rule that names it.
 - **Sending.** An approved reply wakes her again to send exactly that text,
   through the page or the connector's own tools. She records what she sent.
   It stays `approved` until her check says ready, and is `sending` from then
-  on: it may have gone. A turn of hers that ends before a check said ready
-  sent nothing; she is woken once more, and after that it is back with the
-  owner as `pending` (reason `not_reached`).
+  on: it may have gone. A turn of hers that ends with no check that said ready
+  sent nothing if all she did was look (open or read a page, her own notes):
+  she is woken once more, and after that it is back with the owner as
+  `pending` (reason `not_reached`). If she did anything else in it, it is
+  `unconfirmed`.
 - **Where it goes** (`presence_reply_check_v1`). A reply keeps where it was
   proposed: the site (or the connector), its tab, and who it answers. Right
   before she sends an approved one, `messages.check` with its `proposal_id`
@@ -5624,16 +5626,19 @@ when it looks important). A group is answered only by a rule that names it.
   the one it was proposed in is open only sends her to that one: two tabs of
   a site can be two accounts. Its tab at another address than the one it was
   approved at (another conversation, where the site gives each its own
-  address; a trailing slash or an empty fragment is not) sends her to that
-  address to check again, once; another address at the next check of that
-  reply sends it back to the owner (`conversation_changed`). Approved again,
-  the address it is at is where it goes. `presenceReply.destination` (`url`,
-  `origin`, `target_id`, `environment`, `server`, `tool`; null once it is
-  sent, discarded or failed) says where to look.
+  address) sends her to that address to check again, once; another address at
+  the next check of that reply sends it back to the owner
+  (`conversation_changed`). A trailing slash, an empty fragment or an address
+  below that one (the conversation opened from the list it was proposed at) is
+  not another. Approved again, the address it is at is where it goes.
+  `presenceReply.destination` (`url`, `origin`, `target_id`, `environment`,
+  `server`, `tool`; null once it is sent, discarded or failed) says where to
+  look.
 - **Not confirmed.** A send whose outcome is not known is `unconfirmed`, with
   `error` saying why and `presence.attention {kind: proposal}`: one still
   `sending` when any turn of hers ends (the desk's, or one the owner's own
-  message started), when the Engine restarts or when she moves. It is never
+  message started), when the Engine restarts or when she moves, and one still
+  `approved` when the desk's turn for it did more than look. It is never
   sent again on its own and never pruned; the owner decides with
   `presence.proposal.resolve`.
 - **Why it waits again.** `presenceReply.reason` is a code to translate, null

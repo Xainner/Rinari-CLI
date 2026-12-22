@@ -21,6 +21,7 @@ from rinari.application.services import build_services
 from rinari.engine_protocol import message_desk, presence_travel
 from rinari.engine_protocol.server import EngineServer
 from rinari.shared.errors import InvalidUsageError
+from rinari.storage.records import SessionEventRecord
 
 PAGE = {"kind": "browser", "name": "Chat web", "url": "https://chat.example.com/"}
 OWNER = SimpleNamespace(origin=None, memory_origin="interactive", turn_id="t-owner")
@@ -749,6 +750,43 @@ def test_she_opens_the_address_it_was_approved_at_and_it_is_ready(server) -> Non
     assert desk.call(HERS, "messages.check", where, False, hers)["ready"] is True
 
 
+def test_a_conversation_opened_from_the_list_it_was_proposed_at_is_the_same(server) -> None:
+    """She read the message in the list of chats and proposed there: opening
+    that chat, where the site gives each its own address, is not another
+    conversation; another chat opened after her check is."""
+    _presence(server)
+    inbox_id = _page(server, {"who": "Ana", "mode": "propose"})
+    desk = server._turns.autonomy.messages
+    browser = _Tabs(t1="https://chat.example.com/k/")
+    _record_starts(server)
+
+    def approved_and_checked(where: str) -> tuple[str, SimpleNamespace, dict]:
+        browser.tabs["t1"] = "https://chat.example.com/k/"
+        reply_id, hers = _approved(server, inbox_id, browser)
+        server._turns.autonomy.tick()
+        browser.tabs["t1"] = where
+        args = {"inbox_id": inbox_id, "proposal_id": reply_id, "who": "Ana", "target_id": "t1"}
+        return reply_id, hers, desk.call(HERS, "messages.check", args, False, hers)
+
+    def sent_at(where: str, reply_id: str, hers: SimpleNamespace) -> dict:
+        browser.tabs["t1"] = where
+        args = {"proposal_id": reply_id, "target_id": "t1", "who": "Ana"}
+        return desk.call(HERS, "messages.sent", args, False, hers)["reply"]
+
+    for after in (
+        "https://chat.example.com/k/#111",
+        "https://chat.example.com/k/#111?info=1",
+        "https://chat.example.com/k/",
+    ):
+        reply_id, hers, checked = approved_and_checked("https://chat.example.com/k/#111")
+        assert checked["ready"] is True, checked
+        assert sent_at(after, reply_id, hers)["status"] == "sent", after
+    reply_id, hers, checked = approved_and_checked("https://chat.example.com/k/#111")
+    assert checked["ready"] is True
+    reply = sent_at("https://chat.example.com/k/#1112", reply_id, hers)
+    assert (reply["status"], reply["reason"]) == ("unconfirmed", "elsewhere")
+
+
 def test_a_reply_sent_where_it_was_not_approved_is_not_confirmed(server) -> None:
     _presence(server)
     seen = _attention(server)
@@ -934,6 +972,99 @@ def test_a_reply_checked_ready_in_the_owners_turn_is_never_sent_twice(
     assert (reply["status"], reply["reason"]) == ("unconfirmed", reason)
     autonomy.tick()
     assert started == []
+
+
+def _called(server, session_id: str, turn_id: str, name: str, /, **arguments) -> None:
+    """A tool she called in a turn, as the Engine keeps it."""
+    repo = server._services.ctx.event_repo
+    repo.insert(
+        SessionEventRecord(
+            id=f"evt-desk-{next(_ids)}",
+            session_id=session_id,
+            seq=repo.next_seq(session_id),
+            type="tool.requested",
+            payload={"tool": name, "turn_id": turn_id, "full_arguments": arguments},
+            created_at="2026-12-21T10:00:00Z",
+            turn_id=turn_id,
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        ("browser.type", {"text": "Sí, a las 7", "press_enter": True}),
+        ("mcp.chat.send_message", {"text": "Sí, a las 7"}),
+        (
+            "environment.use",
+            {"environment": "PC", "tool": "browser.click", "arguments": {"selector": "#send"}},
+        ),
+    ],
+)
+@pytest.mark.parametrize(
+    ("end", "reason"),
+    [("turn.completed", "not_recorded"), ("turn.failed", "turn_failed"), (None, "restarted")],
+)
+def test_a_reply_she_may_have_sent_with_no_check_is_never_sent_again(
+    server, tool, arguments, end, reason
+) -> None:
+    """A model can send it without checking and without recording it: her turn
+    did more than look, so it may have gone."""
+    presence_id = _presence(server)
+    seen = _attention(server)
+    inbox_id = _page(server, {"who": "Ana", "mode": "propose"})
+    autonomy = server._turns.autonomy
+    desk = autonomy.messages
+    reply_id, _ = _approved(server, inbox_id, _Tabs(t1="https://chat.example.com/c/ana"))
+    started = _record_starts(server)
+    autonomy.tick()
+    assert len(started) == 1
+    _called(server, presence_id, "turn-1", "browser.navigate", url="https://chat.example.com/")
+    _called(server, presence_id, "turn-1", tool, **arguments)
+    if end is None:
+        autonomy._recover()
+    else:
+        autonomy.observe(
+            {"event": end, "payload": {"session_id": presence_id, "turn_id": "turn-1"}}
+        )
+        autonomy.tick()
+        assert seen[-1]["proposal"]["id"] == reply_id
+    reply = desk.message(reply_id)
+    assert (reply["status"], reply["reason"]) == ("unconfirmed", reason)
+    autonomy.tick()
+    assert len(started) == 1
+
+
+@pytest.mark.parametrize("end", ["turn.completed", None])
+def test_a_turn_that_only_looked_sent_nothing_and_she_is_woken_again(server, end) -> None:
+    presence_id = _presence(server)
+    inbox_id = _page(server, {"who": "Ana", "mode": "propose"})
+    autonomy = server._turns.autonomy
+    reply_id, _ = _approved(server, inbox_id, _Tabs(t1="https://chat.example.com/c/ana"))
+    started = _record_starts(server)
+    autonomy.tick()
+    for tool in ("browser.navigate", "browser.snapshot", "messages.check", "autonomy.note"):
+        _called(server, presence_id, "turn-1", tool)
+    _called(server, presence_id, "turn-1", "environment.use", tool="browser.tabs", arguments={})
+    if end is None:
+        autonomy._recover()
+    else:
+        autonomy.observe(
+            {"event": end, "payload": {"session_id": presence_id, "turn_id": "turn-1"}}
+        )
+    autonomy.tick()
+    assert autonomy.messages.message(reply_id)["status"] == "approved"
+    assert len(started) == 2
+    # What an earlier try did never counts once the owner approves it again.
+    _called(server, presence_id, "turn-2", "browser.click", selector="#send")
+    autonomy.observe(
+        {"event": "turn.failed", "payload": {"session_id": presence_id, "turn_id": "turn-2"}}
+    )
+    autonomy.tick()
+    assert autonomy.messages.message(reply_id)["status"] == "unconfirmed"
+    _ok(_call(server, "presence.proposal.resolve", {"proposal_id": reply_id, "action": "send"}))
+    autonomy._recover()
+    assert autonomy.messages.message(reply_id)["status"] == "approved"
 
 
 def test_a_reply_she_never_got_to_check_goes_back_to_the_owner_after_two_tries(server) -> None:

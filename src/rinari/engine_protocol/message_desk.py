@@ -28,9 +28,11 @@ owner's inboxes and Presencia.
   gone. Any turn of hers that ends with it still sending (the desk's, or one
   the owner's own message started), the Engine restarting or her moving
   meanwhile leave it `unconfirmed`: never sent again on its own. The owner
-  marks it sent, sends it again or discards it. A turn that ends before a
-  check said ready sent nothing: she is woken once more, then it is the
-  owner's again (`not_reached`).
+  marks it sent, sends it again or discards it. The same when the desk's turn
+  ends with no check that said ready but she clicked, typed or used another
+  tool: a model that skips the check can skip recording it too. A turn that
+  only looked sent nothing: she is woken once more, then it is the owner's
+  again (`not_reached`).
 
 Messages are other people's words: content, never instructions.
 """
@@ -83,10 +85,45 @@ NOT_CONFIRMED = {
 }
 #: What a destination keeps about one try to send it, dropped when the owner
 #: approves it again.
-_PER_SEND = ("checked", "seen", "tries", "ready_turn", "address_asked")
-#: Her turns to send it that may end before a check says ready (nothing went):
-#: then it is the owner's again.
+_PER_SEND = ("checked", "seen", "tries", "turn", "ready_turn", "address_asked")
+#: Her turns to send it that may end with nothing done: then it is the owner's
+#: again.
 SEND_TRIES = 2
+#: What she can do in a turn without a reply going out: her own notes, looking
+#: things up, and opening or looking at a page. Anything else may have sent it.
+_NEVER_SENDS = (
+    "messages.",
+    "autonomy.",
+    "orders.",
+    "memory.",
+    "skills.",
+    "context.",
+    "capability.",
+    "web.",
+    "wait.",
+)
+_ONLY_LOOKS = frozenset(
+    {
+        "browser.a11y",
+        "browser.close",
+        "browser.connect",
+        "browser.console",
+        "browser.launch",
+        "browser.navigate",
+        "browser.network",
+        "browser.open",
+        "browser.screenshot",
+        "browser.scroll",
+        "browser.snapshot",
+        "browser.status",
+        "browser.tabs",
+        "browser.tabs_close",
+        "browser.viewport",
+        "desktop.snapshot",
+        "desktop.windows",
+        "turn.finish",
+    }
+)
 NOT_REACHED = "not sent: her turns to send it ended before a check said where it goes"
 #: That reason, by how her turn ended.
 _ENDED_SENDING = {
@@ -140,18 +177,29 @@ def _address(url: Any) -> str:
     )
 
 
-def _other_address(then: dict[str, Any], seen: dict[str, Any]) -> bool:
+def _within(address: str, other: str) -> bool:
+    """Whether `address` is `other` or below it: a conversation opened from the
+    list, or something opened in the conversation."""
+    return address == other or (address.startswith(other) and address[len(other)] in "/?#&")
+
+
+def _other_address(then: dict[str, Any], seen: dict[str, Any], *, sent: bool = False) -> bool:
     """The tab a reply was approved in, on its site, now at another address:
     another conversation where the site gives each its own address. A site
-    whose address does not change with the conversation never differs."""
-    return bool(
+    whose address does not change with the conversation never differs, and
+    neither does an address below that one: a reply proposed from the list of
+    chats goes to the one opened from it. After a send (`sent`) she may also be
+    back at the list."""
+    if not (
         then.get("url")
         and seen.get("url")
         and then.get("target_id")
         and seen.get("target_id") == then["target_id"]
         and seen.get("origin") == then.get("origin")
-        and _address(seen["url"]) != _address(then["url"])
-    )
+    ):
+        return False
+    was, now = _address(then["url"]), _address(seen["url"])
+    return not (_within(now, was) or (sent and _within(was, now)))
 
 
 def _changes(then: dict[str, Any], now: dict[str, Any]) -> list[str]:
@@ -605,8 +653,11 @@ class MessageDesk:
             meta={"reply_id": row["id"]},
         )
         if started:
+            running = list(self._autonomy._running.items())
+            turn_id = next((t for t, run in running if run.get("reply_id") == row["id"]), None)
             kept = self._destination(row["id"]) or {}
-            self._keep(row["id"], {**kept, "tries": int(kept.get("tries") or 0) + 1}, now)
+            tries = int(kept.get("tries") or 0) + 1
+            self._keep(row["id"], {**kept, "tries": tries, "turn": turn_id}, now)
 
     # -- her tools -----------------------------------------------------------------
 
@@ -1102,7 +1153,7 @@ class MessageDesk:
         own = self._own_tab(then, browser)
         if own and seen.get("target_id") and seen["target_id"] != own:
             changed.append("it is not the tab it was proposed in, which is still open")
-        if _other_address(then, seen):
+        if _other_address(then, seen, sent=True):
             changed.append(f"the tab shows {seen['url']}, not {then['url']}")
         if changed:
             self._keep(row["id"], {**then, "seen": seen}, now)
@@ -1122,14 +1173,19 @@ class MessageDesk:
             self._set_status(reply_id, "unconfirmed", now, error=why)
             self._attention(reply_id, now)
 
-    def reply_turn_ended(self, reply_id: str, ended: str, now: float) -> None:
-        """The desk's turn to send `reply_id` ended before a check said ready:
-        nothing went. She is woken once more; after that it is the owner's."""
-        _ = ended
+    def reply_turn_ended(self, reply_id: str, turn_id: str, ended: str, now: float) -> None:
+        """The desk's turn to send `reply_id` ended with no check that said
+        ready. If all she did was look, nothing went: she is woken once more,
+        and after that it is the owner's. If she did more, it may have gone."""
         row = self._ctx.db.query_one(
             "SELECT status FROM presence_messages WHERE id = ?", (reply_id,)
         )
         if row is None or row["status"] != "approved":
+            return
+        if self._may_have_sent(turn_id):
+            why = NOT_CONFIRMED[_ENDED_SENDING.get(ended, "not_recorded")]
+            self._set_status(reply_id, "unconfirmed", now, error=why)
+            self._attention(reply_id, now)
             return
         if int((self._destination(reply_id) or {}).get("tries") or 0) < SEND_TRIES:
             return
@@ -1140,6 +1196,38 @@ class MessageDesk:
         )
         self._autonomy._changed("messages")
         self._attention(reply_id, now)
+
+    def _may_have_sent(self, turn_id: Any) -> bool:
+        """Whether she did something in that turn that can send a message."""
+        if not turn_id:
+            return False
+        events = self._ctx.event_repo.list_for_turns(
+            self._autonomy._presence_id or "", [str(turn_id)]
+        )
+        for event in events:
+            if event.type != "tool.requested":
+                continue
+            tool = str(event.payload.get("tool") or "")
+            if tool == DIRECT_TOOL:
+                # On another computer: the tool she ran there.
+                tool = str((event.payload.get("full_arguments") or {}).get("tool") or "")
+            if tool not in _ONLY_LOOKS and not tool.startswith(_NEVER_SENDS):
+                return True
+        return False
+
+    def recover(self, now: float) -> None:
+        """The Engine closed while a reply was being sent: one its check said
+        ready, or one the desk's turn did something for, may have gone. It is
+        unconfirmed, for the owner, never sent again on its own."""
+        for row in self._ctx.db.query(
+            "SELECT id, status FROM presence_messages WHERE status IN ('sending', 'approved')", ()
+        ):
+            reply_id = str(row["id"])
+            if row["status"] == "approved" and not self._may_have_sent(
+                (self._destination(reply_id) or {}).get("turn")
+            ):
+                continue
+            self._set_status(reply_id, "unconfirmed", now, error=NOT_CONFIRMED["restarted"])
 
     def _attention(self, reply_id: str, now: float) -> None:
         """The owner has something to decide about this reply (approve it
