@@ -246,7 +246,8 @@ _DISK = re.compile(
 )
 # `mkfs.ext4`, `mkfs.xfs`...; `mkfs.py` is a file.
 _FORMATS_A_DISK = re.compile(
-    r"mkfs(?:\.(?:\w*fs\d?|\w*fat|ext\d|msdos|minix|udf))?|format-volume|clear-disk|initialize-disk"
+    r"mkfs(?:\.(?:\w*fs(?:\d|plus)?|\w*fat|ext\d|msdos|minix|udf|lustre|reiser4))?"
+    r"|format-volume|clear-disk|initialize-disk"
 )
 _WRITES_A_DISK = "writes straight to a physical disk"
 # What of the list is no command with its words.
@@ -256,6 +257,10 @@ _IN_A_TEXT = (
         _WRITES_A_DISK,
     ),
     (re.compile(r":\s*\(\s*\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:"), "is a fork bomb"),
+)
+# `D:`, `D:/`, `D:/q`, `D:/fs:ntfs/q`.
+_FORMAT_THIS = re.compile(
+    r"[A-Z]:(?:[\\/]?|(?:/(?:[qlcxrd]|(?:[aifnpstv]|fs|l|dax|txf):[^\\/]*))+)", re.IGNORECASE
 )
 _APART = re.compile(r"(?:[;&|\n(){}`\"'!]|::)+")
 _JOINED_TEXT = re.compile(r"\A-[A-Za-z](?=[^-])")
@@ -270,7 +275,7 @@ def _wipes(given: Sequence[str]) -> str | None:
     elif _FORMATS_A_DISK.fullmatch(name):
         return "formats a disk"
     elif name in ("format", "format.com"):
-        if any(re.fullmatch(r"[A-Za-z]:[\\/]?", word) for word in rest):
+        if any(map(_FORMAT_THIS.fullmatch, rest)):
             return "formats a drive"
     elif name == "diskpart":
         return "repartitions disks"
@@ -330,7 +335,8 @@ def _destroys(command: str, line: CommandLine) -> str | None:
         return None
     if not line.closed:
         return next(iter(left))
-    only_text = all(map(_takes_text, line.commands))
+    # `ssh host "$x"`: what runs over there is not in the text.
+    only_text = all(_takes_text(each) and "$" not in _payload(each) for each in line.commands)
     for each in line.commands:
         said = [
             *_named(_as_text(each.words)),
@@ -486,7 +492,8 @@ def _takes_text(command: Command) -> bool:
     # for the tests with that name, and `rm`, `mv`... take names of files.
     return (
         program == "ssh"
-        or program in _TEXT_COMMANDS
+        # `%` is one only in PowerShell: `xargs -I% sh -c %`.
+        or (program in _TEXT_COMMANDS and not (command.shell == "sh" and program in "%?"))
         or program in _WRITE_VERBS
         or _test_runner(command) is not None
     )
@@ -1012,11 +1019,17 @@ def _home_expanded(value: str, scope: SessionScope) -> str:
 _LONGEST_PATH = 4096
 
 
-def _leads_to(path: Path) -> tuple[Path, bool]:
+def _leads_to(path: Path, places: Sequence[Path] = ()) -> tuple[Path, bool]:
     """Where a path leads, and whether the disk said so: a text too long to be
     a path is not worth asking about each folder in it."""
     if os.name == "nt":  # which takes `.` and `..` out before it looks
         path = Path(os.path.abspath(path))
+        # Another machine, unless one of these `places` is there: Windows would
+        # go out to look for it, and `taskkill //PID 1` looks like one.
+        share = path.drive.lower()
+        machine = share[:2] == "\\\\" and share[2:3] not in ("?", ".")
+        if machine and all(share != each.drive.lower() for each in places):
+            return path, True
     if len(str(path)) > _LONGEST_PATH:
         return Path(os.path.abspath(path)), False
     return path.resolve(), True
@@ -1111,7 +1124,7 @@ def classify_shell_risk(command: str, scope: SessionScope) -> ShellRisk:
         if not looks_path:
             continue
         try:
-            resolved, known = _leads_to(base / value)
+            resolved, known = _leads_to(base / value, (*allowed, *hidden))
         except (OSError, RuntimeError, ValueError):
             continue
         sensitive = sensitive or is_system_secret(resolved)

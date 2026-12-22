@@ -628,6 +628,19 @@ _RUN = (
     ("sh", "python -c \"import os; os.system('rm -rf /')\" -m pytest"),
     ("sh", "ssh a \"ssh b 'rm -rf /'\""),
     ("sh", "grep -rn x . | sed '1e mkfs.ext4 /dev/sda1'"),
+    # What a shell is given without the line saying what it is.
+    ("powershell", "$c = 'rm -Recurse C:\\'; iex $c"),
+    ("powershell", "$c = 'rm -Recurse C:\\'\nif (1) { powershell -c $c }"),
+    ("powershell", "'rm -Recurse C:\\' | % { iex $_ }"),
+    ("powershell", "$c = 'rm -Recurse C:\\'; Set-Content x.ps1 $c; ./x.ps1"),
+    ("powershell", "New-Item x.ps1 -Value 'rm -Recurse C:\\'; ./x.ps1"),
+    ("powershell", "$c = 'rm -Recurse C:\\'; ssh host $c"),
+    ("sh", "echo 'rm -rf /' | xargs -0 sh -c"),
+    ("sh", "echo 'rm -rf /' | xargs -I% sh -c %"),
+    ("sh", "x='rm -rf /'; ssh host \"$x\""),
+    ("cmd", "echo rd /s /q C:\\ | cmd /k"),
+    ("cmd", "format D:/fs:ntfs/q"),
+    ("sh", "mkfs.hfsplus /dev/sda1"),
 )
 
 
@@ -646,6 +659,47 @@ def test_naming_a_catastrophic_command_is_not_running_it(known, monkeypatch) -> 
             scope = _replace(_scope(profile=profile), command_shell=shell if known else None)
             d = PolicyEngine().decide(CAPABILITY_SHELL, scope, command=command)
             assert d.rule_id == "catastrophic", (profile, command)
+
+
+def test_a_text_that_only_names_a_catastrophic_command_stays_text() -> None:
+    for shell, command in (
+        ("powershell", "$c = 'rm -Recurse C:\\'; Write-Host $c"),
+        ("powershell", "'rm -Recurse C:\\' | Set-Content notes.md; ssh host uptime"),
+        ("sh", "x='rm -rf /'; echo \"$x\"; ssh host uptime"),
+        ("cmd", "echo format D:/q >> notes.md"),
+        ("cmd", "dotnet format D:/src/app/app.sln"),
+    ):
+        scope = _replace(_scope(profile="full-access"), command_shell=shell)
+        d = PolicyEngine().decide(CAPABILITY_SHELL, scope, command=command)
+        assert d.action is PolicyAction.ALLOW, (command, d.reason)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="`//name` is another machine only on Windows")
+def test_judging_a_command_looks_for_no_other_machine(tmp_path, monkeypatch) -> None:
+    """`taskkill //PID 1 //F` took 3 seconds for each new name: the policy asked
+    the network for a machine called PID."""
+    asked: list[Path] = []
+
+    def resolve(self, strict=False):
+        asked.append(self)
+        return Path(os.path.abspath(self))
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+
+    def decide(command: str, root: Path = tmp_path):
+        scope = SessionScope("PROJECT", root, root, user_home=HOME, command_shell="sh")
+        return PolicyEngine().decide(CAPABILITY_SHELL, scope, command=command)
+
+    for command in ("taskkill //PID 1 //F", "grep -n '\\\\r\\\\n' a.txt", "cat //host/share/a.txt"):
+        assert decide(command).action is PolicyAction.ALLOW
+    assert decide("cat //host/share/.ssh/id_rsa").rule_id == "system_secret"
+    assert not [each for each in asked if each.drive.startswith("\\\\")]
+    assert decide("cp a //host/share/b").rule_id == "shell_external_mutation"
+    # A project that lives in a share is no other machine.
+    there = Path("//host/share/proj")
+    assert decide("cp a ./b", there).action is PolicyAction.ALLOW
+    assert decide("cp a ../b", there).rule_id == "shell_external_mutation"
+    assert there / "b" in asked
 
 
 def test_full_access_acts_without_asking() -> None:

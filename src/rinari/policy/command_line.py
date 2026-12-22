@@ -76,7 +76,9 @@ _READ_COMMANDS = frozenset({"su", "runuser", "at", "batch"})
 _JOIN_WORDS = frozenset({"start-process", "saps", "start"})
 _LISTED = re.compile(r"-a\w*", re.IGNORECASE)  # `-ArgumentList`, `-Args`
 # Programs that keep in a file what they read or are given.
-_KEEPS = frozenset({"tee", "tee-object", "set-content", "add-content", "out-file"})
+_KEEPS = frozenset(
+    {"tee", "tee-object", "set-content", "sc", "add-content", "ac", "out-file", "new-item", "ni"}
+)
 # A shell in the words of these is text, or runs on another machine.
 _RUN_NO_SHELL = re.compile(
     r"echo|printf|write-(?:output|host)|git|gh|[ef]?grep|rg|findstr|select-string|sls|man"
@@ -259,7 +261,10 @@ class _Found:
                 script = (shell, text, stdin, len(whole.files))
                 if script not in whole.read:
                     whole.read.add(script)
-                    self._add_line(_read(text, shell, self._depth + 1, stdin, whole))
+                    line = _read(text, shell, self._depth + 1, stdin, whole)
+                    self._add_line(line)
+                    # `iex $script` runs what the line does not say.
+                    alone = alone and bool(line.commands)
         if run.words and not (texts and alone):
             self._commands.append(command)
         self._keep(run, command)
