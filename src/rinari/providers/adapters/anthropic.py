@@ -7,7 +7,7 @@ import json
 import time
 from collections.abc import Callable
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 
 import httpx
 
@@ -23,7 +23,7 @@ from rinari.models.types import (
     ToolCall,
     Usage,
 )
-from rinari.providers.adapters.base import AuthStatus, DiscoveredModel, ProviderAdapter
+from rinari.providers.adapters.base import AuthStatus, ModelListing, ProviderAdapter
 from rinari.providers.adapters.http import (
     DEFAULT_MODEL_STREAM_READ_TIMEOUT_S,
     MODEL_CALL_TIMEOUT,
@@ -38,6 +38,7 @@ from rinari.providers.adapters.http import (
     stream_close_details,
     stream_timeout_error,
 )
+from rinari.providers.adapters.listing import announced, get_page, read_pages
 from rinari.providers.urls import api_url
 from rinari.shared.errors import InvalidUsageError, NetworkError, ProviderModelError
 
@@ -81,27 +82,14 @@ class AnthropicAdapter(ProviderAdapter):
             )
         return AuthStatus(connected=True, detail="ok")
 
-    def list_models(self, secret: str | None, endpoint: str | None = None) -> list[DiscoveredModel]:
-        url = api_url(self.base_url(endpoint), "models", version="v1") + "?limit=100"
-        response = send_request(self.client(), "GET", url, headers=self._headers(secret))
-        if response.status_code in (401, 403):
-            raise auth_failure(response, url)
-        if response.status_code >= 400:
-            raise provider_error(response, url)
-        data = decode_json(response, url)
-        if not isinstance(data, dict):
-            raise ProviderModelError(f"Unexpected model list payload for {url}")
-        from rinari.context.windows import normalize
+    def listing(self, secret: str | None, endpoint: str | None = None) -> ModelListing:
+        url = api_url(self.base_url(endpoint), "models", version="v1")
 
-        return [
-            DiscoveredModel(
-                provider_model_id=str(item["id"]),
-                availability="available",
-                capabilities=normalize(item) or None,
-            )
-            for item in data.get("data", [])
-            if isinstance(item, dict) and item.get("id")
-        ]
+        def fetch(cursor: str | None) -> Any:
+            query = {"limit": 100, **({"after_id": cursor} if cursor else {})}
+            return get_page(self, secret, f"{url}?{urlencode(query)}")
+
+        return read_pages(fetch, announced, url=url)
 
     # -- model invocation ---------------------------------------------------
 

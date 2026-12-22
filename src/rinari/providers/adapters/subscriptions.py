@@ -1,11 +1,10 @@
 """Experimental subscription transports; inference stays inside Rinari."""
 
 from rinari.providers.adapters.base import DiscoveredModel, ProviderHealth
-from rinari.providers.adapters.http import auth_failure, provider_error, send_request
+from rinari.providers.adapters.listing import get_page, read_pages
 from rinari.providers.adapters.openai_compatible import OpenAICompatibleAdapter
 from rinari.providers.adapters.responses import OpenAIResponsesAdapter
 from rinari.providers.auth import account_id
-from rinari.shared.errors import ProviderModelError
 
 #: The subscription catalog only lists models whose `minimal_client_version`
 #: the caller meets (0.144 to 0.155 on 2026-09-23), so an older value returns an
@@ -88,30 +87,17 @@ class ChatGPTAdapter(OpenAICompatibleAdapter):
             models=models,
         )
 
-    def list_models(self, secret, endpoint=None):
+    def listing(self, secret, endpoint=None):
+        from datetime import UTC, datetime
+
         url = self.base_url(endpoint) + f"/models?client_version={CODEX_CLIENT_VERSION}"
-        response = send_request(self.client(), "GET", url, headers=self._headers(secret))
-        if response.status_code in (401, 403):
-            raise auth_failure(response, url)
-        if response.status_code >= 400:
-            raise provider_error(response, url)
-        data = response.json()
-        entries = data.get("models", []) if isinstance(data, dict) else []
-        if not isinstance(entries, list):
-            raise ProviderModelError("Invalid subscription model catalog")
-        result = []
-        for model in entries:
-            if (
-                not isinstance(model, dict)
-                or not model.get("slug")
-                or model.get("visibility") in HIDDEN
-            ):
-                continue
-            levels = model.get("supported_reasoning_levels", [])
+
+        def read(model, slug):
+            if not isinstance(model, dict) or model.get("visibility") in HIDDEN:
+                return None
+            levels = model.get("supported_reasoning_levels") or []
             levels = [v.get("effort") if isinstance(v, dict) else v for v in levels]
             levels = [v for v in levels if isinstance(v, str)]
-            from datetime import UTC, datetime
-
             caps = {
                 "reasoning_effort": bool(levels),
                 "reasoning_levels": levels,
@@ -122,30 +108,32 @@ class ChatGPTAdapter(OpenAICompatibleAdapter):
                 caps["max_context_tokens"] = model["context_window"]
             if isinstance(model.get("input_modalities"), list):
                 caps["vision"] = "image" in model["input_modalities"]
-            result.append(DiscoveredModel(provider_model_id=model["slug"], capabilities=caps))
-        return result
+            return DiscoveredModel(provider_model_id=slug, capabilities=caps)
+
+        return read_pages(
+            lambda cursor: get_page(self, secret, url),
+            read,
+            url=url,
+            key="models",
+            id_field="slug",
+        )
 
 
 class CopilotAdapter(OpenAICompatibleAdapter):
-    def list_models(self, secret, endpoint=None):
+    def listing(self, secret, endpoint=None):
         from datetime import UTC, datetime
 
         from rinari.providers.metadata import claude_reasoning
 
         url = self.base_url(endpoint) + "/models"
-        response = send_request(self.client(), "GET", url, headers=self._headers(secret))
-        if response.status_code >= 400:
-            raise provider_error(response, url)
-        data = response.json()
-        result = []
-        for entry in data.get("data", []):
-            if not isinstance(entry, dict) or not entry.get("id"):
-                continue
+
+        def read(entry, model_id):
             if (
-                entry.get("model_picker_enabled") is False
+                not isinstance(entry, dict)
+                or entry.get("model_picker_enabled") is False
                 or (entry.get("policy") or {}).get("state") == "disabled"
             ):
-                continue
+                return None
             remote = entry.get("capabilities") or {}
             supports, limits = remote.get("supports") or {}, remote.get("limits") or {}
             endpoints = entry.get("supported_endpoints") or []
@@ -181,12 +169,13 @@ class CopilotAdapter(OpenAICompatibleAdapter):
                     reasoning_levels=[x for x in levels if isinstance(x, str)],
                 )
             elif transport == "anthropic":
-                mode, levels = claude_reasoning(entry["id"])
+                mode, levels = claude_reasoning(model_id)
                 caps.update(
                     reasoning_effort=bool(mode), reasoning_mode=mode, reasoning_levels=levels
                 )
-            result.append(DiscoveredModel(provider_model_id=entry["id"], capabilities=caps))
-        return result
+            return DiscoveredModel(provider_model_id=model_id, capabilities=caps)
+
+        return read_pages(lambda cursor: get_page(self, secret, url), read, url=url)
 
     def _headers(self, secret):
         return {

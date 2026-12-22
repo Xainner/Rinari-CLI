@@ -21,7 +21,7 @@ from rinari.application.provider_service import (
     KEY_ACTIVE_PROVIDER,
     ProviderService,
 )
-from rinari.providers.adapters.base import DiscoveredModel
+from rinari.providers.adapters.base import COMPLETE, DiscoveredModel
 from rinari.providers.registry import adapter_for
 from rinari.shared.clock import now_iso
 from rinari.shared.errors import ConflictError, InvalidUsageError, NotFoundError, RinariError
@@ -468,10 +468,8 @@ class ModelService:
                 continue
             adapter = adapter_for(rec, self._client)
             try:
-                discovered = {
-                    m.provider_model_id: m.capabilities
-                    for m in adapter.list_models(self._providers.secret_for_call(rec), rec.endpoint)
-                }
+                listing = adapter.listing(self._providers.secret_for_call(rec), rec.endpoint)
+                discovered = {m.provider_model_id: m.capabilities for m in listing.models}
             except Exception as exc:
                 results[rec.alias] = RefreshResult(
                     saved=len(models),
@@ -504,6 +502,9 @@ class ModelService:
             with self._ctx.db.transaction():
                 for model in models:
                     available = model.provider_model_id in discovered
+                    if not available and listing.coverage != COMPLETE:
+                        # Not the whole list: its absence says nothing.
+                        continue
                     model.availability = "available" if available else "unavailable"
                     if available:
                         model.settings = {

@@ -18,7 +18,7 @@ from rinari.context import settings as context_settings
 from rinari.context import windows
 from rinari.models.router import ModelRouter
 from rinari.models.types import ChatMessage, ModelRequest, ProviderCapabilities
-from rinari.providers.adapters.base import DiscoveredModel
+from rinari.providers.adapters.base import DiscoveredModel, ModelListing
 from rinari.providers.metadata import catalog
 from rinari.runtime.model_caller import ModelCaller
 
@@ -38,11 +38,16 @@ class FakeAdapter:
     def capabilities(self):
         return ProviderCapabilities()
 
-    def list_models(self, secret, endpoint=None):
+    def listing(self, secret, endpoint=None):
         self.calls.append(endpoint)
         if self.fail:
             raise RuntimeError("endpoint offline")
-        return [DiscoveredModel(mid, capabilities=caps) for mid, caps in self.models.items()]
+        return ModelListing(
+            tuple(DiscoveredModel(mid, capabilities=caps) for mid, caps in self.models.items())
+        )
+
+    def list_models(self, secret, endpoint=None):
+        return list(self.listing(secret, endpoint).models)
 
 
 @pytest.fixture

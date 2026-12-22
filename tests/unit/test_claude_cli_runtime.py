@@ -425,9 +425,13 @@ def test_each_model_offers_only_the_effort_levels_it_takes(tmp_path):
 
 def test_without_a_picker_the_documented_aliases_are_the_fallback(tmp_path):
     """An older CLI that does not answer `initialize` still offers models."""
-    models = adapter(tmp_path, FAKE_CLAUDE_NO_PICKER="1").list_models(None)
+    listing = adapter(tmp_path, FAKE_CLAUDE_NO_PICKER="1").listing(None)
+    models = listing.models
     assert [m.provider_model_id for m in models] == ["fable", "opus", "sonnet", "haiku"]
     assert {m.availability for m in models} == {"unknown"}
+    # Names the CLI documents say nothing about what this account has.
+    assert (listing.coverage, listing.origin) == ("estimated", "estimated")
+    assert adapter(tmp_path).listing(None).coverage == "complete"
     # Nothing is claimed about effort: the product default in metadata.py applies.
     assert all("reasoning_levels" not in m.capabilities for m in models)
 
