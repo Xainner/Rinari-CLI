@@ -1262,7 +1262,8 @@ The Engine works its times out where they will run: a task gives `next_runs`,
 its next three (`{at, local}`, `local` by the clock of the Engine's machine with
 its distance from UTC then), the first of them `next_run_at`; both are empty while
 it is off. `schedule.list/get` give the `timezone {name, utc_offset}` every
-schedule is in, and `schedule.preview {schedule}` → `{schedule, description,
+schedule is in (`name` is what that system displays, not an IANA name: show it, do
+not look it up), and `schedule.preview {schedule}` → `{schedule, description,
 next_runs, timezone}` does it for one that is being written, or refuses it with the
 reason that saving it would. Beside `last_run` (the newest, a skipped one too) a
 task gives its `active_run` (`queued`, `running` or `needs_you`, however many were

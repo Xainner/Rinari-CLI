@@ -3223,7 +3223,7 @@
       "properties": {
         "name": {
           "type": "string",
-          "description": "As the system of its machine names it: not an IANA name."
+          "description": "A name to show, as the system of its machine displays it (it may be translated): not an IANA name, so nothing is looked up or worked out from it. utc_offset is what says the distance from UTC."
         },
         "utc_offset": {
           "type": "string",
