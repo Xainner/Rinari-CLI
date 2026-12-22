@@ -1015,6 +1015,7 @@ def _tools_note(session: AgentSession, wanted: tuple[str, ...] = ()) -> ChatMess
     the text is the same every time and stays in the history, which only grows
     at the end, so the cached prefix does not move.
     """
+    from rinari.mcp.versions import shown
     from rinari.tools.door import door_text
     from rinari.tools.exposure import list_key
 
@@ -1033,6 +1034,8 @@ def _tools_note(session: AgentSession, wanted: tuple[str, ...] = ()) -> ChatMess
     tools = [tool for tool in tools if door_text([tool]) not in said]
     if not tools:
         return None
+    for tool in tools:  # an old call to one that changes then gets the new schema
+        shown(session.context.tool_ctx, tool)
     return ChatMessage.harness(
         "Tools for this conversation that are not in your tool list, run through "
         "tool.call:\n" + door_text(tools),
