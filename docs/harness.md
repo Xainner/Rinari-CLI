@@ -3305,6 +3305,12 @@ memory.propose
   for that agent or team, as with their memory, and those of a deleted
   conversation for none. The result says which were searched. The owner's
   `rinari memory search --scope episodic` reaches every one.
+- The state views (`rinari.sessions`, `rinari.session`, `rinari.turn`) read by
+  the same rule, whatever the project: the owner's conversations for any, a
+  Rinari Agency agent's or team's only for them. The list says whose were
+  searched, and another's is refused with `PERMISSION_DENIED`. `rinari.diary`
+  tells what the owner's chats did, never the agents'. The terminal and the app
+  are the owner's: they reach every one.
 
 ## 73.2 Portable memory (`memory.export` / `memory.import`, `memory_portability_v1`)
 

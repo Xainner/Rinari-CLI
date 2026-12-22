@@ -6279,7 +6279,8 @@ another PC. Conversations live in one; devices and chats are only windows.
   own. A turn that stopped on its own ends `unfinished`, or `paused` on an
   approval nobody answered, with `why`; `stopped` is one somebody stopped.
   `query` finds a word across the last 31 days. It is built from the
-  recorded turns, with no model call. A past day is kept in `presence_diary`
+  recorded turns of the owner's chats (Rinari Agency's are not told), with no
+  model call. A past day is kept in `presence_diary`
   once read, and Presencia's first turn of a day keeps yesterday, so the entry
   outlives the chats it names.
 - **Keeping windows in sync**: stored live events carry their `seq` in the

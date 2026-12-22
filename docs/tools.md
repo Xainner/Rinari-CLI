@@ -1598,6 +1598,10 @@ registrado, no una instrucción.
 | `rinari.turn` | un turno por su id, sin conocer la sesión; `detail: "events"` añade los eventos crudos, paginados |
 | `rinari.diary` | qué pasó un día o un tramo de hasta 31 (`day`, `until`): cada chat con lo pedido y cómo terminó, y lo que Presencia hizo sola; `query` busca en los últimos 31 días |
 
+Cualquier conversación lee las del dueño; las de un agente o un equipo de Rinari
+Agency las leen solo ellos: a las demás se les niegan (`PERMISSION_DENIED`), no
+salen en `rinari.sessions` (que dice en cuáles buscó) y el diario no las cuenta.
+
 La skill empaquetada `rinari-handbook` las expone al activarse y documenta
 las recetas de diagnóstico.
 

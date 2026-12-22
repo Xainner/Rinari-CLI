@@ -2627,35 +2627,40 @@ class MemoryService:
         reaches all the owner's. Rinari Agency's are read as its memory is: only
         by the agent, or the team, that worked in them.
         """
-        reader = self._conversation_of(session_id)
-        reader_id = reader.id if reader is not None else session_id
-        everywhere = is_presence(reader)
+        whose, reads = self.conversations_for(session_id)
+        everywhere = is_presence(self.conversation_of(session_id))
         rows = self.repo.episodic_window(None if everywhere else project_root)
         ranked = rank_by_terms(rows, query, _EPISODE_FIELDS, limit=len(rows))
-        found = islice(filter(self._episode_filter(reader_id), ranked), max(1, min(limit, 100)))
-        place, _ = self.place_for("general", reader_id)
-        whose = {
-            "agent": "the owner's and this agent's",
-            "team": "the owner's, this agent's and this team's",
-        }.get(place, "the owner's")
+        found = (row for row in ranked if reads(row["session_ref"]))
         if everywhere:
             where = "with or without a project"
         elif project_root:
             where = "of this project only"
         else:
             where = "without a project only; a project's are found from inside it"
-        return list(found), f"searched {whose} past conversations {where}"
+        shown = list(islice(found, max(1, min(limit, 100))))
+        return shown, f"searched {whose} past conversations {where}"
 
-    def _episode_filter(self, reader_id: str) -> Callable[[dict], bool]:
-        """Whether an episode is this conversation's to read: it belongs where
-        what was learned in the conversation it tells of goes (`place_for`)."""
+    def conversations_for(self, session_id: str) -> tuple[str, Callable[[str], bool]]:
+        """Whose conversations this one may read, in words, and whether the one
+        of a given id is among them.
+
+        They are read as what is learned in them is (`place_for`): the owner's
+        by any; a Rinari Agency agent's, or team's, only by that agent or team.
+        """
+        reader = self.conversation_of(session_id)
+        reader_id = reader.id if reader is not None else session_id
+        place, _ = self.place_for("general", reader_id)
+        whose = {
+            "agent": "the owner's and this agent's",
+            "team": "the owner's, this agent's and this team's",
+        }.get(place, "the owner's")
         sees = self._place_filter(self._profile_of(reader_id), reader_id)
         known = {reader_id: True}
 
-        def reads(row: dict) -> bool:
-            told_in = row["session_ref"]
+        def reads(told_in: str) -> bool:
             if told_in not in known:
-                conversation = self._conversation_of(told_in)
+                conversation = self.conversation_of(told_in)
                 # Of a deleted one nobody can say whose it was.
                 known[told_in] = False
                 if conversation is not None:
@@ -2663,9 +2668,9 @@ class MemoryService:
                     known[told_in] = sees({"place": place, "place_ref": ref})
             return known[told_in]
 
-        return reads
+        return whose, reads
 
-    def _conversation_of(self, session_id: str) -> Any | None:
+    def conversation_of(self, session_id: str) -> Any | None:
         """The conversation of that id or, when it is a subagent's (it works by
         `<session>-<agent>`), the one it works for. None once deleted."""
         record = self._ctx.session_repo.get(session_id)
