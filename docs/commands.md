@@ -2777,7 +2777,9 @@ tasks blockers
 ```
 
 Every subcommand takes `--project <dir>` (default: the current directory) and
-the global `--json`.
+the global `--json`. It works on the tasks of that project only: the ID of a task of
+another project is answered as not in this project (`NOT_FOUND`), and so is it in
+`verify.evaluate`.
 
 | Command | What it does |
 |---|---|
@@ -2799,8 +2801,8 @@ Statuses: `pending`, `in_progress`, `done`, `blocked` and `cancelled`.
   scope criteria (if any) are all checked, and nothing is left in
   `unresolved`.
 
-Dependencies must be existing task IDs, and an edge that would close a cycle
-is rejected. `tasks show` prints the done-when report with what is still
+Dependencies must be existing task IDs of the same project, and an edge that would
+close a cycle is rejected. `tasks show` prints the done-when report with what is still
 missing.
 
 Example (`tasks list`):

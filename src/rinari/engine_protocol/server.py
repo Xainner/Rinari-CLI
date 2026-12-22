@@ -2856,7 +2856,9 @@ class EngineServer:
         task_id = params.get("task_id")
         if not isinstance(task_id, str) or not task_id:
             raise EngineProtocolError(INVALID_PARAMS, "Param 'task_id' must be a non-empty string.")
-        return {"task": self._services.tasks.show(self._need_path(params), task_id)}
+        self._need_path(params)
+        # The owner's client names the task: it is shown whatever its project.
+        return {"task": self._services.tasks.show(None, task_id)}
 
     def _verification_latest(self, params: dict[str, Any]) -> dict[str, Any]:
         kinds = params.get("kinds")

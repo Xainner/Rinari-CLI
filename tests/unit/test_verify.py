@@ -436,6 +436,27 @@ def test_an_unknown_task_says_where_evidence_ids_go(app_ctx, tmp_path):
     assert "record_ids" in decision.error.message
 
 
+def test_another_projects_task_is_not_read_here(app_ctx, tmp_path):
+    """The verdict said its title and what it still lacked."""
+    from rinari.tasks import TaskService
+
+    ctx = _looked(_tool_ctx(app_ctx, tmp_path))
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    tasks = TaskService(app_ctx)
+    foreign = tasks.add(elsewhere, "Call the bank", acceptance="- [ ] they answered")
+    refused = _handler("verify.evaluate").handler({"task_ids": [foreign["id"]]}, ctx)
+    assert not refused.ok
+    assert "not found in this project" in refused.error.message
+    assert "bank" not in refused.error.message
+
+    _handler("verify.record").handler({"kind": "manual", "result": "passed", "summary": "ok"}, ctx)
+    mine = tasks.add(ctx.project_root, "Send the letter", acceptance="- [ ] sent")
+    decision = _handler("verify.evaluate").handler({"task_ids": [mine["id"]]}, ctx)
+    assert decision.ok and decision.data["outcome"] == OUTCOME_PARTIAL
+    assert "Send the letter" in str(decision.data)
+
+
 def test_with_a_test_suite_a_test_is_still_required(app_ctx, tmp_path):
     import json
 

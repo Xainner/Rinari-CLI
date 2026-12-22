@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from rinari.application.context import AppContext
+from rinari.application.project_folders import ProjectFolders
 from rinari.shared.clock import now_iso
 from rinari.shared.errors import (
     BlockedError,
@@ -35,11 +36,25 @@ class TaskService:
             )
         return str(root.resolve())
 
-    def _get(self, task_id: str) -> dict:
+    def in_project(self, path: str | Path, task: dict) -> bool:
+        """Whether `task` is of the project `path` is in: one of its folders, a
+        folder inside them or a copy of it. A folder of no known project is its own."""
+        folders = ProjectFolders(self._ctx)
+        here, there = self._root(path), task["project_root"]
+        return here == there or (folders.owner_of(here) or here) == folders.owner_of(there)
+
+    def _get(self, path: str | Path | None, task_id: str) -> dict:
+        """The task `task_id` of the project `path` is in. None is the owner
+        naming the task itself, whatever its project."""
         task = self.repo.get(task_id)
         if task is None:
             raise NotFoundError(
                 f"Task not found: {task_id}", hint="List tasks with `rinari tasks list`."
+            )
+        if path is not None and not self.in_project(path, task):
+            raise NotFoundError(
+                f"Task {task_id} is not in this project.",
+                hint="`rinari tasks` works on one project: name another with --project <folder>.",
             )
         return task
 
@@ -48,8 +63,8 @@ class TaskService:
     def list(self, path: str | Path) -> list[dict]:
         return self.repo.list(self._root(path))
 
-    def show(self, path: str | Path, task_id: str) -> dict:
-        task = self._get(task_id)
+    def show(self, path: str | Path | None, task_id: str) -> dict:
+        task = self._get(path, task_id)
         return {**task, "done_when": core.done_when_report(task)}
 
     def tree(self, path: str | Path) -> dict:
@@ -94,16 +109,12 @@ class TaskService:
         title = title.strip()
         if not title:
             raise InvalidUsageError("Task title must not be empty.")
-        deps = [d.strip() for d in depends_on.split(",") if d.strip()]
-        for dep in deps:
-            if self.repo.get(dep) is None:
-                raise InvalidUsageError(
-                    f"Unknown dependency: {dep}",
-                    hint="Dependencies must reference existing task IDs.",
-                )
+        root = self._root(path)
+        tasks = self.repo.list(root)
+        deps = self._dependencies(depends_on, tasks)
         task_id = self._ctx.ids.new(TASK)
         for dep in deps:
-            if core.would_create_cycle(self.repo.list_all(), task_id, dep):
+            if core.would_create_cycle(tasks, task_id, dep):
                 raise ConflictError(
                     f"Dependency cycle: {task_id} -> {dep}",
                     hint="A task cannot (transitively) depend on itself.",
@@ -112,7 +123,7 @@ class TaskService:
         return self.repo.create(
             {
                 "id": task_id,
-                "project_root": self._root(path),
+                "project_root": root,
                 "session_ref": None,
                 "title": title,
                 "description": description,
@@ -131,7 +142,7 @@ class TaskService:
         )
 
     def update(self, path: str | Path, task_id: str, **fields: str | None) -> dict:
-        task = self._get(task_id)
+        task = self._get(path, task_id)
         if "blocker" in fields:
             if fields["blocker"] is not None:
                 fields = {**fields, "blockers": fields["blocker"]}
@@ -156,7 +167,7 @@ class TaskService:
         return self.repo.update(task_id, changes) or task
 
     def cancel(self, path: str | Path, task_id: str) -> dict:
-        task = self._get(task_id)
+        task = self._get(path, task_id)
         if task["status"] == core.DONE:
             raise InvalidUsageError(
                 f"Task is already done: {task_id}",
@@ -165,7 +176,7 @@ class TaskService:
         return self.repo.update(task_id, self._status_change(core.CANCELLED)) or task
 
     def retry(self, path: str | Path, task_id: str) -> dict:
-        task = self._get(task_id)
+        task = self._get(path, task_id)
         if task["status"] not in (core.BLOCKED, core.CANCELLED):
             raise InvalidUsageError(
                 f"Task cannot be retried from status {task['status']!r}.",
@@ -177,7 +188,7 @@ class TaskService:
 
     def resolve_blocker(self, path: str | Path, task_id: str, evidence: str) -> dict:
         """Attach evidence refs to a task (semicolon-separated list appends)."""
-        task = self._get(task_id)
+        task = self._get(path, task_id)
         evidence = evidence.strip()
         if not evidence:
             raise InvalidUsageError("Evidence reference must not be empty.")
@@ -217,16 +228,25 @@ class TaskService:
                 )
         return status
 
-    def _validate_dependencies(self, task: dict, depends_on: str | None) -> str:
+    @staticmethod
+    def _dependencies(depends_on: str | None, tasks: list[dict]) -> list[str]:
+        """The ids in `depends_on`, each one of `tasks`, the project's: any other
+        would never be done here, and the task could not start."""
         deps = [d.strip() for d in (depends_on or "").split(",") if d.strip()]
+        known = {task["id"] for task in tasks}
         for dep in deps:
-            if self.repo.get(dep) is None:
+            if dep not in known:
                 raise InvalidUsageError(
                     f"Unknown dependency: {dep}",
-                    hint="Dependencies must reference existing task IDs.",
+                    hint="Dependencies must reference existing task IDs of the same project.",
                 )
+        return deps
+
+    def _validate_dependencies(self, task: dict, depends_on: str | None) -> str:
+        tasks = self.repo.list(task["project_root"])
+        deps = self._dependencies(depends_on, tasks)
         rows = []
-        for row in self.repo.list(task["project_root"]):
+        for row in tasks:
             if row["id"] == task["id"]:
                 row = {**row, "depends_on": ""}
             rows.append(row)

@@ -61,10 +61,6 @@ class TaskRepository:
         )
         return [dict(row) for row in rows]
 
-    def list_all(self) -> list[dict]:
-        rows = self._db.query("SELECT * FROM tasks ORDER BY created_at, id")
-        return [dict(row) for row in rows]
-
     def delete(self, task_id: str) -> bool:
         cursor = self._db.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
         return cursor.rowcount > 0
