@@ -56,6 +56,8 @@ MAX_CHANGE_FAILURES = 3
 DAILY_LIMIT = "daily limit reached"
 #: Why a run ended blocked: this, and the permission it had asked for.
 UNANSWERED = "nobody answered in time"
+#: Why a run ended that was in progress when the Engine stopped.
+ENGINE_RESTARTED = "engine_restarted"
 #: Why a «Repetir aquí» run could not reach its conversation.
 CONVERSATION_DELETED = "conversation_deleted"
 #: Why a run in Presencia's conversation did not run: the owner turned her off.
@@ -188,7 +190,9 @@ class ScheduleRunner:
         return created
 
     def _recover(self, now: float) -> None:
-        # Runs left open by a previous Engine process died with it.
+        """Runs left open by a previous Engine process died with it: failed, and told
+        here, once. Their row says so before the event, so a later start finds
+        nothing to tell."""
         self._recovered = True
         for run in self._repo.unfinished_runs():
             if run["session_id"] in self._live:
@@ -198,9 +202,13 @@ class ScheduleRunner:
                 # process, so it goes back to its conversation.
                 self._requeue(run, now)
                 continue
-            self._repo.save_run(
-                run["id"], status="failed", finished_at=now, reason="engine_restarted"
-            )
+            task = self._repo.get(run["task_id"])
+            if task is None:
+                self._repo.save_run(
+                    run["id"], status="failed", finished_at=now, reason=ENGINE_RESTARTED
+                )
+            else:
+                self._finish(task, run["id"], "failed", reason=ENGINE_RESTARTED)
 
     def _requeue(self, run: dict[str, Any], now: float) -> None:
         task = self._repo.get(run["task_id"])
@@ -347,6 +355,9 @@ class ScheduleRunner:
 
     def run_now(self, task_id: str) -> dict[str, Any]:
         with self._lock:
+            if not self._recovered:
+                # Before this one is there: it would be taken for one cut by a restart.
+                self._recover(self._clock.now())
             task = self._task(task_id)
             if self._has_active_run(task_id):
                 raise EngineProtocolError(

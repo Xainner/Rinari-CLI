@@ -1200,7 +1200,9 @@ true for `failed` and `blocked`, for work that did not run because it was too
 late (`skipped`, `missed`), and for a `completed` run whose result was not
 delivered: the work ran (`completed` keeps that meaning) and its `reason`
 says why nobody got it (`not delivered: …`), so such a run is never `quiet`.
-The event carries `scheduled_for` too, the time the run was planned for.
+The event carries `scheduled_for` too, the time the run was planned for. A run
+in progress when the Engine stopped ends `failed` (`engine_restarted`) and its
+event is emitted once, on the next start.
 A result posted in its office that woke nobody (`not delivered: posted, but
 not woken: …`) is a problem only when it was for one teammate.
 When a task runs (`schedule_times_v1`, 0.4.6). A task that is on always has a

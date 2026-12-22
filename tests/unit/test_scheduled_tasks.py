@@ -887,6 +887,55 @@ def test_on_result_agent_hands_the_output_to_a_turn(server, tmp_path, monkeypatc
     assert "¿Salió bien?" in text and "exit code 0" in text and "42" in text
 
 
+@pytest.mark.parametrize("status", ["running", "needs_you"])
+def test_a_run_cut_by_a_restart_is_told_once(server, status) -> None:
+    """It ended failed in its history and nobody heard of it."""
+    task = _ok(_call(server, "schedule.create", {"task": _task(notify="problems")}))["task"]
+    repo = server._services.ctx.schedule_repo
+    repo.save_run("run_cut", task_id=task["id"], status=status, scheduled_for=5.0, started_at=5.0)
+    now = server._services.ctx.clock.now()
+
+    def restart() -> list[dict]:
+        server._schedule._recovered = False
+        assert server._schedule.tick(now) == []
+        ended = [e for e in server.drain_events() if e["event"] == "schedule.run.completed"]
+        return [e["payload"] for e in ended]
+
+    [told] = restart()
+    assert (told["run_id"], told["status"]) == ("run_cut", "failed")
+    assert told["reason"] == "engine_restarted" and told["problem"] is True
+    assert told["notify"] == "problems" and "quiet" not in told
+    run = repo.run("run_cut")
+    assert (run["status"], run["reason"], run["problem"]) == ("failed", "engine_restarted", True)
+    assert restart() == []
+
+
+def test_a_run_started_before_the_first_check_is_not_taken_for_a_cut_one(server, tmp_path) -> None:
+    import sys
+
+    hold = tmp_path / "sigue"
+    script = tmp_path / "espera.py"
+    script.write_text(
+        "import pathlib, time\n"
+        f"while not pathlib.Path({str(hold)!r}).exists():\n    time.sleep(0.02)\n",
+        encoding="utf-8",
+    )
+    task = _ok(
+        _call(
+            server,
+            "schedule.create",
+            {"task": _command_task(f'"{sys.executable}" "{script}"', cwd=str(tmp_path))},
+        )
+    )["task"]
+    run = _ok(_call(server, "schedule.run_now", {"task_id": task["id"]}))["run"]
+    try:
+        server._schedule.tick(server._services.ctx.clock.now())
+        assert server._services.ctx.schedule_repo.run(run["id"])["status"] == "running"
+    finally:
+        hold.write_text("", encoding="utf-8")
+    assert _finished(server, run["id"])["status"] == "completed"
+
+
 def test_command_tasks_are_validated(server) -> None:
     bad = _call(server, "schedule.create", {"task": _command_task("")})
     assert bad["ok"] is False
