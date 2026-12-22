@@ -227,6 +227,7 @@ class ScheduleService:
         skill_exists: Callable[[str], bool] = lambda name: True,
         agent_exists: Callable[[str], bool] = lambda agent_id: True,
         session_exists: Callable[[str], bool] = lambda session_id: True,
+        project_name: Callable[[str], str | None] = lambda project_id: None,
     ) -> None:
         self._repo = repo
         self._clock = clock
@@ -236,6 +237,7 @@ class ScheduleService:
         self._skill_exists = skill_exists
         self._agent_exists = agent_exists
         self._session_exists = session_exists
+        self._project_name = project_name
         # Set by the Engine server: a validated proposal becomes the
         # `schedule.proposed` event the desktop shows as a card.
         self.on_proposed: Callable[[dict[str, Any]], None] | None = None
@@ -420,6 +422,12 @@ class ScheduleService:
             and other.get("session_id") == task["session_id"]
             and other.get("agent_id") == task.get("agent_id")
         ]
+
+    def project_name(self, project_id: str | None) -> str | None:
+        """The name of a task's project; None without one, or when it is gone."""
+        if not project_id or not self._project_exists(project_id):
+            return None
+        return self._project_name(project_id)
 
     def view(self, task: dict[str, Any]) -> dict[str, Any]:
         schedule = parse_schedule(task["schedule"])

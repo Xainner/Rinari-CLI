@@ -126,6 +126,7 @@ def build_services(
         ctx.clock,
         ctx.ids,
         project_exists=lambda project_id: _exists(projects.get, project_id),
+        project_name=lambda project_id: projects.get(project_id).name,
         model_exists=lambda model: _exists(models.resolve, model),
         # A task may name a project skill: its folder is only known at run time.
         skill_exists=lambda name: True,

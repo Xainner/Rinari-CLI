@@ -536,6 +536,43 @@ def test_the_same_name_here_changes_the_task_instead_of_doubling_it(services) ->
     assert task["schedule"] == {"kind": "interval", "minutes": 1}
 
 
+def test_the_same_name_in_another_project_is_another_task(services, tmp_path) -> None:
+    """A «Digest» asked for in a second project replaced the first project's one: its
+    prompt and its project were gone, and the tool said it had updated it."""
+    owner = SimpleNamespace(session_id="ses_x", origin_kind="user")
+    projects = {None: None}
+    for name in ("alpha", "beta", "gamma"):
+        (tmp_path / name).mkdir()
+        projects[name] = services.projects.upsert(tmp_path / name).id
+    tools = {name: _tools(services, project_id=ref) for name, ref in projects.items()}
+    for name in ("alpha", "beta", None):
+        made = tools[name]["schedule.propose"].handler(
+            _task(name="Digest", prompt=f"News of {name}"), owner
+        )
+        assert made.ok and made.data["status"] == "created"
+    assert {(task["project_id"], task["prompt"]) for task in services.schedules.list()} == {
+        (projects["alpha"], "News of alpha"),
+        (projects["beta"], "News of beta"),
+        (None, "News of None"),
+    }
+    # The same name in the same project is still that task, changed.
+    again = tools["alpha"]["schedule.propose"].handler(
+        _task(name="digest", prompt="Short news of alpha"), owner
+    )
+    assert again.ok and again.data["status"] == "updated"
+    assert len(services.schedules.list()) == 3
+    # By its name, each conversation reaches its own project's.
+    changed = tools["beta"]["schedule.update"].handler({"task": "Digest", "enabled": False}, owner)
+    assert changed.ok and changed.data["project"] == "beta"
+    assert [t["project_id"] for t in services.schedules.list() if not t["enabled"]] == [
+        projects["beta"]
+    ]
+    # From anywhere else the name says too little: it asks for the id, and says which is which.
+    unsure = tools["gamma"]["schedule.cancel"].handler({"task": "Digest"}, owner)
+    assert not unsure.ok and "in alpha" in unsure.error.message
+    assert len(services.schedules.list()) == 3
+
+
 def test_a_model_lists_changes_and_cancels_only_its_own_tasks(services) -> None:
     session_id = _chat(services)
     owner = SimpleNamespace(session_id=session_id, origin_kind="user")

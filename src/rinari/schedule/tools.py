@@ -63,8 +63,16 @@ def schedule_tools(host: ScheduleToolHost):
         named = [task for task in tasks if (task.get("name") or "").lower() == ref.strip().lower()]
         if len(named) == 1:
             return named[0], None
+        if all(mine(task) for task in named):
+            # Two projects may each have one named the same: the one meant here is
+            # this conversation's, or else its project's.
+            session_id = getattr(ctx, "session_id", "") or ""
+            for place in ((session_id, None), (None, host.project_id or None)):
+                here = [task for task in named if _place(task) == place]
+                if len(here) == 1:
+                    return here[0], None
         if named:
-            ids = ", ".join(task["id"] for task in named)
+            ids = ", ".join(f"{t['id']} in {project_of(t) or 'no project'}" for t in named)
             return None, f"Several tasks are named {ref}: use one id ({ids})."
         return None, f"No task of yours named {ref} (see schedule.list)."
 
@@ -72,10 +80,15 @@ def schedule_tools(host: ScheduleToolHost):
         if getattr(host.service, "on_changed", None) is not None:
             host.service.on_changed(task_id, change)
 
+    def project_of(task: dict[str, Any]) -> str | None:
+        # Two tasks may share a name in different projects: this tells which is which.
+        return host.service.project_name(task.get("project_id"))
+
     def view(task: dict[str, Any]) -> dict[str, Any]:
         return {
             "id": task["id"],
             "name": task["name"],
+            "project": project_of(task),
             "kind": task.get("kind"),
             "when": task.get("description"),
             "enabled": bool(task.get("enabled")),
@@ -200,13 +213,14 @@ def schedule_tools(host: ScheduleToolHost):
                 origin="schedule",
             )
         # The same name again, in the same place, is the same task changed
-        # (owner, 22-oct: «cada minuto» left the 30-second one running too).
+        # (owner, 22-oct: «cada minuto» left the 30-second one running too). In
+        # another project it is another task.
         same = [
             task
             for task in host.service.list()
             if mine(task)
             and (task.get("name") or "").lower() == str(args.get("name") or "").strip().lower()
-            and task.get("session_id") == args.get("session_id")
+            and _place(task) == _place(args)
         ]
         if len(same) == 1 and not command:
             try:
@@ -405,6 +419,13 @@ def schedule_tools(host: ScheduleToolHost):
             handler=cancel,
         ),
     ]
+
+
+def _place(task: dict[str, Any]) -> tuple[str | None, str | None]:
+    """Where a task's name means that one task: the conversation it runs in, or its
+    project (or no project) when each run has a conversation of its own."""
+    session_id = task.get("session_id") or None
+    return session_id, None if session_id else task.get("project_id") or None
 
 
 def _already_here(service: Any, task: dict[str, Any]) -> dict[str, Any]:
