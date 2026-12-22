@@ -792,7 +792,7 @@ def test_full_access_asks_after_external_content_only_with_the_switch_on() -> No
 def test_local_network_is_free_and_internet_sends_ask_in_workspace() -> None:
     engine = PolicyEngine()
     work = _scope()
-    for host in ("127.0.0.1", "localhost", "192.168.0.3", "casa3090"):
+    for host in ("127.0.0.1", "localhost", "10.0.0.3", "homebox"):
         assert (
             engine.decide(CAPABILITY_NETWORK, work, host=host, network_mode="send").action
             is PolicyAction.ALLOW
@@ -821,11 +821,11 @@ def test_shell_classification_false_positives() -> None:
     remote = engine.decide(
         CAPABILITY_SHELL,
         work,
-        command='ssh casa3090 "docker exec db pg_dump -U app > /tmp/dump.sql"',
+        command='ssh homebox "docker exec db pg_dump -U app > /tmp/dump.sql"',
     )
     assert remote.action is PolicyAction.ASK
     assert remote.rule_id == "shell_remote"
-    assert "casa3090" in remote.reason and "outside" not in remote.reason
+    assert "homebox" in remote.reason and "outside" not in remote.reason
 
 
 def test_commands_on_another_machine_are_reviewed() -> None:
@@ -838,27 +838,27 @@ def test_commands_on_another_machine_are_reviewed() -> None:
     def decide(command, scope=work):
         return engine.decide(CAPABILITY_SHELL, scope, command=command)
 
-    deletes = decide('ssh saturno "rm -rf /srv/app/cache"')
+    deletes = decide('ssh titan "rm -rf /srv/app/cache"')
     assert deletes.action is PolicyAction.ASK and deletes.rule_id == "remote_destructive"
     assert deletes.choices == ("deny", "allow_once")
     for command in (
-        'ssh saturno "python3 rvl_mcp.py --token-file t"',
+        'ssh titan "python3 rvl_mcp.py --token-file t"',
         "ssh -p 2222 -i C:\\keys\\id user@host ls /srv",
         "C:\\Windows\\System32\\OpenSSH\\ssh.exe host uptime",
-        "ssh saturno",
-        "cd tools && ssh saturno 'nvidia-smi'",
+        "ssh titan",
+        "cd tools && ssh titan 'nvidia-smi'",
     ):
         decision = decide(command)
         assert decision.action is PolicyAction.ASK and decision.rule_id == "shell_remote", command
         assert decide(command, full).action is PolicyAction.ALLOW, command
-    upload = decide("scp out.png saturno:/srv/in/")
+    upload = decide("scp out.png titan:/srv/in/")
     assert upload.action is PolicyAction.ASK and "copies files to" in upload.reason
-    fetch = decide("scp saturno:/srv/out/logo.png ./logo.png")
+    fetch = decide("scp titan:/srv/out/logo.png ./logo.png")
     assert fetch.action is PolicyAction.ASK and "copies files from" in fetch.reason
     # Full access follows the owner's switch for new destinations after
     # external content, like every other send.
     tainted = _replace(full, external_content=True, ask_new_destinations=True)
-    assert decide("scp out.png saturno:/srv/in/", tainted).action is PolicyAction.ASK
+    assert decide("scp out.png titan:/srv/in/", tainted).action is PolicyAction.ASK
     assert decide(r"copy C:\a.png D:\b.png").rule_id != "shell_remote"
     assert decide('ssh h "rm -rf /"').action is PolicyAction.DENY
     assert remote_actions('ssh -o "ProxyJump=a b" h "echo; rm x"') == [

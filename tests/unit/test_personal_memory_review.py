@@ -169,11 +169,11 @@ def test_reopened_context_keeps_user_memory_and_separates_projects(tmp_path, mon
 
 def test_prompt_retrieval_prefers_old_relevant_memory_within_budget(app_ctx) -> None:
     memory = MemoryService(app_ctx)
-    relevant = memory.remember_user("Saturno usa una GPU NVIDIA", topic="hardware saturno")
+    relevant = memory.remember_user("Titan usa una GPU NVIDIA", topic="hardware titan")
     for index in range(20):
         memory.remember_user(f"nota reciente {index}", topic=f"nota-{index}")
 
-    rendered = memory.prompt_segment(None, query="revisa el hardware de saturno") or ""
+    rendered = memory.prompt_segment(None, query="revisa el hardware de titan") or ""
     assert memory.get_user(relevant["id"])["text"] in rendered
     assert len(rendered) <= MEM_PROMPT_MAX_CHARS
 
@@ -183,12 +183,12 @@ def test_relevant_project_memory_is_not_starved_by_unrelated_user_rows(app_ctx) 
     project_root = "C:/project-a"
     memory.remember_project(
         project_root,
-        "Saturno usa una GPU NVIDIA para inferencia",
-        topic="hardware saturno",
+        "Titan usa una GPU NVIDIA para inferencia",
+        topic="hardware titan",
     )
     for index in range(15):
         memory.remember_user(f"nota sin relación {index} " + ("x" * 760), topic=f"nota-{index}")
 
-    rendered = memory.prompt_segment(project_root, query="hardware de saturno") or ""
-    assert "Saturno usa una GPU NVIDIA" in rendered
+    rendered = memory.prompt_segment(project_root, query="hardware de titan") or ""
+    assert "Titan usa una GPU NVIDIA" in rendered
     assert len(rendered) <= MEM_PROMPT_MAX_CHARS

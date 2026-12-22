@@ -446,10 +446,10 @@ def test_section_headings_tolerate_spanish_levels_and_punctuation(tmp_path) -> N
     """A learned skill once failed for '## Procedimiento' instead of '# Procedure'."""
     from rinari.skills.manifest import load_skill_manifest, validate_skill
 
-    folder = tmp_path / "deploy-saturno"
+    folder = tmp_path / "deploy-titan"
     folder.mkdir()
     (folder / "SKILL.md").write_text(
-        "---\nname: deploy-saturno\ndescription: Despliega saturno\nversion: 1.0.0\n"
+        "---\nname: deploy-titan\ndescription: Despliega titan\nversion: 1.0.0\n"
         "risk: medium\nrequired_tools: [shell.exec]\n---\n\n"
         "## Procedimiento (pasos):\n1. Compilar\n2. Subir\n\n### Verificación\n- curl /health\n",
         encoding="utf-8",

@@ -56,9 +56,9 @@ def _resign(memory: MemoryService, bundle: dict) -> tuple[dict, str]:
 def _seed(source: MemoryService) -> dict:
     kept = source.remember_user("Responde en español", topic="idioma", provenance="panel")
     source.remember_user(
-        "Saturno está en 10.0.0.7",
+        "Titan está en 10.0.0.7",
         kind="environment",
-        topic="saturno",
+        topic="titan",
         provenance="learned:session/sess-1",
         confidence=0.9,
     )
@@ -77,7 +77,7 @@ def test_round_trip_moves_records_and_keeps_forgotten_forgotten(installs) -> Non
     bundle = _through_javascript(exported)
 
     texts = {record["text"] for record in bundle["records"]}
-    assert texts == {"Responde en español", "Saturno está en 10.0.0.7", "Arranca con make dev"}
+    assert texts == {"Responde en español", "Titan está en 10.0.0.7", "Arranca con make dev"}
     assert len(bundle["suppressions"]) == 1
     # Nothing tied to this machine's conversations or credentials travels.
     for record in bundle["records"]:
@@ -100,11 +100,11 @@ def test_round_trip_moves_records_and_keeps_forgotten_forgotten(installs) -> Non
     assert summary["suppressions_added"] == 1
     assert summary["rejected"] == summary["skipped_duplicates"] == 0
 
-    learned = target.search_user("Saturno")[0]
+    learned = target.search_user("Titan")[0]
     assert learned["kind"] == "environment"
     assert learned["provenance"] == "learned:session/sess-1"
     assert learned["confidence"] == pytest.approx(0.9)
-    original = source.search_user("Saturno")[0]
+    original = source.search_user("Titan")[0]
     assert learned["created_at"] == original["created_at"]
     assert learned["id"] != original["id"]
     project = target.list_project("/repo")[0]
@@ -189,7 +189,7 @@ def test_secrets_and_invalid_records_are_rejected_one_by_one(installs) -> None:
     template = dict(bundle["records"][0])
     bundle["records"] += [
         {**template, "topic": "clave", "text": f"La clave de la API es {token}"},
-        {**template, "topic": "servidor", "text": "Entra con mysql -p[REDACTED] en Saturno"},
+        {**template, "topic": "servidor", "text": "Entra con mysql -p[REDACTED] en Titan"},
         {**template, "topic": "bad", "kind": "convention"},
         {**template, "topic": "", "text": "Sin tema"},
         "not a record",

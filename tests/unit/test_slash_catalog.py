@@ -208,13 +208,13 @@ def test_capability_search_points_to_a_matching_skill() -> None:
     from rinari.tools.registry import ToolRegistry
 
     skills = [
-        {"name": "lusamine-generate", "description": "Genera imagenes en la app Lusamine"},
+        {"name": "aurora-generate", "description": "Genera imagenes en la app Aurora"},
         {"name": "deploy", "description": "Deploy the web app"},
     ]
     tool = capability_search_tool(ToolRegistry(), skills=lambda: skills)
-    result = tool.handler({"query": "Lusamine imagen"}, None)
+    result = tool.handler({"query": "Aurora imagen"}, None)
     assert result.ok
-    assert [row["name"] for row in result.data["skills"]] == ["lusamine-generate"]
+    assert [row["name"] for row in result.data["skills"]] == ["aurora-generate"]
     assert result.data["matched"] is True
     assert "skills.activate" in result.data["guidance"]
     none = tool.handler({"query": "kubernetes"}, None)

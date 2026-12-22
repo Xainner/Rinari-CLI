@@ -1259,7 +1259,7 @@ def test_child_uses_parent_ssh_catalog_and_session_grants(tmp_path):
     # Handing the answer in is not a capability an allowlist withholds (0.4.6).
     assert "turn.finish" in child_registry.names()
     assert "turn.finish" in runner._build_registry(restricted).names()
-    request = ApprovalRequest("network", "SSH inspect", target="casa3090", session_id="child")
+    request = ApprovalRequest("network", "SSH inspect", target="homebox", session_id="child")
     assert runner._approvals(spec).check(request).granted
     assert runner._approvals(spec).check(request).granted
     assert len(prompts) == 1

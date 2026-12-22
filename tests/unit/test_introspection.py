@@ -115,9 +115,9 @@ def _desktop_turn(
 
 def test_a_session_summarizes_each_turn_and_flags_an_unparsed_answer(world):
     services, _model, session, event, _message = world
-    record = session("ses_a", "Revisar saturno")
+    record = session("ses_a", "Revisar titan")
     _desktop_turn(event, record.id, "turn_ok", "Hola", answer="¡Hola!")
-    _desktop_turn(event, record.id, "turn_empty", "revisa el ssh saturno", output=80)
+    _desktop_turn(event, record.id, "turn_empty", "revisa el ssh titan", output=80)
     _desktop_turn(
         event,
         record.id,
@@ -126,7 +126,7 @@ def test_a_session_summarizes_each_turn_and_flags_an_unparsed_answer(world):
         answer="Listo",
         tools=[
             ("shell.exec", True, {"command": f'curl -H "Authorization: Bearer {TOKEN}" http://x'}),
-            ("shell.exec", False, {"command": "ssh saturno ps"}),
+            ("shell.exec", False, {"command": "ssh titan ps"}),
         ],
     )
     view = Introspection(services).session("ses_a")
@@ -311,12 +311,12 @@ def test_a_turn_that_went_on_without_an_unanswered_approval_says_so(world):
 
 def test_sessions_are_found_by_title_message_and_model(world):
     services, _model, session, event, message = world
-    session("ses_1", "Saturno processes")
+    session("ses_1", "Titan processes")
     session("ses_2", "Otra cosa")
-    message("ses_2", "user", "revisa el SSH saturno por favor")
+    message("ses_2", "user", "revisa el SSH titan por favor")
     session("ses_3", "Unrelated")
     _desktop_turn(event, "ses_1", "turn_1", "a", answer="ok")
-    found = Introspection(services).sessions(query="saturno")
+    found = Introspection(services).sessions(query="titan")
     matched = {row["id"]: row.get("matched") for row in found["sessions"]}
     assert matched == {"ses_1": "title", "ses_2": "message"}
     first = next(row for row in found["sessions"] if row["id"] == "ses_1")

@@ -55,7 +55,7 @@ def test_redact_text_hides_secret_shapes(text, secret):
 
 
 def test_redact_text_keeps_ordinary_text_and_hides_known_values():
-    plain = "ssh saturno ps aux --sort=-%mem | head; token count 42"
+    plain = "ssh titan ps aux --sort=-%mem | head; token count 42"
     assert redact_text(plain) == plain
     assert redact_text("value abc-123 here", known=("abc-123",)) == f"value {REDACTED} here"
 

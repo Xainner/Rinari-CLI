@@ -154,7 +154,7 @@ def test_a_memory_says_where_it_came_from_and_when_it_was_last_used(app_ctx) -> 
     memory = MemoryService(app_ctx)
     _session(app_ctx, "ses_origin")
     saved = memory.remember_user(
-        "Deploys go through Saturno",
+        "Deploys go through Titan",
         kind="environment",
         topic="deploy",
         origin_session_id="ses_origin",
@@ -170,7 +170,7 @@ def test_a_memory_says_where_it_came_from_and_when_it_was_last_used(app_ctx) -> 
     assert memory.get_user(learned["id"])["source_session_id"] is None
 
     # Going into a prompt counts as a use.
-    assert "Saturno" in (memory.prompt_segment(None, "deploy") or "")
+    assert "Titan" in (memory.prompt_segment(None, "deploy") or "")
     assert memory.get_user(saved["id"])["last_used_at"] is not None
 
 
