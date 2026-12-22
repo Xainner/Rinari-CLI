@@ -6,14 +6,18 @@ Typer app with an isolated RINARI_HOME and working directory.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import subprocess
 
 import pytest
 from typer.testing import CliRunner
 
+from rinari.application.context import build_app_context
 from rinari.cli.main import app
 from rinari.shared.paths import ENV_HOME
+from rinari.storage.records import SessionEventRecord
+from rinari.verify.gate import evaluate_gate
 
 runner = CliRunner()
 
@@ -423,6 +427,46 @@ def test_trace_logs_metrics_on_session(env):
         json.loads(res.output)
     success = json.loads(_call("--json", "metrics", "success").output)["data"]
     assert "task_success" in success and "human_intervention" in success
+
+
+def test_the_success_rate_counts_what_the_completion_gate_writes(env):
+    """It looked for a word no turn closes with, so it was always 0."""
+    _provider()
+    session_id = json.loads(_call("--json", "session", "new", "--chat").output)["data"]["id"]
+    verdicts = [
+        evaluate_gate(records=records).to_dict()
+        for records in (
+            [{"kind": "test", "result": "passed"}],
+            [{"kind": "test", "result": "failed"}],
+            [],
+        )
+    ]
+    stored = [
+        *(("CompletionGateEvaluated", payload) for payload in verdicts),
+        ("CompletionGateEvaluated", {"outcome": "VERIFIED"}),
+        ("approval.requested", {"capability": "shell.exec"}),
+    ]
+    with contextlib.closing(build_app_context()) as ctx:
+        for name, payload in stored:
+            seq = ctx.event_repo.next_seq(session_id)
+            ctx.event_repo.insert(
+                SessionEventRecord(
+                    id=f"evt-{seq}",
+                    session_id=session_id,
+                    seq=seq,
+                    type=name,
+                    payload=payload,
+                    created_at="2026-01-01T00:00:00Z",
+                )
+            )
+
+    success = json.loads(_call("--json", "metrics", "success").output)["data"]
+    # An old event's word still counts.
+    assert success["task_success"]["verified_gate_evaluations"] == 2
+    assert success["task_success"]["gate_evaluations"] == 4
+    assert success["task_success"]["rate"] == 0.5
+    assert success["human_intervention"]["approval_requests"] == 1
+    assert "2/4 verified (rate=0.5)" in _call("metrics", "success").output
 
 
 # --- secrets ----------------------------------------------------------------

@@ -11,10 +11,15 @@ import typer
 
 from rinari.cli.deps import is_json, services, with_error_handling
 from rinari.runtime import tool_events
+from rinari.verify.gate import OUTCOME_DONE
 
 from ..output import emit_json, success_envelope
 
 app = typer.Typer(help="Runtime metrics from stored events.", no_args_is_help=True)
+
+#: The verdict of work that was checked: what the completion gate writes, and
+#: the word this command used to look for, in case an old event has it.
+_CHECKED = (OUTCOME_DONE, "VERIFIED")
 
 
 def _all_events(s):
@@ -150,7 +155,8 @@ def _turn_metrics(events):
 def _approval_metrics(events):
     requested = approved = denied = 0
     for e in events:
-        if e.type == "PermissionRequest":
+        # An app's card, or the terminal's question.
+        if e.type in ("approval.requested", "PermissionRequest"):
             requested += 1
         elif e.type == "ToolApproved":
             approved += 1
@@ -242,7 +248,7 @@ def _success_metrics(events):
     completion = _completion_metrics(events)
     approvals = _approval_metrics(events)
     tool = _tool_metrics(events)
-    verified = completion["outcomes"].get("VERIFIED", 0)
+    verified = sum(completion["outcomes"].get(verdict, 0) for verdict in _CHECKED)
     gate_rate = (
         round(verified / completion["evaluations"], 3) if completion["evaluations"] else None
     )
