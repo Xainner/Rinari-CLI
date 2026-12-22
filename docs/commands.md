@@ -1136,6 +1136,10 @@ delete/runs/run_now/grant`, events `schedule.changed`,
 `interval` in minutes or seconds, from 5 s, `daily`, `weekly`). The serving
 Engine checks every 5 s; a run due while it was down still runs within 12 h and is
 recorded `skipped` after that, as is one whose previous run is still active.
+Of the times a gap missed only the last one counts: how late it is, and the one
+run for all of them. A reminder is only a message: it is always delivered, and
+more than 5 minutes late its text starts with the time it was for (`[YYYY-MM-DD
+HH:MM] …`, local).
 An agent run is a turn in its own session ("⏰ name · date") with
 `origin.kind = "schedule"`. The task's `grants` ({capability, target?}) are
 seeded as session grants of that session: creating the task approves them.
@@ -1192,9 +1196,11 @@ watched folder, so the same change does not start it again.
 How a run ended and whether to tell it (`schedule_delivery_v1`, 0.4.6). Every
 run and `schedule.run.completed` carry `problem`: its end is something the
 owner has to hear of, also from a task whose `notify` is `problems`. It is
-true for `failed` and `blocked`, and for a `completed` run whose result was
-not delivered: the work ran (`completed` keeps that meaning) and its `reason`
+true for `failed` and `blocked`, for work that did not run because it was too
+late (`skipped`, `missed`), and for a `completed` run whose result was not
+delivered: the work ran (`completed` keeps that meaning) and its `reason`
 says why nobody got it (`not delivered: …`), so such a run is never `quiet`.
+The event carries `scheduled_for` too, the time the run was planned for.
 A result posted in its office that woke nobody (`not delivered: posted, but
 not woken: …`) is a problem only when it was for one teammate.
 When a task runs (`schedule_times_v1`, 0.4.6). A task that is on always has a

@@ -18,6 +18,7 @@ from rinari.schedule.rules import (
     Schedule,
     ScheduleError,
     describe,
+    last_due,
     next_run,
     parse_schedule,
     resolve_after,
@@ -539,6 +540,10 @@ class ScheduleService:
     @staticmethod
     def _schedule(task: dict[str, Any]) -> Schedule:
         return parse_schedule(task["schedule"], stored=True)
+
+    def last_due(self, task: dict[str, Any], now: float) -> float:
+        """The last time a due task had to run: how late it is counts from it."""
+        return last_due(self._schedule(task), task["next_run_at"], now)
 
     def advance(self, task: dict[str, Any], after: float) -> dict[str, Any] | None:
         """Move a task past the time it was due for (its run started or was skipped).

@@ -23,7 +23,7 @@ from rinari.cli import agent_runtime
 from rinari.engine_protocol.protocol import CAPABILITIES
 from rinari.engine_protocol.server import EngineServer
 from rinari.models.types import ModelRequest, ModelResponse, ProviderCapabilities, StopReason
-from rinari.schedule.rules import ScheduleError, resolve_after
+from rinari.schedule.rules import CATCH_UP_WINDOW_S, ScheduleError, resolve_after
 from rinari.schedule.service import ScheduledTaskError
 from rinari.schedule.tools import ScheduleToolHost, schedule_tools
 from rinari.shared.errors import CancelledError
@@ -339,6 +339,26 @@ def test_a_run_whose_queue_died_with_the_engine_runs_once(server, monkeypatch) -
     run = _finished(server, "run_waiting")
     assert run["status"] == "completed" and run["summary"] == "de vuelta"
     assert len(fake.requests) == 1
+
+
+def test_a_run_that_waited_too_long_in_a_lost_queue_is_told_as_a_problem(server) -> None:
+    session_id = _ok(_call(server, "session.create", {"chat": True}))["session"]["id"]
+    task = _here(server, session_id, notify="problems")
+    now = server._services.ctx.clock.now()
+    server._services.ctx.schedule_repo.save_run(
+        "run_waiting",
+        task_id=task["id"],
+        status="queued",
+        trigger="schedule",
+        scheduled_for=now - CATCH_UP_WINDOW_S - 60,
+        session_id=session_id,
+    )
+    server._schedule._recovered = False
+    server._schedule.tick(now)
+    run = _run(server, "run_waiting")
+    assert (run["status"], run["reason"], run["problem"]) == ("skipped", "missed", True)
+    [told] = [e for e in server.drain_events() if e["event"] == "schedule.run.completed"]
+    assert told["payload"]["problem"] is True and "quiet" not in told["payload"]
 
 
 def test_an_archived_conversation_runs_and_stays_archived(server, monkeypatch) -> None:

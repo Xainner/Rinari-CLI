@@ -25,6 +25,7 @@ import math
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from functools import lru_cache
 from typing import Any
 
 #: How often the scheduler looks for what is due. It is the only floor of an
@@ -210,6 +211,27 @@ def next_run(schedule: Schedule, after: float, planned: float | None = None) -> 
     return None  # unreachable for valid daily/weekly schedules
 
 
+def last_due(schedule: Schedule, planned: float, now: float) -> float:
+    """The last time a task was due, from `planned` (the first it missed) to `now`.
+
+    After a gap of days what is late is judged by this one: the run of this
+    morning is an hour late, whatever was missed since Friday.
+    """
+    if schedule.kind == "interval":
+        return planned + (now - planned) // schedule.seconds * schedule.seconds
+    # Looked for from now backwards, further each time: a gap may hold thousands.
+    last, back = planned, CATCH_UP_WINDOW_S
+    while now - back > planned:
+        due = next_run(schedule, now - back)
+        if due is not None and due <= now:
+            last = due
+            break
+        back *= 2
+    while (due := next_run(schedule, last)) is not None and due <= now:
+        last = due
+    return last
+
+
 def describe(schedule: Schedule) -> str:
     """A short English description (clients localize their own)."""
     if schedule.kind == "once":
@@ -264,6 +286,7 @@ def _cron_field(text: str, low: int, high: int, name: str) -> frozenset[int]:
     return frozenset(values)
 
 
+@lru_cache(maxsize=256)
 def _cron_fields(expr: str) -> tuple[frozenset[int], ...]:
     parts = expr.split()
     if len(parts) != 5:
@@ -311,6 +334,8 @@ def _cron_next(expr: str, after: float) -> float | None:
                 matches = in_month and in_week
             if matches:
                 for hour in sorted(hours):
+                    if day.replace(hour=hour, minute=59) < start:
+                        continue
                     for minute in sorted(minutes):
                         moment = day.replace(hour=hour, minute=minute)
                         # In an hour the clock repeats, a time still ahead by the
