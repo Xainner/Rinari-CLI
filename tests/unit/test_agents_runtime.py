@@ -68,6 +68,16 @@ def test_builtin_agents_six():
     assert BUILTIN_AGENTS["implementer"].profile == "inherit"
 
 
+def test_an_agent_that_only_looks_is_asked_to_and_is_not_said_to_be_limited():
+    """`verifier` said "Read-only" with the session's permissions: it could write."""
+    for name in ("explore", "reviewer", "verifier"):
+        agent = BUILTIN_AGENTS[name]
+        words = f"{agent.description} {agent.objective}".lower()
+        assert "do not change" in words, name
+        assert agent.profile == "inherit" and not agent.tool_allowlist
+        assert "read-only" not in words, name
+
+
 def test_registry_lists_builtins_without_project():
     registry = AgentRegistry()
     agents = registry.list(None)

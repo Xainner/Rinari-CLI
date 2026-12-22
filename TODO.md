@@ -24,11 +24,12 @@ instrucciones de un proyecto que no es de confianza.
       turno como «con contenido externo». Hoy solo lo hacen la red no local y
       MCP.
 
-## Subagentes y hooks
+## Subagentes
 
-- [ ] Que el agente `verifier` sea de verdad de solo lectura: su objetivo dice
-      «Read-only», pero su perfil es `inherit` (`agents/definition.py`).
-      Con su prueba (2517).
+No queda nada pendiente. Que `verifier` fuera de solo lectura (2517) se quitó
+de la lista: los subagentes heredan los permisos de la sesión por diseño, así
+que no hay permisos por rol. Lo que estaba mal eran sus palabras, y ahora dicen
+lo que se le pide (comprobar y no cambiar) sin prometer que algo se lo impide.
 
 ## Navegador
 
