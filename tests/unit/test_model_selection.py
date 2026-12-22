@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import time
+from dataclasses import replace
 from functools import partial
 from types import SimpleNamespace
 
@@ -21,12 +22,15 @@ from rinari.application.provider_service import AddProviderInput
 from rinari.cli import agent_runtime
 from rinari.models.roles import get_roles, role_caller, set_roles
 from rinari.models.router import ModelRouter
+from rinari.models.types import ModelResponse, ProviderCapabilities, StopReason
 from rinari.providers import metadata
 from rinari.providers.catalog import PROVIDER_CATALOG, product_for
 from rinari.shared.errors import ModelNotListedError, ProviderDisabledError
 from rinari.voice.settings import VoiceSettings
+from tests.unit import test_agent_loop
 from tests.unit import test_model_catalog as catalog
 
+env = test_agent_loop.env
 lists = catalog.lists
 services = catalog.services
 server = catalog.server
@@ -299,6 +303,163 @@ def test_a_conversation_keeps_its_model_and_still_calls_it(
     assert services.sessions.show(chat).model_id == a.id
     # That answer is also what makes it a choice again.
     assert _choice(services, "mx-a").reason == "works_unlisted"
+
+
+# -- when the provider says that it has no such model ------------------------------------
+
+
+def _refused(status: int, body: object, model: str | None = "mx-a"):
+    from rinari.providers.errors import classify_http_error
+
+    response = httpx.Response(status, json=body)
+    return classify_http_error(response, f"{catalog.HOST}/chat/completions", model=model)
+
+
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (404, {"error": {"message": "The model `mx-a` does not exist", "code": "model_not_found"}}),
+        (404, {"error": {"type": "not_found_error", "message": "model: mx-a"}}),
+        (404, [{"error": {"status": "NOT_FOUND", "message": "models/mx-a is not found for v1"}}]),
+        (404, {"error": {"message": "model 'mx-a' not found", "code": None}}),
+        (404, {"message": "The model `mx-a` does not exist.", "type": "NotFoundError"}),
+        (404, {"error": {"message": "No endpoints found for mx-a.", "code": 404}}),
+        (404, {"error": {"message": "Model not found, inaccessible or not deployed"}}),
+        (404, {"error": {"message": "Not found the model mx-a or Permission denied"}}),
+        (400, {"error": {"message": "mx-a is not a valid model ID", "code": 400}}),
+        (400, {"error": {"message": "Model Not Exist", "code": "invalid_request_error"}}),
+        (400, {"object": "error", "message": "Invalid model: mx-a", "type": "invalid_model"}),
+        (400, {"code": 20012, "message": "Model does not exist. Please check it carefully."}),
+        (400, {"error": {"message": "Unable to access it", "code": "model_not_available"}}),
+        (400, {"error": {"message": "It was retired", "code": "model_decommissioned"}}),
+        (400, {"error": {"message": "Invalid model name passed in model=mx-a"}}),
+        (400, {"detail": "The model mx-a does not exist"}),
+        (410, {"error": "mx-a is gone since May"}),
+    ],
+)
+def test_a_provider_without_the_model_is_told_in_plain_words(status, body) -> None:
+    from rinari.engine_protocol.errors import from_rinari_error
+    from rinari.providers.errors import ProviderErrorCode
+
+    failure = _refused(status, body)
+    assert failure.error_code is ProviderErrorCode.MODEL_NOT_FOUND
+    assert failure.message.startswith("The provider says it does not offer the model 'mx-a': ")
+    assert "HTTP" not in failure.message and not failure.retryable
+    told = from_rinari_error(failure).details
+    assert told["model_missing"] is True and told["actions"] == ["test", "choose_another"]
+    assert "rinari models test mx-a" in told["hint"] and "rinari models list" in told["hint"]
+    assert (told["model"], told["http_status"]) == ("mx-a", status)
+
+
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (404, {"detail": "Not Found"}),
+        (404, {"error": {"message": "Unknown request URL: POST /v1/chat/completions"}}),
+        (404, {"error": {"message": "POST /v1beta/models/mx-a:generateContent is no route"}}),
+        (404, {"error": {"message": "This model is only supported in v1/responses"}}),
+        (404, {"error": {"message": "No endpoints found that support tool use"}}),
+        (400, {"error": {"message": "mx-a does not support the parameter 'top_k'"}}),
+        (
+            400,
+            {"error": {"message": "Invalid model output format", "code": "invalid_model_output"}},
+        ),
+        (400, {"error": {"message": "Unsupported parameter with this model", "code": "x"}}),
+        (400, {"error": {"message": "Model does not support this protocol"}}),
+        (400, {"detail": [{"loc": ["body"], "msg": "model not found"}]}),
+        (503, {"error": {"message": "No channel for mx-a now", "code": "model_not_found"}}),
+        (403, {"error": {"message": "You may not use the model mx-a"}}),
+    ],
+)
+def test_another_refusal_is_not_blamed_on_the_model(status, body) -> None:
+    failure = _refused(status, body)
+    assert "model_missing" not in failure.details
+    assert f"HTTP {status}" in failure.message
+
+
+def test_a_missing_model_inside_a_stream_is_told_the_same_way() -> None:
+    from rinari.providers.errors import classify_stream_error
+
+    for said in (
+        {"code": "model_not_found", "message": "no such thing"},
+        {"type": "ModelNotFoundError", "message": "no such thing"},
+        {"type": "invalid_model", "message": "Invalid model: mx-a"},
+    ):
+        failure = classify_stream_error(said, model="mx-a")
+        assert failure.details["model_missing"] is True, said
+        assert failure.message.startswith("The provider says it does not offer the model 'mx-a'")
+
+
+def _loses_its_model(env):
+    from tests.unit.test_model_roles import Scripted, _answer, _loop
+
+    missing = _refused(404, {"error": {"message": "gone", "code": "model_not_found"}})
+    primary = Scripted("main", [missing])
+    backup = Scripted("backup", [_answer("Done with the backup.")])
+    loop, activity, _ = _loop(env, primary, backup)
+    return loop, backup, activity
+
+
+@pytest.mark.parametrize(
+    ("state", "moves"),
+    [({"unattended": True}, True), ({"attended": True}, False), ({}, False)],
+    ids=["nobody waits", "the owner waits", "a terminal"],
+)
+def test_only_work_nobody_waits_for_moves_on_from_a_missing_model(env, state, moves) -> None:
+    """With the owner there the turn says it and they choose: no other model
+    gets the conversation on its own."""
+    from rinari.providers.errors import ProviderError
+    from rinari.tools.definition import TurnState
+
+    turn_state = TurnState()
+    for name, value in state.items():
+        setattr(turn_state, name, value)
+    env["ctx"].tool_ctx = replace(env["ctx"].tool_ctx, turn_state=turn_state)
+    loop, backup, activity = _loses_its_model(env)
+    if not moves:
+        with pytest.raises(ProviderError, match="does not offer the model"):
+            loop.turn(env["ctx"], "go")
+        assert backup.requests == []
+        return
+    assert loop.turn(env["ctx"], "go").content == "Done with the backup."
+    notice = next(payload for name, payload in activity if name == "model.fallback")
+    assert notice["reason"] == "MODEL_NOT_FOUND" and notice["to_model"] == "backup"
+    # An address that answers 404 says nothing of the model: nobody moves.
+    from rinari.runtime.agent import _fallback_reason
+
+    assert _fallback_reason(_refused(404, {"detail": "Not Found"}), unattended=True) is None
+
+
+@pytest.mark.parametrize(
+    ("said", "attended", "unattended"),
+    [(True, True, False), (False, False, True), (None, False, False)],
+)
+def test_the_turn_knows_whether_somebody_waits_for_it(
+    services, tmp_path, said, attended, unattended
+) -> None:
+    """The Engine says it of each turn, and a terminal says neither."""
+    states = []
+
+    class Model:
+        def capabilities(self):
+            return ProviderCapabilities(streaming=False, tool_calls=True)
+
+        def invoke(self, request):
+            state = session.context.tool_ctx.turn_state
+            states.append((state.attended, state.unattended))
+            return ModelResponse(content="ok", stop_reason=StopReason.END_TURN)
+
+    services.models.add("main", "mx-mine", "mine")
+    services.models.use("mine")
+    record = services.sessions.new(tmp_path, forced_chat=True)
+    session = agent_runtime.build_agent_session(
+        services, record, interactive=False, model_caller=Model()
+    )
+    session.next_turn_attended = said
+    agent_runtime.run_turn(session, "hello")
+    agent_runtime.run_turn(session, "again")
+    assert states[0] == (attended, unattended)
+    assert states[-1] == (False, False)  # what was said was of that turn
 
 
 # -- what nobody vouches for --------------------------------------------------------

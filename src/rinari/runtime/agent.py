@@ -1995,7 +1995,10 @@ class AgentLoop:
             try:
                 return self._invoke(ctx, request, self._guarded_delta(ctx, visible_delta), cancel)
             except Exception as exc:
-                fallback_reason = _fallback_reason(exc)
+                turn_state = getattr(getattr(ctx, "tool_ctx", None), "turn_state", None)
+                fallback_reason = _fallback_reason(
+                    exc, unattended=getattr(turn_state, "unattended", False)
+                )
                 if fallback_reason == "QUOTA_EXHAUSTED" and self._switch_to_fallback(
                     ctx, fallback_reason, str(exc), model_call_id
                 ):
@@ -2691,13 +2694,16 @@ def _transient_failure(exc: BaseException) -> str | None:
 _OUTAGE_STATUSES = frozenset({408, 409, 425})
 
 
-def _fallback_reason(exc: BaseException) -> str | None:
+def _fallback_reason(exc: BaseException, *, unattended: bool = False) -> str | None:
     """An outage or a spent quota, which the fallback model may cover.
 
     Moving the conversation to another provider is only for a provider that is
     down, busy or out of quota. A request it refused (a plain 400), a rejected
     credential (401/403) or a model it does not have says nothing about the
     fallback and is the turn's failure: the history stays where it was.
+
+    With nobody there to choose another model (`unattended`), one the provider
+    says it does not offer goes on with the one the owner put for that.
     """
     from rinari.providers.errors import ProviderError, ProviderErrorCode
     from rinari.shared.errors import NetworkError
@@ -2710,7 +2716,7 @@ def _fallback_reason(exc: BaseException) -> str | None:
             ProviderErrorCode.QUOTA_EXHAUSTED,
             ProviderErrorCode.MODEL_UNAVAILABLE,
         )
-        if exc.error_code in covered:
+        if exc.error_code in covered or (unattended and exc.details.get("model_missing")):
             return str(exc.error_code)
         if exc.error_code is ProviderErrorCode.SERVER_ERROR:
             # A 4xx without a more precise category is a refused request,

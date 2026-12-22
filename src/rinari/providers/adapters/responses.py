@@ -460,7 +460,10 @@ def _response_from_responses(data: Any, url: str) -> ModelResponse:
             # whether this was a quota, a rate limit or an outage.
             from rinari.providers.errors import classify_stream_error
 
-            error = classify_stream_error(data["error"])
+            asked = data.get("model")
+            error = classify_stream_error(
+                data["error"], model=asked if isinstance(asked, str) else None
+            )
             error.details.update(details)
             raise error
         raise ProviderModelError("Provider response " + status, details=details)
@@ -535,7 +538,10 @@ class _ResponsesStreamAccumulator:
 
             said = event["error"] if isinstance(event.get("error"), dict) else event
             fields = {k: said.get(k) for k in ("message", "code", "type") if said.get(k)}
-            error = classify_stream_error({**fields, "status": event.get("status")})
+            error = classify_stream_error(
+                {**fields, "status": event.get("status")},
+                model=getattr(self._request, "model", None),
+            )
             error.details.update(
                 {
                     "kind": "RESPONSE_FAILED",
