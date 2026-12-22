@@ -36,3 +36,7 @@ CREATE TABLE scheduled_deliveries (
 );
 
 CREATE INDEX idx_scheduled_deliveries_task ON scheduled_deliveries(task_id, status);
+
+-- A task whose runs go on from the last one: each is given, as data, what the last
+-- that went well made. Off for every task there was.
+ALTER TABLE scheduled_tasks ADD COLUMN use_last_result INTEGER NOT NULL DEFAULT 0;

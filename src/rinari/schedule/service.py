@@ -346,6 +346,16 @@ class ScheduleService:
         else:
             session_id = None
         deliver_to = self._delivery(agent_id, merged.get("deliver_to"))
+        # Only a turn reads: a reminder, or a command nobody looks into, goes on from nothing.
+        reads = kind == "agent" or (command or tool or {}).get("on_result") == "agent"
+        use_last_result = merged.get("use_last_result", False)
+        if not isinstance(use_last_result, bool):
+            raise ScheduledTaskError("'use_last_result' must be a boolean.")
+        if raw.get("use_last_result") and not reads:
+            raise ScheduledTaskError(
+                "Only a task that runs a turn (kind agent, or on_result agent) can use its "
+                "last result."
+            )
         return {
             "name": name.strip(),
             "kind": kind,
@@ -366,6 +376,7 @@ class ScheduleService:
             "session_id": session_id,
             "deliver_to": deliver_to,
             "notify": notify,
+            "use_last_result": use_last_result and reads,
             "enabled": enabled,
         }
 

@@ -33,6 +33,7 @@ _TASK_COLUMNS = (
     "deliver_json",
     "paused_by",
     "notify",
+    "use_last_result",
     "enabled",
     "next_run_at",
     "created_at",
@@ -82,6 +83,7 @@ def _task(row: Any) -> dict[str, Any]:
     item["deliver_to"] = json.loads(raw_deliver) if raw_deliver else None
     item["paused_by"] = item.get("paused_by")
     item["notify"] = item.get("notify") or "all"
+    item["use_last_result"] = bool(item["use_last_result"])
     item["enabled"] = bool(item["enabled"])
     return item
 
@@ -152,6 +154,7 @@ class ScheduleRepository:
             # Kept only while the task stays off: switching it on clears it.
             "paused_by": None if task.get("enabled", True) else task.get("paused_by"),
             "notify": task.get("notify") or "all",
+            "use_last_result": int(bool(task.get("use_last_result"))),
             "enabled": 1 if task.get("enabled", True) else 0,
             "next_run_at": task.get("next_run_at"),
             "created_at": task["created_at"],
@@ -264,6 +267,15 @@ class ScheduleRepository:
             (task_id,),
         )
         return row is not None
+
+    def completed_runs(self, task_id: str, limit: int) -> list[dict[str, Any]]:
+        """A task's runs that ended well and said something, the newest first."""
+        rows = self._db.query(
+            "SELECT * FROM scheduled_runs WHERE task_id = ? AND status = 'completed' "
+            "AND COALESCE(summary, '') != '' ORDER BY finished_at DESC, rowid DESC LIMIT ?",
+            (task_id, limit),
+        )
+        return [_run(row) for row in rows]
 
     def queued_runs_of(self, task_id: str | None = None) -> list[dict[str, Any]]:
         """Runs waiting in a conversation's queue: a task's, or every task's."""

@@ -541,6 +541,12 @@ CAPABILITIES: dict[str, bool] = {
     # `confirmed` for one that may have arrived) or taken as arrived with
     # schedule.delivery.confirm; schedule.delivery.updated says how it went.
     "schedule_delivery_v1": True,
+    # What a scheduled task does in a conversation is not the owner asking: a
+    # harness note says who sent the message, it is neither the conversation's
+    # goal nor its title, and the owner's steps stay as they were (a list of its
+    # own lasts while it runs). A task may set `use_last_result`: each run gets,
+    # as data, what the last one that went well made. Off by default.
+    "schedule_continuity_v1": True,
     # When a task runs, whole: one that cannot run by itself is never `enabled`
     # and `off_reason` says why (paused | time_passed | never_runs, a cron for a
     # day that does not exist: refused when created or edited).

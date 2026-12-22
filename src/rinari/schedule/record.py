@@ -31,6 +31,10 @@ _FLOW = {"running": "running", "done": "completed", "cancelled": "cancelled"}
 
 #: The most a run's whole result is kept with. Over it, it is cut and says so.
 RESULT_CHARS = 200_000
+#: The most a run is given of what the last one made (`recap`), and how many of its
+#: files and open points.
+RECAP_CHARS = 4_000
+RECAP_ITEMS = 5
 MAX_FILES = 50
 MAX_REASONS = 20
 
@@ -136,6 +140,24 @@ def trouble(record: dict[str, Any]) -> str | None:
         if item["status"] in ("failed", "blocked"):
             return str(item.get("reason") or item["status"])
     return None
+
+
+def recap(run: dict[str, Any], text: str) -> str:
+    """What a run made, for the next one of its task to go on from: its files and its
+    answer, which ends with what it left open. Cut, that is said before it."""
+    record, text = run.get("record") or {}, text.strip()
+    lines = [
+        f"File ({item['change'] or 'shown'}): {item['path']}"[:300]
+        for item in (record.get("files") or [])[:RECAP_ITEMS]
+    ]
+    if len("\n".join([*lines, text])) <= RECAP_CHARS:
+        return "\n".join([*lines, text])
+    lines += [
+        f"Left open: {item['what']} ({item['why']})"[:300]
+        for item in (record.get("left") or [])[:RECAP_ITEMS]
+    ]
+    room = RECAP_CHARS - len("\n".join(lines))
+    return "\n".join([*lines, text[:room], f"[cut: {len(text) - room} characters more]"])
 
 
 # -- reading a run ---------------------------------------------------------------------

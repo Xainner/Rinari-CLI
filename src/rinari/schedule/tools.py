@@ -96,6 +96,7 @@ def schedule_tools(host: ScheduleToolHost):
             "next_run_local": _local(task.get("next_run_at")) if task.get("enabled") else None,
             "here": task.get("target") == "this_conversation",
             "notify": task.get("notify") or "all",
+            **({"use_last_result": True} if task.get("use_last_result") else {}),
             "prompt": (task.get("prompt") or "")[:300],
             **({"mine": False} if host.agent_id and task.get("agent_id") != host.agent_id else {}),
         }
@@ -114,7 +115,8 @@ def schedule_tools(host: ScheduleToolHost):
         task, problem = find(args.pop("task", None), ctx)
         if task is None:
             return fail(ToolErrorCode.NOT_FOUND, problem or "not found")
-        patch = {key: args[key] for key in ("name", "schedule", "prompt", "notify") if key in args}
+        changes = ("name", "schedule", "prompt", "notify", "use_last_result")
+        patch = {key: args[key] for key in changes if key in args}
         if "enabled" in args:
             if not isinstance(args["enabled"], bool):
                 return fail(ToolErrorCode.INVALID_ARGUMENT, "enabled must be true or false")
@@ -309,7 +311,8 @@ def schedule_tools(host: ScheduleToolHost):
                 "time: 'HH:MM'} | {kind: cron, expr: 'minute hour day month weekday'}. For kind "
                 "'agent' each run starts in a fresh session, so the prompt must stand alone, "
                 "unless in_this_conversation is true: then it runs in this conversation as a "
-                "new message, with its history. In a Rinari "
+                "new message, with its history. use_last_result gives each run, as data, what "
+                "the last one made (to compare, or to go on where it left). In a Rinari "
                 "Agency agent's conversation this creates one of its permanent rules, and "
                 "kind 'tool' calls one of its connectors with "
                 "fixed arguments and no model: tool = {server, tool, arguments, on_result: "
@@ -351,6 +354,7 @@ def schedule_tools(host: ScheduleToolHost):
                     "skills": {"type": "array", "items": {"type": "string"}},
                     "in_this_project": {"type": "boolean"},
                     "in_this_conversation": {"type": "boolean"},
+                    "use_last_result": {"type": "boolean"},
                     "deliver_to": {
                         "type": "object",
                         "properties": {
@@ -391,8 +395,8 @@ def schedule_tools(host: ScheduleToolHost):
             name="schedule.update",
             description=(
                 "Change one of your scheduled tasks (task: its id or name): its schedule (same "
-                "shapes as schedule.propose), prompt or name, or switch it off (enabled: false) "
-                "and back on. It keeps its id and history."
+                "shapes as schedule.propose), prompt, name or use_last_result, or switch it off "
+                "(enabled: false) and back on. It keeps its id and history."
             ),
             input_schema={
                 "type": "object",
@@ -402,6 +406,7 @@ def schedule_tools(host: ScheduleToolHost):
                     "schedule": {"type": "object"},
                     "prompt": {"type": "string", "maxLength": 8000},
                     "enabled": {"type": "boolean"},
+                    "use_last_result": {"type": "boolean"},
                     "notify": {"type": "string", "enum": ["all", "problems", "none"]},
                 },
                 "required": ["task"],

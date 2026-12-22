@@ -3127,6 +3127,10 @@
             "none"
           ]
         },
+        "use_last_result": {
+          "type": "boolean",
+          "description": "schedule_continuity_v1: each run is given, as data and at most 4000 characters, what the last one that went well made. Only for a task that runs a turn (kind agent, or on_result agent); false in the rest."
+        },
         "last_run": {
           "anyOf": [
             {

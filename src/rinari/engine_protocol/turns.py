@@ -765,7 +765,9 @@ class TurnManager:
         if service is None:
             return
         try:
-            cleared = service.begin_turn(turn.session_id, turn.turn_id)
+            cleared = service.begin_turn(
+                turn.session_id, turn.turn_id, scheduled=_origin_kind(turn.origin) == "schedule"
+            )
         except Exception:
             logger.exception("checklist rollover failed")
             return

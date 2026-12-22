@@ -1234,6 +1234,19 @@ The Engine never sends again on its own, except what it knows did not go out: at
 its next start, a result that was waiting when it stopped. A post cut there is
 looked for in the office first; a connector's is `unknown`.
 What is kept has its credentials hidden, also when it is sent again.
+What a task does in a conversation is not the owner asking
+(`schedule_continuity_v1`, 0.4.6). A harness note (`origin.source = "schedule"`)
+says which task sent the message, for its turn, for later ones and for a
+compaction's summary; the message is neither the conversation's goal, nor one of
+its constraints, nor its title. The owner's open steps stay as they are: the run
+may mark the ones it did (`checklist.update`) and its answer closes none; a list
+of its own shows while it runs, and at its end `checklist.updated` brings the
+owner's back, in a later revision. A task may go on from its last run
+(`use_last_result`, false by default, for a task that runs a turn): each run gets,
+after its prompt and as data, what the last one that went well made: its files,
+its answer and what it left open, at most 4000 characters, with no other model
+call. The message shown is the prompt alone (`display_message`). If that run had
+read something from outside, the new one starts with the guard for outside content on.
 When a task runs (`schedule_times_v1`, 0.4.6). A task that is on always has a
 next date: a cron for a day that does not exist (31 February) is refused when
 created or edited, as a one-time schedule in the past is, and one saved by an
@@ -3268,6 +3281,7 @@ rinari schedule list
 rinari schedule add NAME --prompt TEXT (--at YYYY-MM-DDTHH:MM | --every MIN | --daily HH:MM | --weekly DAYS@HH:MM)
                     [--reminder] [--project ID] [--mode plan|build|review]
                     [--permission read-only|workspace|full-access] [--model ALIAS] [--allow CAPABILITY]...
+                    [--use-last-result]
 rinari schedule enable|disable|remove ID
 rinari schedule runs ID [--limit N]
 ```
@@ -3280,7 +3294,9 @@ Tasks run in the desktop app's Engine (open or in the system tray), not in
 this command. `--allow` approves a capability in advance for every run;
 anything else a run needs asks in the app. Days of `--weekly` are 0 (Monday)
 to 6. Switching a task back on counts from now: missed runs are not caught up.
-Without `--permission` a run starts in its project's default mode.
+Without `--permission` a run starts in its project's default mode. With
+`--use-last-result` each run is given what the last one made, to compare or to go
+on where it left.
 
 ---
 

@@ -100,6 +100,9 @@ def schedule_add(
     allow: list[str] = typer.Option(
         [], "--allow", help="Capability approved in advance (repeatable), e.g. shell.exec."
     ),
+    use_last_result: bool = typer.Option(
+        False, "--use-last-result", help="Give each run what the last one made, as data."
+    ),
 ) -> None:
     """Create a scheduled task."""
     with services(ctx) as s:
@@ -115,6 +118,7 @@ def schedule_add(
                     "permission_profile": permission,
                     "model": model,
                     "grants": [{"capability": capability} for capability in allow],
+                    "use_last_result": use_last_result,
                 }
             )
         except ScheduledTaskError as exc:
