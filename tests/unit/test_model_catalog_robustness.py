@@ -106,6 +106,43 @@ def test_an_empty_list_marks_nothing_however_often_it_is_said(services, lists) -
     assert {m.availability for m in _saved(services).values()} == {"available"}
 
 
+# -- the owner's choice -------------------------------------------------------------
+
+
+def test_the_owners_default_is_not_swapped_when_it_leaves_the_list(services, lists) -> None:
+    a = _offer(services, lists, "mx-a", "mx-b")["mx-a"]
+    services.models.use("mx-a")
+    _offer(services, lists, "mx-b")
+    assert _active(services) == "mx-a"
+    assert services.providers.default_model(services.providers.get("main")).id == a.id
+    assert selection._choice(services, "mx-a").reason == "unlisted"
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"type": "embedding"},
+        {"capabilities": ["embedding"]},
+        {"architecture": {"output_modalities": ["image"]}},
+    ],
+)
+def test_what_the_list_says_is_no_chat_model_is_never_the_first_one(services, lists, entry) -> None:
+    lists.offer([{"id": "mx-other", **entry}, "mx-chat"])
+    services.models.discover("main")
+    assert services.providers.get("main").default_model_id == _saved(services)["mx-chat"].id
+
+
+@pytest.mark.parametrize(("listed", "gone"), [(["mx-b"], True), (["mx-a", "mx-b"], False)])
+def test_a_turn_knows_its_default_left_the_list(services, lists, listed, gone) -> None:
+    from rinari.cli import agent_runtime
+
+    a = _offer(services, lists, "mx-a", "mx-b")["mx-a"]
+    services.models.use("mx-a")
+    _offer(services, lists, *listed)
+    record = SimpleNamespace(model_id=a.id)
+    assert agent_runtime._default_left_list(services, record) is gone
+
+
 # -- the same model in another case ---------------------------------------------------
 
 

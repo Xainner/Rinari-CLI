@@ -188,7 +188,9 @@ def uses(
     often behind, and describes a model that only makes embeddings the same
     way."""
     facts = effective_metadata(provider, model) if facts is None else facts
-    outputs = _outputs(facts)
+    # What the provider's own list says goes before the public catalog.
+    listed = (model.settings or {}).get("discovered_capabilities") or {}
+    outputs = listed.get("output_modalities") or _outputs(facts)
     tools = _flag(facts.get("tool_calls"))
     if model.answered_at is not None:
         # Every call and every test asks for text.

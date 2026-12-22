@@ -1997,7 +1997,9 @@ class AgentLoop:
             except Exception as exc:
                 turn_state = getattr(getattr(ctx, "tool_ctx", None), "turn_state", None)
                 fallback_reason = _fallback_reason(
-                    exc, unattended=getattr(turn_state, "unattended", False)
+                    exc,
+                    unattended=getattr(turn_state, "unattended", False)
+                    or getattr(turn_state, "default_left_list", False),
                 )
                 if fallback_reason == "QUOTA_EXHAUSTED" and self._switch_to_fallback(
                     ctx, fallback_reason, str(exc), model_call_id
@@ -2702,8 +2704,9 @@ def _fallback_reason(exc: BaseException, *, unattended: bool = False) -> str | N
     credential (401/403) or a model it does not have says nothing about the
     fallback and is the turn's failure: the history stays where it was.
 
-    With nobody there to choose another model (`unattended`), one the provider
-    says it does not offer goes on with the one the owner put for that.
+    With nobody there to choose another model, or when it is the owner's default
+    that left its list (`unattended`), one the provider says it does not offer
+    goes on with the one the owner put for that.
     """
     from rinari.providers.errors import ProviderError, ProviderErrorCode
     from rinari.shared.errors import NetworkError

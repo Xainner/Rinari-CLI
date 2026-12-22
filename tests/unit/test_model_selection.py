@@ -67,20 +67,21 @@ def _active(services) -> str | None:
 # -- a model that is gone ----------------------------------------------------------
 
 
-def test_new_work_leaves_a_model_that_is_gone_and_returns_to_it(
+def test_new_work_stays_on_the_default_that_left_the_list(
     services, server, lists, tmp_path
 ) -> None:
     a = _offer(services, lists, "mx-a", "mx-b")["mx-a"]
     services.models.use("mx-a")
     mine = _chat(server, tmp_path)
 
-    b = _offer(services, lists, "mx-b")["mx-b"]
-    assert _active(services) == "mx-b"
-    assert services.providers.default_model(services.providers.get("main")).id == b.id
-    assert services.sessions.show(_chat(server, tmp_path)).model_id == b.id
+    # The owner's choice is never swapped for another: it shows its state, and
+    # a refusal goes to the fallback or fails by name.
+    _offer(services, lists, "mx-b")
+    assert _active(services) == "mx-a"
+    assert services.providers.default_model(services.providers.get("main")).id == a.id
+    assert services.sessions.show(_chat(server, tmp_path)).model_id == a.id
     assert services.sessions.show(mine).model_id == a.id
 
-    # Nothing the owner chose was rewritten: it counts again when it is back.
     back = _offer(services, lists, "mx-a", "mx-b")["mx-a"]
     assert (back.id, _active(services)) == (a.id, "mx-a")
 
@@ -402,8 +403,13 @@ def _loses_its_model(env):
 
 @pytest.mark.parametrize(
     ("state", "moves"),
-    [({"unattended": True}, True), ({"attended": True}, False), ({}, False)],
-    ids=["nobody waits", "the owner waits", "a terminal"],
+    [
+        ({"unattended": True}, True),
+        ({"attended": True}, False),
+        ({}, False),
+        ({"attended": True, "default_left_list": True}, True),
+    ],
+    ids=["nobody waits", "the owner waits", "a terminal", "the default left the list"],
 )
 def test_only_work_nobody_waits_for_moves_on_from_a_missing_model(env, state, moves) -> None:
     """With the owner there the turn says it and they choose: no other model

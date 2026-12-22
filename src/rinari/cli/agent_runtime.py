@@ -2598,6 +2598,19 @@ def switch_model(session: AgentSession, ref: str) -> ProviderSwitchResult:
     return _apply_session(services, session, record)
 
 
+def _default_left_list(services: ServiceContainer, record: SessionRecord) -> bool:
+    """Whether the conversation runs on the owner's default and its provider
+    no longer lists it."""
+    model = services.ctx.model_repo.get(record.model_id) if record.model_id else None
+    if model is None or model.listed is not False or model.listed_at is None:
+        return False
+    provider = services.ctx.provider_repo.get(model.provider_id)
+    current = services.providers.current()
+    return model.id == (provider.default_model_id if provider else None) or (
+        current is not None and current.model is not None and current.model.id == model.id
+    )
+
+
 def _update_selection(
     services: ServiceContainer, record: SessionRecord, provider_id: str, model_id: str
 ) -> SessionRecord:
@@ -3467,6 +3480,7 @@ def _run_turn_unlocked(
     turn_state.owner_session = session.record.id
     turn_state.attended = session.next_turn_attended is True
     turn_state.unattended = session.next_turn_attended is False
+    turn_state.default_left_list = _default_left_list(services, session.record)
     if session.next_turn_external:
         turn_state.mark_external(session.next_turn_external_source or "mother conversation")
     session.context.tool_ctx = replace(

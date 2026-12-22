@@ -19,7 +19,7 @@ from rinari.application.credentials import (
     CredentialStore,
     validate_env_name,
 )
-from rinari.application.model_selection import first_choice, selectable
+from rinari.application.model_selection import first_choice
 from rinari.providers.adapters.base import ProviderHealth
 from rinari.providers.registry import adapter_for, validate_provider_type
 from rinari.shared.clock import now_iso
@@ -763,7 +763,7 @@ class ProviderService:
             return None
         model_id = self._ctx.config_repo.get(KEY_ACTIVE_MODEL)
         model = self._ctx.model_repo.get(model_id) if model_id else None
-        if model is None or not self._still_a_choice(model, provider):
+        if model is None or model.provider_id != provider.id:
             # Resolution order (commands.md #20): explicit active model, then the
             # provider's own default / last-used model. `models add` sets the
             # provider default, so a fresh provider+model pair is immediately usable.
@@ -781,16 +781,16 @@ class ProviderService:
     def default_model(self, record: ProviderRecord):
         """The model new work on this provider starts with, or None.
 
-        One the provider stopped offering gives way without being forgotten:
-        what the owner chose stays written, and counts again if it comes back."""
+        The one written stays, also when its provider stopped listing it: the
+        owner's choice is shown with its state and never swapped. One is picked
+        here only when nothing is written."""
+        if not record.enabled:
+            return None
         for model_id in (record.default_model_id, record.last_used_model_id):
             candidate = self._ctx.model_repo.get(model_id) if model_id else None
-            if candidate is not None and self._still_a_choice(candidate, record):
+            if candidate is not None and candidate.provider_id == record.id:
                 return candidate
         return first_choice(self._ctx, record)
-
-    def _still_a_choice(self, model, provider: ProviderRecord) -> bool:
-        return model.provider_id == provider.id and selectable(self._ctx, model, provider)
 
     def credential_ref(self, record: ProviderRecord) -> str | None:
         credential = self._ctx.provider_repo.get_credential(record.id)

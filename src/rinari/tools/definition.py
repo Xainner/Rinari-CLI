@@ -379,6 +379,9 @@ class TurnState:
         # Nobody is there to see how the turn goes (set by the host too: a
         # scheduled run, an errand). Neither is said of a terminal's turn.
         self.unattended = False
+        # The owner's default, which its provider no longer lists: refused, the
+        # turn goes on with the fallback even with them there.
+        self.default_left_list = False
         self.unanswered: dict[str, Any] | None = None
         # The steps an approval of the turn (or of a subagent) asked for and
         # nobody answered in time, each with how it is told. None once that same

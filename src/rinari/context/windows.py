@@ -71,7 +71,29 @@ def normalize(metadata):
     )
     if images:
         result["max_images"] = images
+    outputs = _outputs(metadata)
+    if outputs:
+        result["output_modalities"] = outputs
     return result
+
+
+def _outputs(metadata):
+    """What the list says the model makes: enough to know that it is not one to
+    talk to. Nothing stated is `None`."""
+    for holder in (metadata, metadata.get("architecture"), metadata.get("modalities")):
+        if not isinstance(holder, dict):
+            continue
+        listed = holder.get("output_modalities", holder.get("output"))
+        if isinstance(listed, list) and listed:
+            return [str(item).lower() for item in listed]
+    kind = str(metadata.get("type") or "").lower()
+    said = metadata.get("capabilities")
+    said = {str(item).lower() for item in said} if isinstance(said, list) else set()
+    if kind in ("embedding", "embeddings") or (
+        said & {"embedding", "embeddings"} and not said & {"completion", "chat"}
+    ):
+        return ["embedding"]
+    return None
 
 
 def _vision(metadata):
