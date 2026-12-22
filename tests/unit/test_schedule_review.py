@@ -117,7 +117,7 @@ def test_a_task_that_always_fails_does_not_grow_without_end(server, monkeypatch)
     )
     for _ in range(30):
         _call(server, "schedule.run_now", {"task_id": task["id"]})
-        _wait(lambda: repo.active_run(task["id"]) is None)
+        _wait(lambda: _ends(server))  # told once its history is trimmed
 
     runs = repo.runs(task["id"], limit=100)
     assert len(runs) <= 2 * 8 and all(run["unseen"] for run in runs)
@@ -189,3 +189,33 @@ def test_a_clock_that_was_far_ahead_does_not_leave_a_task_waiting(server, schedu
     after = server._services.schedules.get(task["id"])
     assert after["enabled"] and now < after["next_run_at"] <= now + 7 * 86400
     assert _ends(server) == []
+
+
+def test_a_run_here_that_ends_while_it_is_being_started_stays_ended(server, monkeypatch) -> None:
+    fake = FakeModel(["done"])
+    monkeypatch.setattr(agent_runtime, "_caller_for", lambda s, r: fake)
+    session = _ok(_call(server, "session.create", {"chat": True}))["session"]["id"]
+    task = _ok(
+        _call(
+            server,
+            "schedule.create",
+            {"task": _task(target="this_conversation", session_id=session)},
+        )
+    )["task"]
+    real = server._turns.start_turn
+
+    def slow(session_id, *args, **kwargs):
+        out = real(session_id, *args, **kwargs)
+        _wait(lambda: not server._turns.has_active_turn(session_id))  # its row is not saved yet
+        return out
+
+    monkeypatch.setattr(server._turns, "start_turn", slow)
+    # Without the runner's lock, which today also holds the turn's end back: the row
+    # must not depend on who holds what.
+    run_id = server._schedule._run(
+        server._services.schedules.get(task["id"]), trigger="schedule", scheduled_for=1.0
+    )
+
+    repo = server._services.ctx.schedule_repo
+    assert repo.run(run_id)["status"] == "completed"
+    assert repo.run(run_id)["turn_id"] and repo.active_run(task["id"]) is None

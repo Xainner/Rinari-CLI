@@ -635,6 +635,11 @@ class ScheduleRunner:
             with self._lock:
                 self._live[session_id] = run_id
             self._phase(run_id, "turn")
+            # Said as running before the turn exists: one that ends at once ends the run
+            # on its own thread, and nothing written after it may open it again.
+            self._repo.save_run(
+                run_id, status="running", session_id=session_id, started_at=self._clock.now()
+            )
             try:
                 started = self._turns.start_turn(
                     session_id,
@@ -654,13 +659,7 @@ class ScheduleRunner:
                     self._finish(task, run_id, "failed", reason=str(exc.message))
                     return
             else:
-                self._repo.save_run(
-                    run_id,
-                    status="running",
-                    session_id=session_id,
-                    turn_id=started["turn_id"],
-                    started_at=self._clock.now(),
-                )
+                self._repo.save_run(run_id, turn_id=started["turn_id"])
                 self._emit("schedule.run.started", task, run_id, session_id=session_id)
                 return
         # Queued before it is in the queue: a turn ending in between starts it at
