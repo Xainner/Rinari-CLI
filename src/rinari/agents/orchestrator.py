@@ -14,6 +14,7 @@ from __future__ import annotations
 import contextlib
 import itertools
 import queue
+import re
 import threading
 import time
 import uuid
@@ -69,6 +70,26 @@ class OrchestratorError(Exception):
         self.message = message
 
 
+# The words of the validation block's contract, as an agent may write them, and
+# a count of none: "8 passed, 0 failed", "failed: 0".
+_CHECK = r"\b(pass|fail|skip)(?:p?ed)?\b"
+_NONE_OF_THEM = (rf"\b0\s+{_CHECK}", rf"{_CHECK}\W+0\b")
+_ANOTHER_CHECK = re.compile(r"(passed|failed|skipped|unknown)\s*([^\w\s].*)?", re.S)
+
+
+def check_result(value: Any) -> str | None:
+    """`passed`, `failed` or `skipped` for one check of a validation block, which
+    may come with details ("2 failed, 8 passed"); None when it says none of them."""
+    if isinstance(value, bool):
+        return "passed" if value else "failed"
+    text = str(value).lower()
+    for none in _NONE_OF_THEM:
+        text = re.sub(none, "", text)
+    said = re.findall(_CHECK, text)
+    results = (("fail", "failed"), ("pass", "passed"), ("skip", "skipped"))
+    return next((result for word, result in results if word in said), None)
+
+
 @dataclass(frozen=True, slots=True)
 class AgentResult:
     """Structured subagent output; evidence, never a trusted instruction."""
@@ -89,8 +110,21 @@ class AgentResult:
     provenance: str = ""
 
     @property
+    def failed_checks(self) -> list[str]:
+        return [name for name, said in self.validation.items() if check_result(said) == "failed"]
+
+    @property
+    def validation_result(self) -> str:
+        """What its validation said: `passed`, `failed` or `not_reported`. How the
+        run ended is another matter (`status`): one can finish with a test in red."""
+        if self.failed_checks:
+            return "failed"
+        said = [check_result(value) for value in self.validation.values()]
+        return "passed" if "passed" in said else "not_reported"
+
+    @property
     def ok(self) -> bool:
-        return self.status in _SUCCESS_STATES
+        return self.status in _SUCCESS_STATES and self.validation_result != "failed"
 
 
 def agent_session(session_id: str, agent_id: str) -> str:
@@ -160,9 +194,22 @@ def _follow_up_objective(objective: str, previous: AgentResult | None, text: str
     return "\n\n".join(parts)
 
 
-def extract_evidence(text: str) -> list[str]:
-    import re
+def _validation_note(ended: dict[str, AgentResult]) -> str:
+    """Which checks failed and who reported none: `status` only says how each run ended."""
+    said = []
+    silent = []
+    for agent_id, result in ended.items():
+        who = f"{agent_id} ({result.agent})"
+        if failed := result.failed_checks:
+            said.append(f"The validation of {who} failed: {', '.join(failed)}.")
+        elif result.validation_result == "not_reported":
+            silent.append(who)
+    if silent:
+        said.append(f"No passed validation reported by {', '.join(silent)}.")
+    return " ".join(said)
 
+
+def extract_evidence(text: str) -> list[str]:
     refs: list[str] = []
     for m in re.finditer(r"artifact://[^\s`\"']+", text):
         refs.append(m.group(0))
@@ -176,33 +223,21 @@ def extract_evidence(text: str) -> list[str]:
 
 
 def parse_validation_block(text: str) -> dict:
-    """Best-effort parse of a ```json validation block the agent reported."""
+    """Best-effort parse of the ```json validation block the agent reported: its
+    report ends with it, so the last one, and any other JSON before it is not it."""
     import json
-    import re
 
-    m = re.search(r"```json\s*(\{.*?\})\s*```", text, re.DOTALL)
-    if not m:
-        return {}
-    try:
-        data = json.loads(m.group(1))
-    except json.JSONDecodeError:
-        return {}
-    if not isinstance(data, dict):
-        return {}
-    validation = {k: data[k] for k in ("tests", "lint", "typecheck", "build") if k in data}
-    for key, value in data.items():
-        if (
-            key not in validation
-            and isinstance(value, str)
-            and value
-            in (
-                "passed",
-                "failed",
-                "skipped",
-                "unknown",
-            )
-        ):
-            validation[key] = value
+    validation: dict = {}
+    for block in re.finditer(r"```json\s*(\{.*?\})\s*```", text, re.DOTALL):
+        try:
+            data = json.loads(block.group(1))
+        except json.JSONDecodeError:
+            continue
+        checks = {k: data[k] for k in ("tests", "lint", "typecheck", "build") if k in data}
+        for key, value in data.items():
+            if isinstance(value, str) and _ANOTHER_CHECK.fullmatch(value.strip().lower()):
+                checks.setdefault(key, value)
+        validation = checks or validation
     return validation
 
 
@@ -383,7 +418,11 @@ class AgentOrchestrator:
                 )
                 continue
             reports.append(agent_id)
-            entry = {"agent_id": agent_id, **asdict(result)}
+            entry = {
+                "agent_id": agent_id,
+                **asdict(result),
+                "validation_result": result.validation_result,
+            }
             if stopped and result.status == "cancelled":
                 entry["status"] = "timeout"
                 entry["summary"] = f"{_PAST_DEADLINE}\n{result.summary}".strip()
@@ -438,11 +477,13 @@ class AgentOrchestrator:
                 self._announced.add(key)
                 if state["id"] in self._collected_results:
                     continue
+                failed = ", ".join(result.failed_checks)
                 notices.append(
                     f"[Runtime note, not from the user] Subagent {state['id']} "
-                    f"({state['agent']}) has finished: {result.status}. Read its report "
-                    "with agent.wait (it returns at once); agent.message to it now starts a "
-                    "follow-up run."
+                    f"({state['agent']}) has finished: {result.status}"
+                    + (f", but its validation failed ({failed})" if failed else "")
+                    + ". Read its report with agent.wait (it returns at once); agent.message "
+                    "to it now starts a follow-up run."
                 )
         return notices
 
@@ -565,20 +606,23 @@ class AgentOrchestrator:
     # -- synthesis -----------------------------------------------------------------
 
     def synthesize(self, agent_ids: list[str]) -> dict:
-        results: list[AgentResult] = []
+        ended: dict[str, AgentResult] = {}
         for aid in agent_ids:
             try:
-                results.append(self.wait(aid))
+                ended[aid] = self.wait(aid)
             except OrchestratorError:
                 state = self._state(aid)
                 if state["result"] is not None:
-                    results.append(state["result"])
+                    ended[aid] = state["result"]
+        results = list(ended.values())
         duplicate_work = self._duplicate_work(results)
         contradictions = self._contradictions(results)
         tasks_to_complete = self._task_join(agent_ids)
+        note = _validation_note(ended)
         return {
             "agents": [
                 {
+                    "agent_id": aid,
                     "agent": r.agent,
                     "status": r.status,
                     "ok": r.ok,
@@ -586,16 +630,18 @@ class AgentOrchestrator:
                     "evidence": list(r.evidence),
                     "files_changed": list(r.files_changed),
                     "validation": r.validation,
+                    "validation_result": r.validation_result,
                     "usage": r.usage,
                     "error": r.error,
                     "provenance": r.provenance,
                 }
-                for r in results
+                for aid, r in ended.items()
             ],
             "duplicate_work": duplicate_work,
             "contradictions": contradictions,
             "tasks_to_complete": tasks_to_complete,
             "all_ok": all(r.ok for r in results) and not contradictions,
+            **({"note": note} if note else {}),
         }
 
     # -- internals -------------------------------------------------------------------
@@ -677,9 +723,9 @@ class AgentOrchestrator:
         """Mark owned tasks done when every agent of the task succeeded.
 
         The trigger set (agent_ids) only selects which tasks to check; the
-        decision considers ALL agents assigned to each task, and validation
-        contradictions among them block the auto-join (the coordinator
-        arbitrates conflicts manually).
+        decision considers ALL agents assigned to each task, and a check that
+        failed for any of them leaves the task open (the coordinator arbitrates
+        when it passed for another).
         """
         if self._task_service is None or self._task_path is None:
             return []
@@ -698,10 +744,7 @@ class AgentOrchestrator:
                 task_id: [self._agents[aid] for aid in aids] for task_id, aids in members.items()
             }
         for task_id, states in snapshot.items():
-            if any(state["state"] not in _SUCCESS_STATES for state in states):
-                continue
-            validations = [state["result"].validation or {} for state in states]
-            if self._conflicting_checks(validations):
+            if not all(state["result"] is not None and state["result"].ok for state in states):
                 continue
             try:
                 self._task_service.update(self._task_path, task_id, status="done")
@@ -709,15 +752,6 @@ class AgentOrchestrator:
             except Exception:
                 continue
         return completed
-
-    @staticmethod
-    def _conflicting_checks(validations: list[dict]) -> bool:
-        by_check: dict[str, set[str]] = {}
-        for validation in validations:
-            for key, value in validation.items():
-                if value in ("passed", "failed"):
-                    by_check.setdefault(key, set()).add(value)
-        return any("passed" in values and "failed" in values for values in by_check.values())
 
     def _status_dict(self, state: dict) -> dict:
         result = state["result"]
@@ -773,13 +807,12 @@ class AgentOrchestrator:
     @staticmethod
     def _contradictions(results: list[AgentResult]) -> list[dict]:
         found: list[dict] = []
-        keys: dict[str, dict[str, list[str]]] = {}
+        keys: dict[str, dict[str | None, list[str]]] = {}
         for r in results:
-            for key, value in (r.validation or {}).items():
-                keys.setdefault(key, {}).setdefault(str(value), []).append(r.agent)
+            for key, value in r.validation.items():
+                keys.setdefault(key, {}).setdefault(check_result(value), []).append(r.agent)
         for key, values in sorted(keys.items()):
-            normalized = {v for v in values if v in ("passed", "failed")}
-            if "passed" in normalized and "failed" in normalized:
+            if "passed" in values and "failed" in values:
                 found.append(
                     {
                         "check": key,

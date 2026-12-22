@@ -7,6 +7,7 @@ import subprocess
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -402,8 +403,119 @@ def test_synthesize_duplicates_contradictions_and_task_join():
     b1 = orch2.spawn("implementer", "do it", task_id="t2")
     b2 = orch2.spawn("explore", "look", task_id="t2")
     report2 = orch2.synthesize([b1, b2])
-    assert report2["all_ok"] is True if False else True  # contradictions: none
+    assert report2["all_ok"] is True
     assert any(tid == "t2" and fields.get("status") == "done" for tid, fields in updated)
+
+
+def _reports(**reports) -> FakeRunner:
+    """Runs that finished, by agent, with the report each one ended with."""
+    return FakeRunner(
+        {
+            agent: AgentResult(
+                agent=agent,
+                objective="task",
+                status="completed",
+                summary=text,
+                validation=parse_validation_block(text),
+            )
+            for agent, text in reports.items()
+        }
+    )
+
+
+def test_a_run_that_finished_with_a_failed_check_is_not_ok():
+    """It had finished, so its red tests were «all_ok» for the main agent."""
+    import json
+
+    from rinari.agents.tools import AgentToolHost, agent_tools
+
+    updated = []
+
+    class Tasks:
+        def update(self, path, task_id, **fields):
+            updated.append(task_id)
+
+    runner = _reports(
+        implementer='Done.\n```json\n{"tests": "failed (2 of 10)", "lint": "passed"}\n```',
+        verifier='Checked.\n```json\n{"tests": "passed"}\n```',
+        explore="It starts in app.py:1.",
+    )
+    orch = _orchestrator(runner, task_service=Tasks())
+    red, green, silent = (
+        orch.spawn(agent, "task", task_id=agent) for agent in ("implementer", "verifier", "explore")
+    )
+    for agent_id in (red, green, silent):
+        orch.wait(agent_id)
+
+    notices = {line.split("Subagent ")[1].split()[0]: line for line in orch.completion_notices()}
+    assert "has finished: completed, but its validation failed (tests)." in notices[red]
+    assert "has finished: completed." in notices[green]
+    collected = json.loads(orch.collect_for_final(CancellationToken()))
+    assert [row["validation_result"] for row in collected] == ["failed", "passed", "not_reported"]
+    wait = next(t for t in agent_tools(AgentToolHost(orch)) if t.name == "agent.wait").handler
+    ctx = SimpleNamespace(deadline_at=None, cancellation=None, turn_state=None)
+    read = wait({"agent_id": red}, ctx).data
+    assert (read["status"], read["validation_result"], read["ok"]) == ("completed", "failed", False)
+
+    report = orch.synthesize([red, green, silent])
+    # How each run ended and what its validation said are two facts.
+    assert [(row["agent_id"], row["status"]) for row in report["agents"]] == [
+        (red, "completed"),
+        (green, "completed"),
+        (silent, "completed"),
+    ]
+    assert [(row["validation_result"], row["ok"]) for row in report["agents"]] == [
+        ("failed", False),
+        ("passed", True),
+        ("not_reported", True),
+    ]
+    assert report["all_ok"] is False
+    assert report["note"] == (
+        f"The validation of {red} (implementer) failed: tests. "
+        f"No passed validation reported by {silent} (explore)."
+    )
+    # Nor is a task done with a check in red.
+    assert updated == ["verifier", "explore"]
+    # One that reported nothing does not fail the rest, nor passes for checked.
+    report = orch.synthesize([green, silent])
+    assert report["all_ok"] is True and "explore" in report["note"]
+    assert "note" not in orch.synthesize([green])
+
+
+@pytest.mark.parametrize(
+    ("said", "result"),
+    [
+        ("passed", "passed"),
+        ("FAILED", "failed"),
+        ("failed: test_login", "failed"),
+        ("2 failed, 8 passed", "failed"),
+        ("8 passed, 0 failed", "passed"),
+        ("passed: 8, failed: 0", "passed"),
+        ({"passed": 8, "failed": 2}, "failed"),
+        ({"passed": 8, "failed": 0}, "passed"),
+        (False, "failed"),
+        (True, "passed"),
+        ("skipped", "not_reported"),
+        ("not run", "not_reported"),
+    ],
+)
+def test_a_check_is_read_with_its_details(said, result):
+    import json
+
+    text = f"Done.\n```json\n{json.dumps({'tests': said})}\n```"
+    read = AgentResult(
+        "explore", "task", "completed", text, validation=parse_validation_block(text)
+    )
+    assert read.validation_result == result
+
+
+def test_the_validation_is_the_block_the_report_ends_with():
+    text = (
+        'The server answers:\n```json\n{"status": "passed", "rows": 3}\n```\n'
+        'So:\n```json\n{"tests": "passed", "e2e": "Failed (1)", "note": "Failed to log in"}\n```'
+    )
+    assert parse_validation_block(text) == {"tests": "passed", "e2e": "Failed (1)"}
+    assert parse_validation_block(text + '\n```json\n{"rows": 3}\n```')["e2e"] == "Failed (1)"
 
 
 def test_result_none_before_terminal():

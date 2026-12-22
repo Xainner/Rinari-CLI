@@ -441,6 +441,7 @@ def _result_dict(result) -> dict:
         "evidence": list(result.evidence),
         "files_changed": list(result.files_changed),
         "validation": result.validation,
+        "validation_result": result.validation_result,
         "patch_present": bool(result.patch),
         "branch": result.branch,
         "commit": result.commit,
