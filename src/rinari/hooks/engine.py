@@ -293,16 +293,16 @@ def _run_python(handler_ref: str, payload: dict, timeout_s: float) -> str:
         module_name, function_name = handler_ref.rsplit(":", 1)
     import importlib
 
-    module = importlib.import_module(module_name)
-    func = getattr(module, function_name)
-    if not callable(func):
-        raise HookError("HOOK_HANDLER_INVALID", f"{handler_ref} is not callable")
     result_holder: list[object] = []
     error_holder: list[BaseException] = []
     finished = threading.Event()
 
     def target() -> None:
         try:
+            # Importing runs the module's code: it is part of the hook's time.
+            func = getattr(importlib.import_module(module_name), function_name)
+            if not callable(func):
+                raise HookError("HOOK_HANDLER_INVALID", f"{handler_ref} is not callable")
             result_holder.append(func(payload))
         except BaseException as exc:  # captured, re-raised below
             error_holder.append(exc)
@@ -336,6 +336,8 @@ def _run_shell(command: str, payload: dict, timeout_s: float) -> str:
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        # A group of its own, so that past the limit its children go with it.
+        start_new_session=sys.platform != "win32",
     )
     said: list[tuple[bytes, bytes]] = []
 
@@ -352,10 +354,7 @@ def _run_shell(command: str, payload: dict, timeout_s: float) -> str:
     try:
         while process.poll() is None:
             if _monotonic() >= deadline:
-                if sys.platform == "win32":
-                    _terminate(process, job)
-                else:
-                    process.kill()
+                _terminate(process, job)
                 with contextlib.suppress(subprocess.TimeoutExpired):
                     process.wait(1)
                 raise _HookTimeout

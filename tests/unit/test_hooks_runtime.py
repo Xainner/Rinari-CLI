@@ -759,3 +759,67 @@ def test_agent_loop_emits_hook_lifecycle(tmp_path):
         "AfterModel",
         "BeforeFinal",
     ]
+
+
+def test_importing_a_python_hook_is_inside_its_time_limit(tmp_path, monkeypatch):
+    (tmp_path / "slow_import_hook.py").write_text(
+        "import time\ntime.sleep(5)\ndef run(payload):\n    return 'ok'\n", "utf-8"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    engine = HookEngine(timeout_s=0.3)
+    engine.add(
+        HookDeclaration(
+            name="py",
+            event="PostToolUse",
+            handler_type="python",
+            handler="slow_import_hook:run",
+            source="user",
+        )
+    )
+
+    started = time.monotonic()
+    (outcome,) = engine.emit("PostToolUse", {})
+
+    assert not outcome.ok and time.monotonic() - started < 3
+
+
+def test_elsewhere_a_shell_hook_past_its_limit_takes_its_children(monkeypatch):
+    import os
+    import signal
+
+    from rinari.tools.native import jobs
+
+    spawned, killed, released = {}, [], threading.Event()
+
+    class Hanging:
+        pid = 4321
+        returncode = None
+
+        def poll(self):
+            return None
+
+        def communicate(self, data):
+            released.wait(5)
+            return b"", b""
+
+        def wait(self, timeout=None):
+            return 0
+
+        def kill(self):
+            killed.append("only the shell")
+
+    def popen(argv, **kwargs):
+        spawned.update(kwargs)
+        return Hanging(), None
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(jobs, "popen_in_job", popen)
+    monkeypatch.setattr(os, "getpgid", lambda pid: pid, raising=False)
+    monkeypatch.setattr(os, "killpg", lambda group, sig: killed.append(group), raising=False)
+    monkeypatch.setattr(signal, "SIGKILL", 9, raising=False)
+    (outcome,) = _shell_hook("hook", 0.1).emit("PostToolUse", {})
+    released.set()
+
+    assert not outcome.ok
+    assert spawned["start_new_session"] is True
+    assert killed == [4321]
