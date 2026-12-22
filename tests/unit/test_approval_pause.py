@@ -356,7 +356,7 @@ def _short_subagents(monkeypatch) -> None:
     """A subagent has less time than an approval waits."""
     monkeypatch.setattr(turns_module, "APPROVAL_TIMEOUT_S", 60)
     limits = AgentOrchestrator.spawn.__kwdefaults__
-    monkeypatch.setattr(AgentOrchestrator.spawn, "__kwdefaults__", {**limits, "timeout_s": 1.0})
+    monkeypatch.setattr(AgentOrchestrator.spawn, "__kwdefaults__", {**limits, "timeout_s": 2.0})
 
 
 def _wait_for_it():
@@ -401,18 +401,25 @@ def test_a_permission_that_lapsed_and_was_answered_later_does_not_block_the_run(
     the permissions of the chat: nobody is waiting for them any more."""
     _short_subagents(monkeypatch)
     note, other = _outside(tmp_path), _outside(tmp_path, "other.txt")
-    asked = []
+    asked, there = [], threading.Event()
 
     def owner(evt):
-        if evt["event"] == "approval.expired" and answer == "full-access":
-            services.sessions.set_permission(evt["payload"]["session_id"], answer)
+        if evt["event"] == "approval.expired":
+            if answer == "full-access":
+                services.sessions.set_permission(evt["payload"]["session_id"], answer)
+            there.set()
         elif evt["event"] == "approval.requested":
             asked.append(evt["payload"]["target"])
             if len(asked) == 2:
                 _resolve(server, evt, answer)
 
     first = other if answer == "allow_session" else note
-    then = [_calls(_write("m1", first)), _calls(_write("m2", note))][: 1 + (first is other)]
+
+    def once_there():
+        assert there.wait(20)
+        return _calls(_write("m1", first))
+
+    then = [once_there, _calls(_write("m2", note))][: 1 + (first is other)]
     model = _MotherAndChild(
         [_delegate(), _wait_for_it(), *then, _answer(), _answer()], [_calls(_write("c1", note))]
     )
