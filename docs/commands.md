@@ -1175,8 +1175,8 @@ stops it (`too_many_hops`, `too_many_mentions`, `too_many_deliveries`,
 `too_many_returns`, `no_chief`, `could_not_start`, `wait_expired`,
 `wait_cancelled`) leaves one office message per chain and reason
 (`system: true`, `author_kind: "system"`, `notice {kind: "stopped", reason,
-detail?, chain_id}`) and `agency.chain.stopped` carries `team_id`,
-`chain_id`, `reason`, `detail?` and its `message_id`. `agency.chain.dismiss
+detail?, chain_id}`) and `agency.chain.stopped` carries `team_id`, `name` (the
+team's), `chain_id`, `reason`, `detail?` and its `message_id`. `agency.chain.dismiss
 {team_id, message_id? | chain_id?}` → `{dismissed: [ids]}` marks it seen
 (`notice.dismissed_at`); it stays in the office. An agent leaving a team
 (also by archive) posts `notice {kind: "left", agent, chief}` (`chief` null:

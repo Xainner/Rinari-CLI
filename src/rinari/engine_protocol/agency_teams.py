@@ -1697,6 +1697,7 @@ class AgencyTeams:
             payload["detail"] = detail[:300]
         row = team if "rinari_profile_id" in team else self._repo.get(team["id"])
         if row is not None:
+            payload["name"] = row["name"]
             open_notice = next(
                 (
                     item

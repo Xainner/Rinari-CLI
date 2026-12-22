@@ -272,6 +272,19 @@ def test_a_message_wakes_at_most_five_agents(server, turns) -> None:
     assert _events(server, "agency.chain.stopped")[-1]["reason"] == "too_many_mentions"
 
 
+def test_what_presence_keeps_of_a_stopped_chain_names_its_team(server, turns) -> None:
+    """Its title was the team's id."""
+    _ok(_call(server, "presence.set", {"enabled": True}))
+    team = _team(server, "Muchos", [_agent(server, f"Ag{i}") for i in range(7)])
+    text = " ".join(f"@Ag{i}" for i in range(7))
+    _ok(_call(server, "agency.office.post", {"team_id": team["id"], "text": text}))
+    assert _events(server, "agency.chain.stopped")[-1]["name"] == "Muchos"
+    server._turns.autonomy.tick()
+    kept = _ok(_call(server, "presence.inbox.list", {}))["items"]
+    [item] = [item for item in kept if item["event"] == "agency.chain.stopped"]
+    assert (item["title"], item["detail"]) == ("Muchos", "too_many_mentions")
+
+
 def test_a_busy_post_takes_its_mentions_one_at_a_time(server, turns) -> None:
     writer = _agent(server, "Writer")
     team = _team(server, "Canal", [writer])
