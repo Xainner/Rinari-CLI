@@ -5338,7 +5338,12 @@ keeps its status and reason (0.4.6), so that list ends `open`.
 went out (0.4.6). With no place to show one (a subagent, a terminal session)
 or a card that failed, the result has `presented: 0`, `not_shown` and a `note`
 that tells the model to name the files in its answer, and nothing counts as
-shown, so the turn's end can still show a made image.
+shown, so the turn's end can still show a made image. One item that cannot be
+shown does not keep the others from the owner: the rest go out, `presented`
+counts only those, and `failed` names each one left out with its `code` and
+`reason` (the call fails only when none can be shown, with the same list in its
+error's `details`). A file counts as already shown by its content, and one over
+64 MiB by its size and date, so a new version under the same name is shown.
 
 A plain answer that the checklist note makes go on is kept: the next text is
 added under it and the final event names the earlier text in `absorbed`

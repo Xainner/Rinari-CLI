@@ -30,6 +30,9 @@ from rinari.tools.definition import (
 MAX_ITEMS = 20
 MAX_ENTRIES = 8
 MAX_CAPTION_CHARS = 200
+# Up to here two files are the same when their bytes are; a larger one is told
+# from its other versions by its size and date, without reading it.
+MAX_HASHED_BYTES = 64 * 1024 * 1024
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "[::1]", "::1", "0.0.0.0"}
 _OFFICE = {".docx", ".doc", ".pptx", ".ppt", ".xlsx", ".xls", ".odt", ".ods", ".odp"}
 _SHEET = {".csv", ".tsv"}
@@ -206,30 +209,24 @@ def _artifact_uri(ctx: ToolContext, resolved: Path) -> str | None:
 
 
 def _delivery_keys(item: dict[str, Any]) -> set[str]:
-    """What makes two cards the same file: its URI or URL, and its content.
+    """What makes two cards the same file: its content, or its URI or URL.
 
-    Both count: a made image's dated copy (by URI) and the copy the model saved
-    in the project (by path) are one picture, not two cards (owner's demo,
-    2026-11-02).
+    A made image's dated copy (by URI) and the copy the model saved in the
+    project (by path) are one picture, not two cards (owner's demo,
+    2026-11-02). A file written again under the same name is another one: its
+    name counts only when its content cannot be read.
     """
-    keys: set[str] = set()
-    if item.get("uri"):
-        keys.add(str(item["uri"]))
-    if item.get("url"):
-        keys.add(str(item["url"]))
     path = item.get("path")
-    if not path or item.get("kind") == "folder":
-        return keys
-    import hashlib
+    if path and item.get("kind") != "folder":
+        import hashlib
 
-    try:
-        if Path(path).stat().st_size > 64 * 1024 * 1024:
-            keys.add(f"path:{path}")
-        else:
-            keys.add("sha256:" + hashlib.sha256(Path(path).read_bytes()).hexdigest())
-    except OSError:
-        pass
-    return keys
+        with contextlib.suppress(OSError):
+            stat = Path(path).stat()
+            if stat.st_size > MAX_HASHED_BYTES:
+                return {f"file:{path}:{stat.st_size}:{stat.st_mtime_ns}"}
+            with Path(path).open("rb") as stream:
+                return {"sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()}
+    return {str(item[key]) for key in ("uri", "url") if item.get(key)}
 
 
 def unshown_items(ctx: ToolContext, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -273,6 +270,28 @@ def present_items(
     return fresh
 
 
+def _card(ctx: ToolContext, index: int, entry: Any) -> dict[str, Any] | ToolResult:
+    """One item as the app shows it, or the error that says why it cannot."""
+    if not isinstance(entry, dict):
+        return _fail(ToolErrorCode.INVALID_ARGUMENT, f"item {index} must be an object")
+    caption = entry.get("caption") if isinstance(entry.get("caption"), str) else ""
+    caption = " ".join(caption.split())[:MAX_CAPTION_CHARS]
+    path, url = entry.get("path"), entry.get("url")
+    if bool(path) == bool(url):
+        return _fail(ToolErrorCode.INVALID_ARGUMENT, f"item {index}: give a path or a url")
+    if url:
+        item, message = _url_item(str(url), caption)
+        return item or _fail(ToolErrorCode.INVALID_ARGUMENT, message or "invalid url")
+    item, error = _path_item(ctx, str(path), caption)
+    return item or error or _fail(ToolErrorCode.NOT_FOUND, f"cannot present {path}")
+
+
+def _not_presentable(index: int, entry: Any, error: ToolErrorInfo) -> dict[str, Any]:
+    given = entry if isinstance(entry, dict) else {}
+    named = {key: str(given[key]) for key in ("path", "url") if given.get(key)}
+    return {"item": index, **named, "code": str(error.code), "reason": error.message}
+
+
 def _present(arguments: dict, ctx: ToolContext) -> ToolResult:
     raw_items = (arguments or {}).get("items")
     if not isinstance(raw_items, list) or not raw_items:
@@ -280,40 +299,54 @@ def _present(arguments: dict, ctx: ToolContext) -> ToolResult:
     if len(raw_items) > MAX_ITEMS:
         return _fail(ToolErrorCode.INVALID_ARGUMENT, f"at most {MAX_ITEMS} items")
     items: list[dict[str, Any]] = []
+    # One that cannot be shown does not keep the others from the user.
+    failed: list[dict[str, Any]] = []
     for index, entry in enumerate(raw_items):
-        if not isinstance(entry, dict):
-            return _fail(ToolErrorCode.INVALID_ARGUMENT, f"item {index} must be an object")
-        caption = entry.get("caption") if isinstance(entry.get("caption"), str) else ""
-        caption = " ".join(caption.split())[:MAX_CAPTION_CHARS]
-        path, url = entry.get("path"), entry.get("url")
-        if bool(path) == bool(url):
-            return _fail(ToolErrorCode.INVALID_ARGUMENT, f"item {index}: give a path or a url")
-        if url:
-            item, message = _url_item(str(url), caption)
-            if item is None:
-                return _fail(ToolErrorCode.INVALID_ARGUMENT, message or "invalid url")
+        card = _card(ctx, index, entry)
+        if isinstance(card, dict):
+            items.append(card)
+        elif len(raw_items) == 1:
+            return card
         else:
-            item, error = _path_item(ctx, str(path), caption)
-            if item is None:
-                return error or _fail(ToolErrorCode.NOT_FOUND, f"cannot present {path}")
-        items.append(item)
+            failed.append(_not_presentable(index, entry, card.error))
+    if not items:
+        reasons = "; ".join(item["reason"] for item in failed)
+        return ToolResult(
+            ok=False,
+            error=ToolErrorInfo(
+                code=ToolErrorCode(failed[0]["code"]),
+                message=f"None of the {len(failed)} items can be shown: {reasons}",
+                retryable=False,
+                details={"failed": failed},
+            ),
+        )
     fresh = unshown_items(ctx, items)
     shown = present_items(ctx, fresh, getattr(ctx, "tool_call_id", "") or "present")
     data: dict[str, Any] = {
         "presented": len(shown),
         "items": [{"name": i["name"], "kind": i["kind"]} for i in shown],
     }
-    if len(fresh) < len(items):
-        data["already_shown"] = len(items) - len(fresh)
-        data["note"] = "Some items were already shown to the user this turn; not shown again."
+    notes: list[str] = []
     if fresh and not shown:
         # A card nobody saw is no delivery: a subagent and a terminal session
         # have no place to show one.
         data["not_shown"] = len(fresh)
-        data["note"] = (
+        notes.append(
             "Nothing was shown: there is no place to show files here (a subagent or a "
             "terminal session). Name them, with their paths, in your answer or report."
         )
+    elif len(fresh) < len(items):
+        notes.append("Some items were already shown to the user this turn; not shown again.")
+    if len(fresh) < len(items):
+        data["already_shown"] = len(items) - len(fresh)
+    if failed:
+        data["failed"] = failed
+        notes.append(
+            f"{len(failed)} of the {len(raw_items)} items could not be shown and the user does "
+            "not have them: `failed` says why."
+        )
+    if notes:
+        data["note"] = " ".join(notes)
     return ToolResult(ok=True, data=data)
 
 

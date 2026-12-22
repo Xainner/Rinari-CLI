@@ -22,7 +22,8 @@ from typing import Any
 
 PAGE_TOOLS = ("web.fetch", "web.extract_metadata", "browser.open", "browser.navigate")
 SEARCH_TOOLS = ("web.search",)
-RESULT_TOOLS = ("artifact.export", "web.download", "documents.render", "file.present", "fs.write")
+PRESENT_TOOL = "file.present"
+RESULT_TOOLS = ("artifact.export", "web.download", "documents.render", PRESENT_TOOL, "fs.write")
 SUMMARY_TOOLS = (*PAGE_TOOLS, *SEARCH_TOOLS, *RESULT_TOOLS)
 TERMINAL = ("turn.completed", "turn.failed", "turn.stopped", "turn.cancelled")
 MAX_ITEMS = 50
@@ -67,18 +68,28 @@ def _mcp_connector(tool: str) -> tuple[str, str] | None:
 
 
 def _calls(db: Any, session_id: str) -> list[dict[str, Any]]:
-    """Requested + completed tool calls this summary reads, in order."""
+    """Requested + completed tool calls this summary reads, in order, and the
+    cards the owner was shown (`file.presented`, with their files)."""
     marks = ", ".join("?" for _ in SUMMARY_TOOLS)
     rows = db.query(
         "SELECT type, payload_json FROM session_events WHERE session_id = ? "
-        "AND type IN ('tool.requested', 'tool.completed') "
+        "AND (type = 'file.presented' OR (type IN ('tool.requested', 'tool.completed') "
         f"AND (json_extract(payload_json, '$.tool') IN ({marks}) "
-        "OR json_extract(payload_json, '$.tool') LIKE 'mcp.%') ORDER BY seq",
+        "OR json_extract(payload_json, '$.tool') LIKE 'mcp.%'))) ORDER BY seq",
         (session_id, *SUMMARY_TOOLS),
     )
     calls: dict[str, dict[str, Any]] = {}
-    for row in rows:
+    for position, row in enumerate(rows):
         payload = _json(row["payload_json"])
+        if row["type"] == "file.presented":
+            calls[f"card {position}"] = {
+                "tool": PRESENT_TOOL,
+                "ok": True,
+                "items": payload.get("items"),
+                "turn_id": payload.get("turn_id"),
+                "at": payload.get("occurred_at"),
+            }
+            continue
         call_id = str(payload.get("tool_call_id") or "")
         if not call_id:
             continue
@@ -131,37 +142,48 @@ def _sources(calls: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _files(call: dict[str, Any]) -> list[tuple[Any, Any]]:
+    """The files one call left, as (path, MIME or None)."""
+    tool = str(call.get("tool") or "")
+    args = call.get("arguments") or {}
+    data = call.get("data") if isinstance(call.get("data"), dict) else {}
+    if tool == "artifact.export":
+        return [(data.get("path") or args.get("path"), data.get("mime_type"))]
+    if tool == "web.download":
+        return [(data.get("path"), data.get("content_type"))]
+    if tool == "documents.render":
+        return [(args.get("document"), None)]
+    if tool == PRESENT_TOOL:
+        # Each file on the card. A folder or a page has its card and is not a file.
+        items = call.get("items")
+        return [
+            (item.get("path"), item.get("mime"))
+            for item in (items if isinstance(items, list) else [])
+            if isinstance(item, dict) and item.get("kind") != "folder"
+        ]
+    if tool == "fs.write":
+        candidate = args.get("path")
+        if isinstance(candidate, str) and PurePath(candidate).suffix.lower() in _DELIVERABLE:
+            return [(data.get("path") or candidate, None)]
+    return []
+
+
 def _results(calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
     found: dict[str, dict[str, Any]] = {}
     for call in calls:
-        tool = str(call.get("tool") or "")
-        args = call.get("arguments") or {}
-        data = call.get("data") if isinstance(call.get("data"), dict) else {}
-        path = mime = None
-        if tool == "artifact.export":
-            path, mime = data.get("path") or args.get("path"), data.get("mime_type")
-        elif tool == "web.download":
-            path, mime = data.get("path"), data.get("content_type")
-        elif tool == "documents.render":
-            path = args.get("document")
-        elif tool == "file.present":
-            path = args.get("path") or data.get("path")
-        elif tool == "fs.write":
-            candidate = args.get("path")
-            if isinstance(candidate, str) and PurePath(candidate).suffix.lower() in _DELIVERABLE:
-                path = data.get("path") or candidate
-        if not isinstance(path, str) or not path:
-            continue
-        found.pop(path, None)
-        found[path] = {
-            "path": path,
-            "name": PurePath(path).name,
-            "kind": kind_of(path, mime if isinstance(mime, str) else None),
-            "tool": tool,
-            "turn_id": call.get("turn_id"),
-            "at": call.get("at"),
-            "exists": Path(path).exists(),
-        }
+        for path, mime in _files(call):
+            if not isinstance(path, str) or not path:
+                continue
+            found.pop(path, None)
+            found[path] = {
+                "path": path,
+                "name": PurePath(path).name,
+                "kind": kind_of(path, mime if isinstance(mime, str) else None),
+                "tool": str(call.get("tool") or ""),
+                "turn_id": call.get("turn_id"),
+                "at": call.get("at"),
+                "exists": Path(path).exists(),
+            }
     return list(reversed(found.values()))[:MAX_ITEMS]
 
 

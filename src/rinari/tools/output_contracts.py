@@ -148,7 +148,7 @@ FIELDS = {
     "user.ask": "request_id:s status:s answers:o",
     "checklist.update": "revision:i counts:o warnings:a",
     "goal.update": "state:s iteration:i note:s",
-    "file.present": "presented:i items:a",
+    "file.present": "presented:i items:a failed:a? already_shown:i? not_shown:i? note:s?",
     "owner.deliver": "delivered:b? channel:s? accepted:b? delivery_id:s?",
     "environment.errand": "errand_id:s environment:s state:s note:s",
     "environment.use": "environment:s tool:s output:s",
