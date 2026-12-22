@@ -4225,12 +4225,24 @@ class EngineServer:
         rows = self._services.mcp.list(scope if isinstance(scope, str) else None)
         return {"servers": [self._mcp_view(r) for r in rows]}
 
-    def _mcp_get(self, params: dict[str, Any]) -> dict[str, Any]:
-        name = (params or {}).get("name", "")
-        row = self._services.mcp.show(name)
+    def _mcp_saved(self, params: dict[str, Any]) -> dict[str, Any]:
+        """The saved server a request names (`mcp_server_scope_v1`).
+
+        A global one, unless `scope` says project. `path`, a project's folder,
+        says it too, and then the server has to be one that folder has.
+        """
+        name, scope, path = params.get("name", ""), params.get("scope"), params.get("path")
+        if scope not in (None, "global", "project"):
+            raise EngineProtocolError(INVALID_PARAMS, "Param 'scope' must be global or project.")
+        if path is not None and (not isinstance(path, str) or not path.strip()):
+            raise EngineProtocolError(INVALID_PARAMS, "Param 'path' must be a project's folder.")
+        row = self._services.mcp.show(name, scope or ("project" if path else "global"), path)
         if row is None:
             raise NotFoundError(f"Unknown MCP server: {name}.")
-        return {"server": self._mcp_view(row)}
+        return row
+
+    def _mcp_get(self, params: dict[str, Any]) -> dict[str, Any]:
+        return {"server": self._mcp_view(self._mcp_saved(params or {}))}
 
     @staticmethod
     def _mcp_name(params: dict[str, Any], *, required: bool = True) -> str | None:
@@ -4289,8 +4301,9 @@ class EngineServer:
         fields = self._mcp_fields(params)
         if not fields:
             raise EngineProtocolError(INVALID_PARAMS, "Nothing to update.")
+        saved = self._mcp_saved(params)
         try:
-            row = self._services.mcp.update(name, fields)
+            row = self._services.mcp.update(name, fields, scope=saved["scope"])
         except LookupError:
             raise NotFoundError(f"Unknown MCP server: {name}.") from None
         except ValueError as exc:
@@ -4311,23 +4324,25 @@ class EngineServer:
         return {"server": self._mcp_view(row, False)}
 
     def _mcp_remove(self, params: dict[str, Any]) -> dict[str, Any]:
-        name = (params or {}).get("name", "")
-        if not self._services.mcp.remove(name):
+        saved = self._mcp_saved(params or {})
+        name = saved["name"]
+        if not self._services.mcp.remove(name, saved["scope"]):
             raise NotFoundError(f"Unknown MCP server: {name}.")
         return {"removed": {"name": name}}
 
     def _mcp_enable(self, params: dict[str, Any]) -> dict[str, Any]:
-        name = (params or {}).get("name", "")
-        row = self._services.mcp.enable(name)
+        saved = self._mcp_saved(params or {})
+        path = (params or {}).get("path")
+        row = self._services.mcp.enable(saved["name"], saved["scope"], Path(path) if path else None)
         if row is None:
-            raise NotFoundError(f"Unknown MCP server: {name}.")
+            raise NotFoundError(f"Unknown MCP server: {saved['name']}.")
         return {"server": self._mcp_view(row)}
 
     def _mcp_disable(self, params: dict[str, Any]) -> dict[str, Any]:
-        name = (params or {}).get("name", "")
-        row = self._services.mcp.disable(name)
+        saved = self._mcp_saved(params or {})
+        row = self._services.mcp.disable(saved["name"], saved["scope"])
         if row is None:
-            raise NotFoundError(f"Unknown MCP server: {name}.")
+            raise NotFoundError(f"Unknown MCP server: {saved['name']}.")
         return {"server": self._mcp_view(row, False)}
 
     def _mcp_test(self, params: dict[str, Any]) -> dict[str, Any]:

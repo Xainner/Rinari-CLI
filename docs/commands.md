@@ -1292,7 +1292,13 @@ headers?, timeout_s?}` and `mcp.update {name, …same fields}` share the shape:
 / `{env: NAME}`; literals go to the credential store under
 `mcp/<server id>/<slot>` and the row keeps only the reference; `keyring://` or
 `file://` references from a client are refused (`INVALID_PARAMS`), so a server
-can never be pointed at another stored secret. Header names that look
+can never be pointed at another stored secret. `mcp.get`, `mcp.update`,
+`mcp.remove`, `mcp.enable` and `mcp.disable` act on a global server; with
+`scope: "project"` (`mcp_server_scope_v1`), on a project's, and `path`, the
+project's folder, says so too and answers `NOT_FOUND` for a server of another
+folder. Turning a server off closes its connection and takes its tools away
+from every conversation that has them; turning a project's on connects it at
+once for its folder (or `path`), when it is trusted. Header names that look
 sensitive (auth, token, key, secret, password, cookie, session) default to
 `secret: true`. `mcp.update` merges `env`/`headers` per key (`null` removes
 one and retires its stored secret), replaces `auth` (`{kind: "bearer"}`
@@ -3299,7 +3305,10 @@ mcp login
 mcp logout
 ```
 
-Project-local MCP definitions require project trust.
+Project-local MCP definitions require project trust. `mcp enable` and `mcp
+disable` act on a global server; `--scope project` on a project's, and
+`--project PATH` says so too and refuses a server of another folder. An open
+app follows from the next message of each conversation.
 
 Transports: `stdio` (a command) and `http` (Streamable HTTP; MCP 2025-06-18,
 following the server down to 2025-03-26 or 2024-11-05):

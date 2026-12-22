@@ -510,29 +510,44 @@ class McpService:
                 self._states.pop(name, None)
         return removed
 
-    def enable(self, name: str, scope: str = "global") -> dict | None:
-        ok = self._ctx.mcp_server_repo.set_enabled(name, scope, True, _now(self._ctx))
-        if ok:
-            self._restart(name)
-        return self._ctx.mcp_server_repo.find(name, scope) if ok else None
+    def enable(self, name: str, scope: str = "global", project: Path | None = None) -> dict | None:
+        """Turn a server on. A project's connects for `project`, or for its own
+        folder; one tied to none waits for a conversation of a trusted project."""
+        if not self._ctx.mcp_server_repo.set_enabled(name, scope, True, _now(self._ctx)):
+            return None
+        row = self._ctx.mcp_server_repo.find(name, scope)
+        if row is not None:
+            self._restart(name, project or _own_folder(row))
+        return row
 
     def disable(self, name: str, scope: str = "global") -> dict | None:
-        ok = self._ctx.mcp_server_repo.set_enabled(name, scope, False, _now(self._ctx))
-        row = self._ctx.mcp_server_repo.find(name, scope)
-        if ok and row is not None:
-            self.disconnect(name)
-            with self._lock:
-                state = self._states.get(name)
-                if state is not None:
-                    self._set(name, state, STATUS_DISABLED, None)
-            self._flush()
-        return row if ok else None
+        """Turn a server off, in every conversation that uses it."""
+        if not self._ctx.mcp_server_repo.set_enabled(name, scope, False, _now(self._ctx)):
+            return None
+        self._switch_off(name)
+        return self._ctx.mcp_server_repo.find(name, scope)
+
+    def _switch_off(self, name: str) -> None:
+        """Its connection closes and its tools leave the conversations that have them."""
+        self.disconnect(name)
+        with self._lock:
+            state = self._states.get(name)
+            if state is not None:
+                self._set(name, state, STATUS_DISABLED, None)
+        self._flush()
 
     def list(self, scope: str | None = None) -> list[dict]:
         return self._ctx.mcp_server_repo.list(scope)
 
-    def show(self, name: str, scope: str = "global") -> dict | None:
-        return self._ctx.mcp_server_repo.find(name, scope)
+    def show(
+        self, name: str, scope: str = "global", project: str | Path | None = None
+    ) -> dict | None:
+        """A saved server; with `project`, a project's only when that folder has it."""
+        row = self._ctx.mcp_server_repo.find(name, scope)
+        root = row.get("project_root") if row is not None and scope == "project" else None
+        if project and root and root != canonical_root(project):
+            return None
+        return row
 
     def view(self, row: Mapping[str, Any]) -> dict[str, Any]:
         """Presentation-safe configuration and connection state (no secret values)."""
@@ -1082,6 +1097,7 @@ class McpService:
         retry are left alone. Called when a session builds its runtime.
         """
         rows = self.list()
+        switched_off: list[str] = []
         scopes: dict[str, set] = {}
         for row in rows:
             scopes.setdefault(row["name"], set()).add(row.get("scope"))
@@ -1094,17 +1110,17 @@ class McpService:
                 state = self._states.get(name)
                 if not row.get("enabled"):
                     if state is not None and state.status != STATUS_DISABLED:
-                        self._set(name, state, STATUS_DISABLED, None)
+                        switched_off.append(name)
                     continue
                 if not self._visible(row.get("scope"), project, row.get("project_root") or ""):
                     continue
                 state = self._state(name)
                 if state.status in (STATUS_IDLE, STATUS_DISABLED) and state.attempt is None:
-                    state.scope = row.get("scope") or "global"
-                    state.root = row.get("project_root") or ""
-                    state.owner = row.get("owner") or ""
+                    _adopt(state, row)
                     self._spawn(name, project)
         self._flush()
+        for name in switched_off:  # by another process: a terminal, with the app open
+            self._switch_off(name)
 
     def start_background(self) -> None:
         """The Engine connects its servers at start and retries them on timers."""
@@ -1131,6 +1147,10 @@ class McpService:
             raise LookupError(name)
         previous: McpClient | None = None
         with self._lock:
+            known = self._states.get(name)
+            project = project or (known.project if known is not None else None) or _own_folder(row)
+        self._check_trust(project)
+        with self._lock:
             state = self._state(name)
             if not row.get("enabled"):
                 self._set(name, state, STATUS_DISABLED, None)
@@ -1138,10 +1158,8 @@ class McpService:
                 # A fresh session: the old one is dropped, whatever its state.
                 previous = self._clients.pop(name, None)
                 state.attempts = 0
-                state.scope = row.get("scope") or "global"
-                state.root = row.get("project_root") or ""
-                state.owner = row.get("owner") or ""
-                self._spawn(name, project or state.project)
+                _adopt(state, row)
+                self._spawn(name, project)
             view = self._state_view(state)
         if previous is not None:
             with contextlib.suppress(Exception):
@@ -1192,15 +1210,21 @@ class McpService:
         self._flush()
         return client is not None
 
-    def _restart(self, name: str) -> None:
-        """New configuration or enabled again: the Engine connects it at once."""
+    def _restart(self, name: str, project: Path | None = None) -> None:
+        """New configuration or enabled again: the Engine connects it at once.
+
+        A project's server only for `project`, when that folder is trusted.
+        """
         self.disconnect(name)
         if self._autoconnect:
             row = self._find_row(name)
-            with self._lock:
-                if row is not None and row.get("enabled") and self._visible(row.get("scope"), None):
-                    self._state(name).scope = row.get("scope") or "global"
-                    self._spawn(name, None)
+            if row is not None and row.get("enabled"):
+                root = row.get("project_root") or ""
+                self._check_trust(project)
+                with self._lock:
+                    if self._visible(row.get("scope"), project, root):
+                        _adopt(self._state(name), row)
+                        self._spawn(name, project)
             self._flush()
 
     def close(self) -> None:
@@ -1621,6 +1645,8 @@ class McpService:
                     "MCP_NOT_FOUND", f"unknown MCP server: {name}", hint="server_not_registered"
                 ),
             )
+        project = project or _own_folder(row)
+        self._check_trust(project)
         if not self._trusted(row, project):
             return _failure(
                 name,
@@ -1704,6 +1730,20 @@ def _wait_unless_cancelled(
 def canonical_root(path: str | Path) -> str:
     """How a project folder is compared and stored (resolved, case per OS)."""
     return os.path.normcase(str(Path(path).expanduser().resolve()))
+
+
+def _own_folder(row: Mapping[str, Any]) -> Path | None:
+    """The folder a project's server is tied to: the one it works for when the
+    owner acts on it from outside a conversation, in Settings or a terminal."""
+    root = row.get("project_root")
+    return Path(root) if row.get("scope") == "project" and root else None
+
+
+def _adopt(state: _ServerState, row: Mapping[str, Any]) -> None:
+    """Who sees a server, from its row, before it starts connecting."""
+    state.scope = row.get("scope") or "global"
+    state.root = row.get("project_root") or ""
+    state.owner = row.get("owner") or ""
 
 
 def _failure(

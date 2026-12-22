@@ -37,6 +37,17 @@ def _safe_row(services_ctx, row: dict) -> dict:
     return data
 
 
+def _saved(services_ctx, name: str, scope: str | None, project: str | None) -> dict:
+    """The server a command acts on: a global one, unless --scope or --project says a project's."""
+    if scope not in (None, "global", "project"):
+        raise InvalidUsageError("--scope must be global or project")
+    scope = scope or ("project" if project else "global")
+    row = services_ctx.mcp.show(name, scope, project)
+    if row is None:
+        raise RinariError(f"MCP server not found: {name} ({scope})")
+    return row
+
+
 def _row(services_ctx, name: str, scope: str = "global") -> dict | None:
     row = services_ctx.mcp.show(name, scope)
     if row is None and scope == "global":
@@ -234,13 +245,14 @@ def mcp_remove(
 @app.command("enable")
 @with_error_handling("mcp.enable")
 def mcp_enable(
-    ctx: typer.Context, name: str, scope: str = typer.Option("global", "--scope")
+    ctx: typer.Context,
+    name: str,
+    scope: str = typer.Option(None, "--scope", help="global (default) | project."),
+    project: str = typer.Option(None, "--project", help="The folder of a project's server."),
 ) -> None:
     """Enable an MCP server."""
     with services(ctx) as s:
-        row = s.mcp.enable(name, scope)
-        if row is None:
-            raise RinariError(f"MCP server not found: {name} ({scope})")
+        row = s.mcp.enable(name, _saved(s, name, scope, project)["scope"])
         if is_json(ctx):
             emit_json(success_envelope("mcp.enable", row))
             return
@@ -250,13 +262,14 @@ def mcp_enable(
 @app.command("disable")
 @with_error_handling("mcp.disable")
 def mcp_disable(
-    ctx: typer.Context, name: str, scope: str = typer.Option("global", "--scope")
+    ctx: typer.Context,
+    name: str,
+    scope: str = typer.Option(None, "--scope", help="global (default) | project."),
+    project: str = typer.Option(None, "--project", help="The folder of a project's server."),
 ) -> None:
     """Disable an MCP server (its tools are not offered)."""
     with services(ctx) as s:
-        row = s.mcp.disable(name, scope)
-        if row is None:
-            raise RinariError(f"MCP server not found: {name} ({scope})")
+        row = s.mcp.disable(name, _saved(s, name, scope, project)["scope"])
         if is_json(ctx):
             emit_json(success_envelope("mcp.disable", row))
             return
