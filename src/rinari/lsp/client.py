@@ -148,11 +148,16 @@ class LspClient:
         if self.started:
             return
         # A server that npm installed is a `.cmd` on Windows.
+        from rinari.shared.programs import own_program
         from rinari.tools.native.shell import resolve_argv
 
         env = dict(os.environ)
+        command = list(self.spec.command)
+        if sys.platform != "win32" and not os.path.dirname(command[0]):
+            # It starts in the project, and a relative PATH entry is that folder there.
+            command[0] = own_program(command[0])
         self._proc = subprocess.Popen(
-            resolve_argv(list(self.spec.command), env),
+            resolve_argv(command, env),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,

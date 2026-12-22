@@ -21,12 +21,13 @@ import sys
 def own_program(name: str) -> str:
     """`name` as the program of one of the Engine's own calls.
 
-    Where it is not installed, the path where it would be: the call fails as it did,
-    with `FileNotFoundError`, and never runs the one in the folder. On other systems
-    a bare name is only looked for on PATH, so it stays as it is.
+    Where it is not installed, a path with nothing at it: the call fails as it did,
+    with `FileNotFoundError`, and never runs the one in the folder.
     """
     if sys.platform != "win32":
-        return name
+        # A bare name is looked for on PATH, where an empty or relative entry is
+        # the folder the program starts in.
+        return find_program(name) or os.path.join("/nonexistent", name)
     program = name if name.lower().endswith(".exe") else f"{name}.exe"
     system = os.environ.get("SYSTEMROOT") or r"C:\Windows"
     system32 = os.path.join(system, "System32")
@@ -37,8 +38,12 @@ def own_program(name: str) -> str:
 
 def find_program(name: str, path: str | None = None) -> str | None:
     """`shutil.which`, but for the folder this process is in."""
-    if sys.platform != "win32" or os.path.dirname(name):
+    if os.path.dirname(name):
         return shutil.which(name, path=path)
+    if sys.platform != "win32":
+        entries = os.environ.get("PATH", os.defpath) if path is None else path
+        absolute = [entry for entry in entries.split(os.pathsep) if os.path.isabs(entry)]
+        return shutil.which(name, path=os.pathsep.join(absolute))
     return on_path(name, os.environ.get("PATH", "") if path is None else path)
 
 

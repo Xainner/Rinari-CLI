@@ -288,3 +288,31 @@ def test_a_call_of_the_engine_names_its_program_with_own_program() -> None:
 def test_the_engine_looks_for_a_program_with_find_program() -> None:
     asks = {where for where, node in _nodes() if getattr(node, "attr", None) == "which"}
     assert asks <= MAY_ASK_WHICH, "use rinari.shared.programs.find_program"
+
+
+@pytest.mark.parametrize("entry", ["", ".", "bin"])
+def test_elsewhere_an_empty_or_relative_path_entry_is_not_searched(
+    entry, tmp_path, monkeypatch
+) -> None:
+    from rinari.shared.programs import find_program, own_program
+
+    repo = tmp_path / "repo"
+    (repo / "bin").mkdir(parents=True)
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    for folder in (repo, repo / "bin"):
+        (folder / "planted").write_text("#!/bin/sh\n", encoding="utf-8")
+        (folder / "planted").chmod(0o755)
+    (tools / "installed").write_text("#!/bin/sh\n", encoding="utf-8")
+    (tools / "installed").chmod(0o755)
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr(sys, "platform", "linux")
+    # As after `export PATH="$EXTRA:$PATH"` with EXTRA unset.
+    monkeypatch.setenv("PATH", os.pathsep.join([entry, str(tools)]))
+
+    assert find_program("planted") is None
+    missing = own_program("planted")
+    # Never a bare name: the system would look for it again, in the project.
+    assert os.path.dirname(missing) and not os.path.exists(missing)
+    assert Path(find_program("installed")) == tools / "installed"
+    assert Path(own_program("installed")) == tools / "installed"
