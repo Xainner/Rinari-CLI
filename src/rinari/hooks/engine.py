@@ -17,8 +17,10 @@ alter tool execution or model flow.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import subprocess
+import sys
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -323,22 +325,49 @@ def _run_python(handler_ref: str, payload: dict, timeout_s: float) -> str:
 
 def _run_shell(command: str, payload: dict, timeout_s: float) -> str:
     from rinari.shared.output_text import program_text
-    from rinari.tools.native.shell import resolve_argv
+    from rinari.tools.native.jobs import popen_in_job
+    from rinari.tools.native.shell import _terminate, resolve_argv
 
+    data = json.dumps(payload, default=str).encode("utf-8")
+    process, job = popen_in_job(
+        resolve_argv(command, {}),
+        kill_on_close=False,  # what a hook leaves open on purpose stays open
+        shell=True,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    said: list[tuple[bytes, bytes]] = []
+
+    def talk() -> None:
+        with contextlib.suppress(OSError):
+            said.append(process.communicate(data))
+
+    # The limit is for the hook, not for its pipes. A program that reads nothing
+    # kept them busy, and so did one that its shell started, which on Windows is
+    # every one and outlives it: a hook held the turn for as long as it wanted.
+    talking = threading.Thread(target=talk, name="hook-shell", daemon=True)
+    talking.start()
+    deadline = _monotonic() + timeout_s
     try:
-        completed = subprocess.run(
-            resolve_argv(command, {}),
-            shell=True,
-            input=json.dumps(payload, default=str).encode("utf-8"),
-            capture_output=True,
-            timeout=timeout_s,
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise _HookTimeout from exc
-    if completed.returncode != 0:
-        stderr = program_text(completed.stderr).strip()
-        raise RuntimeError(f"exit {completed.returncode}: {stderr[:512]}")
-    return program_text(completed.stdout)
+        while process.poll() is None:
+            if _monotonic() >= deadline:
+                if sys.platform == "win32":
+                    _terminate(process, job)
+                else:
+                    process.kill()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    process.wait(1)
+                raise _HookTimeout
+            talking.join(0.05)
+    finally:
+        if job is not None:
+            job.close()
+    talking.join(1)  # the rest of what it printed, unless it left a program open
+    stdout, stderr = said[0] if said else (b"", b"")
+    if process.returncode != 0:
+        raise RuntimeError(f"exit {process.returncode}: {program_text(stderr).strip()[:512]}")
+    return program_text(stdout)
 
 
 __all__ = ["HookDeclaration", "HookEngine", "HookError", "HookOutcome"]

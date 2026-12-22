@@ -9,7 +9,9 @@ ToolError/BeforeFinal) through a scripted provider.
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -214,6 +216,59 @@ def test_engine_shell_handler_echo():
     outcomes = engine.emit("PostToolUse", {})
     assert outcomes[0].ok is True
     assert "hooked" in outcomes[0].output.strip()
+
+
+def _shell_hook(command: str, timeout_s: float) -> HookEngine:
+    engine = HookEngine(timeout_s=timeout_s)
+    engine.add(
+        HookDeclaration(
+            name="sh",
+            event="PostToolUse",
+            handler_type="shell",
+            handler=command,
+            source="user",
+            capabilities=("shell.exec",),
+        )
+    )
+    return engine
+
+
+def _program(tmp_path, code: str) -> str:
+    """A command that runs `code`, with `here` as the folder of its marks."""
+    script = tmp_path / "program.py"
+    script.write_text(
+        f"import pathlib, sys, time\nhere = pathlib.Path(sys.argv[1])\n{code}", "utf-8"
+    )
+    return subprocess.list2cmdline([sys.executable, str(script), str(tmp_path)])
+
+
+def test_a_slow_shell_hook_holds_nobody_past_its_limit(tmp_path):
+    # It reads nothing of a payload that does not fit in a pipe, either.
+    command = _program(tmp_path, "time.sleep(15)\n(here / 'its-end').touch()\n")
+    (outcome,) = _shell_hook(command, 0.5).emit("PostToolUse", {"text": "x" * 300_000})
+    assert outcome.error.startswith("TIMEOUT"), outcome
+    assert not (tmp_path / "its-end").exists()
+
+
+def test_a_shell_hook_ends_although_it_leaves_a_program_open(tmp_path):
+    command = _program(
+        tmp_path,
+        "for _ in range(600):\n"
+        "    if (here / 'close').exists():\n"
+        "        break\n"
+        "    time.sleep(0.05)\n"
+        "(here / 'its-end').touch()\n",
+    )
+    left = f'start /b "" {command}' if sys.platform == "win32" else f"{command} &"
+    (outcome,) = _shell_hook(left, 20).emit("PostToolUse", {})
+    assert outcome.ok, outcome.error
+    assert not (tmp_path / "its-end").exists()
+    # It was left alone: it ends when it is told to, and not with the hook.
+    (tmp_path / "close").touch()
+    limit = time.monotonic() + 20
+    while not (tmp_path / "its-end").exists():
+        assert time.monotonic() < limit, "the hook's program was killed"
+        time.sleep(0.05)
 
 
 def test_a_file_named_like_a_hook_does_not_stand_in_for_it(tmp_path, monkeypatch):
