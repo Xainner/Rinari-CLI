@@ -1078,10 +1078,12 @@ Post-v1 lifecycle: `session.close` (`ref` → state `closed`: hidden from
 default `session.list` unless `include_closed`, restorable via resume,
 rejects new turns with `SESSION_CLOSED`; rejected with `TURN_RUNNING`
 while a turn runs) and `session.delete` (`ref`, `cascade` default false;
-running turn → `TURN_RUNNING`; always drains the turn queue and reports
+running turn, in this Engine or in another process → `TURN_RUNNING`; always
+drains the turn queue and reports
 `queue_dropped` + `checkpoints_removed/kept` + `artifacts_removed/kept`;
 cascade also removes the session's checkpoints and session-retention
 artifacts; tasks are project-scoped and never deleted with a session).
+`rinari session delete` is the same operation (`SessionService.delete`).
 `session.branch` (`ref`, `title?`, `checkpoint_id?` as history upper
 bound, `until_turn_id?` to stop after that turn's last message («Bifurcar»
 on an answer, 0.4.6; an unknown turn → `NOT_FOUND`, and a compact state that
@@ -2724,6 +2726,13 @@ rinari session new --name auth-refactor
 rinari session resume ses_123
 rinari session fork ses_123 --name alternate-approach
 ```
+
+`session delete <ref> [--cascade] [--yes]` leaves what the protocol's `session.delete`
+leaves: the conversation goes with what memory took from it, its list, goal, changes and
+pins; its checkpoints and artifacts stay unless `--cascade`, and the project's tasks always
+do. It refuses a conversation with a turn running in any process (`TURN_RUNNING`, exit
+code 8) and Presencia's. With `--json`, `data` is `{id, cascade: {queue_dropped,
+checkpoints_removed, checkpoints_kept, artifacts_removed, artifacts_kept}, memory}`.
 
 `session fork` (and `session.fork`) refuses a Rinari Agency conversation (an agent's
 direct chat, a post or anything with `agent_id`): an agent works in its direct chat and

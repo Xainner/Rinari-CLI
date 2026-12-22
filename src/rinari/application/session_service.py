@@ -10,6 +10,8 @@ from __future__ import annotations
 import logging
 import re
 import time
+from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -20,6 +22,7 @@ from rinari.application.provider_service import ProviderService
 from rinari.application.reconcile import Finding, ResumeReconciler, trust_warning
 from rinari.context.compact_state import remap_compact_state
 from rinari.policy.engine import PermissionProfile, normalize_profile
+from rinari.presence import is_presence
 from rinari.projects.detector import ProjectDetection, detect_project
 from rinari.shared.clock import now_iso
 from rinari.shared.copies import own_copy
@@ -150,6 +153,31 @@ def profile_for_session(record: SessionRecord) -> PermissionProfile:
     if record.mode in (SESSION_MODE_PLAN, SESSION_MODE_REVIEW):
         return PermissionProfile.READ_ONLY
     return normalize_profile(record.permission_profile)
+
+
+#: What a conversation keeps in tables with no reference to its row, so
+#: deleting the row does not take it along.
+_OWN_ROWS = (
+    ("session_messages", "session_id"),
+    ("worktree_baselines", "session_id"),
+    ("context_pins", "session_ref"),
+)
+#: What describes its artifacts: it goes, or stays, with them.
+_ARTIFACT_ROWS = (
+    ("document_revisions", "session_id"),
+    ("document_datasets", "session_id"),
+    ("document_jobs", "session_id"),
+)
+
+
+class TurnRunningError(ConflictError):
+    """The conversation has a turn running, in this process or in another."""
+
+    machine_code = "TURN_RUNNING"
+
+    def __init__(self, session_id: str) -> None:
+        super().__init__(f"Session {session_id} has a running turn; cancel it before deleting.")
+        self.details = {"session_id": session_id}
 
 
 @dataclass(frozen=True, slots=True)
@@ -984,27 +1012,74 @@ class SessionService:
             self._append_event(record.id, EVENT_SESSION_RESTORED, {})
         return record
 
-    def delete(self, ref: str) -> str:
-        """Delete a session and its messages/events (irreversible).
+    def delete(
+        self,
+        ref: str,
+        *,
+        cascade: bool = False,
+        release: Callable[[], int] | None = None,
+    ) -> dict[str, Any]:
+        """Delete a conversation and all that is only its own (irreversible).
 
-        Same record scope as the CLI `session delete`: checkpoints,
-        artifacts, tasks and the turn queue are owned by their own
-        surfaces (see the engine `session.delete` cascade accounting).
+        The one deletion, for the terminal and for the protocol: messages,
+        events, changes, list, goal and grants, what memory took from it, its
+        pins and baseline, its lock and its state file. Refused for Presencia's
+        conversation and while a turn runs in it, here or in another process.
+
+        Tasks belong to the project and stay. So do its checkpoints and its
+        artifacts, addressable by id, unless `cascade`.
+
+        `release` lets go of what a running Engine holds for it in memory (its
+        queue, browser, processes…) and returns how many messages were queued.
+        Called once nothing refuses the deletion, before any file is removed.
         """
-        record = self._resolve(ref)
-        with self._ctx.db.transaction():
-            self._ctx.db.execute("DELETE FROM session_events WHERE session_id = ?", (record.id,))
-            self._ctx.db.execute("DELETE FROM session_messages WHERE session_id = ?", (record.id,))
-            self._ctx.db.execute("DELETE FROM sessions WHERE id = ?", (record.id,))
-        from rinari.sessions.turn_lock import discard_lock, lock_path
-
-        # After the rows: no turn can start in a session that is gone. A lock
-        # still held is left for the engine-start sweep.
-        discard_lock(lock_path(self._ctx.layout.dir("sessions"), record.id), record.id)
+        from rinari.artifacts.store import ArtifactStore
+        from rinari.checkpoints.service import CheckpointService
         from rinari.context.session_state import discard
+        from rinari.memory import MemoryService
+        from rinari.sessions.turn_lock import SessionTurnLock, discard_lock, lock_path
 
-        discard(self._ctx.layout, record.id)
-        return record.id
+        record = self._resolve(ref)
+        if is_presence(record):
+            raise ConflictError(
+                "Presencia's conversation cannot be deleted; turn the mode off instead."
+            )
+        db, checkpoints = self._ctx.db, CheckpointService(self._ctx)
+        lock = lock_path(self._ctx.layout.dir("sessions"), record.id)
+        with ExitStack() as held:
+            try:
+                held.enter_context(SessionTurnLock(lock, record.id))
+            except ConflictError:
+                raise TurnRunningError(record.id) from None
+            dropped = release() if release is not None else 0
+            # Before the rows: cut in between, losing it costs one cache miss.
+            discard(self._ctx.layout, record.id)
+            checkpoint_ids = checkpoints.ids_for_session(record.id)
+            with db.transaction():
+                if cascade:
+                    for checkpoint_id in checkpoint_ids:
+                        checkpoints.remove(checkpoint_id)
+                memory = MemoryService(self._ctx).delete_conversation(record.id)
+                for table, column in (_OWN_ROWS + _ARTIFACT_ROWS) if cascade else _OWN_ROWS:
+                    db.execute(f"DELETE FROM {table} WHERE {column} = ?", (record.id,))
+                # The rest goes with this row (ON DELETE CASCADE).
+                db.execute("DELETE FROM sessions WHERE id = ?", (record.id,))
+        # After the rows: no turn can start in a session that is gone. A lock
+        # taken again meanwhile is left for the engine-start sweep.
+        discard_lock(lock, record.id)
+        artifacts_removed = ArtifactStore(self._ctx).gc(session_id=record.id) if cascade else 0
+        kept = db.query("SELECT id FROM artifacts WHERE session_ref = ?", (record.id,))
+        return {
+            "id": record.id,
+            "cascade": {
+                "queue_dropped": dropped,
+                "checkpoints_removed": len(checkpoint_ids) if cascade else 0,
+                "checkpoints_kept": 0 if cascade else len(checkpoint_ids),
+                "artifacts_removed": artifacts_removed,
+                "artifacts_kept": len(kept),
+            },
+            "memory": memory,
+        }
 
     def sweep_turn_locks(self) -> int:
         """Discard the free turn-lock files of sessions that no longer exist."""

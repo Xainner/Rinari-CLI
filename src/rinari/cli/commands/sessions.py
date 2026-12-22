@@ -217,8 +217,11 @@ def session_delete(
     ctx: typer.Context,
     ref: str = typer.Argument(...),
     yes: bool = typer.Option(False, "--yes", help="Skip confirmation."),
+    cascade: bool = typer.Option(
+        False, "--cascade", help="Also delete its checkpoints and artifacts."
+    ),
 ) -> None:
-    """Delete a session and its messages/events (irreversible)."""
+    """Delete a session and all that is only its own (irreversible)."""
     with services(ctx) as s:
         record = s.sessions.show(ref)
         if not yes:
@@ -226,13 +229,18 @@ def session_delete(
             if answer not in ("y", "yes"):
                 typer.echo("cancelled")
                 return
-        s.ctx.db.execute("DELETE FROM session_events WHERE session_id = ?", (record.id,))
-        s.ctx.db.execute("DELETE FROM session_messages WHERE session_id = ?", (record.id,))
-        s.ctx.db.execute("DELETE FROM sessions WHERE id = ?", (record.id,))
+        deleted = s.sessions.delete(record.id, cascade=cascade)
         if is_json(ctx):
-            emit_json(success_envelope("session.delete", {"id": record.id}))
+            emit_json(success_envelope("session.delete", deleted))
             return
         typer.echo(f"deleted {record.id}")
+        kept = [
+            f"{count} {name}{'' if count == 1 else 's'}"
+            for name in ("checkpoint", "artifact")
+            if (count := deleted["cascade"][f"{name}s_kept"])
+        ]
+        if kept:
+            typer.echo(f"kept: {', '.join(kept)}")
 
 
 @session_app.command("export")

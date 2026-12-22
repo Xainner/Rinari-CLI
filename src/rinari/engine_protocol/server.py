@@ -1298,38 +1298,21 @@ class EngineServer:
                 f"Session {record.id} has a running turn; cancel it before deleting.",
                 details={"session_id": record.id},
             )
-        drained = self._turns.queue_clear(record.id)["removed"]
-        checkpoint_ids = self._services.checkpoints.ids_for_session(record.id)
-        if cascade:
-            for checkpoint_id in checkpoint_ids:
-                self._services.checkpoints.remove(checkpoint_id)
-            checkpoints_removed, checkpoints_kept = len(checkpoint_ids), 0
-        else:
-            checkpoints_removed, checkpoints_kept = 0, len(checkpoint_ids)
-        memory_cleanup = self._services.memory.delete_conversation(record.id)
-        self._services.memory.invalidate_compact_state(record.id)
-        sid = self._services.sessions.delete(record.id)
-        self._previews.stop_session(record.id)
-        self._desktop.close_session(record.id)
-        self._turns.close_browser(record.id)
-        self._turns.close_processes(record.id)
-        self._turns.grants.forget(record.id)
-        if cascade:
-            artifacts_removed = self._services.artifacts.gc(session_id=sid)
-            artifacts_kept = 0
-        else:
-            artifacts_removed = 0
-            artifacts_kept = len(self._services.artifacts.list(session_id=sid))
+
+        def release() -> int:
+            dropped = self._turns.queue_clear(record.id)["removed"]
+            self._previews.stop_session(record.id)
+            self._desktop.close_session(record.id)
+            self._turns.close_browser(record.id)
+            self._turns.close_processes(record.id)
+            self._turns.grants.forget(record.id)
+            return dropped
+
+        deleted = self._services.sessions.delete(record.id, cascade=cascade, release=release)
         return {
-            "deleted": {"id": sid},
-            "cascade": {
-                "queue_dropped": drained,
-                "checkpoints_removed": checkpoints_removed,
-                "checkpoints_kept": checkpoints_kept,
-                "artifacts_removed": artifacts_removed,
-                "artifacts_kept": artifacts_kept,
-            },
-            "memory": memory_cleanup,
+            "deleted": {"id": deleted["id"]},
+            "cascade": deleted["cascade"],
+            "memory": deleted["memory"],
         }
 
     def _session_branch(self, params: dict[str, Any]) -> dict[str, Any]:
