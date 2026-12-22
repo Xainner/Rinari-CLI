@@ -136,7 +136,7 @@ class Run:
         self.files: list[str] = []  # those its output goes to
         self.passes = False  # its output goes to one, a pipe or a command
         self.rest = ""  # what follows its program, as cmd gives it
-        self.again = False  # one more cmd would find other commands in it
+        self.again = ""  # its text, as one more cmd would read it
 
     def says(self) -> list[str]:
         """What it prints, when the line says it."""
@@ -1241,6 +1241,8 @@ _CMD_TARGET = re.compile(r"[ \t;,=]*((?:\"[^\"]*\"?|\^[\s\S]|[^\s&|<>;,=()\"^])+
 _CMD_PLAIN = re.compile(r"[^\"^&|<>)]+")
 # What `^&` leaves is an `&` like any other.
 _CMD_ACTIVE = re.compile(r"(?:\"[^\"]*\"|\^[\s\S]|[^\"&|<>^])*[&|<>]")
+_CMD_KEPT = re.compile(r"(\"[^\"]*\"?)|\^([\s\S])")
+_ANY_TIMES = 20  # each one halves the `^`
 # `%x:"=%` takes the quotes off a value: what is quoted is not known then.
 _CMD_EXPANDS = re.compile(r"%[^%\s\"]+:[^%\"]*\"[^%]*%")
 # Its own verbs, whose name ends where a program's would go on.
@@ -1273,14 +1275,18 @@ class _Cmd(Reader):
         self.closed = _CMD_EXPANDS.search(self.text) is None
         self._commands()
 
-    def _commands(self, group: bool = False, feed: Feed = None) -> None:
-        """Commands, up to the end of the line or of their `(...)`."""
+    def _commands(self, group: bool = False, feed: Feed = None, again: int = 0) -> None:
+        """Commands, up to the end of the line or of their `(...)`. `again` is
+        how many more cmds read them."""
         text = self.text
-        first, run = len(self.runs), Run(feed)
+        first, run, times = len(self.runs), Run(feed), again
         while self.at < len(text):
             char = text[self.at]
-            if char.isspace() or char in ";,=@":
+            if char.isspace() or char in ";,=":
                 self.at += 1
+            elif char == "@":
+                self.at += 1
+                feed, again = run.feed, times  # all that follows is in it, as with `if`
             elif group and char == ")":
                 self.at += 1
                 self.end(run)
@@ -1295,6 +1301,7 @@ class _Cmd(Reader):
                 if not piped:
                     first = len(self.runs)
                 run = Run((self.runs, first, len(self.runs)) if piped else feed)
+                times = again + piped
             elif redirect := _CMD_REDIRECT.match(text, self.at):
                 self._redirect(run, redirect, redirect["stream"])
             elif run.first is not None and (other := _CMD_ELSE.match(text, self.at)):
@@ -1312,7 +1319,7 @@ class _Cmd(Reader):
                 self.plain = False
                 run.first = len(self.runs)
                 if self._enter():
-                    self._commands(True, run.feed)
+                    self._commands(True, run.feed, times)
                     self.nested -= 1
                 for each in self.runs[run.first :]:  # `> x (echo a)`
                     each.files += run.files
@@ -1320,16 +1327,16 @@ class _Cmd(Reader):
                     each.reads = each.reads or run.reads
             elif condition := _CMD_IF.match(text, self.at):
                 self.at = condition.end()
-                self.plain, feed = False, run.feed  # all that follows is in it
+                self.plain, feed, again = False, run.feed, times
             elif loop := _CMD_FOR.match(text, self.at):
-                self._loop(loop)
-                feed = run.feed
+                self._loop(loop, times)
+                feed, again = run.feed, times
             else:
-                self._simple(run, group)
+                self._simple(run, group, times)
         self.end(run)
         self.closed = self.closed and not group
 
-    def _loop(self, loop: re.Match[str]) -> None:
+    def _loop(self, loop: re.Match[str], again: int) -> None:
         """`for %i in (...) do`: a list of words, or with `/f` a command."""
         self.plain = False
         listed = _CMD_ITEMS.match(self.text, loop.end())
@@ -1339,8 +1346,12 @@ class _Cmd(Reader):
             return
         items = listed[1].strip()
         self.at = listed.end()
-        ran = re.fullmatch(r"(['`])(\"?)([^\n]*)\2\1", items) if "/" in loop["how"] else None
-        inner = self._inside(re.sub(r"\^(.)", r"\1", ran[3])) if ran else None
+        inner = None
+        if "/" in loop["how"] and (ran := re.fullmatch(r"(['`])(\"?)([^\n]*)\2\1", items)):
+            said = ran[3]
+            for _ in range(again + 1):  # it is for the last of them
+                said = re.sub(r"\^(.)", r"\1", said)
+            inner = self._inside(said)
         if inner is None:
             self.end(Run(words=["for", *c_words(items)]))
         else:
@@ -1364,7 +1375,7 @@ class _Cmd(Reader):
         elif not self.refused:
             self.write(name, runs if stream in (None, "1") else ())
 
-    def _simple(self, run: Run, group: bool) -> None:
+    def _simple(self, run: Run, group: bool, again: int) -> None:
         """One command, up to what ends it: with its quotes, as its program is
         given it, and without the `^` that keep a character as it is."""
         text, given, quoted = self.text, [], False
@@ -1395,31 +1406,35 @@ class _Cmd(Reader):
                 quoted = char == '"'
             given.append(char)
             self.at += 1
-        self._split(run, "".join(given))
+        self._split(run, "".join(given), again)
 
-    def _read_again(self, runs: Sequence[Run]) -> None:
+    def _read_again(self, runs: Sequence[Run], times: int = 1) -> None:
         """Another cmd is given these: in a pipe, with `start` or if it is a
         batch file, as npm is. So `npm a ^& b` runs b."""
-        self.closed = self.closed and not any(run.again for run in runs)
+        for run in runs:
+            for _ in range(times):
+                self.closed = self.closed and _CMD_ACTIVE.match(run.again) is None
+                left = _CMD_KEPT.sub(r"\1\2", run.again)
+                if left == run.again:
+                    break
+                run.again = left
 
-    def _split(self, run: Run, text: str) -> None:
+    def _split(self, run: Run, text: str, again: int) -> None:
         """The words of one command. cmd's own verbs take them apart in their
         own way; any other program, in its own."""
-        run.again = _CMD_ACTIVE.match(text) is not None
-        apart = run.feed is not None
+        run.again = text
         while True:
             text = text.lstrip(" \t;,=@")
             own = _CMD_OWN.match(text)
             name = own[0].lower() if own else ""
             rest = text[len(name) :]
             if name == "start":  # in a window of its own
-                self.plain, apart = False, True
+                self.plain, again = False, again + 1
                 rest = rest[_CMD_START.match(rest).end() :]
             if name not in ("call", "start") or not rest.strip():
                 break
             text = rest
-        if apart or not name:
-            self._read_again([run])
+        self._read_again([run], again if name else _ANY_TIMES)
         if _CMD_ON_FILES.fullmatch(name):
             run.words = [name, *_cmd_arguments(rest)]
         elif name:
