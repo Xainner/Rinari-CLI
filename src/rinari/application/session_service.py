@@ -166,12 +166,6 @@ _OWN_ROWS = (
     ("worktree_baselines", "session_id"),
     ("context_pins", "session_ref"),
 )
-#: What describes its artifacts: it goes, or stays, with them.
-_ARTIFACT_ROWS = (
-    ("document_revisions", "session_id"),
-    ("document_datasets", "session_id"),
-    ("document_jobs", "session_id"),
-)
 
 
 class TurnRunningError(ConflictError):
@@ -1047,7 +1041,7 @@ class SessionService:
         Called once nothing refuses the deletion, before any file is removed.
         `seconds`: how long the files may take while the caller waits.
         """
-        from rinari.artifacts.store import RETENTION_SESSION
+        from rinari.artifacts.store import DESCRIBED_IN, RETENTION_SESSION
         from rinari.checkpoints.service import CheckpointService
         from rinari.context.session_state import discard
         from rinari.memory import MemoryService
@@ -1073,6 +1067,7 @@ class SessionService:
             checkpoint_ids = checkpoints.ids_for_session(record.id)
             leaving = files.leaving(record, cascade=cascade)
             whose = "(session_ref = ? OR session_ref GLOB ?)"
+            described = tuple((table, "session_id") for table in DESCRIBED_IN)
             artifacts_removed = 0
             with db.transaction():
                 if cascade:
@@ -1084,7 +1079,7 @@ class SessionService:
                     ).rowcount
                 files.write_down(record.id, leaving)
                 memory = MemoryService(self._ctx).delete_conversation(record.id)
-                for table, column in (_OWN_ROWS + _ARTIFACT_ROWS) if cascade else _OWN_ROWS:
+                for table, column in (_OWN_ROWS + described) if cascade else _OWN_ROWS:
                     db.execute(f"DELETE FROM {table} WHERE {column} = ? OR {column} GLOB ?", ids)
                 # The rest goes with this row (ON DELETE CASCADE).
                 db.execute("DELETE FROM sessions WHERE id = ?", (record.id,))

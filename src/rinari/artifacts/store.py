@@ -18,6 +18,7 @@ import re
 import shutil
 import sys
 from dataclasses import dataclass
+from functools import cache
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,7 @@ from typing import Any
 from rinari.application.context import AppContext
 from rinari.shared.clock import now_iso
 from rinari.shared.errors import NotFoundError, ValidationFailureError
+from rinari.shared.removal import Removal, inside, is_folder, remove
 
 ARTIFACT_SCHEME = "artifact://"
 
@@ -33,7 +35,13 @@ RETENTION_PROJECT = "project"
 RETENTION_PERMANENT = "permanent"
 RETENTIONS = (RETENTION_SESSION, RETENTION_PROJECT, RETENTION_PERMANENT)
 
+#: What describes a conversation's artifacts (their `session_id`): it goes, or
+#: stays, with them.
+DESCRIBED_IN = ("document_revisions", "document_datasets", "document_jobs")
+
 _SEGMENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+#: A folder of the store that is a conversation's, or one of its subagents'.
+_CONVERSATION = re.compile(r"ses_\w+(-\w+)*")
 
 MAX_INLINE_BYTES = 256 * 1024
 SEARCH_CONTENT_BYTES = 512 * 1024
@@ -431,32 +439,49 @@ class ArtifactStore:
         _rmdir_quiet(path.parent)
         return True
 
-    def gc(self, *, session_id: str | None = None) -> int:
-        """Drop artifacts of sessions that no longer exist (retention=session).
+    def gc(self, *, session_id: str | None = None) -> Removal:
+        """Remove what is left of the sessions that no longer exist (or of that one):
+        their artifacts, what describes those and their files with no row.
 
-        Conservative: only session-scoped artifacts whose session row is gone
-        are removed; project/permanent retention always survives.
+        Conservative: a subagent's are its session's, and stay while it exists;
+        project/permanent retention always survives. A file open in another
+        program stays, with its row, for the next time.
         """
-        active = {row["id"] for row in self._ctx.db.query("SELECT id FROM sessions")}
-        deleted = 0
-        rows = self._ctx.db.query(
-            "SELECT * FROM artifacts WHERE retention = ?", (RETENTION_SESSION,)
-        )
-        for row in rows:
+        db, root, total = self._ctx.db, self._root(), Removal()
+
+        @cache
+        def gone(ref: str) -> bool:
+            if session_id is not None and not f"{ref}-".startswith(f"{session_id}-"):
+                return False
+            return self._ctx.session_repo.conversation_of(ref) is None
+
+        stay = set()
+        for row in db.query("SELECT * FROM artifacts"):
             record = _record_from_row(row)
-            if session_id is not None and record.session_ref != session_id:
-                continue
-            if record.session_ref in active:
-                continue
-            path = self._storage_path(record.storage_path)
-            if path.exists():
-                path.unlink()
-            self._ctx.db.execute(
-                "DELETE FROM artifacts WHERE session_ref = ? AND namespace = ? AND name = ?",
-                (record.session_ref, record.namespace, record.name),
-            )
-            deleted += 1
-        return deleted
+            if record.retention == RETENTION_SESSION and gone(record.session_ref):
+                done = remove(self._storage_path(record.storage_path))
+                if not done.left:
+                    db.execute(
+                        "DELETE FROM artifacts WHERE session_ref = ? AND namespace = ? "
+                        "AND name = ?",
+                        (record.session_ref, record.namespace, record.name),
+                    )
+                    total.removed += 1
+                    continue
+                total.add(done)
+            stay.add(record.storage_path)
+        for table in DESCRIBED_IN:
+            for row in db.query(f"SELECT DISTINCT session_id AS ref FROM {table}"):
+                if gone(row["ref"]):
+                    db.execute(f"DELETE FROM {table} WHERE session_id = ?", (row["ref"],))
+
+        def stays(path: str, info: os.stat_result) -> bool:
+            return not is_folder(info) and Path(path).relative_to(root).as_posix() in stay
+
+        for folder, info in inside(root):
+            if is_folder(info) and _CONVERSATION.fullmatch(folder.name) and gone(folder.name):
+                total.add(remove(folder, keep=stays))
+        return total
 
 
 def _record_from_row(row: Any) -> ArtifactRecord:

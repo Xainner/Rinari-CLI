@@ -138,9 +138,9 @@ def _names_a_session(column):
     return "session" in column and column.endswith(("_id", "_ref"))
 
 
-def _insert(db, table, name, value):
+def _insert(db, table, name, value, **others):
     """A row that says that there. What else it says, or points to, does not matter."""
-    values = {name: value}
+    values = {name: value, **others}
     for column in _columns(db, table):
         if column["pk"] or (column["notnull"] and column["dflt_value"] is None):
             text = "TEXT" in column["type"].upper()

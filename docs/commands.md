@@ -1100,8 +1100,9 @@ changes need them, its browser profiles, its chat folder when it is empty), and
 with cascade its work (what it downloaded or captured, its chat folder). `files
 {removed, pending, kept: [{path, in_use}]}` counts what went, what could not go
 now (a file open in another program: it goes at the next deletion or when the
-Engine starts) and names where some stay: without cascade, or because another
-conversation, a project, a scheduled task… uses that folder (`in_use`).
+Engine starts) and names where some stay: without cascade (`rinari artifacts gc`
+and `storage.clean` remove those later), or because another conversation, a
+project, a scheduled task… uses that folder (`in_use`).
 `session.branch` (`ref`, `title?`, `checkpoint_id?` as history upper
 bound, `until_turn_id?` to stop after that turn's last message («Bifurcar»
 on an answer, 0.4.6; an unknown turn → `NOT_FOUND`, and a compact state that
@@ -2911,6 +2912,12 @@ Examples:
 rinari artifacts open artifact://session/.../pytest.log
 rinari artifacts search "segmentation fault"
 ```
+
+`artifacts gc` removes what is left of deleted sessions: their artifacts, what describes
+their documents and, since 0.4.6, the files with no row that `session delete` leaves without
+`--cascade`. A session that exists keeps everything, what its subagents made too, and so do
+artifacts kept for the project or for good. With `--json`, `data` is `{deleted, pending}`:
+`pending` are the files another program has open, for the next time.
 
 ---
 

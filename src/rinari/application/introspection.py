@@ -453,7 +453,7 @@ class Introspection:
     def _record(self, session_id: str):
         # A subagent works by an id of its own: its "current" one is the one it
         # works for.
-        record = self._services.memory.conversation_of(session_id)
+        record = self._ctx.session_repo.conversation_of(session_id)
         if record is None:
             raise LookupError(f"Unknown session: {session_id}")
         if not self._reads(record.id):

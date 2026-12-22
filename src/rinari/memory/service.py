@@ -2628,7 +2628,7 @@ class MemoryService:
         by the agent, or the team, that worked in them.
         """
         whose, reads = self.conversations_for(session_id)
-        everywhere = is_presence(self.conversation_of(session_id))
+        everywhere = is_presence(self._ctx.session_repo.conversation_of(session_id))
         rows = self.repo.episodic_window(None if everywhere else project_root)
         ranked = rank_by_terms(rows, query, _EPISODE_FIELDS, limit=len(rows))
         found = (row for row in ranked if reads(row["session_ref"]))
@@ -2648,7 +2648,7 @@ class MemoryService:
         They are read as what is learned in them is (`place_for`): the owner's
         by any; a Rinari Agency agent's, or team's, only by that agent or team.
         """
-        reader = self.conversation_of(session_id)
+        reader = self._ctx.session_repo.conversation_of(session_id)
         reader_id = reader.id if reader is not None else session_id
         place, _ = self.place_for("general", reader_id)
         whose = {
@@ -2660,7 +2660,7 @@ class MemoryService:
 
         def reads(told_in: str) -> bool:
             if told_in not in known:
-                conversation = self.conversation_of(told_in)
+                conversation = self._ctx.session_repo.conversation_of(told_in)
                 # Of a deleted one nobody can say whose it was.
                 known[told_in] = False
                 if conversation is not None:
@@ -2669,15 +2669,6 @@ class MemoryService:
             return known[told_in]
 
         return whose, reads
-
-    def conversation_of(self, session_id: str) -> Any | None:
-        """The conversation of that id or, when it is a subagent's (it works by
-        `<session>-<agent>`), the one it works for. None once deleted."""
-        record = self._ctx.session_repo.get(session_id)
-        while record is None and "-" in session_id:
-            session_id = session_id.rpartition("-")[0]
-            record = self._ctx.session_repo.get(session_id)
-        return record
 
     def list_episodic(self, project_root: str | None = None, *, limit: int = 20) -> list[dict]:
         return self.repo.episodic_list(project_root, limit=limit)

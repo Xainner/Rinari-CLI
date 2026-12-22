@@ -126,13 +126,16 @@ def artifacts_gc(
     ctx: typer.Context,
     session: str = typer.Option(None, "--session", help="Only consider one session."),
 ) -> None:
-    """Garbage-collect artifacts of gone sessions (session retention only)."""
+    """Remove what is left of deleted sessions: artifacts (session retention only) and files."""
     with services(ctx) as s:
-        deleted = s.artifacts.gc(session_id=session)
+        done = s.artifacts.gc(session_id=session)
         if is_json(ctx):
-            emit_json(success_envelope("artifacts.gc", {"deleted": deleted}))
+            data = {"deleted": done.removed, "pending": done.left}
+            emit_json(success_envelope("artifacts.gc", data))
             return
-        typer.echo(f"Deleted {deleted} orphaned artifact(s).")
+        typer.echo(f"Deleted {done.removed} orphaned artifact(s).")
+        if done.left:
+            typer.echo(f"{done.left} could not be removed now (in use): run it again later")
 
 
 __all__ = ["app"]

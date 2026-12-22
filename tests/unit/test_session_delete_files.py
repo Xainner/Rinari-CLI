@@ -131,6 +131,19 @@ def test_its_work_goes_with_its_artifacts_and_not_before(client, services, serve
             assert downloaded.exists() and made.exists()
 
 
+def test_what_stayed_of_its_artifacts_goes_when_the_owner_asks(services, server) -> None:
+    session_id, _ = _chat(server)
+    services.artifacts.create_text(session_id, "notes", "plan.md", "hello")
+    _write(_artifacts(services, session_id) / "report.pdf")
+    services.sessions.delete(session_id)
+    assert _artifacts(services, session_id).exists()
+
+    result = _terminal("artifacts", "gc")
+
+    assert (result.exit_code, result.output) == (0, "Deleted 2 orphaned artifact(s).\n")
+    assert not _artifacts(services, session_id).exists()
+
+
 def test_a_copy_that_two_conversations_need_stays_until_the_last(
     services, server, tmp_path
 ) -> None:
