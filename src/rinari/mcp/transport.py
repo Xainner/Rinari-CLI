@@ -139,10 +139,15 @@ class StdioTransport(McpTransport):
                 resolve_argv(self._command, env),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                # Its log. Nobody reads it: in a pipe, a server that says much
+                # filled it and stopped answering.
+                stderr=subprocess.DEVNULL,
                 cwd=str(self._cwd) if self._cwd else None,
                 env=env,
-                text=True,
+                # The protocol is UTF-8 whatever the system's encoding is, and a
+                # stray line in another one is not the end of the conversation.
+                encoding="utf-8",
+                errors="replace",
                 bufsize=1,
             )
         except (OSError, ValueError) as exc:

@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from rinari.runtime.cancellation import CancellationToken
+from rinari.shared.output_text import decode_output
 
 _CONFIG = ("-c", "core.fsmonitor=false", "-c", "core.quotepath=false")
 
@@ -123,9 +124,12 @@ def run_process(
             if cancellation is not None:
                 cancellation.throw_if_cancelled()
             output.seek(0)
-            stdout = output.read().decode("utf-8", errors="replace")
+            raw = output.read()
+            # A list of names (`-z`) is UTF-8. A diff has the lines of the files, in
+            # the encoding each file is in.
+            stdout = raw.decode("utf-8", "replace") if b"\0" in raw else decode_output(raw)
             diagnostics.seek(0)
-            stderr = diagnostics.read(8192).decode("utf-8", errors="replace")
+            stderr = decode_output(diagnostics.read(8192))
             if return_code != 0:
                 return GitCommandResult(
                     stdout=stdout,

@@ -3320,7 +3320,9 @@ config file: they are stored in the OS credential store (file fallback) or
 kept as `env://NAME` references. `rinari mcp show` reports whether each one is
 configured, never its value. `rinari mcp test` reports the failure code, the
 HTTP status and a hint key (see the `engine` section, `mcp_remote_v1`). The
-legacy HTTP+SSE transport is not supported.
+legacy HTTP+SSE transport is not supported. A `stdio` server speaks UTF-8, whatever
+the encoding of the system is; what it writes on stderr is its own log, and Rinari
+does not read it.
 
 OAuth (`--oauth`, see the `engine` section, `mcp_oauth_v1`): `--client-id`,
 `--client-secret` (asked hidden) or `--client-secret-env VAR`, `--oauth-scope`

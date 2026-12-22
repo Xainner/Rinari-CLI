@@ -149,6 +149,7 @@ def _run_exec(ctx: typer.Context, command: list[str], project: str | None, yes: 
             if answer not in ("y", "yes"):
                 typer.echo("cancelled")
                 return
+        from rinari.shared.output_text import program_text
         from rinari.tools.native.shell import resolve_argv
 
         env = dict(os.environ)
@@ -158,11 +159,10 @@ def _run_exec(ctx: typer.Context, command: list[str], project: str | None, yes: 
                 cwd=workdir,
                 env=env,
                 capture_output=True,
-                text=True,
                 timeout=limits.timeout_s,
             )
-            out = proc.stdout[: limits.max_output_bytes]
-            err = proc.stderr[: limits.max_output_bytes]
+            out = program_text(proc.stdout)[: limits.max_output_bytes]
+            err = program_text(proc.stderr)[: limits.max_output_bytes]
             code = proc.returncode
         except subprocess.TimeoutExpired:
             out, err, code = "", f"timeout after {limits.timeout_s}s", 124

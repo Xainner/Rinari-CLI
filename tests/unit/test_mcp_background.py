@@ -516,6 +516,35 @@ def test_stdio_starts_a_server_that_is_a_cmd_script(tmp_path: Path) -> None:
         client.close()
 
 
+def test_stdio_is_utf8_and_the_log_of_a_server_never_stops_it(tmp_path: Path) -> None:
+    """In the encoding of Windows `camión` came as `camiÃ³n`, and a line that is not
+    UTF-8 ended the connection. A log nobody read filled its pipe, and the server
+    waited there forever."""
+    script = tmp_path / "server.py"
+    script.write_text(
+        "import json, sys\n"
+        "sys.stderr.buffer.write(b'loading a plugin\\n' * 20_000)\n"
+        "sys.stdout.buffer.write('sesión lista\\n'.encode('cp850'))\n"
+        "for line in sys.stdin:\n"
+        "    msg = json.loads(line)\n"
+        "    if 'id' not in msg:\n"
+        "        continue\n"
+        "    result = {'content': [{'type': 'text', 'text': 'camión “Índice” ✓'}]}\n"
+        "    if msg['method'] == 'initialize':\n"
+        "        result = {'protocolVersion': '2024-11-05', 'capabilities': {}}\n"
+        "    answer = {'jsonrpc': '2.0', 'id': msg['id'], 'result': result}\n"
+        "    sys.stdout.buffer.write(json.dumps(answer, ensure_ascii=False).encode() + b'\\n')\n"
+        "    sys.stdout.buffer.flush()\n",
+        encoding="utf-8",
+    )
+    client = McpClient(StdioTransport([sys.executable, str(script)]), timeout_s=10)
+    try:
+        client.connect()
+        assert client.call_tool("any")["content"][0]["text"] == "camión “Índice” ✓"
+    finally:
+        client.close()
+
+
 def test_stdio_answers_by_id_and_hands_notifications_over(tmp_path: Path) -> None:
     script = tmp_path / "server.py"
     script.write_text(_STDIO_SERVER, encoding="utf-8")

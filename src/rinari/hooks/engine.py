@@ -322,24 +322,23 @@ def _run_python(handler_ref: str, payload: dict, timeout_s: float) -> str:
 
 
 def _run_shell(command: str, payload: dict, timeout_s: float) -> str:
+    from rinari.shared.output_text import program_text
     from rinari.tools.native.shell import resolve_argv
 
     try:
         completed = subprocess.run(
             resolve_argv(command, {}),
             shell=True,
-            input=json.dumps(payload, default=str),
+            input=json.dumps(payload, default=str).encode("utf-8"),
             capture_output=True,
-            text=True,
             timeout=timeout_s,
         )
     except subprocess.TimeoutExpired as exc:
         raise _HookTimeout from exc
-    stdout = completed.stdout or ""
     if completed.returncode != 0:
-        stderr = (completed.stderr or "").strip()
+        stderr = program_text(completed.stderr).strip()
         raise RuntimeError(f"exit {completed.returncode}: {stderr[:512]}")
-    return stdout
+    return program_text(completed.stdout)
 
 
 __all__ = ["HookDeclaration", "HookEngine", "HookError", "HookOutcome"]

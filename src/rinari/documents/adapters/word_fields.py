@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from rinari.documents.contracts import DocumentError, DocumentErrorCode
+from rinari.shared.output_text import program_text
 
 OWNED = "owned.pids"
 
@@ -99,7 +100,7 @@ def update(source: Path, out_dir: Path, *, timeout_s: float = 300.0) -> Path:
             kill_owned(out_dir.parent)
             raise DocumentError(DocumentErrorCode.RENDER_FAILED, "Word did not finish in time")
         time.sleep(0.2)
-    stderr = (process.stderr.read() if process.stderr else b"").decode("utf-8", "replace")
+    stderr = program_text(process.stderr.read() if process.stderr else b"")
     if process.returncode != 0 or not target.is_file():
         raise DocumentError(
             DocumentErrorCode.RENDER_FAILED,

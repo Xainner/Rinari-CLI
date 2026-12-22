@@ -2303,6 +2303,11 @@ the last 256 requests and are not durable exactly-once guarantees across restart
   for a line break, which cmd cannot give it: the call says so and runs nothing.
   stdio MCP servers, language servers, `rinari verify` and `rinari sandbox exec`
   start one the same way.
+  What a program writes is read line by line in the encoding it wrote it in, here and
+  in hooks, scheduled commands, `rinari verify` and the diffs of git: UTF-8 and, on
+  Windows, also the console's code page (`dir`, PowerShell), the system's (an ANSI
+  file shown with `type`) and UTF-16 (`wsl`). `dir` itself writes `?` for what its page
+  does not have, as an emoji or another alphabet: `fs.list` gives that name whole.
   For SSH, keep the remote program as one literal argv element so the local
   shell never expands remote variables. For example,
   `{"argv":["ssh","logs-host","awk '{print $1}' /var/log/app.log"]}` sends
