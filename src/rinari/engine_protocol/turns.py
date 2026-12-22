@@ -396,6 +396,8 @@ class TurnManager:
         self._closed_approvals: dict[str, dict[str, Any]] = {}
         # Set by close(): work that ends while the Engine shuts down wakes nothing.
         self._closing = False
+        # The Engine is leaving: what it cuts from here on was not the owner's doing.
+        self.leaving = False
         # What the host declared it has at hand (environments.HostState).
         self.host: Any = None
         # (session_id, seq) of a turn's end that leaves something to read (D13).
@@ -1474,6 +1476,7 @@ class TurnManager:
         }
 
     def cancel_all_turns(self) -> None:
+        self.leaving = True
         with self._lock:
             active = [turn for turn in self._turns.values() if not turn.done.is_set()]
         for turn in active:

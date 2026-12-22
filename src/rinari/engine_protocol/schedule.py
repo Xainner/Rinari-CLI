@@ -177,14 +177,15 @@ class ScheduleRunner:
             thread.join(timeout)
 
     def _loop(self) -> None:
-        while not self._stop.is_set():
+        # A tick first: what the first one tells (late reminders, cut runs) is not kept
+        # for a client that has said hello and is not listening yet.
+        while not self._stop.wait(TICK_S):
             try:
                 self.tick()
             except Exception:
                 if self._stop.is_set():
                     return  # the Engine is closing: nothing to report
                 logger.exception("scheduler tick failed")
-            self._stop.wait(TICK_S)
 
     def tick(self, now: float | None = None) -> list[str]:
         """Start what is due. Returns the run ids it created (tests)."""
@@ -224,6 +225,12 @@ class ScheduleRunner:
                     )
                 self.tasks.advance(task, now)
         return created
+
+    def _recover_first(self) -> None:
+        """What the previous process left is settled before this one adds to it."""
+        with self._lock:
+            if not self._recovered:
+                self._recover(self._clock.now())
 
     def _recover(self, now: float) -> None:
         """Runs left open by a previous Engine process died with it: failed, and told
@@ -417,9 +424,8 @@ class ScheduleRunner:
 
     def run_now(self, task_id: str) -> dict[str, Any]:
         with self._lock:
-            if not self._recovered:
-                # Before this one is there: it would be taken for one cut by a restart.
-                self._recover(self._clock.now())
+            # Before this one is there: it would be taken for one cut by a restart.
+            self._recover_first()
             task = self._task(task_id)
             if self._repo.active_run(task_id) is not None:
                 raise EngineProtocolError(
@@ -1433,6 +1439,7 @@ class ScheduleRunner:
         if not isinstance(confirmed, bool):
             raise EngineProtocolError(INVALID_PARAMS, "Param 'confirmed' must be a boolean.")
         with self._lock:
+            self._recover_first()
             run, task, rows = self._chosen(params)
             if run["status"] not in _ENDED or any(row["status"] == "pending" for row in rows):
                 raise EngineProtocolError(
@@ -1507,6 +1514,10 @@ class ScheduleRunner:
             self._queued_run_started(session_id, payload)
             return
         if name not in _FOLLOWED:
+            return
+        if name == "turn.cancelled" and self._turns.leaving:
+            # The app closed or is updating: nobody cancelled this run. It stays open,
+            # and the next start tells it as cut by a restart (`_recover`).
             return
         with self._lock:
             run_id = self._live.get(session_id)
