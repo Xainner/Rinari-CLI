@@ -3,28 +3,40 @@
 Models are saved per provider and resolved by alias, provider model ID,
 or internal ID. `use` persists the selection in config_values and updates
 the provider's default/last-used model (provider-specific model memory).
-Refresh marks temporarily missing models unavailable instead of deleting
-them.
+What a provider offers is read and applied by `model_catalog`: a model it
+stops listing is marked, never deleted.
 """
 
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import httpx
 
 from rinari.application.context import AppContext
+from rinari.application.model_catalog import (
+    CatalogUpdate,
+    Changes,
+    ModelCatalog,
+    free_alias,
+    hidden_models,
+)
 from rinari.application.provider_service import (
     KEY_ACTIVE_MODEL,
     KEY_ACTIVE_PROVIDER,
     ProviderService,
 )
-from rinari.providers.adapters.base import COMPLETE, DiscoveredModel
+from rinari.providers.adapters.base import DiscoveredModel, ModelListing
 from rinari.providers.registry import adapter_for
 from rinari.shared.clock import now_iso
-from rinari.shared.errors import ConflictError, InvalidUsageError, NotFoundError, RinariError
+from rinari.shared.errors import (
+    ConflictError,
+    InvalidUsageError,
+    NotFoundError,
+    ProviderDisabledError,
+)
 from rinari.storage.records import ConfigValue, ModelRecord, ProviderRecord
 
 
@@ -44,6 +56,12 @@ class RefreshResult:
     error: str | None = None
     #: Aliases saved by `refresh(add_new=True)` for models the provider started offering.
     added: tuple[str, ...] = ()
+    #: What really changed, apart from the totals above.
+    changes: Changes = field(default_factory=Changes)
+    #: How much of the provider's list this was, and why it was not all of it.
+    coverage: str | None = None
+    detail: str = ""
+    revision: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,6 +84,9 @@ class ModelService:
         self._client = http_client
         #: Outcome of the last public catalog download (``refresh(public_catalog=True)``).
         self.last_catalog_refresh: dict | None = None
+        self.catalog = ModelCatalog(
+            ctx, providers, read=self._read_listing, learn=self._catalog_for_unknown
+        )
 
     def _now(self) -> str:
         return now_iso(self._ctx.clock)
@@ -79,12 +100,7 @@ class ModelService:
         return f"models.hidden.{provider_id}"
 
     def _hidden_ids(self, provider_id: str) -> list[str]:
-        raw = self._ctx.config_repo.get(self._hidden_key(provider_id))
-        try:
-            value = json.loads(raw) if raw else []
-        except ValueError:
-            return []
-        return [item for item in value if isinstance(item, str)] if isinstance(value, list) else []
+        return hidden_models(self._ctx, provider_id)
 
     def _set_hidden(self, provider_id: str, ids: list[str]) -> None:
         key = self._hidden_key(provider_id)
@@ -110,37 +126,11 @@ class ModelService:
         if existing is not None:
             return existing
         return self.add(
-            provider.id, provider_model_id, self._free_alias(provider.id, provider_model_id)
+            provider.id,
+            provider_model_id,
+            free_alias(self._ctx, provider.id, provider_model_id),
+            origin=None,
         )
-
-    def save_discovered(self, found: dict[str, list[DiscoveredModel]]) -> dict[str, list[str]]:
-        """Save what each provider offers and is neither saved nor hidden (#93).
-
-        Returns the aliases added per provider alias. A turned-off provider
-        is left alone.
-        """
-        added: dict[str, list[str]] = {}
-        for provider_alias, models in found.items():
-            try:
-                provider = self._providers.get(provider_alias)
-            except NotFoundError:
-                continue
-            if not provider.enabled:
-                continue
-            hidden = set(self._hidden_ids(provider.id))
-            saved = {model.provider_model_id for model in self._ctx.model_repo.list(provider.id)}
-            for model in models:
-                if model.provider_model_id in saved or model.provider_model_id in hidden:
-                    continue
-                alias = self._free_alias(provider.id, model.provider_model_id)
-                record = self.add(
-                    provider.id, model.provider_model_id, alias, capabilities=model.capabilities
-                )
-                record.availability = "available"
-                self._ctx.model_repo.update(record)
-                saved.add(model.provider_model_id)
-                added.setdefault(provider.alias, []).append(alias)
-        return added
 
     # -- lookup ---------------------------------------------------------
 
@@ -214,20 +204,31 @@ class ModelService:
 
     def available(self, provider_ref: str | None = None) -> dict[str, list[DiscoveredModel]]:
         """Query provider discovery without saving anything."""
+        provider = self._selected_provider(provider_ref)
+        self._providers.ensure_enabled(provider)
+        return {provider.alias: self.described(provider, self._read_listing(provider))}
+
+    def discover(self, provider_ref: str | None = None) -> CatalogUpdate:
+        """Ask a provider for its models and save what is new or different (#93)."""
+        return self.catalog.refresh(self._selected_provider(provider_ref).id, add_new=True)
+
+    def _selected_provider(self, provider_ref: str | None) -> ProviderRecord:
         provider = self._providers.get(provider_ref) if provider_ref else self._active_provider()
         if provider is None:
             raise NotFoundError("No provider selected", hint="Pass --provider <alias>.")
-        self._providers.ensure_enabled(provider)
-        adapter = adapter_for(provider, self._client)
-        try:
-            discovered = adapter.list_models(
-                self._providers.secret_for_call(provider), provider.endpoint
-            )
-        except RinariError:
-            raise
+        return provider
+
+    def _read_listing(self, provider: ProviderRecord) -> ModelListing:
+        return adapter_for(provider, self._client).listing(
+            self._providers.secret_for_call(provider), provider.endpoint
+        )
+
+    @staticmethod
+    def described(provider: ProviderRecord, listing: ModelListing) -> list[DiscoveredModel]:
+        """The models of an answer, with what the public catalog knows of them."""
         from rinari.providers.metadata import model_metadata
 
-        discovered = [
+        return [
             replace(
                 m,
                 capabilities={
@@ -237,10 +238,8 @@ class ModelService:
                     "endpoint_capabilities": m.capabilities or {},
                 },
             )
-            for m in discovered
+            for m in listing.models
         ]
-        data = {provider.alias: discovered}
-        return data
 
     # -- lifecycle ------------------------------------------------------
 
@@ -251,7 +250,10 @@ class ModelService:
         alias: str,
         capabilities: dict[str, Any] | None = None,
         settings: dict[str, Any] | None = None,
+        *,
+        origin: str | None = "manual",
     ) -> ModelRecord:
+        """Save a model by hand. The provider's own go through `catalog`."""
         provider = self._providers.get(provider_ref)
         transport = (settings or {}).get("transport")
         if transport is not None and transport not in ("chat", "responses", "anthropic"):
@@ -285,9 +287,14 @@ class ModelService:
             availability="unknown",
             created_at=now,
             updated_at=now,
+            origin=origin,
         )
+        hidden = self._hidden_ids(provider.id)
         with self._ctx.db.transaction():
             self._ctx.model_repo.insert(record)
+            if provider_model_id in hidden:
+                # Added again by hand: it is no longer one the owner took out.
+                self._set_hidden(provider.id, [i for i in hidden if i != provider_model_id])
             if provider.default_model_id is None:
                 provider.default_model_id = record.id
                 provider.updated_at = now
@@ -452,88 +459,37 @@ class ModelService:
         providers = [provider] if provider else self._providers.list()
         results: dict[str, RefreshResult] = {}
         for rec in providers:
-            models = self._ctx.model_repo.list(rec.id)
+            saved = len(self._ctx.model_repo.list(rec.id))
             if not rec.enabled:
                 # Turned off (#97): nothing reads it, its saved models stay as they are.
-                results[rec.alias] = RefreshResult(
-                    saved=len(models),
-                    still_available=0,
-                    marked_unavailable=0,
-                    discovered=0,
-                    error="disabled",
-                )
+                results[rec.alias] = RefreshResult(saved, 0, 0, 0, error="disabled")
                 continue
-            if not models and not add_new:
+            if not saved and not add_new:
                 results[rec.alias] = RefreshResult(0, 0, 0, 0)
                 continue
-            adapter = adapter_for(rec, self._client)
             try:
-                listing = adapter.listing(self._providers.secret_for_call(rec), rec.endpoint)
-                discovered = {m.provider_model_id: m.capabilities for m in listing.models}
-            except Exception as exc:
-                results[rec.alias] = RefreshResult(
-                    saved=len(models),
-                    still_available=0,
-                    marked_unavailable=0,
-                    discovered=0,
-                    error=f"{exc.__class__.__name__}: {getattr(exc, 'message', exc)}",
+                update = self.catalog.refresh(
+                    rec.id, add_new=add_new, learn=add_new and not public_catalog
                 )
+            except ProviderDisabledError:
+                results[rec.alias] = RefreshResult(saved, 0, 0, 0, error="disabled")
                 continue
-            if add_new and not public_catalog:
-                self._catalog_for_unknown(rec, discovered)
-            from rinari.context import windows
-
-            # The context resolver shares this discovery instead of repeating it,
-            # and an explicit refresh never waits for its cache to expire.
-            windows.remember(self._ctx, rec, discovered)
-            added: list[str] = []
-            if add_new:
-                saved = {model.provider_model_id for model in models}
-                hidden = set(self._hidden_ids(rec.id))
-                for provider_model_id in discovered:
-                    if provider_model_id in saved or provider_model_id in hidden:
-                        continue
-                    alias = self._free_alias(rec.id, provider_model_id)
-                    models.append(self.add(rec.id, provider_model_id, alias))
-                    added.append(alias)
-            now = self._now()
-            still = 0
-            gone = 0
-            with self._ctx.db.transaction():
-                for model in models:
-                    available = model.provider_model_id in discovered
-                    if not available and listing.coverage != COMPLETE:
-                        # Not the whole list: its absence says nothing.
-                        continue
-                    model.availability = "available" if available else "unavailable"
-                    if available:
-                        model.settings = {
-                            **(model.settings or {}),
-                            "discovered_capabilities": {
-                                **(discovered[model.provider_model_id] or {}),
-                            },
-                            "discovered_at": now,
-                        }
-                    model.updated_at = now
-                    self._ctx.model_repo.update(model)
-                    if available:
-                        still += 1
-                    else:
-                        gone += 1
+            except Exception as exc:
+                error = f"{exc.__class__.__name__}: {getattr(exc, 'message', exc)}"
+                results[rec.alias] = RefreshResult(saved, 0, 0, 0, error=error)
+                continue
             results[rec.alias] = RefreshResult(
-                saved=len(models),
-                still_available=still,
-                marked_unavailable=gone,
-                discovered=len(discovered),
-                added=tuple(added),
+                saved=update.saved,
+                still_available=update.still_available,
+                marked_unavailable=update.marked_unavailable,
+                discovered=len(update.listing.models),
+                added=update.added,
+                changes=update.changes,
+                coverage=update.listing.coverage,
+                detail=update.listing.detail,
+                revision=update.revision,
             )
         return results
-
-    def _free_alias(self, provider_id: str, wanted: str) -> str:
-        alias, n = wanted, 2
-        while self._ctx.model_repo.get_by_alias(provider_id, alias) is not None:
-            alias, n = f"{wanted}-{n}", n + 1
-        return alias
 
     def test(self, ref: str, provider_ref: str | None = None) -> ModelTestResult:
         """A real minimal call by the model's protocol (plan 0.4.0 #94): «works ·

@@ -4,6 +4,13 @@ import json
 
 from rinari.storage.db import Database
 from rinari.storage.records import ProviderCredentialRef, ProviderRecord
+from rinari.storage.repositories.model_catalog import catalog_changed, new_setup
+
+#: Settings about how a call is made. Any other may change where the provider
+#: is or which account it uses, and then its list of models is another one.
+_CALL_SETTINGS = frozenset(
+    {"generation", "stream_read_timeout_s", "stream_timeouts", "vision_limits"}
+)
 
 
 class ProviderRepository:
@@ -36,6 +43,7 @@ class ProviderRepository:
                 int(rec.enabled),
             ),
         )
+        catalog_changed(self._db)
 
     def get(self, provider_id: str) -> ProviderRecord | None:
         row = self._db.query_one("SELECT * FROM providers WHERE id = ?", (provider_id,))
@@ -50,36 +58,50 @@ class ProviderRepository:
         return [_row_to_record(r) for r in rows]
 
     def update(self, rec: ProviderRecord) -> None:
-        self._db.execute(
-            """
-            UPDATE providers SET
-                alias = ?, type = ?, auth_method = ?, account_hint = ?, endpoint = ?,
-                settings_json = ?, default_model_id = ?, last_used_model_id = ?,
-                status_connected = ?, status_checked_at = ?, updated_at = ?, enabled = ?
-            WHERE id = ?
-            """,
-            (
-                rec.alias,
-                rec.type,
-                rec.auth_method,
-                rec.account_hint,
-                rec.endpoint,
-                _dumps(rec.settings),
-                rec.default_model_id,
-                rec.last_used_model_id,
-                _tri(rec.status_connected),
-                rec.status_checked_at,
-                rec.updated_at,
-                int(rec.enabled),
-                rec.id,
-            ),
-        )
+        with self._db.transaction():
+            before = self.get(rec.id)
+            self._db.execute(
+                """
+                UPDATE providers SET
+                    alias = ?, type = ?, auth_method = ?, account_hint = ?, endpoint = ?,
+                    settings_json = ?, default_model_id = ?, last_used_model_id = ?,
+                    status_connected = ?, status_checked_at = ?, updated_at = ?, enabled = ?
+                WHERE id = ?
+                """,
+                (
+                    rec.alias,
+                    rec.type,
+                    rec.auth_method,
+                    rec.account_hint,
+                    rec.endpoint,
+                    _dumps(rec.settings),
+                    rec.default_model_id,
+                    rec.last_used_model_id,
+                    _tri(rec.status_connected),
+                    rec.status_checked_at,
+                    rec.updated_at,
+                    int(rec.enabled),
+                    rec.id,
+                ),
+            )
+            if before is None:
+                return
+            # Here and not in each service: the library and a sign-in write
+            # these fields too, and a missed one would leave the old list.
+            moved = _destination(before) != _destination(rec)
+            if moved or before.enabled != rec.enabled:
+                new_setup(self._db, rec.id, same_account=not moved)
+            if _shown(before) != _shown(rec):
+                catalog_changed(self._db)
 
     def delete(self, provider_id: str) -> bool:
         cursor = self._db.execute("DELETE FROM providers WHERE id = ?", (provider_id,))
+        if cursor.rowcount > 0:
+            catalog_changed(self._db)
         return cursor.rowcount > 0
 
-    def set_credential(self, ref: ProviderCredentialRef) -> None:
+    def set_credential(self, ref: ProviderCredentialRef, *, same_account: bool = False) -> None:
+        """`same_account`: a new token of the sign-in already in use."""
         self._db.execute(
             """
             INSERT INTO provider_credentials_metadata (provider_id, secret_ref, method, updated_at)
@@ -91,6 +113,8 @@ class ProviderRepository:
             """,
             (ref.provider_id, ref.secret_ref, ref.method, ref.updated_at),
         )
+        if not same_account:
+            new_setup(self._db, ref.provider_id, same_account=False)
 
     def get_credential(self, provider_id: str) -> ProviderCredentialRef | None:
         row = self._db.query_one(
@@ -183,7 +207,31 @@ class ProviderRepository:
             "DELETE FROM provider_credentials_metadata WHERE provider_id = ?",
             (provider_id,),
         )
+        if cursor.rowcount > 0:
+            # Signed out: the last list stands until another account comes in.
+            new_setup(self._db, provider_id, same_account=True)
         return cursor.rowcount > 0
+
+
+def _destination(rec: ProviderRecord) -> tuple:
+    """What decides which list of models this is."""
+    settings = {k: v for k, v in (rec.settings or {}).items() if k not in _CALL_SETTINGS}
+    return rec.type, rec.auth_method, rec.endpoint or "", settings
+
+
+def _shown(rec: ProviderRecord) -> tuple:
+    """What a client shows of a provider, dates and last use aside."""
+    return (
+        rec.alias,
+        rec.type,
+        rec.auth_method,
+        rec.account_hint,
+        rec.endpoint,
+        rec.settings,
+        rec.default_model_id,
+        rec.status_connected,
+        rec.enabled,
+    )
 
 
 def _dumps(value: dict) -> str:

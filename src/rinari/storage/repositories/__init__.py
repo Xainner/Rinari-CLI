@@ -7,6 +7,7 @@ from rinari.storage.repositories.hooks import HookRepository
 from rinari.storage.repositories.index import IndexRepository
 from rinari.storage.repositories.mcp_servers import McpServerRepository
 from rinari.storage.repositories.memory import MemoryRepository
+from rinari.storage.repositories.model_catalog import ModelCatalogRepository
 from rinari.storage.repositories.models import ModelRepository
 from rinari.storage.repositories.network import NetworkRepository
 from rinari.storage.repositories.pins import PIN_SOURCES, PinRepository
@@ -35,6 +36,7 @@ __all__ = [
     "IndexRepository",
     "McpServerRepository",
     "MemoryRepository",
+    "ModelCatalogRepository",
     "ModelRepository",
     "NetworkRepository",
     "PinRepository",

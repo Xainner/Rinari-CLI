@@ -441,6 +441,10 @@ class ModelRouter:
             base = AnthropicAdapter().capabilities()
         return _merge_capabilities(base, effective_metadata(provider, model))
 
+    def refresh_models(self, provider: ProviderRecord):
+        """Read what the provider offers and bring its saved models up to date."""
+        return self._models.catalog.refresh(provider.id)
+
     @staticmethod
     def reasoning_levels(model):
         metadata = model.capabilities or {}
@@ -644,10 +648,13 @@ class ModelRouter:
                 continue
             ctx = getattr(self._models, "_ctx", None)
             if ctx is not None:
-                with contextlib.suppress(Exception):
-                    ctx.model_repo.update(
-                        replace(model, settings={**(model.settings or {}), "transport": candidate})
-                    )
+                with contextlib.suppress(Exception), ctx.db.transaction():
+                    # Read again: writing back the model from before the probes
+                    # undid whatever was saved while they ran.
+                    saved = ctx.model_repo.get(model.id)
+                    if saved is not None and not (saved.settings or {}).get("transport"):
+                        settings = {**(saved.settings or {}), "transport": candidate}
+                        ctx.model_repo.update(replace(saved, settings=settings))
             if request.usage_observer is not None:
                 with contextlib.suppress(Exception):
                     request.usage_observer(

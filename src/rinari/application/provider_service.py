@@ -644,6 +644,7 @@ class ProviderService:
         secret_env: str | None,
         now: str,
         auth_method: str = "api-key",
+        renewed: bool = False,
     ) -> ProviderRecord:
         existing = self._ctx.provider_repo.get_credential(record.id)
         previous_ref = existing.secret_ref if existing is not None else None
@@ -662,11 +663,13 @@ class ProviderService:
                             secret_ref=secret_ref,
                             method=auth_method,
                             updated_at=now,
-                        )
+                        ),
+                        same_account=renewed,
                     )
                     record.auth_method = auth_method
-                    record.status_connected = None
-                    record.status_checked_at = None
+                    if not renewed:
+                        record.status_connected = None
+                        record.status_checked_at = None
                     record.updated_at = now
                     if staged_ref is not None:
                         self._ctx.provider_repo.remove_pending_credential_cleanup(staged_ref)
@@ -821,7 +824,9 @@ class ProviderService:
             raise missing_key_error(record)
         return self.resolve_secret(record)
 
-    def set_oauth(self, ref, bundle):
+    def set_oauth(self, ref, bundle, *, renewed=False):
+        """Keep a sign-in. `renewed`: a new token of the one already in use, which
+        says nothing new about the account, its models or its connection."""
         import json
 
         record = self.get(ref)
@@ -829,10 +834,16 @@ class ProviderService:
             raise InvalidUsageError("Provider is not configured for subscription login.")
         with self._credential_lock():
             return self._set_auth_locked(
-                record, json.dumps(bundle), None, self._now(), auth_method="oauth"
+                record,
+                json.dumps(bundle),
+                None,
+                self._now(),
+                auth_method="oauth",
+                renewed=renewed,
             )
 
     def test(self, ref: str) -> ProviderHealth:
+        generation = self._ctx.catalog_repo.state(self.get(ref).id).generation
         record = self.get(ref)
         if self.missing_key(record):
             health = ProviderHealth(connected=False, detail=missing_key_error(record).message)
@@ -840,9 +851,16 @@ class ProviderService:
             adapter = adapter_for(record, self._client)
             health = adapter.health(self.resolve_secret(record), record.endpoint)
         with self._ctx.db.transaction():
-            record.status_connected = health.connected
-            record.status_checked_at = self._now()
-            self._ctx.provider_repo.update(record)
+            # Read again: writing back the one from before the question undid
+            # whatever the owner changed while the provider was answering.
+            current = self._ctx.provider_repo.get(record.id)
+            if (
+                current is not None
+                and self._ctx.catalog_repo.state(record.id).generation == generation
+            ):
+                current.status_connected = health.connected
+                current.status_checked_at = self._now()
+                self._ctx.provider_repo.update(current)
         return health
 
     def discover(self) -> list[DiscoveryCandidate]:

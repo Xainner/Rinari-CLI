@@ -623,6 +623,7 @@ class ProviderKind(Kind):
         return candidate
 
     def apply(self, key, value, *, origin=None, **_: Any) -> None:
+        from rinari.application.model_catalog import hidden_models
         from rinari.providers.registry import validate_provider_type
         from rinari.storage.records import ModelRecord, ProviderCredentialRef, ProviderRecord
 
@@ -681,9 +682,10 @@ class ProviderKind(Kind):
             # Its models join the ones here: removing one here is not a reason
             # to lose it everywhere.
             have = {m.provider_model_id: m for m in ctx.model_repo.list(record.id)}
+            hidden = hidden_models(ctx, record.id)  # Taken out here, it stays out.
             for item in value.get("models") or []:
                 model_id = str(item.get("model") or "")
-                if not model_id or model_id in have:
+                if not model_id or model_id in have or model_id in hidden:
                     continue
                 alias = str(item.get("alias") or model_id)
                 if ctx.model_repo.get_by_alias(record.id, alias) is not None:

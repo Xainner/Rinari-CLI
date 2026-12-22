@@ -45,9 +45,23 @@ class ModelRecord:
     provider_model_id: str
     settings: dict[str, Any]
     capabilities: dict[str, Any] | None
+    #: One word for older clients. `application.model_selection` says what it is worth.
     availability: str
     created_at: str
     updated_at: str
+    #: `discovered`, `manual` or `estimated`. None: nobody noted it.
+    origin: str | None = None
+    #: What the provider's list says of it: it names it, it no longer does, or
+    #: no list of the provider as it is set up now has settled it (None). These
+    #: facts and the last check are written on their own, never by `update`.
+    listed: bool | None = None
+    listed_at: str | None = None
+    unlisted_at: str | None = None
+    #: The last real test or call: `check_error` is None when it answered.
+    check_kind: str | None = None
+    check_at: str | None = None
+    check_error: str | None = None
+    answered_at: str | None = None
 
 
 @dataclass(slots=True)

@@ -335,6 +335,9 @@ class EngineServer:
                 event("session.created", {"session": session_to_dict(record)})
             )
         )
+        # Whoever read a provider's list (Settings, start-up, a turn that needed
+        # a context window), its news reaches every window once.
+        services.models.catalog.on_changed = self._models_refreshed
         self._pty = EnginePtyService(
             self._turns.emit_external,
             home=home,
@@ -5943,6 +5946,23 @@ class EngineServer:
         with contextlib.suppress(Exception):
             self._turns.emit_external(event("models.changed", payload))
 
+    def _models_refreshed(self, update: Any) -> None:
+        """What a list of a provider changed, once it is saved."""
+        changes = update.changes
+        only_new = bool(changes.new) and not (
+            changes.unlisted or changes.recovered or changes.changed
+        )
+        alias = update.provider.alias
+        self._models_changed(
+            "added" if only_new else "refreshed",
+            update.provider.id,
+            provider=alias,
+            added={alias: list(update.added)} if update.added else {},
+            changes=changes.ids(),
+            counts=changes.counts(),
+            revision=update.revision,
+        )
+
     def _model_use(self, params: dict[str, Any]) -> dict[str, Any]:
         resolved = self._services.models.use(
             self._need_str(params, "ref"), self._opt_str(params, "provider")
@@ -5954,13 +5974,11 @@ class EngineServer:
         }
 
     def _model_discover(self, params: dict[str, Any]) -> dict[str, Any]:
-        found = self._services.models.available(self._opt_str(params, "provider"))
         # What the provider offers is saved (#93): nothing stays «por guardar».
-        added = self._services.models.save_discovered(found)
-        if added:
-            self._models_changed("added", added=added)
+        update = self._services.models.discover(self._opt_str(params, "provider"))
+        alias = update.provider.alias
         return {
-            "added": added,
+            "added": {alias: list(update.added)} if update.added else {},
             "providers": {
                 alias: [
                     {
@@ -5968,9 +5986,8 @@ class EngineServer:
                         "capabilities": model.capabilities,
                         "availability": model.availability,
                     }
-                    for model in models
+                    for model in self._services.models.described(update.provider, update.listing)
                 ]
-                for alias, models in found.items()
             },
         }
 
@@ -6064,11 +6081,6 @@ class EngineServer:
         results = self._services.models.refresh(
             provider, add_new=add_new, public_catalog=provider is None
         )
-        if any(result.added or result.marked_unavailable for result in results.values()):
-            self._models_changed(
-                "refreshed",
-                added={alias: list(r.added) for alias, r in results.items() if r.added},
-            )
         providers: dict[str, Any] = {}
         for alias, result in results.items():
             providers[alias] = {
