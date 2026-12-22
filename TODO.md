@@ -26,11 +26,6 @@ instrucciones de un proyecto que no es de confianza.
 
 ## Subagentes y hooks
 
-- [ ] Que los hooks del usuario para `SubagentStart` y `SubagentStop` se
-      ejecuten. `agents/orchestrator.py` emite los dos eventos y llegan a la
-      actividad, pero `_build_orchestrator` (`cli/agent_runtime.py`) no recibe
-      el `hook_engine`, así que un hook declarado para ellos nunca corre
-      (1978–1979).
 - [ ] Que el agente `verifier` sea de verdad de solo lectura: su objetivo dice
       «Read-only», pero su perfil es `inherit` (`agents/definition.py`).
       Con su prueba (2517).

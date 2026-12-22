@@ -1610,6 +1610,48 @@ def test_a_message_to_a_finished_agent_runs_it_again_on_the_follow_up():
     assert events.count("SubagentStart") == 2 and events.count("SubagentStop") == 2
 
 
+def test_a_slow_hook_delays_its_run_and_nobody_else():
+    told: list[tuple[str, str]] = []
+    release = {"SubagentStart": threading.Event(), "SubagentStop": threading.Event()}
+
+    def hook(event, payload):
+        told.append((event, "begins"))
+        assert release[event].wait(10)
+        told.append((event, "ends"))
+
+    runner = FakeRunner()
+    orch = _orchestrator(runner, hook_sink=hook)
+    # Whoever starts it goes on, and the run waits for its hook.
+    agent_id = orch.spawn("explore", "map the auth module")
+    time.sleep(0.2)
+    assert runner.seen == []
+    release["SubagentStart"].set()
+    # Its result is there while the hook for its end runs.
+    assert orch.wait(agent_id, timeout_s=10).summary == "done: map the auth module"
+    assert orch.synthesize([agent_id])["all_ok"] is True
+    assert ("SubagentStop", "ends") not in told
+    # The hooks of an agent that goes on come in the order of its runs.
+    assert orch.deliver(agent_id, "now list its tests") == "resumed"
+    time.sleep(0.2)
+    release["SubagentStop"].set()
+    orch.wait(agent_id, timeout_s=10)
+    orch.let_hooks_end()
+    one_run = [
+        (event, moment)
+        for event in ("SubagentStart", "SubagentStop")
+        for moment in ("begins", "ends")
+    ]
+    assert told == one_run * 2
+
+
+def test_a_hook_that_fails_does_not_touch_the_run():
+    def hook(event, payload):
+        raise RuntimeError("a hook of the owner")
+
+    orch = _orchestrator(hook_sink=hook)
+    assert orch.wait(orch.spawn("explore", "map it"), timeout_s=10).ok
+
+
 def test_a_message_to_a_running_agent_is_queued_for_its_next_step():
     started, release = threading.Event(), threading.Event()
 

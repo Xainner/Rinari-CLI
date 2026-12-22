@@ -11,8 +11,10 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
@@ -489,6 +491,134 @@ def test_session_lifecycle_session_start_and_end(monkeypatch, app_ctx, tmp_path)
     # end() is idempotent: a second call must not re-emit.
     session.end()
     assert seen.count("SessionEnd") == 1
+
+
+# ---------------------------------------------------------------------------
+# Subagents
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def delegating(monkeypatch, app_ctx, tmp_path):
+    """Open a project whose subagents only say that they looked around, with hooks
+    for their start and their end: the session, and what the hooks were told."""
+    from rinari.agents import runtime as agents_runtime
+    from rinari.agents.orchestrator import AgentResult
+    from rinari.application.provider_service import AddProviderInput
+    from rinari.cli import agent_runtime
+
+    class Runner:
+        def run(self, spec):
+            return AgentResult(
+                agent=spec.definition.name,
+                objective=spec.objective,
+                status="completed",
+                summary="looked around",
+            )
+
+    class Model:
+        def capabilities(self):
+            from rinari.models.types import ProviderCapabilities
+
+            return ProviderCapabilities(streaming=False, tool_calls=False)
+
+    monkeypatch.setattr(agents_runtime, "make_subagent_runner", lambda config: Runner())
+    monkeypatch.setattr(agent_runtime, "_caller_for", lambda services, record: Model())
+    home, root = tmp_path / "home", tmp_path / "proj"
+    home.mkdir()
+    (root / ".git").mkdir(parents=True)
+    services = build_services(app_ctx, user_home=home)
+    services.providers.add(
+        AddProviderInput(
+            alias="fake",
+            provider_type="openai",
+            endpoint="http://127.0.0.1:9/v1",
+            secret="dummy-secret-not-real",
+        )
+    )
+    services.models.add("fake", "fake-model-1", "fake-one")
+    services.providers.use("fake")
+
+    def open_(scope="user", trusted=False, stopped=lambda payload: None):
+        told: list[tuple[str, dict]] = []
+        notes = ModuleType("subagent_notes")
+        notes.start = lambda payload: told.append(("start", payload))
+        notes.stop = lambda payload: (stopped(payload), told.append(("stop", payload)))
+        monkeypatch.setitem(sys.modules, "subagent_notes", notes)
+        path = root / ".rinari" / "hooks.json" if scope == "project" else None
+        path = path or services.hooks.user_hooks_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(
+                [
+                    {
+                        "name": event,
+                        "event": event,
+                        "handler_type": "python",
+                        "handler": f"subagent_notes:{function}",
+                    }
+                    for event, function in (("SubagentStart", "start"), ("SubagentStop", "stop"))
+                ]
+            ),
+            encoding="utf-8",
+        )
+        if trusted:
+            services.trust.add(root)
+        record = services.sessions.start(root).session
+        session = agent_runtime.build_agent_session(
+            services, record, interactive=False, user_home=home
+        )
+        return session, told
+
+    return open_
+
+
+@pytest.mark.parametrize(
+    ("scope", "trusted"),
+    [("user", False), ("project", True)],
+    ids=["the-owners", "a-trusted-projects"],
+)
+def test_the_hooks_for_a_subagent_run_when_it_starts_and_when_it_ends(delegating, scope, trusted):
+    session, told = delegating(scope, trusted)
+    agent_id = session.orchestrator.spawn("explore", "look around")
+    session.orchestrator.wait(agent_id, timeout_s=20)
+    session.end()
+
+    assert [name for name, _ in told] == ["start", "stop"]
+    start, stop = (payload for _, payload in told)
+    for payload in (start, stop):
+        assert payload["agent_id"] == agent_id
+        assert payload["agent"] == "explore"
+        assert payload["objective"] == "look around"
+        assert payload["session_id"] == session.record.id
+    assert (start["state"], start["status"]) == ("running", None)
+    assert (stop["status"], stop["summary"]) == ("completed", "looked around")
+
+
+def test_the_subagent_hooks_of_a_project_that_is_not_trusted_do_not_run(delegating):
+    session, told = delegating("project", trusted=False)
+    agent_id = session.orchestrator.spawn("explore", "look around")
+    assert session.orchestrator.wait(agent_id, timeout_s=20).ok
+    session.end()
+    assert told == []
+
+
+def test_a_session_ends_after_the_hooks_of_its_subagents(delegating):
+    """`rinari run` leaves right after that, and the hook was cut short."""
+    release = threading.Event()
+    session, told = delegating(stopped=lambda payload: release.wait(10))
+    agent_id = session.orchestrator.spawn("explore", "look around")
+    # The result does not wait for the hook.
+    assert session.orchestrator.wait(agent_id, timeout_s=20).summary == "looked around"
+    assert [name for name, _ in told] == ["start"]
+    ending = threading.Thread(target=session.end)
+    ending.start()
+    ending.join(0.3)
+    assert ending.is_alive()
+    release.set()
+    ending.join(20)
+    assert not ending.is_alive()
+    assert [name for name, _ in told] == ["start", "stop"]
 
 
 # ---------------------------------------------------------------------------

@@ -254,6 +254,7 @@ class AgentOrchestrator:
         max_depth: int = MAX_DEPTH,
         max_total: int = MAX_TOTAL,
         event_sink: Callable[[str, str, dict], None] | None = None,
+        hook_sink: Callable[[str, dict], None] | None = None,
         clock: Any | None = None,
     ) -> None:
         self._runner = runner
@@ -265,6 +266,8 @@ class AgentOrchestrator:
         self.max_depth = max_depth
         self.max_total = max_total
         self._event_sink = event_sink
+        # The owner's hooks for SubagentStart and SubagentStop.
+        self._hook_sink = hook_sink
         # Nicknames already given in this conversation, earlier turns included (#73).
         self._nicknames: set[str] = set()
         self._clock = clock
@@ -358,13 +361,14 @@ class AgentOrchestrator:
             "started_at": time.monotonic(),
             "timeout_s": timeout_s,
             "thread": None,
+            "ended": threading.Event(),
             "error": "",
         }
         with self._lock:
             self._agents[agent_id] = state
 
         self._emit_hook("SubagentStart", self._hook_payload(state))
-        thread = threading.Thread(target=self._run_agent, args=(agent_id,), daemon=True)
+        thread = threading.Thread(target=self._run_with_hooks, args=(agent_id,), daemon=True)
         with self._lock:
             state["thread"] = thread
             state["state"] = "running"
@@ -497,9 +501,11 @@ class AgentOrchestrator:
 
     def wait(self, agent_id: str, timeout_s: float | None = None) -> AgentResult:
         state = self._state(agent_id)
-        thread = state["thread"]
-        if thread is not None:
-            thread.join(timeout=timeout_s)
+        deadline = None if timeout_s is None else time.monotonic() + timeout_s
+        ended = None
+        while ended is not state["ended"]:  # what it had not read gives it another run
+            ended = state["ended"]
+            ended.wait(None if deadline is None else max(0.0, deadline - time.monotonic()))
         if state["state"] not in _terminal_states:
             if (
                 state["state"] == "running"
@@ -571,7 +577,9 @@ class AgentOrchestrator:
                 parent_budget=parent_budget if parent_budget is not None else spec.parent_budget,
                 turn_state=turn_state if turn_state is not None else spec.turn_state,
             )
-            thread = threading.Thread(target=self._run_agent, args=(agent_id,), daemon=True)
+            thread = threading.Thread(
+                target=self._run_with_hooks, args=(agent_id, state["thread"]), daemon=True
+            )
             state.update(
                 spec=follow_up,
                 token=follow_up.token,
@@ -581,6 +589,7 @@ class AgentOrchestrator:
                 error="",
                 started_at=time.monotonic(),
                 thread=thread,
+                ended=threading.Event(),
                 follow_ups=state.get("follow_ups", 0) + 1,
             )
             self._collected_results.discard(agent_id)
@@ -687,8 +696,41 @@ class AgentOrchestrator:
             return None
         return info
 
-    def _run_agent(self, agent_id: str) -> None:
+    def _run_with_hooks(self, agent_id: str, previous: threading.Thread | None = None) -> None:
+        """A run between the owner's hooks for its start and for its end.
+
+        They run here, on its own thread: a slow one delays this run, as it
+        would a tool call, but neither who started it nor who waits for its
+        result. `previous`: the run that this one follows, whose hooks go first.
+        """
         state = self._agents[agent_id]
+        ended = state["ended"]  # this run's: a follow-up has its own
+        if previous is not None:
+            previous.join()
+        self._run_hooks("SubagentStart", self._hook_payload(state))
+        try:
+            stopped = self._run_agent(agent_id)
+        finally:
+            ended.set()
+        self._run_hooks("SubagentStop", stopped)
+
+    def _run_hooks(self, event: str, payload: dict) -> None:
+        if self._hook_sink is None:
+            return
+        with contextlib.suppress(Exception):  # never fatal, as in the agent loop
+            self._hook_sink(event, payload)
+
+    def let_hooks_end(self) -> None:
+        """Wait for the hooks of the runs that ended; each has its time limit."""
+        with self._lock:
+            ended = [s["thread"] for s in self._agents.values() if s["state"] in _terminal_states]
+        for thread in ended:
+            thread.join()
+
+    def _run_agent(self, agent_id: str) -> dict:
+        """Run it once; what its SubagentStop says."""
+        state = self._agents[agent_id]
+        messages = state["messages"]  # this run's: a follow-up has its own
         try:
             result = self._runner.run(state["spec"])
         except Exception as exc:
@@ -703,14 +745,16 @@ class AgentOrchestrator:
         with self._lock:
             state["result"] = result
             state["state"] = result.status if result.status in _terminal_states else "failed"
-        self._emit_hook("SubagentStop", self._hook_payload(state))
+            stopped = self._hook_payload(state)
+        self._emit_hook("SubagentStop", stopped)
         self._post_complete(agent_id)
         # An instruction accepted while the run was already wrapping up was
         # never read: it becomes a follow-up run instead of being lost.
-        late = _drain(state["messages"])
+        late = _drain(messages)
         if late and result.status != "cancelled":
             with contextlib.suppress(OrchestratorError):
                 self.deliver(agent_id, "\n\n".join(late))
+        return stopped
 
     def _post_complete(self, agent_id: str) -> None:
         # No auto task-join here: a concurrent thread can finish before a
