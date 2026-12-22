@@ -10,8 +10,8 @@ from __future__ import annotations
 import logging
 import re
 import time
-from collections.abc import Callable
-from contextlib import ExitStack
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass
 from functools import cached_property
 from pathlib import Path
@@ -25,6 +25,13 @@ from rinari.context.compact_state import remap_compact_state
 from rinari.policy.engine import PermissionProfile, normalize_profile
 from rinari.presence import is_presence
 from rinari.projects.detector import ProjectDetection, detect_project
+from rinari.sessions.turn_lock import (
+    CANCEL_WHERE_IT_RUNS,
+    SessionTurnLock,
+    discard_lock,
+    is_held,
+    lock_path,
+)
 from rinari.shared.clock import now_iso
 from rinari.shared.copies import own_copy
 from rinari.shared.errors import (
@@ -79,6 +86,9 @@ SESSION_KIND_PROJECT = "PROJECT"
 SESSION_STATE_ACTIVE = "active"
 SESSION_STATE_CLOSED = "closed"
 SESSION_STATE_ARCHIVED = "archived"
+# Not the one a folder goes on with; `rinari resume <id>` does.
+SESSION_STATE_STOPPED = "stopped"
+SESSION_STATE_INTERRUPTED = "interrupted"
 
 SESSION_MODE_PLAN = "plan"
 SESSION_MODE_BUILD = "build"
@@ -173,9 +183,20 @@ class TurnRunningError(ConflictError):
 
     machine_code = "TURN_RUNNING"
 
-    def __init__(self, session_id: str) -> None:
-        super().__init__(f"Session {session_id} has a running turn; cancel it before deleting.")
+    def __init__(self, session_id: str, doing: str) -> None:
+        super().__init__(
+            f"Session {session_id} has a running turn; cancel it before {doing}.",
+            hint=f"It is not reached from here: {CANCEL_WHERE_IT_RUNS}",
+        )
         self.details = {"session_id": session_id}
+
+
+def _keep_presence(record: SessionRecord) -> None:
+    if is_presence(record):
+        raise ConflictError(
+            "Presencia's conversation cannot be stopped, closed, archived or deleted; "
+            "turn the mode off instead."
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -634,11 +655,8 @@ class SessionService:
 
     def move(self, session_ref: str, project_id: str | None) -> SessionRecord:
         """Rebind future execution; historical files/checkpoints stay at origin."""
-        from rinari.sessions.turn_lock import SessionTurnLock
-
         record = self._resolve(session_ref)
-        lock_path = self._ctx.layout.dir("sessions") / f"{record.id}.turn.lock"
-        with SessionTurnLock(lock_path, record.id):
+        with SessionTurnLock(self._lock_path(record.id), record.id):
             return self._move_workspace(record.id, project_id)
 
     def _move_workspace(self, session_ref: str, project_id: str | None) -> SessionRecord:
@@ -813,17 +831,52 @@ class SessionService:
         Idempotent: closing a closed session returns it unchanged.
         `resume` re-activates a closed session (existing behavior).
         """
+        return self._leave(ref, SESSION_STATE_CLOSED, "closing", EVENT_SESSION_CLOSED)
+
+    def stop(self, ref: str) -> SessionRecord:
+        """Mark a session stopped: its folder goes on with another, and this one
+        with `rinari resume <id>`. One already closed or archived stays so."""
+        return self._leave(ref, SESSION_STATE_STOPPED, "marking it stopped")
+
+    def interrupt(self, ref: str) -> SessionRecord:
+        """Mark a session as a turn that was cut leaves it. Otherwise, like `stop`."""
+        return self._leave(ref, SESSION_STATE_INTERRUPTED, "marking it interrupted")
+
+    def _leave(self, ref: str, state: str, doing: str, event: str | None = None) -> SessionRecord:
+        """Put a session that is at rest in that state. Idempotent."""
         record = self._resolve(ref)
-        if record.state == SESSION_STATE_CLOSED:
-            return record
-        record.state = SESSION_STATE_CLOSED
-        now = self._now()
-        record.updated_at = now
-        record.last_active_at = now
-        with self._ctx.db.transaction():
-            self._ctx.session_repo.update(record)
-            self._append_event(record.id, EVENT_SESSION_CLOSED, {})
+        _keep_presence(record)
+        with self.at_rest(record, doing):
+            put_away = record.state in (SESSION_STATE_CLOSED, SESSION_STATE_ARCHIVED)
+            if record.state == state or (put_away and event is None):
+                return record
+            now = self._now()
+            record.state, record.updated_at, record.last_active_at = state, now, now
+            with self._ctx.db.transaction():
+                self._ctx.session_repo.update_fields(
+                    record.id, state=state, updated_at=now, last_active_at=now
+                )
+                if event is not None:
+                    self._append_event(record.id, event, {})
         return record
+
+    @contextmanager
+    def at_rest(self, record: SessionRecord, doing: str) -> Iterator[None]:
+        """Refused while a turn runs in it, here or in another process, for every
+        client; and none starts meanwhile."""
+        with ExitStack() as held:
+            try:
+                held.enter_context(SessionTurnLock(self._lock_path(record.id), record.id))
+            except ConflictError:
+                raise TurnRunningError(record.id, doing) from None
+            yield
+
+    def turn_running(self, session_id: str) -> bool:
+        """Whether some process runs a turn in it right now."""
+        return is_held(self._lock_path(session_id), session_id)
+
+    def _lock_path(self, session_id: str) -> Path:
+        return lock_path(self._ctx.layout.dir("sessions"), session_id)
 
     def name_from_first_message(
         self, ref: str, message: str, *, title_factory=None, had_messages: bool | None = None
@@ -989,17 +1042,7 @@ class SessionService:
         return record
 
     def archive(self, ref: str) -> SessionRecord:
-        record = self._resolve(ref)
-        if record.state == SESSION_STATE_ARCHIVED:
-            return record
-        record.state = SESSION_STATE_ARCHIVED
-        now = self._now()
-        record.updated_at = now
-        record.last_active_at = now
-        with self._ctx.db.transaction():
-            self._ctx.session_repo.update(record)
-            self._append_event(record.id, EVENT_SESSION_ARCHIVED, {})
-        return record
+        return self._leave(ref, SESSION_STATE_ARCHIVED, "archiving", EVENT_SESSION_ARCHIVED)
 
     def restore(self, ref: str) -> SessionRecord:
         record = self._resolve(ref)
@@ -1045,22 +1088,13 @@ class SessionService:
         from rinari.checkpoints.service import CheckpointService
         from rinari.context.session_state import discard
         from rinari.memory import MemoryService
-        from rinari.sessions.turn_lock import SessionTurnLock, discard_lock, lock_path
 
         record = self._resolve(ref)
-        if is_presence(record):
-            raise ConflictError(
-                "Presencia's conversation cannot be deleted; turn the mode off instead."
-            )
+        _keep_presence(record)
         db, checkpoints, files = self._ctx.db, CheckpointService(self._ctx), self.files
         # Its own id, and the ones its subagents work by (`agent_session`).
         ids = (record.id, f"{record.id}-*")
-        lock = lock_path(self._ctx.layout.dir("sessions"), record.id)
-        with ExitStack() as held:
-            try:
-                held.enter_context(SessionTurnLock(lock, record.id))
-            except ConflictError:
-                raise TurnRunningError(record.id) from None
+        with self.at_rest(record, "deleting"):
             dropped = release() if release is not None else 0
             # Before the rows: cut in between, losing it costs one cache miss.
             discard(self._ctx.layout, record.id)
@@ -1085,7 +1119,7 @@ class SessionService:
                 db.execute("DELETE FROM sessions WHERE id = ?", (record.id,))
         # After the rows: no turn can start in a session that is gone. A lock
         # taken again meanwhile is left for the engine-start sweep.
-        discard_lock(lock, record.id)
+        discard_lock(self._lock_path(record.id), record.id)
         gone = files.remove(record.id, leaving, seconds=seconds)
         return {
             "id": record.id,

@@ -136,13 +136,11 @@ def session_rename(
 ) -> None:
     """Rename a session's title."""
     with services(ctx) as s:
-        record = s.sessions.show(ref)
-        record.title = title
-        s.ctx.session_repo.update(record)
+        record = s.sessions.rename(ref, title)
         if is_json(ctx):
             emit_json(success_envelope("session.rename", session_dict(record)))
             return
-        typer.echo(f"renamed {record.id} -> {title}")
+        typer.echo(f"renamed {record.id} -> {record.title}")
 
 
 @session_app.command("pin")
@@ -172,29 +170,25 @@ def _set_pinned(ctx: typer.Context, ref: str, pinned: bool) -> None:
 @session_app.command("stop")
 @with_error_handling("session.stop")
 def session_stop(ctx: typer.Context, ref: str = typer.Argument(...)) -> None:
-    """Mark a session as stopped (no further turns accepted)."""
+    """Mark a session as stopped (its folder starts another; resumable by ID)."""
     with services(ctx) as s:
-        record = s.sessions.show(ref)
-        record.state = "stopped"
-        s.ctx.session_repo.update(record)
+        record = s.sessions.stop(ref)
         if is_json(ctx):
             emit_json(success_envelope("session.stop", session_dict(record)))
             return
-        typer.echo(f"{record.id} stopped")
+        typer.echo(f"{record.id} is {record.state}")
 
 
 @session_app.command("cancel")
 @with_error_handling("session.cancel")
 def session_cancel(ctx: typer.Context, ref: str = typer.Argument(...)) -> None:
-    """Mark a session's last turn as cancelled/interrupted."""
+    """Mark a session as interrupted (its folder starts another; resumable by ID)."""
     with services(ctx) as s:
-        record = s.sessions.show(ref)
-        record.state = "interrupted"
-        s.ctx.session_repo.update(record)
+        record = s.sessions.interrupt(ref)
         if is_json(ctx):
             emit_json(success_envelope("session.cancel", session_dict(record)))
             return
-        typer.echo(f"{record.id} marked interrupted")
+        typer.echo(f"{record.id} is {record.state}")
 
 
 @session_app.command("archive")
@@ -202,9 +196,7 @@ def session_cancel(ctx: typer.Context, ref: str = typer.Argument(...)) -> None:
 def session_archive(ctx: typer.Context, ref: str = typer.Argument(...)) -> None:
     """Archive a session (hidden from default lists, still resumable by ID)."""
     with services(ctx) as s:
-        record = s.sessions.show(ref)
-        record.state = "archived"
-        s.ctx.session_repo.update(record)
+        record = s.sessions.archive(ref)
         if is_json(ctx):
             emit_json(success_envelope("session.archive", session_dict(record)))
             return

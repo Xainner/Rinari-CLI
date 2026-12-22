@@ -23,9 +23,9 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Callable, Iterable
-from pathlib import Path
 from typing import Any
 
+from rinari.sessions.turn_lock import is_held, lock_path
 from rinari.shared.clock import now_iso
 from rinari.storage.records import SessionEventRecord
 
@@ -73,27 +73,6 @@ def find_orphans(db: Any, session_id: str | None = None) -> list[tuple[str, str]
         params.append(session_id)
     sql += " ORDER BY s.session_id, s.seq"
     return [(str(row["session_id"]), str(row["turn_id"])) for row in db.query(sql, params)]
-
-
-def _turn_lock_held(lock_dir: Path, session_id: str) -> bool:
-    """True when another process holds this session's turn lock right now.
-
-    A missing file means nobody ever ran a turn there from this home: probing
-    must not create one (stale lock files are their own problem).
-    """
-    path = lock_dir / f"{session_id}.turn.lock"
-    if not path.exists():
-        return False
-    from rinari.sessions.turn_lock import SessionTurnLock
-    from rinari.shared.errors import ConflictError
-
-    try:
-        with SessionTurnLock(path, session_id):
-            return False
-    except ConflictError:
-        return True
-    except OSError:
-        return True  # Unknown: leave the turn alone rather than guess.
 
 
 def _open_activities(rows: Iterable[Any]) -> list[tuple[str, dict[str, Any]]]:
@@ -216,7 +195,7 @@ def reconcile(
         if is_live(turn_id):
             continue
         if sid not in held:
-            held[sid] = _turn_lock_held(lock_dir, sid)
+            held[sid] = is_held(lock_path(lock_dir, sid), sid)
         if held[sid]:
             continue
         # BEGIN IMMEDIATE takes the write lock across processes: the re-check

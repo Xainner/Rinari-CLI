@@ -3109,6 +3109,16 @@ class EngineServer:
         )
         return {"project": self._project_view(project)}
 
+    def _with_a_turn(self, sessions: list[Any]) -> list[str]:
+        """Those that would refuse to be archived or deleted: asked before the first
+        one, a project does not stay half removed."""
+        return [
+            record.id
+            for record in sessions
+            if self._turns.has_active_turn(record.id)
+            or self._services.sessions.turn_running(record.id)
+        ]
+
     def _project_remove(self, params: dict[str, Any]) -> dict[str, Any]:
         project_id = self._need_str(params, "project_id")
         policy = params.get("session_policy", "archive")
@@ -3120,7 +3130,7 @@ class EngineServer:
         project = self._services.projects.get(project_id)
         sessions = self._services.sessions.list(project_id=project.id, limit=500)
         if policy != "keep":
-            active = [record.id for record in sessions if self._turns.has_active_turn(record.id)]
+            active = self._with_a_turn(sessions)
             if active:
                 raise EngineProtocolError(
                     TURN_RUNNING,
@@ -3161,7 +3171,7 @@ class EngineServer:
                 f"Project {project.id} is not archived; archive it before deleting it."
             )
         sessions = self._services.sessions.list(project_id=project.id, limit=100_000)
-        running = [record.id for record in sessions if self._turns.has_active_turn(record.id)]
+        running = self._with_a_turn(sessions)
         if running:
             raise EngineProtocolError(
                 TURN_RUNNING,

@@ -801,9 +801,16 @@ the `assumptions` finding says so (`fixed`, naming both).
 
 ```bash
 rinari stop
+rinari stop ses_123
 ```
 
-Cancels current session execution and propagates cancellation to model stream, tool calls, shell processes, browser work, and subagents.
+Marks the latest session, or that one, as stopped: its folder starts another, and
+`rinari resume <id>` goes on with it.
+
+It does not reach a turn that is running, in the app or in another terminal. That one is
+cancelled where it runs (`Ctrl+C` in its terminal, Stop in the app), which propagates to the
+model stream, tool calls, shell processes, browser work and subagents. Until then `stop`
+marks nothing and answers `TURN_RUNNING` (exit code 8).
 
 ---
 
@@ -1086,7 +1093,8 @@ another executable. Explicit --project/--session args preserve single-instance r
 Post-v1 lifecycle: `session.close` (`ref` → state `closed`: hidden from
 default `session.list` unless `include_closed`, restorable via resume,
 rejects new turns with `SESSION_CLOSED`; rejected with `TURN_RUNNING`
-while a turn runs) and `session.delete` (`ref`, `cascade` default false;
+while a turn runs, in this Engine or in another process, and so are
+`session.archive` and `project.remove`) and `session.delete` (`ref`, `cascade` default false;
 running turn, in this Engine or in another process → `TURN_RUNNING`; always
 drains the turn queue and reports
 `queue_dropped` + `checkpoints_removed/kept` + `artifacts_removed/kept`;
@@ -2758,6 +2766,12 @@ project's tasks always do. It refuses a conversation with a turn running in any 
 not be removed now: those go later. With `--json`, `data` is `{id, cascade: {queue_dropped,
 checkpoints_removed, checkpoints_kept, artifacts_removed, artifacts_kept}, files: {removed,
 pending, kept: [{path, in_use}]}, memory}`.
+
+`session archive`, `session stop` (marks it stopped) and `session cancel` (interrupted)
+have the refusals of `session.archive` and `session.close`: a conversation with a turn
+running, in any process (`TURN_RUNNING`, exit code 8), and Presencia's (`CONFLICT`). They do
+not cancel the turn. A stopped or interrupted session is not the one its folder goes on with;
+`rinari resume <id>` is. One already closed or archived stays so with `stop` and `cancel`.
 
 `session fork` (and `session.fork`) refuses a Rinari Agency conversation (an agent's
 direct chat, a post or anything with `agent_id`): an agent works in its direct chat and

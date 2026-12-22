@@ -244,25 +244,19 @@ def run(ctx: typer.Context, target: list[str] = typer.Argument(None)) -> None:
 @app.command()
 @with_error_handling("stop")
 def stop(ctx: typer.Context, session: str = typer.Argument(None)) -> None:
-    """Stop the latest session's current turn (no model call)."""
+    """Mark the latest session (or that one) as stopped (no model call)."""
     with services(ctx) as s:
-        if session:
-            record = s.sessions.show(session)
-        else:
+        if not session:
             records = s.sessions.list(limit=1)
             if not records:
                 raise NotFoundError("No sessions to stop")
-            record = records[0]
-        record.state = "stopped"
-        from rinari.shared.clock import now_iso
-
-        record.updated_at = now_iso(s.ctx.clock)
-        s.ctx.session_repo.update(record)
+            session = records[0].id
+        record = s.sessions.stop(session)
         data = {"session": record.id, "state": record.state}
         if is_json(ctx):
             emit_json(success_envelope("stop", data))
             return
-        typer.echo(f"session {record.id} marked {record.state}")
+        typer.echo(f"session {record.id} is {record.state}")
 
 
 @app.command()
