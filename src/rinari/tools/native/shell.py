@@ -580,7 +580,16 @@ def shell_exec(input: dict, ctx: ToolContext) -> ToolResult:
                         process.wait(timeout=1)
                     break
             if run.requested.is_set():
-                moved = registry.adopt(process, job, command, cwd or "", stdout, stderr, readers)
+                moved = registry.adopt(
+                    process,
+                    job,
+                    command,
+                    cwd or "",
+                    stdout,
+                    stderr,
+                    readers,
+                    env=input["env"] if isinstance(input.get("env"), dict) else None,
+                )
                 break
             with contextlib.suppress(subprocess.TimeoutExpired):
                 process.wait(timeout=min(0.2, max(remaining, 0.01)))

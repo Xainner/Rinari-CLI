@@ -10,8 +10,9 @@ process is a low-risk follow-up of that approval (policy capability
 POSIX process groups give signal semantics; on Windows each process lives in
 its own Job Object (plan 0.4.0 #90): stopping it ends the whole tree, and if
 the Engine dies Windows ends it too. A conversation keeps at most
-MAX_LIVE_PROCESSES running; the same command in the same folder is reused
-instead of started twice; and what ended is told to the model once.
+MAX_LIVE_PROCESSES running; the same command in the same folder and with the
+same variables is reused instead of started twice; and what ended is told to
+the model once.
 """
 
 from __future__ import annotations
@@ -129,6 +130,7 @@ class _Handle:
         "command",
         "cwd",
         "ended_at",
+        "env",
         "exit_code",
         "exit_noted",
         "id",
@@ -170,6 +172,9 @@ class _Handle:
         self.persist = False
         self.job: ProcessJob | None = None
         self.exit_noted = False
+        # The variables it was asked to run with (`ProcessRegistry.sets`). They
+        # may hold a secret: they stay in memory and are never described.
+        self.env: dict[str, str] = {}
 
 
 class ProcessRegistry:
@@ -208,9 +213,23 @@ class ProcessRegistry:
         running = [handle for handle in matches if handle.exit_code is None]
         return (running or matches or [None])[-1]
 
-    def running_same(self, command: Any, cwd: str) -> _Handle | None:
+    def sets(self, env: dict | None) -> dict[str, str]:
+        """What these variables change for a process started here, by name."""
+
+        def named(variables: dict) -> dict[str, str]:
+            # `Port` and `PORT` are the same variable on Windows.
+            upper = sys.platform == "win32"
+            return {str(k).upper() if upper else str(k): str(v) for k, v in variables.items()}
+
+        base = named(self._base_env)
+        return {name: value for name, value in named(env or {}).items() if base.get(name) != value}
+
+    def running_same(self, command: Any, cwd: str, env: dict | None = None) -> _Handle | None:
+        """The one already running that is what this call would start: with
+        `PORT=4000`, the one that serves 3000 is another."""
+        asked = (command, cwd, self.sets(env))
         for handle in self.list():
-            if handle.exit_code is None and handle.command == command and handle.cwd == cwd:
+            if handle.exit_code is None and (handle.command, handle.cwd, handle.env) == asked:
                 return handle
         return None
 
@@ -265,6 +284,7 @@ class ProcessRegistry:
         stdout: _ProcessBuffer,
         stderr: _ProcessBuffer,
         readers: list[threading.Thread],
+        env: dict | None = None,
     ) -> str:
         """Take a process that is already running (a foreground shell.exec, #32).
 
@@ -278,6 +298,7 @@ class ProcessRegistry:
             handle.stdout, handle.stderr = stdout, stderr
             handle.readers = list(readers)
             handle.job = job
+            handle.env = self.sets(env)
             self._handles[handle_id] = handle
         self._register(handle)
         threading.Thread(target=self._watch_exit, args=(handle,), daemon=True).start()
@@ -302,11 +323,13 @@ class ProcessRegistry:
         cwd: str | None = None,
         env: dict | None = None,
         *,
+        own_env: dict[str, str] | None = None,
         name: str | None = None,
         port: int | None = None,
         notify: str = "failure",
         persist: bool = False,
     ) -> str:
+        """`env` is what was asked for; `own_env`, what the Engine adds by itself."""
         kwargs: dict = {
             "shell": isinstance(command, str),
             "stdin": subprocess.DEVNULL,
@@ -318,6 +341,7 @@ class ProcessRegistry:
         process_env = dict(self._base_env)
         if env:
             process_env.update({str(k): str(v) for k, v in env.items()})
+        process_env.update(own_env or {})
         kwargs["env"] = process_env
         if sys.platform == "win32":
             kwargs["creationflags"] = (
@@ -336,6 +360,7 @@ class ProcessRegistry:
             handle_id = f"proc_{self._counter:03d}"
             handle = _Handle(handle_id, command, cwd or "", process)
             handle.job = job
+            handle.env = self.sets(env)
             handle.name = name
             handle.port = port
             handle.notify = notify if notify in NOTIFY_MODES else "failure"
@@ -516,13 +541,18 @@ def process_start(input: dict, ctx: ToolContext) -> ToolResult:
     notify = input.get("notify") if input.get("notify") in NOTIFY_MODES else "failure"
     persist = input.get("persist") is True
     workdir = cwd or str(ctx.cwd)
-    if _only_reads(input):
-        env = {**(env or {}), **NOT_FROM_ITS_FOLDER}
 
     # The same server twice was the commonest leak (#90): reuse it.
-    existing = registry.running_same(launched, workdir) or (
-        registry.by_port(port) if port else None
-    )
+    existing = registry.running_same(launched, workdir, env)
+    if existing is None and port and (existing := registry.by_port(port)) is not None:
+        asked = registry.sets(env)
+        if other := sorted(name for name in asked if existing.env.get(name) != asked[name]):
+            return _fail(
+                ToolErrorCode.CONFLICT,
+                f"Port {port} is served by {_label(existing)} of this conversation, started with "
+                f"other variables ({', '.join(other)}). Stop it with process.stop or use another "
+                "port.",
+            )
     if existing is not None:
         return _ok(
             {
@@ -549,7 +579,14 @@ def process_start(input: dict, ctx: ToolContext) -> ToolResult:
         )
     try:
         handle_id = registry.start(
-            launched, cwd=workdir, env=env, name=name, port=port, notify=notify, persist=persist
+            launched,
+            cwd=workdir,
+            env=env,
+            own_env=NOT_FROM_ITS_FOLDER if _only_reads(input) else None,
+            name=name,
+            port=port,
+            notify=notify,
+            persist=persist,
         )
     except (OSError, ValueError) as exc:
         if reason := start_error(exc):
@@ -867,7 +904,7 @@ def process_tools() -> list[ToolDefinition]:
             name="process.start",
             description=(
                 "Start a server or watcher; returns a handle. ready_when waits for a port, url "
-                "or line. The same command already running is reused. Max 8; stopped when "
+                "or line. The same command and env running is reused. Max 8; stopped when "
                 "the app closes unless persist (the user is asked)."
             ),
             input_schema={
