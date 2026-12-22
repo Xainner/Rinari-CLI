@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import re
 import socket
 import struct
 import threading
@@ -411,6 +412,14 @@ class FakeCdpServer:
             return {}, False, []
         if method in ("Emulation.setDeviceMetricsOverride", "Emulation.clearDeviceMetricsOverride"):
             return {}, False, []
+        if method == "DOM.resolveNode":
+            if params["backendNodeId"] == 404:
+                raise _CdpRouteError("No node with given id found")
+            return {"object": {"objectId": f"obj-{params['backendNodeId']}"}}, False, []
+        if method == "Runtime.callFunctionOn":
+            return {"result": self._evaluate(params["functionDeclaration"])}, False, []
+        if method == "Runtime.releaseObject":
+            return {}, False, []
         if method == "Runtime.evaluate":
             inner = self._evaluate(params.get("expression", ""))
             if "exceptionDetails" in inner:
@@ -501,6 +510,19 @@ class FakeCdpServer:
         raise _CdpRouteError(f"Unknown method: {method}")
 
     def _evaluate(self, expression: str) -> dict:
+        op = re.search(r'const op = "(\w+)";\nconst spec = .*;\nconst arg = (.*);\n', expression)
+        if op is not None:
+            # The manager's input helper (page_input): a page where it all works.
+            arg = json.loads(op.group(2))
+            value = {
+                "point": {"x": 100.5, "y": 200.25},
+                "type": {"focused": True},
+                "focused": {"focused": True},
+                "fill": {"filled": True},
+                "select": {"selected": arg},
+                "check": arg,
+            }[op.group(1)]
+            return {"type": "object", "value": value}
         if "_cf_chl_opt" in expression:
             if self.human_check is None:
                 return {"type": "object", "value": None}
@@ -955,6 +977,27 @@ def test_manager_fill_select_and_check(tmp_path, monkeypatch, fake_cdp) -> None:
     assert manager.select_option("t1", "#country", "b")["selected"] == "b"
     assert manager.set_checked("t1", "#agree", True)["checked"] is True
     assert manager.set_checked("t1", "#agree", False)["checked"] is False
+    manager.close()
+
+
+def test_manager_element_id_acts_on_its_own_node(tmp_path, monkeypatch, fake_cdp) -> None:
+    monkeypatch.delenv("RINARI_BROWSER_CDP", raising=False)
+    manager = _manager(tmp_path)
+    manager.connect(fake_cdp.base_url)
+    manager._elements.update({"node:1:7": ("t1", 7), "node:1:404": ("t1", 404)})
+    assert manager.fill("t1", "node:1:7", "ada")["chars"] == 3
+    steps = [(m, p) for m, p, _sid in fake_cdp.commands if m.startswith(("DOM.", "Runtime."))]
+    told = [(m, p.get("backendNodeId") or p.get("objectId")) for m, p in steps if p]
+    # The node is resolved, the function runs on it and its handle is let go.
+    assert told == [
+        ("DOM.resolveNode", 7),
+        ("Runtime.callFunctionOn", "obj-7"),
+        ("Runtime.releaseObject", "obj-7"),
+    ]
+    with pytest.raises(BrowserError) as gone:
+        manager.click("t1", selector="node:1:404")
+    assert gone.value.code == "TARGET_NOT_FOUND" and "fresh snapshot" in gone.value.message
+    assert not any(m == "Input.dispatchMouseEvent" for m, _p, _sid in fake_cdp.commands)
     manager.close()
 
 

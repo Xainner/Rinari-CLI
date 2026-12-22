@@ -41,7 +41,15 @@ from rinari.tools.definition import (
 )
 
 from .jobs import ProcessJob, popen_in_job
-from .shell import SHELL_SCHEMA, _BoundedBuffer, _kill_tree, shell_argv
+from .shell import (
+    NOT_FROM_ITS_FOLDER,
+    SHELL_SCHEMA,
+    _BoundedBuffer,
+    _kill_tree,
+    _only_reads,
+    shell_argv,
+    start_error,
+)
 
 MAX_PROCESS_OUTPUT_BYTES = 512 * 1024
 # The end of the output, for process.logs: a chatty watcher filled the first
@@ -498,6 +506,8 @@ def process_start(input: dict, ctx: ToolContext) -> ToolResult:
     notify = input.get("notify") if input.get("notify") in NOTIFY_MODES else "failure"
     persist = input.get("persist") is True
     workdir = cwd or str(ctx.cwd)
+    if _only_reads(input):
+        env = {**(env or {}), **NOT_FROM_ITS_FOLDER}
 
     # The same server twice was the commonest leak (#90): reuse it.
     existing = registry.running_same(launched, workdir) or (
@@ -527,9 +537,14 @@ def process_start(input: dict, ctx: ToolContext) -> ToolResult:
             f"This conversation already runs {MAX_LIVE_PROCESSES} processes ({running}); "
             "stop one with process.stop before starting another.",
         )
-    handle_id = registry.start(
-        launched, cwd=workdir, env=env, name=name, port=port, notify=notify, persist=persist
-    )
+    try:
+        handle_id = registry.start(
+            launched, cwd=workdir, env=env, name=name, port=port, notify=notify, persist=persist
+        )
+    except (OSError, ValueError) as exc:
+        if reason := start_error(exc):
+            return _fail(ToolErrorCode.INVALID_ARGUMENT, reason)
+        raise
     handle = registry.get(handle_id)
     assert handle is not None
     data = {**_describe(handle), "command": command}
@@ -828,9 +843,15 @@ def process_list(input: dict, ctx: ToolContext) -> ToolResult:
 
 
 def _classify_shell_like(input: dict) -> ClassifiedAction:
-    from rinari.tools.definition import command_cwd, command_text
+    from rinari.tools.definition import command_cwd, command_env, command_shell, command_text
 
-    return ClassifiedAction("shell.exec", command_text(input), cwd=command_cwd(input))
+    return ClassifiedAction(
+        "shell.exec",
+        command_text(input),
+        cwd=command_cwd(input),
+        shell=command_shell(input),
+        env=command_env(input),
+    )
 
 
 def _classify_process_local(input: dict) -> ClassifiedAction:

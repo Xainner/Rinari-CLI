@@ -223,6 +223,18 @@ def _handler(name: str):
     return tool
 
 
+def _looked(ctx: ToolContext, name: str = "index.html") -> ToolContext:
+    """The turn read a file of the project back (what fs.read leaves)."""
+    import dataclasses
+
+    from rinari.tools.definition import TurnState, work_path
+
+    (ctx.project_root / name).write_text("<p>ok</p>\n", encoding="utf-8")
+    state = ctx.turn_state or TurnState()
+    state.note_look("file", work_path(name, ctx.cwd))
+    return dataclasses.replace(ctx, turn_state=state)
+
+
 def test_verify_record_tool(app_ctx, tmp_path):
     ctx = _tool_ctx(app_ctx, tmp_path)
     result = _handler("verify.record").handler(
@@ -247,8 +259,10 @@ def test_verify_plan_and_evaluate_tools(app_ctx, tmp_path):
     plan = _handler("verify.plan").handler({"changed_files": ["src/foo.py"]}, ctx)
     assert plan.ok
     assert plan.data["targeted"] == ["src/test_foo.py"]
+    # A test pass recorded by hand counts once that command ended well this turn.
     _handler("verify.record").handler(
-        {"kind": "test", "result": "passed", "command": "pytest", "detail": "2 passed"}, ctx
+        {"kind": "test", "result": "passed", "command": "pytest", "detail": "2 passed"},
+        _ran(ctx, "pytest"),
     )
     decision = _handler("verify.evaluate").handler({"required_kinds": ["test"]}, ctx)
     assert decision.ok
@@ -370,7 +384,7 @@ def test_checks_made_stale_by_a_later_change_say_so(app_ctx, tmp_path):
 
 
 def test_without_a_test_suite_manual_evidence_completes(app_ctx, tmp_path):
-    ctx = _tool_ctx(app_ctx, tmp_path)
+    ctx = _looked(_tool_ctx(app_ctx, tmp_path))
     recorded = _handler("verify.record").handler(
         {"kind": "manual", "result": "passed", "summary": "logo.png opens, 512x512"}, ctx
     )
@@ -380,7 +394,7 @@ def test_without_a_test_suite_manual_evidence_completes(app_ctx, tmp_path):
 
 
 def test_the_ids_verify_record_returns_are_accepted(app_ctx, tmp_path):
-    ctx = _tool_ctx(app_ctx, tmp_path)
+    ctx = _looked(_tool_ctx(app_ctx, tmp_path))
     recorded = _handler("verify.record").handler(
         {"kind": "manual", "result": "passed", "summary": "checked"}, ctx
     )
@@ -402,7 +416,7 @@ def test_checklist_ids_passed_as_task_ids_are_read_from_the_checklist(app_ctx, t
         {"id": "2", "content": "add tests", "status": "in_progress"},
     )
     checklist = SimpleNamespace(get=lambda session_id: SimpleNamespace(items=items))
-    ctx = dataclasses.replace(_tool_ctx(app_ctx, tmp_path), checklist=checklist)
+    ctx = dataclasses.replace(_looked(_tool_ctx(app_ctx, tmp_path)), checklist=checklist)
     _handler("verify.record").handler({"kind": "manual", "result": "passed", "summary": "ok"}, ctx)
 
     done = _handler("verify.evaluate").handler({"task_ids": ["1"]}, ctx)
@@ -432,3 +446,376 @@ def test_with_a_test_suite_a_test_is_still_required(app_ctx, tmp_path):
     _handler("verify.record").handler({"kind": "manual", "result": "passed"}, ctx)
     decision = _handler("verify.evaluate").handler({}, ctx)
     assert decision.ok and decision.data["outcome"] != OUTCOME_DONE
+
+
+# -- 2026-12 review: only a pass is evidence, and a failure stays one -------------------
+
+
+def _meta_record(
+    kind, result, i, *, check=None, observed=None, stale=False, command="", **more
+) -> dict:
+    from rinari.verify.records import meta_line
+    from rinari.verify.revision import PREFIX
+
+    meta = {"by": "command" if check else "declared", **more}
+    if check:
+        meta["check"] = check
+    if observed is not None:
+        meta["observed"] = observed
+    record = _record(kind, result, i, detail=f"{PREFIX}r1\n{meta_line(meta)}\nok output")
+    return {**record, "stale": stale, "command": command}
+
+
+def test_zero_failures_in_a_summary_is_no_failure():
+    for text in (
+        "test result: ok. 10 passed; 0 failed; 0 ignored",
+        "ok | 3 passed | 0 failed",
+        "passed=4 failed=0",
+    ):
+        record = _record("test", "passed", 1, summary=text)
+        assert not is_false_success(record), text
+        assert evaluate_gate(records=[record]).outcome == OUTCOME_DONE
+    for text in ("1 failed, 9 passed", "10 failed", "failed=2"):
+        assert is_false_success(_record("test", "passed", 1, summary=text)), text
+
+
+def test_a_skipped_check_proves_nothing():
+    decision = evaluate_gate(records=[_record("test", "skipped", 1)])
+    assert decision.outcome == OUTCOME_IMPLEMENTED_UNVERIFIED
+    passed_then_skipped = [_record("test", "passed", 1), _record("test", "skipped", 2)]
+    assert evaluate_gate(records=passed_then_skipped).outcome == OUTCOME_DONE
+
+
+def test_a_failure_of_a_kind_nobody_required_still_fails():
+    records = [_record("build", "failed", 1), _record("test", "passed", 2)]
+    decision = evaluate_gate(records=records, required_kinds=("test",))
+    assert decision.outcome == OUTCOME_FAILED
+    assert "build" in decision.reasons[0]
+
+
+def test_only_the_same_check_passing_later_resolves_a_command_failure():
+    purchase = _meta_record("test", "failed", 1, check="aaa", command="npm test purchase")
+    home = _meta_record("test", "passed", 2, check="bbb", command="npm test home")
+    assert evaluate_gate(records=[purchase, home]).outcome == OUTCOME_FAILED
+    again = _meta_record("test", "passed", 3, check="aaa", command="npm test purchase")
+    assert evaluate_gate(records=[purchase, home, again]).outcome == OUTCOME_DONE
+    # A failure recorded without a command is resolved by any later pass of its kind.
+    declared = _record("test", "failed", 1)
+    assert evaluate_gate(records=[declared, home]).outcome == OUTCOME_DONE
+
+
+@pytest.mark.parametrize(
+    ("failed", "later", "broader"),
+    [
+        # The ordinary fix flow: the failing file, then the whole folder.
+        ("pytest tests/test_app.py", "pytest tests", True),
+        ("pytest tests/test_app.py", "pytest", True),  # no path at all
+        ("pytest tests/test_app.py", "pytest .", True),
+        ("go test ./pkg/store", "go test ./...", True),
+        ("pytest tests/unit/test_app.py", "pytest tests/*", True),
+        ("pytest -x tests/test_app.py", "pytest -q tests", True),  # no-value options
+        (
+            "python -m pytest -q -p no:cacheprovider tests/test_app.py",
+            "python -m pytest -q -p no:cacheprovider tests",
+            True,
+        ),
+        # A value the failed run did not have may narrow the run.
+        ("pytest tests/test_app.py", "pytest --maxfail=1 tests", False),
+        ("pytest tests/test_app.py", "pytest -k fast tests", False),
+        # Another check, or only part of the one that failed.
+        ("pytest tests/test_app.py", "pytest tests/test_other.py", False),
+        ("pytest tests/a.py tests/b.py", "pytest tests/a.py", False),
+        ("pytest", "pytest tests", False),
+        ("python -m pytest tests/test_app.py", "pytest tests", False),  # another program
+        ("npm test", "npm run lint", False),
+        # The folder it enters and where its output goes are not the run.
+        ("cd app && pytest tests/test_app.py", "cd app && pytest", True),
+        ("cd app; pytest tests/test_app.py", 'cd "app" && pytest -q tests', True),
+        ("pytest app/tests/test_app.py", "cd app && pytest tests", True),
+        ("cd app && pytest tests", "cd other && pytest tests", False),
+        ("cd app && npm test", "cd other && npm test", False),
+        ("cd app && pytest", "pytest", True),
+        ("cd app && pytest", "cd other && pytest", False),
+        # The whole of what ran in part, whatever comes before the paths.
+        ("python -m pytest tests/test_app.py", "python -m pytest", True),
+        ("npx vitest run src/a.test.ts", "npx vitest run", True),
+        ("npm test -- a.test.js", "npm test", True),
+        ("cargo test my_case", "cargo test", True),
+        ("pytest -k slow tests/test_app.py", "pytest tests", True),
+        ("pytest -p no:cacheprovider tests/a.py", "pytest -p no:cacheprovider", True),
+        ("bun test", "bun test src/a.test.ts", False),
+        ("npx vitest run", "npx vitest run src/a.test.ts", False),
+        ("npm test", "npm test -- a.test.js", False),
+        ("cargo test", "cargo test my_case", False),
+        ("pytest tests/a.py tests/b.py", "python -m pytest", False),
+        ("pytest tests/test_app.py", "pytest 2>&1 | tail -20", True),
+        ("pytest tests/test_app.py 2>&1 | tail -5", "pytest tests > log.txt", True),
+        ("pytest tests/a.py tests/b.py | tail -5", "pytest tests/a.py | tail -5", False),
+        ("pytest tests/test_app.py", "pytest tests || true", False),
+        ("pytest tests/test_app.py", "pytest tests && npm test", False),
+    ],
+)
+def test_a_broader_run_of_the_same_check_is_told_from_the_text(failed, later, broader):
+    from rinari.verify.gate import broader_command
+
+    assert broader_command(later, "/proj", failed, "/proj") is broader
+
+
+def test_the_same_words_in_another_folder_are_another_check():
+    """`npm test` failing in one package was resolved by `npm test` in another."""
+    from rinari.verify.gate import broader_command
+
+    for command in ("npm test", "pytest tests", "pytest"):
+        assert not broader_command(command, "/proj/b", command, "/proj/a"), command
+        assert broader_command(command, "/proj/a", command, "/proj/a"), command
+    # The project's `npm test` may not run the package's; `pytest` finds it.
+    assert not broader_command("npm test", "/proj", "npm test", "/proj/a")
+    assert broader_command("pytest", "/proj", "pytest", "/proj/a")
+
+
+def test_a_bare_word_is_a_path_when_it_is_one_there():
+    """`pytest tests unit` and `cargo test my_case` read the same: the disk tells."""
+    from rinari.verify.gate import broader_command
+
+    def broader(later, earlier, *folders):
+        there = {f"/proj/{folder}" for folder in folders}
+        return broader_command(
+            later, "/proj", earlier, "/proj", lambda path: path.replace("c:", "") in there
+        )
+
+    assert broader("pytest tests", "pytest tests unit")  # nothing says they are folders
+    assert not broader("pytest tests", "pytest tests unit", "tests", "unit")
+    assert broader("pytest .", "pytest tests unit", "tests", "unit")
+    # The command itself is no path, even beside a folder with its name.
+    assert broader("npm test", "npm test -- a.test.js", "test", "a.test.js")
+    assert not broader("npm test -- a.test.js", "npm test", "test", "a.test.js")
+    assert not broader("bun test src/a.test.ts", "bun test", "test", "src/a.test.ts")
+
+
+def test_a_broader_run_reads_windows_spellings():
+    from rinari.verify.gate import broader_command
+
+    failed = r"C:\Tools\Python\python.exe -m pytest tests\test_app.py"
+    assert broader_command("python -m pytest TESTS", r"c:\proj", failed, r"C:\Proj")
+    assert broader_command(r"python -m pytest \\?\C:\Proj\tests", "", failed, r"C:\Proj")
+    # Run from the tests folder before, from the project after.
+    assert broader_command("pytest tests", r"C:\Proj", "pytest test_app.py", r"C:\Proj\tests")
+    assert not broader_command("pytest tests", r"C:\Proj", "pytest test_app.py", r"C:\Other\tests")
+
+
+def test_a_broader_pass_resolves_a_failure_and_another_check_does_not():
+    """`pytest tests/test_app.py` failed, the code was fixed and `pytest tests`
+    passed: the gate said the failure was never run again (2026-12 review)."""
+    failed = _meta_record(
+        "test", "failed", 1, check="aaa", command="pytest tests/test_app.py", cwd="/proj"
+    )
+    broader = _meta_record("test", "passed", 2, check="bbb", command="pytest tests", cwd="/proj")
+    other = _meta_record(
+        "test", "passed", 2, check="ccc", command="pytest tests/test_other.py", cwd="/proj"
+    )
+    assert evaluate_gate(records=[failed, broader]).outcome == OUTCOME_DONE
+    assert evaluate_gate(records=[failed, other]).outcome == OUTCOME_FAILED
+    # A pass of another kind, however broad, is another check.
+    lint = _meta_record("lint", "passed", 2, check="ddd", command="pytest tests", cwd="/proj")
+    assert evaluate_gate(records=[failed, lint], required_kinds=()).outcome == OUTCOME_FAILED
+
+
+def test_a_run_that_did_not_finish_is_never_a_failure():
+    unfinished = _meta_record(
+        "test", "error", 1, check="aaa", command="pytest tests", cwd="/proj", unfinished=True
+    )
+    alone = evaluate_gate(records=[unfinished], required_kinds=())
+    assert alone.outcome == OUTCOME_IMPLEMENTED_UNVERIFIED
+    assert alone.reasons[0].startswith("did not finish in its time")
+    assert "pytest tests" in alone.reasons[0]
+    lint = _meta_record("lint", "passed", 2, check="bbb", command="ruff check", cwd="/proj")
+    with_other = evaluate_gate(records=[unfinished, lint], required_kinds=())
+    assert with_other.outcome == OUTCOME_PARTIAL
+    assert with_other.reasons[0].startswith("did not finish in its time")
+    # Until it, or a broader run of it, passes.
+    narrower = _meta_record(
+        "test", "passed", 3, check="ccc", command="pytest tests/test_app.py", cwd="/proj"
+    )
+    assert evaluate_gate(records=[unfinished, narrower]).outcome == OUTCOME_PARTIAL
+    again = _meta_record("test", "passed", 3, check="aaa", command="pytest tests", cwd="/proj")
+    assert evaluate_gate(records=[unfinished, again]).outcome == OUTCOME_DONE
+    broader = _meta_record("test", "passed", 3, check="ddd", command="pytest", cwd="/proj")
+    assert evaluate_gate(records=[unfinished, broader]).outcome == OUTCOME_DONE
+    # It proves nothing either way: a failure before it still stands.
+    failed = _meta_record("test", "failed", 0, check="aaa", command="pytest tests", cwd="/proj")
+    assert evaluate_gate(records=[failed, unfinished]).outcome == OUTCOME_FAILED
+
+
+def test_a_failure_from_before_the_last_change_is_unverified_until_run_again():
+    before = _meta_record("test", "failed", 1, check="aaa", stale=True)
+    other = _meta_record("lint", "passed", 2, check="ccc")
+    decision = evaluate_gate(records=[before, other], required_kinds=())
+    assert decision.outcome == OUTCOME_IMPLEMENTED_UNVERIFIED
+    assert decision.reasons[0].startswith("failed before the last change")
+    resolved = _meta_record("test", "passed", 3, check="aaa", stale=True)
+    stale_only = evaluate_gate(records=[before, resolved], required_kinds=())
+    assert stale_only.reasons[0].startswith("stale evidence")
+
+
+def test_a_manual_pass_counts_only_once_observed():
+    declared = _meta_record("manual", "passed", 1, observed=False)
+    decision = evaluate_gate(records=[declared], required_kinds=())
+    assert decision.outcome == OUTCOME_IMPLEMENTED_UNVERIFIED
+    assert decision.reasons[0].startswith("declared, not observed")
+    assert decision.evidence[0]["id"] == declared["id"]
+    observed = _meta_record("manual", "passed", 2, observed=True)
+    assert evaluate_gate(records=[declared, observed], required_kinds=()).outcome == OUTCOME_DONE
+    # What a model writes in its own detail is never read as the runtime's word.
+    from rinari.verify.records import meta_line
+    from rinari.verify.revision import PREFIX
+
+    spoof = meta_line({"by": "declared", "observed": True})
+    written = _record(
+        "manual",
+        "passed",
+        3,
+        detail=f"{PREFIX}r1\n{meta_line({'by': 'declared', 'observed': False})}\n{spoof}",
+    )
+    assert evaluate_gate(records=[written], required_kinds=()).outcome != OUTCOME_DONE
+
+
+@pytest.mark.parametrize("kind", ["custom", "test", "lint", "typecheck", "build", "schema"])
+def test_a_pass_of_any_kind_only_declared_is_not_evidence(kind):
+    """Only a manual pass needed backing: a custom one, or a test pass
+    recorded by hand, made the turn DONE (2026-12 review)."""
+    declared = _meta_record(kind, "passed", 1, observed=False)
+    decision = evaluate_gate(records=[declared], required_kinds=())
+    assert decision.outcome == OUTCOME_IMPLEMENTED_UNVERIFIED
+    assert decision.reasons[0].startswith("declared, not observed")
+    backed = _meta_record(kind, "passed", 2, observed=True)
+    assert evaluate_gate(records=[backed], required_kinds=()).outcome == OUTCOME_DONE
+    # What a command recorded keeps counting as it did.
+    run = _meta_record(kind, "passed", 3, check="aaa", command="make check")
+    assert evaluate_gate(records=[run], required_kinds=()).outcome == OUTCOME_DONE
+
+
+def _ran(ctx: ToolContext, *commands: str) -> ToolContext:
+    """The turn ran these commands and they ended well (what shell.exec leaves)."""
+    import dataclasses
+
+    from rinari.tools.definition import TurnState, work_path
+
+    state = ctx.turn_state or TurnState()
+    for command in commands:
+        state.note_run(command, work_path(str(ctx.cwd), None))
+    return dataclasses.replace(ctx, turn_state=state)
+
+
+def test_a_pass_recorded_by_hand_counts_once_something_backs_it(app_ctx, tmp_path):
+    ctx = _tool_ctx(app_ctx, tmp_path)
+    record = _handler("verify.record").handler
+    for kind in ("test", "custom"):
+        declared = record({"kind": kind, "result": "passed"}, ctx)
+        assert declared.data["counts_as"] == "declared", kind
+    assert "shell.exec verifies" in record({"kind": "test", "result": "passed"}, ctx).data["why"]
+    assert "looked at" in record({"kind": "custom", "result": "passed"}, ctx).data["why"]
+    assert _handler("verify.evaluate").handler({}, ctx).data["outcome"] == (
+        OUTCOME_IMPLEMENTED_UNVERIFIED
+    )
+    # A kind a command proves: the command it names, never any other thing the
+    # turn did (a listing that ended well, the file read back).
+    ran = _looked(_ran(ctx, "git status", "make check"))
+    unnamed = record({"kind": "test", "result": "passed"}, ran).data
+    assert unnamed["counts_as"] == "declared" and "names no command" in unnamed["why"]
+    made = {"kind": "test", "result": "passed", "command": "make check"}
+    assert "counts_as" not in record(made, ran).data
+    # A custom check without a command: only a look at what was delivered.
+    only_ran = _ran(_tool_ctx_again(app_ctx, tmp_path, "a"), "make check")
+    assert record({"kind": "custom", "result": "passed"}, only_ran).data["counts_as"] == "declared"
+    assert "counts_as" not in record({"kind": "custom", "result": "passed"}, _looked(only_ran)).data
+    # Naming a command: that command, or a broader run of it.
+    named = {"kind": "test", "result": "passed", "command": "pytest tests"}
+    narrower = _ran(_tool_ctx_again(app_ctx, tmp_path, "b"), "pytest tests/test_app.py")
+    other = record(named, narrower).data
+    assert other["counts_as"] == "declared" and "did not end well" in other["why"]
+    assert "counts_as" not in record(named, _ran(narrower, "pytest")).data
+    manual = {"kind": "manual", "result": "passed", "command": "pytest tests"}
+    assert "counts_as" not in record(manual, _ran(narrower, "pytest tests")).data
+    # A run before the turn's last write backs nothing.
+    late = _ran(_tool_ctx_again(app_ctx, tmp_path, "c"), "make check")
+    late.turn_state.note_write(["x"])
+    assert record(made, late).data["counts_as"] == "declared"
+
+
+def _tool_ctx_again(app_ctx, tmp_path, name):
+    """Another project folder, so its records start empty."""
+    (tmp_path / name).mkdir()
+    return _tool_ctx(app_ctx, tmp_path / name)
+
+
+def _details(decision) -> list[tuple[str, list[str]]]:
+    data = decision.to_dict()
+    assert len(data["details"]) == len(data["reasons"])  # parallel, in order
+    return [(detail["code"], detail["items"]) for detail in data["details"]]
+
+
+def test_each_reason_has_a_code_and_the_names_it_is_about():
+    """The reasons are English sentences the owner may not read: `details`
+    says the same as codes and names a client can word (2026-12 review)."""
+    cmd = {"cwd": "/proj"}
+    fails = _meta_record("test", "failed", 1, check="a", command="pytest tests/x.py", **cmd)
+    false_pass = _meta_record("build", "passed", 2, check="b", command="make", **cmd)
+    false_pass["summary"] = "2 FAILED"
+    stale_fail = {**fails, "stale": True}
+    late = _meta_record("test", "error", 1, check="c", command="pytest", unfinished=True, **cmd)
+    stale_pass = _meta_record("lint", "passed", 1, check="d", command="ruff check", stale=True)
+    declared = _meta_record("custom", "passed", 1, observed=False)
+    lint = _meta_record("lint", "passed", 3, check="e", command="ruff check .", **cmd)
+    blocked_task = {"title": "Checkout", "can_complete": False}
+
+    def gate(records, **kwargs):
+        return _details(evaluate_gate(records=records, **kwargs))
+
+    assert gate([lint], blocked_reason="no key ") == [("blocked", ["no key"])]
+    assert gate([fails, false_pass], unresolved=("the login",), required_kinds=()) == [
+        ("failed", ["pytest tests/x.py", "make"]),
+        ("unresolved", ["the login"]),
+    ]
+    assert gate([lint], left=("mobile view (your phone)",), required_kinds=()) == [
+        ("left", ["mobile view (your phone)"])
+    ]
+    assert gate([stale_fail, lint], required_kinds=()) == [("failed_before", ["pytest tests/x.py"])]
+    assert gate([late, lint], required_kinds=()) == [("unfinished", ["pytest"])]
+    assert gate([stale_pass], required_kinds=()) == [("stale", ["ruff check"])]
+    assert gate([declared], required_kinds=()) == [("declared", ["custom"])]
+    assert gate([]) == [("no_evidence", [])]
+    assert gate([lint], required_kinds=("test", "lint")) == [("missing", ["test"])]
+    assert gate([lint], required_kinds=(), tasks=[blocked_task]) == [("tasks", ["Checkout"])]
+    assert gate([lint], required_kinds=("lint",)) == [("passed", ["lint"])]
+    from rinari.verify.gate import DETAIL_CODES
+
+    assert len(DETAIL_CODES) == 12
+
+
+def test_verify_evaluate_and_the_turns_verdict_carry_the_details(app_ctx, tmp_path):
+    ctx = _tool_ctx(app_ctx, tmp_path)
+    data = _handler("verify.evaluate").handler({"blocked_reason": "sin clave"}, ctx).data
+    assert data["details"] == [{"code": "blocked", "items": ["sin clave"]}]
+    assert data["reasons"] == ["blocked: sin clave"]
+
+
+def test_what_is_left_is_partial_and_never_failed():
+    records = [_record("test", "passed", 1)]
+    decision = evaluate_gate(records=records, left=("mobile view (needs your phone)",))
+    assert decision.outcome == OUTCOME_PARTIAL
+    assert decision.reasons == ["left: mobile view (needs your phone)"]
+    assert evaluate_gate(records=[], left=("x",)).outcome == OUTCOME_PARTIAL
+    assert evaluate_gate(records=records, blocked_reason="no key").outcome == OUTCOME_BLOCKED
+
+
+def test_a_manual_check_through_the_tool_says_when_it_was_only_declared(app_ctx, tmp_path):
+    ctx = _tool_ctx(app_ctx, tmp_path)
+    declared = _handler("verify.record").handler({"kind": "manual", "result": "passed"}, ctx)
+    assert declared.ok and declared.data["counts_as"] == "declared"
+    assert "looked at" in declared.data["why"]
+    decision = _handler("verify.evaluate").handler({}, ctx)
+    assert decision.data["outcome"] == OUTCOME_IMPLEMENTED_UNVERIFIED
+    looked = _looked(ctx)
+    observed = _handler("verify.record").handler({"kind": "manual", "result": "passed"}, looked)
+    assert "counts_as" not in observed.data
+    assert _handler("verify.evaluate").handler({}, looked).data["outcome"] == OUTCOME_DONE

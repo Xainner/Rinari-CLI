@@ -22,12 +22,12 @@ from rinari.tools.definition import (
 )
 
 DESCRIPTION = (
-    "Watch a connector job instead of waiting for it: name the connector (server), its "
-    "status tool (it must be read-only) with the arguments that identify the job, and "
-    "until = {text: 'completed'} (any of the strings appears in the answer) or {path: "
-    "'status', in: ['completed', 'failed']} (a field of the JSON answer). Then end your "
-    "turn: when it is done, fails or times out, a new turn starts here with its last "
-    "answer. note: what to do then. cancel: a watch_id to stop. Lost if Rinari restarts."
+    "Watch a connector job instead of waiting: name the connector (server), its read-only "
+    "status tool with the arguments naming the job, and until = {path: 'status', in: "
+    "['completed'], failed: ['failed']} (a field of its JSON answer; prefer it) or {text: "
+    "'...'} (any of the strings appears, which alone does not mean done). Then end your "
+    "turn: a new turn starts here with its last answer. note: what to do then. cancel: a "
+    "watch_id to stop. Lost if Rinari restarts."
 )
 
 INPUT_SCHEMA: dict[str, Any] = {
@@ -48,6 +48,7 @@ INPUT_SCHEMA: dict[str, Any] = {
                 },
                 "path": {"type": "string"},
                 "in": {"type": "array"},
+                "failed": {"type": "array"},
             },
         },
         "every_s": {"type": "number", "minimum": 15},

@@ -48,6 +48,11 @@ def checked_owner(services: Any, owner: Any) -> str | None:
 SETTINGS_KEY = "agency.settings"
 #: The profiles a «Detener a todos» with no profile halted: what «Reanudar» with none resumes.
 HALTED_BY_ALL_KEY = "agency.halted_by_all"
+#: Teams the owner went back to work in while their profile stays halted (he wrote
+#: in the office, left an errand, retried one or started a flow): they work, the
+#: other teams stay stopped until «Reanudar» (owner, 0.4.6). Its own key: saving
+#: the Agency settings rewrites only theirs.
+RESUMED_TEAMS_KEY = "agency.resumed_teams"
 ERRAND_MODES = ("turn", "subagents")
 #: The ways an errand can run that exist today (D-28: subagents come later).
 AVAILABLE_ERRAND_MODES = ("turn",)
@@ -284,14 +289,18 @@ class AgencyMethods:
         except AgencyError as exc:
             raise EngineProtocolError(INVALID_PARAMS, str(exc)) from None
         # Its direct chat and every post follow the card's model and permission mode:
-        # a post kept what the card said when the agent joined (replan, 22-oct).
+        # a post kept what the card said when the agent joined (replan, 22-oct). Only
+        # a mode that changed: the agent form sends it with every card, and the same
+        # mode again must not undo what a post has of its own (a reused read-only
+        # chief's post works in its team, G-4).
+        mode_changed = updated["permission_profile"] != agent["permission_profile"]
         sessions = [updated["session_id"]] if updated.get("session_id") else []
         sessions += [
             post["session_id"]
             for post in self._services.ctx.team_repo.posts_of_agent(updated["id"])
         ]
         for session_id in sessions:
-            if "permission_profile" in patch:
+            if "permission_profile" in patch and mode_changed:
                 self._server._session_permission_set(
                     {"ref": session_id, "permission_profile": updated["permission_profile"]}
                 )

@@ -19,7 +19,7 @@ import threading
 import time
 from typing import Any, TextIO
 
-from rinari.engine_protocol.errors import RESPONSE_TOO_LARGE
+from rinari.engine_protocol.errors import ENGINE_ERROR, RESPONSE_TOO_LARGE
 from rinari.engine_protocol.frames import MAX_FRAME_BYTES, fit
 from rinari.engine_protocol.server import EngineServer
 
@@ -98,7 +98,18 @@ def _emit(
     err: TextIO | None = None,
     request_line: str | None = None,
 ) -> bool:
-    line = json.dumps(payload)
+    try:
+        line = json.dumps(payload)
+    except (TypeError, ValueError) as exc:
+        # The error of that request, or one event less: it used to end the loop,
+        # and with it every conversation that was running.
+        name = payload.get("event") or f"response to {_method_of(request_line)}"
+        print(f"engine: {name} could not be written: {exc}", file=err or sys.stderr)
+        if "ok" not in payload or "id" not in payload:
+            return True
+        message = f"The {name} could not be written: {exc}"
+        error = {"code": ENGINE_ERROR, "message": message, "retryable": False, "details": {}}
+        line = json.dumps({"id": payload["id"], "ok": False, "error": error})
     if len(line) > MAX_FRAME_BYTES:
         bounded = _bounded(payload, line, err or sys.stderr, request_line)
         if bounded is None:

@@ -212,3 +212,77 @@ def test_session_runtime_reads_the_configured_threshold(tmp_path, monkeypatch):
         assert session.loop._tools.spill_threshold_bytes == 8 * 1024
     finally:
         app.close()
+
+
+def test_an_expected_exit_reads_the_same_however_long_its_output(tmp_path):
+    """A red the model asked for (expect_exit) read as failed once its output was
+    too long to show whole: the excerpt kept exit_code and dropped as_expected
+    (2026-12 review). Short, long, and long under a tight budget all agree."""
+    import dataclasses
+
+    from rinari.runtime.agent import _tool_activity_presentation
+
+    def run(lines: int, call_id: str, **budget):
+        code = f"import sys; [print('row', i) for i in range({lines})]; sys.exit(1)"
+        arguments = {"argv": [sys.executable, "-c", code], "expect_exit": [1]}
+        ctx = dataclasses.replace(context(tmp_path), **budget)
+        result = runtime().execute("shell.exec", arguments, ctx, tool_call_id=call_id)
+        return result, arguments
+
+    seen = []
+    for lines, call_id, budget in (
+        (2, "short", {}),
+        (2400, "long", {}),
+        (2400, "tight", {"observation_budget_bytes": 1500}),
+        (2400, "tiny", {"observation_budget_bytes": 600}),
+    ):
+        result, arguments = run(lines, call_id, **budget)
+        assert result.ok, (call_id, result.error)
+        text = result.to_model_text("shell.exec")
+        assert "exited_as_expected" in text and "(failed" not in text, (call_id, text[:300])
+        presentation = _tool_activity_presentation("shell.exec", arguments, result)
+        seen.append((call_id, presentation["status"], result.data.get("as_expected")))
+    assert seen == [
+        ("short", "success", True),
+        ("long", "success", True),
+        ("tight", "success", True),
+        ("tiny", "success", True),
+    ]
+
+
+def test_the_projection_keeps_what_the_operation_came_to():
+    saved = {}
+
+    def spill(suffix, text, extension=".txt"):
+        uri = f"artifact://s/runtime/{suffix}{extension}"
+        saved[uri] = text
+        return ArtifactRef(uri=uri, name=suffix, kind="tool-output")
+
+    big = "x" * 50_000
+    http = ToolResult(ok=True, data={"status": 404, "success": False, "body": big})
+    document = ToolResult(ok=True, data={"finalized": False, "blocked_by": ["review"], "text": big})
+    stopped = shell_result(data={"exit_code": -15, "stop_requested": True, "stdout": big})
+    checked = shell_result(
+        data={"stdout": big, "evidence": {"recorded": True, "kind": "test", "result": "passed"}}
+    )
+    # A write past its time may already have happened: trimming its output
+    # must not drop that (2026-12 review).
+    uncertain = shell_result(
+        ok=False,
+        error=ToolErrorInfo(ToolErrorCode.TIMEOUT, "Command exceeded timeout_s=5s"),
+        data={"exit_code": -1, "outcome": "unknown", "stdout": big},
+    )
+    for result, tool, keys in (
+        (http, "http.request", {"status": 404, "success": False}),
+        (document, "documents.finalize", {"finalized": False, "blocked_by": ["review"]}),
+        (stopped, "shell.exec", {"stop_requested": True}),
+        (checked, "shell.exec", {"evidence": checked.data["evidence"]}),
+        (uncertain, "shell.exec", {"outcome": "unknown"}),
+    ):
+        output = project_result(result, tool=tool, budget=2000, spill=spill)
+        assert output.data["delivery_partial"], tool
+        assert {key: output.data.get(key) for key in keys} == keys, tool
+    text = project_result(stopped, tool="shell.exec", budget=2000, spill=spill).to_model_text(
+        "shell.exec"
+    )
+    assert "(stopped;" in text

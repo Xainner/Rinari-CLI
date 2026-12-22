@@ -26,7 +26,6 @@ import json
 import re
 import shutil
 import tempfile
-from dataclasses import replace
 from pathlib import Path
 
 from rinari.application.context import AppContext
@@ -318,7 +317,12 @@ class SkillService:
             raise SkillError("SKILL_NOT_FOUND", f"unknown session: {session_id}")
         return rec
 
-    def activate(self, name: str, session_id: str, project: Path | None = None) -> SkillManifest:
+    def activatable(self, name: str, project: Path | None = None) -> SkillManifest:
+        """The skill an activation would pin, when this machine can run it.
+
+        A sub-agent has no session record to pin it on: it keeps what it
+        activates for its own run (skills.tools, ToolContext.skill_pins).
+        """
         manifest = self.get(name, project)
         here = skill_requirements.check(manifest.metadata, manifest.compatibility)
         if not here["available"]:
@@ -329,13 +333,20 @@ class SkillService:
                 f"The skill {manifest.name} cannot run in this environment: "
                 f"{skill_requirements.describe_missing(here['missing'])}.",
             )
+        return manifest
+
+    def activate(self, name: str, session_id: str, project: Path | None = None) -> SkillManifest:
+        manifest = self.activatable(name, project)
         rec = self._session(session_id)
         current = tuple(rec.active_skills or ())
         if (manifest.name, manifest.version) in current:
             return manifest
         current = tuple(pair for pair in current if pair[0] != name)
-        updated = replace(rec, active_skills=(*current, (manifest.name, manifest.version)))
-        self._ctx.session_repo.update(updated)
+        # Only the skills: a skill pinned mid-turn must not undo what the
+        # owner changed in the session meanwhile.
+        self._ctx.session_repo.update_fields(
+            session_id, active_skills=(*current, (manifest.name, manifest.version))
+        )
         self._trace(
             session_id,
             "SkillActivated",
@@ -352,11 +363,9 @@ class SkillService:
         current = tuple(rec.active_skills or ())
         if name not in tuple(n for n, _ in current):
             return False
-        updated = replace(
-            rec,
-            active_skills=tuple(pair for pair in current if pair[0] != name),
+        self._ctx.session_repo.update_fields(
+            session_id, active_skills=tuple(pair for pair in current if pair[0] != name)
         )
-        self._ctx.session_repo.update(updated)
         self._trace(session_id, "SkillDeactivated", {"skill": name})
         return True
 

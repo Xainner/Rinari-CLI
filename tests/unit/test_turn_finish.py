@@ -10,6 +10,8 @@ on, and only one text per turn ever goes out as `final`.
 
 from __future__ import annotations
 
+import pytest
+
 from rinari.models.types import ModelResponse, StopReason, ToolCall
 from rinari.runtime.agent import AgentLoop
 from rinari.tools.definition import (
@@ -366,3 +368,246 @@ def test_the_answer_streams_while_the_model_writes_the_call():
     other: list = []
     FinishStream(lambda *a: other.append(a), "model_3")("fs.write", '{"answer": "no"}')
     assert other == []
+
+
+# -- 2026-12 review: what subagents brought back is read before the answer ---------------
+
+
+def test_results_of_delegated_work_are_read_before_the_answer(env):  # noqa: F811
+    """A turn ended on turn.finish while a subagent's result was unread: the
+    result was lost (the text path waited for it, the finish path did not)."""
+    pending = ['[{"agent_id": "agt_1", "status": "completed", "summary": "3 bugs found"}]']
+    waited: list[object] = []
+
+    def collect(cancel):
+        waited.append(cancel)
+        return pending.pop() if pending else None
+
+    env["ctx"].collect_subagent_results = collect
+    model, loop, activity, _ = _loop(
+        env,
+        [
+            ModelResponse(content="", tool_calls=(_finish(call_id="f1"),)),
+            ModelResponse(content="", tool_calls=(_finish(call_id="f2"),)),
+        ],
+    )
+    result = loop.turn(env["ctx"], "Revisa el módulo con un subagente")
+    assert result.content == SUMMARY
+    assert len(model.requests) == 2 and len(waited) == 2
+    refused = [p for name, p in activity if name == "tool.failed" and p["tool_call_id"] == "f1"]
+    assert refused and "delegated work came back" in refused[0]["observation"]
+    seen = " ".join(m.content or "" for m in model.requests[1].messages)
+    assert "delegated work has returned" in seen and "3 bugs found" in seen
+
+
+def test_a_subagent_past_its_deadline_is_said_once_and_the_answer_goes(env):  # noqa: F811
+    def collect(cancel):
+        raise TimeoutError("Subagent did not finish within its execution deadline")
+
+    env["ctx"].collect_subagent_results = collect
+    model, loop, _, _ = _loop(
+        env,
+        [
+            ModelResponse(content="", tool_calls=(_finish(call_id="f1"),)),
+            ModelResponse(content="", tool_calls=(_finish(call_id="f2"),)),
+        ],
+    )
+    result = loop.turn(env["ctx"], "Revisa el módulo con un subagente")
+    assert result.content == SUMMARY and len(model.requests) == 2
+    seen = " ".join(m.content or "" for m in model.requests[1].messages)
+    assert "ran past its deadline and was stopped" in seen
+
+
+class _Delegated:
+    """An orchestrator with runs that report (`A`, `C`) and one stuck past its
+    deadline (`stuck`), which ignores its cancellation until released."""
+
+    def __init__(self, *objectives, deadline=0.2):
+        import threading
+
+        from rinari.agents.orchestrator import AgentOrchestrator, AgentResult
+
+        self.release = threading.Event()
+
+        class Runner:
+            def run(runner, spec):
+                status = "completed"
+                if spec.objective == "stuck":
+                    self.release.wait(timeout=5)
+                    status = "cancelled" if spec.token.cancelled else status
+                elif spec.objective == "slow":  # ends as soon as it is stopped
+                    while not spec.token.cancelled:
+                        self.release.wait(timeout=0.02)
+                    status = "cancelled"
+                return AgentResult(
+                    agent="explore",
+                    objective=spec.objective,
+                    status=status,
+                    summary=f"report of {spec.objective}",
+                )
+
+        self.orch = AgentOrchestrator(Runner())
+        self.ids = {
+            objective: self.orch.spawn(
+                "explore",
+                objective,
+                timeout_s=deadline if objective in ("stuck", "slow") else 600.0,
+            )
+            for objective in objectives
+        }
+
+    def wire(self, ctx):
+        ctx.collect_subagent_results = self.orch.collect_for_final
+        ctx.collect_agent_notices = self.orch.completion_notices
+
+
+def test_a_run_past_its_deadline_does_not_lose_the_reports_of_the_others():
+    """With A done, B stuck and C done, the stuck run raised and A, already
+    marked delivered, was lost with C (2026-12 review)."""
+    import json
+
+    from rinari.runtime.cancellation import CancellationToken
+
+    work = _Delegated("A", "stuck", "C")
+    try:
+        returned = work.orch.collect_for_final(CancellationToken())
+        items = {item["agent_id"]: item for item in json.loads(returned)}
+        assert items[work.ids["A"]]["summary"] == "report of A"
+        assert items[work.ids["C"]]["summary"] == "report of C"
+        assert items[work.ids["stuck"]]["status"] == "timeout"
+        assert "ran past its deadline" in items[work.ids["stuck"]]["summary"]
+        # Nothing is marked before the model has it: the same comes back.
+        assert not work.orch.result_delivered(work.ids["A"])
+        assert work.orch.collect_for_final(CancellationToken()) == returned
+        returned.delivered()
+        assert work.orch.result_delivered(work.ids["A"])
+        assert work.orch.result_delivered(work.ids["C"])
+        # Each report once, and the stuck run named once.
+        assert work.orch.collect_for_final(CancellationToken()) is None
+    finally:
+        work.release.set()
+
+
+def test_a_run_stopped_at_its_deadline_comes_back_once_with_what_it_had_done():
+    """Named as late, it came back again as «cancelled» once it had ended: the
+    answer was refused twice for the same run."""
+    import json
+
+    from rinari.runtime.cancellation import CancellationToken
+
+    work = _Delegated("slow", "stuck")
+    try:
+        returned = work.orch.collect_for_final(CancellationToken())
+        items = {item["agent_id"]: item for item in json.loads(returned)}
+        slow, stuck = items[work.ids["slow"]], items[work.ids["stuck"]]
+        assert slow["status"] == stuck["status"] == "timeout"
+        assert "ran past its deadline" in slow["summary"]
+        assert "report of slow" in slow["summary"] and "report of" not in stuck["summary"]
+        returned.delivered()
+        work.release.set()  # the stuck one ends now, cancelled
+        work.orch._state(work.ids["stuck"])["thread"].join(timeout=5)
+        assert work.orch.collect_for_final(CancellationToken()) is None
+        # Its end is one line that holds nothing back.
+        [notice] = work.orch.completion_notices()
+        assert work.ids["stuck"] in notice and "cancelled" in notice
+    finally:
+        work.release.set()
+
+
+def test_the_reports_of_the_others_reach_the_model_once_with_the_late_one_named(env):  # noqa: F811
+    work = _Delegated("A", "stuck", "C")
+    work.wire(env["ctx"])
+    try:
+        model, loop, _, _ = _loop(
+            env,
+            [
+                ModelResponse(content="", tool_calls=(_finish(call_id="f1"),)),
+                ModelResponse(content="", tool_calls=(_finish(call_id="f2"),)),
+            ],
+        )
+        result = loop.turn(env["ctx"], "Revisa el proyecto con tus agentes")
+    finally:
+        work.release.set()
+    assert result.content == SUMMARY and len(model.requests) == 2
+    seen = " ".join(m.content or "" for m in model.requests[1].messages)
+    assert seen.count("report of A") == 1 and seen.count("report of C") == 1
+    assert "ran past its deadline" in seen and "has finished" not in seen
+    assert work.orch.result_delivered(work.ids["A"])
+
+
+def _budget_spent(env, kind):  # noqa: F811
+    """A budget with no model call (or time) left after the first one."""
+    from rinari.runtime.budget import BudgetMeter, TurnBudgetLimits
+
+    if kind == "model-calls":
+        return BudgetMeter(TurnBudgetLimits(max_model_calls=1), env["clock"]), None
+    budget = BudgetMeter(TurnBudgetLimits(max_wall_time_s=60), env["clock"])
+    return budget, lambda: env["clock"].advance(61)
+
+
+def _spending(env, scripted, spend):  # noqa: F811
+    model, loop, _, _ = _loop(env, scripted)
+    if spend is not None:
+        invoke = model.invoke
+
+        def spent(request):
+            spend()
+            return invoke(request)
+
+        model.invoke = spent
+    return model, loop
+
+
+@pytest.mark.parametrize("kind", ["model-calls", "wall-time"])
+@pytest.mark.parametrize("how", ["finish", "plain"])
+def test_an_answer_handed_in_stands_when_no_call_is_left_to_read_what_came_back(
+    env,  # noqa: F811
+    kind,
+    how,
+):
+    """The refusal to end on an answer while delegated work came back lost the
+    answer to the budget stop that followed (2026-12 review)."""
+    work = _Delegated("A")
+    work.wire(env["ctx"])
+    budget, spend = _budget_spent(env, kind)
+    answer = (
+        ModelResponse(content="", tool_calls=(_finish(call_id="f1"),))
+        if how == "finish"
+        else ModelResponse(content=SUMMARY)
+    )
+    model, loop = _spending(env, [answer], spend)
+    result = loop.turn(env["ctx"], "Termina", budget=budget)
+    assert (result.kind, result.content) == ("answer", SUMMARY)
+    assert len(model.requests) == 1
+    # Not read, so not marked: the next turn hears of it and gets it.
+    assert not work.orch.result_delivered(work.ids["A"])
+    assert any(work.ids["A"] in notice for notice in work.orch.completion_notices())
+
+
+# -- 2026-12 review: a translation the user asked for is not rewritten ------------------
+
+TRANSLATE = "Traduce al chino el párrafo sobre los módulos y el modo multijugador"
+
+
+def test_a_translation_the_user_asked_for_goes_out_in_that_language(env):  # noqa: F811
+    """The check sent any answer in another alphabet back «in their language»,
+    so a requested translation came back in Spanish."""
+    _, loop, activity, _ = _loop(
+        env,
+        [
+            ModelResponse(content="", tool_calls=(_finish(CHINESE, call_id="f1"),)),
+            ModelResponse(content="", tool_calls=(_finish(CHINESE, call_id="f2"),)),
+        ],
+    )
+    result = loop.turn(env["ctx"], TRANSLATE)
+    assert result.content == CHINESE.strip()
+    refused = [p for name, p in activity if name == "tool.failed" and p["tool_call_id"] == "f1"]
+    assert refused and "call turn.finish again with the same answer" in refused[0]["observation"]
+
+
+def test_a_plain_answer_in_the_asked_language_may_be_sent_again_as_is(env):  # noqa: F811
+    model, loop, _, _ = _loop(env, [ModelResponse(content=CHINESE), ModelResponse(content=CHINESE)])
+    result = loop.turn(env["ctx"], TRANSLATE)
+    assert result.content == CHINESE.strip()
+    notes = [m.content or "" for m in model.requests[1].messages if m.role != "assistant"]
+    assert any("send the same answer again, unchanged" in note for note in notes)

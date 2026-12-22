@@ -7,6 +7,7 @@ scripted approval answers, no network.
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -207,7 +208,7 @@ class _FakeMcp:
         self.calls: list[tuple[str, str]] = []
         self.saved: list[tuple[str, str, dict]] = []
 
-    def invoke(self, server, tool, arguments, project=None, *, cancellation=None):
+    def invoke(self, server, tool, arguments, project=None, *, cancellation=None, keep=None):
         self.calls.append((server, tool))
         return {"content": [{"type": "text", "text": f"{server}:{tool}"}]}
 
@@ -288,6 +289,46 @@ def test_reading_one_connector_and_sending_with_another_asks(tmp_path) -> None:
     assert request.target == "beta/send"
     assert "allow_project" not in request.choices
     assert ("beta", "send") not in service.calls
+
+
+def test_what_nobody_answered_stays_so_until_that_same_tool_is_answered(tmp_path) -> None:
+    """Let through later (the owner opened the permissions), the decision names no
+    target: it is that tool, and not any other of its server."""
+    permissions = {"tools": {"send": {"decision": "ask"}, "search": {"decision": "ask"}}}
+    answers = ["expired", "expired", "y"]
+    runtime, ctx, asked, service = _runtime(tmp_path, answers, permissions=permissions)
+
+    def unanswered():
+        return [told.split(": ")[1] for told in ctx.turn_state.lapsed.values() if told]
+
+    for tool in ("send", "search"):
+        result = runtime.execute(f"mcp.alpha.{tool}", {}, ctx)
+        assert result.error.code is ToolErrorCode.APPROVAL_EXPIRED
+    assert unanswered() == ["alpha/send", "alpha/search"] and service.calls == []
+    assert runtime.execute("mcp.alpha.send", {}, replace(ctx, profile=FULL)).ok
+    assert unanswered() == ["alpha/search"]
+    assert runtime.execute("mcp.alpha.search", {}, ctx).ok  # asked again
+    assert unanswered() == [] and len(asked) == 3
+
+
+def test_a_message_to_somebody_else_does_not_answer_for_the_first(tmp_path) -> None:
+    """Both cards say `alpha/send`: who it goes to tells them apart. Asked again
+    with its text written another way, it is the same message."""
+    permissions = {"tools": {"send": {"decision": "ask"}}}
+    answers = ["expired", "y", "y"]
+    runtime, ctx, _asked, service = _runtime(tmp_path, answers, permissions=permissions)
+
+    def send(to, text):
+        return runtime.execute("mcp.alpha.send", {"to": to, "text": text}, ctx).ok
+
+    def unanswered():
+        return [told for told in ctx.turn_state.lapsed.values() if told]
+
+    assert not send("ana@example.com", "Hola, Ana:\nel resumen de hoy.")
+    assert send("beto@example.com", "Hola, Beto:\nel resumen de hoy.")
+    assert unanswered() == ["mcp.call: alpha/send"]
+    assert send("ana@example.com", "Ana, buenos días:\neste es el resumen.")
+    assert unanswered() == [] and len(service.calls) == 2
 
 
 def test_always_on_a_tool_card_saves_allow_for_that_tool(tmp_path) -> None:

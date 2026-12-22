@@ -22,9 +22,11 @@ import hashlib
 import json
 import re
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from typing import Any
 
 from rinari.application.context import AppContext
+from rinari.memory.forgotten import Readable, readable, visible_messages
 from rinari.shared.clock import now_iso
 from rinari.shared.errors import ConflictError, InvalidUsageError, NotFoundError
 from rinari.shared.redaction import REDACTED, redact_text
@@ -270,6 +272,132 @@ def _similar(a: str, b: str) -> bool:
     return difflib.SequenceMatcher(None, left, right).ratio() >= _SIMILAR_RATIO
 
 
+# A correction keeps the words of a fact and changes a value: a number, a
+# path, an identifier, a quoted span. Told apart by shape, in any language.
+_FACT_TOKEN = re.compile(r"`[^`]*`|\"[^\"]*\"|“[^”]*”|\S+")
+_QUOTES = {"`": "`", '"': '"', "“": "”"}
+_LEADING = "([{<«¡¿'\""
+_TRAILING = ".,;:!?)]}>»'\""
+_JOINED = re.compile(r"\w[_.:@=$#]\w")
+_CAMEL = re.compile(r"[a-z][A-Z]")
+_SLOT = "\x00"
+# Scripts written without spaces between words (Han, kana, Thai, Lao, Khmer,
+# Myanmar, Tibetan): each character is a word, and each run of anything else
+# (digits, Latin text) one token, so their facts compare word by word too.
+_UNSPACED = (
+    "\u0e00-\u0eff\u0f00-\u0fff\u1000-\u109f\u1780-\u17ff\u3000-\u30ff\u31f0-\u31ff"
+    "\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff61-\uff9f\U00020000-\U0003134f"
+)
+_PIECE = re.compile(f"[{_UNSPACED}]|[^{_UNSPACED}]+")
+#: Punctuation that ends a value without being part of it stays (a path, a share).
+_KEPT_AT_END = "/\\%#"
+
+
+def _is_value(token: str) -> bool:
+    return (
+        any(ch.isdigit() for ch in token)
+        or "/" in token
+        or "\\" in token
+        or bool(_JOINED.search(token))
+        or bool(_CAMEL.search(token))
+        or (len(token) > 1 and token[0] in "-.$%" and (token[1].isalnum() or token[1] == "-"))
+    )
+
+
+def _bare(piece: str) -> str:
+    """A token without the punctuation around it, in any script."""
+    start, end = 0, len(piece)
+    while start < end and (
+        piece[start] in _LEADING or unicodedata.category(piece[start]) in ("Ps", "Pi")
+    ):
+        start += 1
+    while end > start and (
+        piece[end - 1] in _TRAILING
+        or (unicodedata.category(piece[end - 1])[0] == "P" and piece[end - 1] not in _KEPT_AT_END)
+    ):
+        end -= 1
+    return piece[start:end]
+
+
+def _fact_shape(text: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """(the words of a fact with a slot for each value, its values)."""
+    words: list[str] = []
+    values: list[str] = []
+    for token in _FACT_TOKEN.findall(text or ""):
+        quoted = len(token) > 1 and token[-1] == _QUOTES.get(token[0])
+        for piece in (token,) if quoted else _PIECE.findall(token):
+            if quoted:
+                value = _fold(piece[1:-1].strip())
+            else:
+                bare = _bare(piece)
+                if not bare:
+                    continue
+                if not _is_value(bare):
+                    words.append(_fold(bare))
+                    continue
+                value = _fold(bare)
+            if value:
+                words.append(_SLOT)
+                values.append(value)
+    return tuple(words), tuple(values)
+
+
+def _changed_value(old: str, new: str, old_topic: str = "", new_topic: str = "") -> bool:
+    """Whether `new` corrects the value `old` states: «the server port is
+    8080» and «the server port is 8081».
+
+    The same words in the same order with exactly one value changed and every
+    other value the same; the changed value is the last thing the fact says
+    (punctuation aside), after at least two words. The same topic, not empty,
+    may stand for those two words («Port: 8080»), never for the rest: a value
+    before the end may be what the fact is about. «node1 has a GPU» and «node2
+    has a GPU», or «CLI #119 merged as 0c821ca» and «CLI #120 merged as
+    2a00ddf», are two facts, whatever their topics.
+    """
+    old_words, old_values = _fact_shape(old)
+    new_words, new_values = _fact_shape(new)
+    if old_words != new_words or len(old_values) != len(new_values):
+        return False
+    pairs = enumerate(zip(old_values, new_values, strict=True))
+    changed = [index for index, (before, after) in pairs if before != after]
+    if len(changed) != 1:
+        return False
+    where = [index for index, word in enumerate(new_words) if word == _SLOT][changed[0]]
+    if where != len(new_words) - 1:
+        return False
+    topic = _normalize_topic(new_topic)
+    return where >= 2 or bool(topic and topic == _normalize_topic(old_topic))
+
+
+def _restates(old: str, new: str) -> bool:
+    """Whether `new` says what `old` says: nearly the same words, the very same
+    values. A fact whose values differ is never a duplicate: it is a
+    correction (`_changed_value`) or a fact of its own."""
+    return _similar(old, new) and _fact_shape(old)[1] == _fact_shape(new)[1]
+
+
+#: Share of words two facts have in the same order to name one beside the other.
+_SIMILAR_WORDS = 0.8
+
+
+def _may_conflict(old: dict, text: str, topic: str, kind: str) -> bool:
+    """Whether a record may state what a new fact states, another way: the
+    same words, or nearly («the server port is now 8081»), with other values,
+    or another text under the same kind and topic. The model settles it;
+    nothing is retired for it."""
+    if _normalize_text(old["text"]) == _normalize_text(text):
+        return False
+    old_words, old_values = _fact_shape(old["text"])
+    new_words, new_values = _fact_shape(text)
+    if old_values != new_values and (
+        _similar(old["text"], text)
+        or difflib.SequenceMatcher(None, old_words, new_words).ratio() >= _SIMILAR_WORDS
+    ):
+        return True
+    same = _normalize_topic(topic)
+    return bool(same) and old.get("kind") == kind and _normalize_topic(old["topic"]) == same
+
+
 def _suppression_hashes(topic: str, text: str) -> tuple[str, str]:
     """Return minimal hashes used to keep an explicitly forgotten pair out."""
     return (
@@ -388,11 +516,14 @@ class MemoryService:
         place: str = "general",
         place_ref: str | None = None,
         origin_session_id: str | None = None,
+        by_topic: bool = True,
     ) -> dict:
         """Shared remember path for user/project with conflict supersede.
 
         A personal record lives in one place (#75): the same topic in another
-        place (another chat, another profile) is a different record.
+        place (another chat, another profile) is a different record. A learned
+        fact (`by_topic=False`) does not replace a record for its topic alone:
+        only a correction of its value does (`_supersede_corrected`).
         """
         topic_n = self._bounded(topic, "topic", 128)
         text = self._bounded(text, "text", MEM_MAX_TEXT)
@@ -477,6 +608,8 @@ class MemoryService:
                         "action": action,
                         **_where(store, place),
                     }
+                if not by_topic:
+                    continue
                 if store == "user":
                     self.repo.user_supersede(row["id"], memory_id, now)
                 else:
@@ -549,6 +682,7 @@ class MemoryService:
         place: str = "general",
         place_ref: str | None = None,
         origin_session_id: str | None = None,
+        by_topic: bool = True,
     ) -> dict:
         if kind not in USER_KINDS:
             raise InvalidUsageError(f"user memory kind must be one of: {', '.join(USER_KINDS)}")
@@ -565,6 +699,7 @@ class MemoryService:
             place=place,
             place_ref=place_ref,
             origin_session_id=origin_session_id,
+            by_topic=by_topic,
         )
 
     # -- places (#75) --------------------------------------------------------------
@@ -893,7 +1028,16 @@ class MemoryService:
                 self.repo.user_update(memory_id, fields, self._now())
             return self.repo.user_get(memory_id)
 
-    def forget_user(self, memory_id: str, *, expected_revision: int | None = None) -> bool:
+    def forget_user(
+        self, memory_id: str, *, expected_revision: int | None = None, undo: bool = False
+    ) -> bool:
+        """Forget a personal record, and every live duplicate of its text.
+
+        What it had replaced stays retired with it: forgetting the current
+        value of a fact forgets the fact. Only `undo` (the «Deshacer» of the
+        card that announced the save) puts back the records it replaced, a
+        correction's earlier value or a record the same topic superseded.
+        """
         source_sessions: set[str] = set()
         with self.repo._db.transaction():
             existing = self.repo.user_get(memory_id)
@@ -909,6 +1053,23 @@ class MemoryService:
                 topic_hash=topic_hash, text_hash=text_hash, created_at=self._now()
             )
             now = self._now()
+            # Undoing a save puts back what it replaced (`_supersede_corrected`,
+            # `_remember`): the earlier value and its history stay.
+            restored = (
+                [
+                    row
+                    for row in self.repo.user_superseded_by(memory_id)
+                    if not self.repo.record_suppression_exists(row["id"])
+                    and not self.repo.suppression_exists(
+                        _suppression_hashes(row["topic"], row["text"])[1]
+                    )
+                ]
+                if undo
+                else []
+            )
+            kept: set[str] = set()
+            for row in restored:
+                kept.update(self.repo.user_lineage_ids(row["id"]))
             # A forgotten fact must not be extracted again from an owner
             # message, including when the wording is paraphrased later by a
             # deferred extractor. Keep only message ids and a hash; the quote
@@ -920,7 +1081,7 @@ class MemoryService:
             lineage_ids: set[str] = set()
             for row in matching:
                 lineage_ids.update(self.repo.user_lineage_ids(row["id"]))
-            for lineage_id in lineage_ids:
+            for lineage_id in lineage_ids - kept:
                 self.repo.record_suppression_insert(lineage_id, now)
                 for source in self.repo.sources_for_memory(lineage_id, live_only=True):
                     source_sessions.add(source["session_id"])
@@ -934,10 +1095,21 @@ class MemoryService:
             # search and prompt retrieval cannot surface it through a label.
             for row in matching:
                 forgotten = self.repo.user_delete(row["id"]) or forgotten
+            for row in restored:
+                self.repo.user_restore(row["id"], now)
             self.repo.ledger_advance()
         for session_id in source_sessions:
             self.invalidate_compact_state(session_id)
+        self._drop_from_diary()
         return forgotten
+
+    def _drop_from_diary(self) -> None:
+        """The diary keeps each past day as it was told: those that told
+        something forgotten now are written again without it."""
+        from rinari.application import diary
+
+        with contextlib.suppress(Exception):
+            diary.drop_forgotten(self._ctx)
 
     # -- selective extraction and conversation privacy -------------------------
 
@@ -1448,6 +1620,7 @@ class MemoryService:
         untrusted_reason: str = "",
         place: str = "general",
         place_ref: str | None = None,
+        context_root: str | None = None,
     ) -> dict:
         """Keep a fact learned while working, or propose it to the owner.
 
@@ -1455,7 +1628,10 @@ class MemoryService:
         agent's message) produce a pending candidate;
         `auto` mode saves the rest at once with `learned:` provenance, which
         the owner can undo. Duplicates, declined and forgotten facts are
-        reported, never stored again.
+        reported, never stored again. A saved fact names the records this
+        conversation sees that may say the same thing another way (`similar`,
+        also from the project `context_root` of a personal fact), so the model
+        settles them: only a correction in the same place retires a record.
         """
         if not self.extraction_allowed(session_id):
             raise InvalidUsageError("memory is excluded for this conversation")
@@ -1472,8 +1648,11 @@ class MemoryService:
         _, text_hash = _suppression_hashes(topic, text)
         if self.repo.suppression_exists(text_hash):
             return {"status": "forgotten"}
+        # A fact with another value («port 8081» after «port 8080») is as
+        # similar as a restatement, but it is never dropped as a duplicate:
+        # it corrects the old one or is a fact of its own.
         for row in self._learned_store_rows(scope, project_root, session_id):
-            if _similar(row["text"], text):
+            if _restates(row["text"], text):
                 view = (
                     self._project_view(row)
                     if row.get("project_root") is not None
@@ -1490,34 +1669,54 @@ class MemoryService:
                 scope == "project" and row.get("project_root") != project_root
             ):
                 continue
-            if _similar(row["text"], text):
+            if _restates(row["text"], text):
                 status = "already_proposed" if row["status"] == "pending" else "declined"
                 return {"status": status, "candidate": candidate_view(row)}
         sensitive = self.learned_needs_consent(topic, text)
         provenance = f"{LEARNED_PROVENANCE_PREFIX}session/{session_id}"
         if self.learned_facts_mode() == "auto" and not sensitive and trusted:
-            if scope == "project":
-                result = self.remember_project(
-                    str(project_root),
-                    text,
-                    kind=kind if kind in PROJECT_KINDS else "fact",
-                    topic=topic,
-                    provenance=provenance,
-                    confidence=0.9,
+            with self.repo._db.transaction():
+                if scope == "project":
+                    result = self.remember_project(
+                        str(project_root),
+                        text,
+                        kind=kind if kind in PROJECT_KINDS else "fact",
+                        topic=topic,
+                        provenance=provenance,
+                        confidence=0.9,
+                        by_topic=False,
+                    )
+                else:
+                    result = self.remember_user(
+                        text,
+                        kind=kind,
+                        topic=topic,
+                        provenance=provenance,
+                        confidence=0.9,
+                        place=place,
+                        place_ref=place_ref,
+                        by_topic=False,
+                    )
+                replaced = self._supersede_corrected(
+                    result, text, topic, scope, project_root, session_id
                 )
+            if scope == "project":
                 record = self._project_view(self.repo.project_get(str(project_root), result["id"]))
             else:
-                result = self.remember_user(
-                    text,
-                    kind=kind,
-                    topic=topic,
-                    provenance=provenance,
-                    confidence=0.9,
-                    place=place,
-                    place_ref=place_ref,
-                )
                 record = self.get_user(result["id"])
-            return {"status": "saved", "action": result["action"], "memory": record}
+            saved = {"status": "saved", "action": result["action"], "memory": record}
+            if replaced:
+                saved["replaced"] = replaced
+            similar = self._similar_records(
+                record or {"id": result["id"], "kind": kind},
+                text,
+                topic,
+                session_id,
+                project_root or context_root,
+            )
+            if similar:
+                saved["similar"] = similar
+            return saved
         if sensitive:
             reason = "sensitive personal data requires owner approval"
         elif not trusted:
@@ -1553,31 +1752,120 @@ class MemoryService:
             "candidate": candidate_view(self.repo.candidate_get(candidate_id)),
         }
 
+    def _supersede_corrected(
+        self,
+        result: dict,
+        text: str,
+        topic: str,
+        scope: str,
+        project_root: str | None,
+        session_id: str | None,
+    ) -> list[str]:
+        """Retire the records a just-saved learned fact corrects; their texts.
+
+        Same store, same scope and place (a chat's or a profile's correction
+        never retires the owner's general record), the same fact with another
+        value (`_changed_value`), and only what the conversation may change:
+        an agent never replaces the owner's general memory. The old record is
+        superseded, not deleted, so undoing the new one from its card brings
+        it back (`forget_user(undo=True)`, `forget_project(undo=True)`).
+        """
+        if result.get("action") not in ("created", "superseded"):
+            return []
+        new_id = result["id"]
+        now = self._now()
+        if scope == "project" and project_root:
+            for row in self.repo.project_live(str(project_root)):
+                if row["id"] != new_id and _changed_value(
+                    row["text"], text, row.get("topic") or "", topic
+                ):
+                    self.repo.project_supersede(str(project_root), row["id"], new_id, now)
+            replaced = self.repo.project_superseded_by(str(project_root), new_id)
+        else:
+            saved = self.repo.user_get(new_id) or {}
+            place = (saved.get("place") or "general", saved.get("place_ref"))
+            for row in self._user_rows_for(session_id):
+                if (
+                    row["id"] != new_id
+                    and (row.get("place") or "general", row.get("place_ref")) == place
+                    and _changed_value(row["text"], text, row.get("topic") or "", topic)
+                    and self.may_change_user(row["id"], session_id)
+                ):
+                    self.repo.user_supersede(row["id"], new_id, now)
+            replaced = self.repo.user_superseded_by(new_id)
+        if replaced:
+            result["action"] = "superseded"
+        return [row["text"] for row in replaced]
+
+    def _similar_records(
+        self,
+        saved: dict,
+        text: str,
+        topic: str,
+        session_id: str | None,
+        project_root: str | None,
+        *,
+        limit: int = 5,
+    ) -> list[dict]:
+        """Live records this conversation sees, in either store and any of its
+        places, that may state what a just-saved fact states another way
+        (`_may_conflict`): newest first, for the model to settle. Only what it
+        may forget: an agent's chat reads the owner's memory, never changes it."""
+        rows = [(row, "user") for row in self._user_rows_for(session_id)]
+        if project_root:
+            rows += [(row, "project") for row in self.repo.project_live(str(project_root))]
+        kind = saved.get("kind") or ""
+        found = [
+            {
+                "id": row["id"],
+                "scope": scope,
+                "text": row["text"] if len(row["text"]) <= 400 else row["text"][:399] + "…",
+                "revision": int(row.get("revision") or 1),
+            }
+            for row, scope in rows
+            if row["id"] != saved.get("id")
+            and _may_conflict(row, text, topic, kind)
+            and (scope == "project" or self.may_change_user(row["id"], session_id))
+        ]
+        return found[:limit]
+
     def _accept_learned(self, candidate: dict, *, text: str | None, topic: str | None) -> dict:
         text = text if text is not None else candidate["text"]
         topic = topic if topic is not None else candidate["topic"]
         provenance = f"{LEARNED_PROVENANCE_PREFIX}session/{candidate['session_id']}"
-        if candidate.get("scope") == "project" and candidate.get("project_root"):
-            kind = candidate["kind"] if candidate["kind"] in PROJECT_KINDS else "fact"
-            result = self.remember_project(
-                candidate["project_root"],
+        project = candidate.get("scope") == "project" and candidate.get("project_root")
+        with self.repo._db.transaction():
+            if project:
+                kind = candidate["kind"] if candidate["kind"] in PROJECT_KINDS else "fact"
+                result = self.remember_project(
+                    candidate["project_root"],
+                    text,
+                    kind=kind,
+                    topic=topic,
+                    provenance=provenance,
+                    confidence=float(candidate["confidence"]),
+                    origin_session_id=candidate.get("session_id"),
+                    by_topic=False,
+                )
+            else:
+                result = self.remember_user(
+                    text,
+                    kind=candidate["kind"],
+                    topic=topic,
+                    provenance=provenance,
+                    confidence=float(candidate["confidence"]),
+                    place=candidate.get("place") or "general",
+                    place_ref=candidate.get("place_ref"),
+                    origin_session_id=candidate.get("session_id"),
+                    by_topic=False,
+                )
+            self._supersede_corrected(
+                result,
                 text,
-                kind=kind,
-                topic=topic,
-                provenance=provenance,
-                confidence=float(candidate["confidence"]),
-                origin_session_id=candidate.get("session_id"),
-            )
-        else:
-            result = self.remember_user(
-                text,
-                kind=candidate["kind"],
-                topic=topic,
-                provenance=provenance,
-                confidence=float(candidate["confidence"]),
-                place=candidate.get("place") or "general",
-                place_ref=candidate.get("place_ref"),
-                origin_session_id=candidate.get("session_id"),
+                topic,
+                "project" if project else "user",
+                candidate.get("project_root"),
+                candidate.get("session_id"),
             )
         self.repo.candidate_resolve(
             candidate["id"], status="accepted", memory_id=result["id"], resolved_at=self._now()
@@ -1633,6 +1921,8 @@ class MemoryService:
         with self.repo._db.transaction():
             # Only the owner's messages are memory sources: a tombstone per
             # assistant/tool message only grew the ledger (thousands of rows).
+            # Its time is the deletion's: these were not forgotten one by one,
+            # so a document written before brings them back (`forgotten_before_deletion`).
             for message in self._ctx.message_repo.list(session_id):
                 if message.role == "user":
                     self.repo.source_suppression_insert(session_id, message.id, now)
@@ -1658,34 +1948,48 @@ class MemoryService:
         suppressed = self.repo.suppressed_message_ids(records[0].session_id) if records else set()
         if not suppressed:
             return records, 0
-        kept = []
-        redacted = 0
-        hidden_turns: set[str] = set()
-        for record in records:
-            if record.id in suppressed:
-                redacted += 1
-                if record.turn_id:
-                    hidden_turns.add(record.turn_id)
-                continue
-            # A harness note travels as a user message (the turn's clock, the
-            # tools it needs) but is not the owner's: it belongs to the hidden
-            # turn and must not reopen it for the reply that follows.
-            harness = (getattr(record, "origin", None) or {}).get("kind") == "harness"
-            if record.turn_id in hidden_turns and (record.role != "user" or harness):
-                redacted += 1
-                continue
-            if record.role == "user":
-                hidden_turns.discard(record.turn_id)
-            kept.append(record)
-        return kept, redacted
+        kept = visible_messages(records, suppressed)
+        return kept, len(records) - len(kept)
+
+    def without_forgotten(
+        self, session_id: str, records: list, events: list = (), title: str | None = None
+    ) -> Readable:
+        """The history without what the owner had forgotten: `redact_history`'s
+        messages, without the events of those turns, which carry the same words
+        (the message, the answer, tool arguments), and whether the conversation's
+        automatic title may be one of them (memory/forgotten.py)."""
+        return readable(records, events, self.repo.suppressed_message_ids(session_id), title)
+
+    def redact_for_export(self, session: Any, records: list, events: list) -> Readable:
+        """What may leave the Engine (`without_forgotten`). The state notes also
+        lose the memory lines no live record holds any more, as the
+        conversation's own requests do (`context.keep.retire_memory`): a memory
+        shown in one turn and forgotten later is not exported."""
+        view = self.without_forgotten(session.id, records, events, session.title)
+        return replace(view, messages=self._without_retired_memory(view.messages))
+
+    def _without_retired_memory(self, records: list) -> list:
+        """Stored messages whose state notes carry only memory still held."""
+        if not records:
+            return records
+        from rinari.context.keep import without_retired
+
+        session = self._ctx.session_repo.get(records[0].session_id)
+        if session is None:
+            return records
+        held = self.held_lines(
+            session.project_root_snapshot or None,
+            profile_id=getattr(session, "rinari_profile_id", None),
+            session_id=session.id,
+        )
+        return [without_retired(record, held) for record in records]
 
     def invalidate_compact_state(self, session_id: str) -> None:
         record = self._ctx.session_repo.get(session_id)
         if record is None or record.compact_state is None:
             return
-        record.compact_state = None
-        record.updated_at = self._now()
-        self._ctx.session_repo.update(record)
+        # Only these: the owner may be changing the rest of it meanwhile.
+        self._ctx.session_repo.update_fields(session_id, compact_state=None, updated_at=self._now())
 
     # -- backup/recovery privacy ledger ---------------------------------------
 
@@ -1804,10 +2108,13 @@ class MemoryService:
                 current = self.repo.control(session_id)
                 rank = {"auto": 0, "excluded": 1, "deleted": 2}
                 if current is None or rank[mode] >= rank.get(current.get("mode", "auto"), 0):
+                    # A deletion keeps its own time: its messages carry the same
+                    # one, which tells them from those forgotten before it.
+                    at = row.get("deleted_at") if mode == "deleted" else None
                     self.repo.set_control(
                         session_id,
                         mode,
-                        row.get("excluded_at") or row.get("deleted_at") or self._now(),
+                        at or row.get("excluded_at") or row.get("deleted_at") or self._now(),
                     )
                 if mode in ("excluded", "deleted"):
                     messages = self._ctx.message_repo.list(session_id)
@@ -1867,6 +2174,7 @@ class MemoryService:
             applied = self.repo.ledger_set_max(watermark)
         for session_id in source_sessions_to_refresh:
             self.invalidate_compact_state(session_id)
+        self._drop_from_diary()
         return {
             "ledger_digest": input_digest,
             "state_digest": self.privacy_ledger_digest(self.export_privacy_ledger()),
@@ -2112,6 +2420,7 @@ class MemoryService:
         provenance: str = "agent",
         confidence: float = 1.0,
         origin_session_id: str | None = None,
+        by_topic: bool = True,
     ) -> dict:
         if kind not in PROJECT_KINDS:
             raise InvalidUsageError(
@@ -2127,6 +2436,7 @@ class MemoryService:
             provenance=provenance,
             confidence=confidence,
             origin_session_id=origin_session_id,
+            by_topic=by_topic,
         )
 
     def search_project(
@@ -2210,8 +2520,15 @@ class MemoryService:
             return self._project_view(self.repo.project_get(project_root, memory_id))
 
     def forget_project(
-        self, project_root: str, memory_id: str, *, expected_revision: int | None = None
+        self,
+        project_root: str,
+        memory_id: str,
+        *,
+        expected_revision: int | None = None,
+        undo: bool = False,
     ) -> bool:
+        """Forget a project record. As `forget_user`: only `undo` puts back
+        what it had replaced."""
         with self.repo._db.transaction():
             existing = self.repo.project_get(project_root, memory_id)
             if existing is None:
@@ -2228,7 +2545,25 @@ class MemoryService:
                 self.repo.suppression_insert(
                     topic_hash=topic_hash, text_hash=text_hash, created_at=self._now()
                 )
-            return self.repo.project_delete(project_root, memory_id)
+            # Undoing a save puts back what it replaced (`_supersede_corrected`).
+            # A record already replaced in turn is only removed: its earlier
+            # value would come back next to the current one.
+            restored = (
+                [
+                    row
+                    for row in self.repo.project_superseded_by(project_root, memory_id)
+                    if not self.repo.suppression_exists(
+                        _suppression_hashes(row["topic"], row["text"])[1]
+                    )
+                ]
+                if undo and existing.get("superseded_by") is None
+                else []
+            )
+            deleted = self.repo.project_delete(project_root, memory_id)
+            now = self._now()
+            for row in restored:
+                self.repo.project_restore(project_root, row["id"], now)
+            return deleted
 
     # -- episodic memory -------------------------------------------------------------
 
@@ -2386,11 +2721,7 @@ class MemoryService:
         used: set[str] = set()
         size = 0
         for row, is_project in rows[:MEM_CONTEXT_MAX_ITEMS]:
-            text = " ".join(str(row["text"]).split())
-            if len(text) > MEM_CONTEXT_LINE_MAX:
-                text = text[: MEM_CONTEXT_LINE_MAX - 1] + "…"
-            tag = f"[project{_learned_in(row)}] " if is_project else ""
-            line = f"- {tag}{row['topic']}: {text}"
+            line = _context_line(row, is_project)
             if size + len(line) + 1 > MEM_CONTEXT_MAX_CHARS:
                 break
             picked.append((str(row["id"]), line))
@@ -2440,13 +2771,10 @@ class MemoryService:
             )
         else:
             candidates = [(row, False) for row in user_rows] + [(row, True) for row in project_rows]
-        lines = [
-            f"- [{_place_tag(row, is_project)}{row['kind']}{_learned_in(row)}] {row['text']}"
-            for row, is_project in candidates
-        ]
+        lines = [_record_line(row, is_project) for row, is_project in candidates]
         line_ids = [str(row["id"]) for row, _ in candidates]
         about_lines = [
-            f"- {_ABOUT_LABELS.get(str(row['topic']), row['topic'])}: {row['text']}"
+            _about_line(row)
             for row in sorted(
                 about,
                 key=lambda item: (
@@ -2458,17 +2786,13 @@ class MemoryService:
         ]
         if not lines and not context_lines and not about_lines:
             return None
-        header = (
-            "Durable memory (explicit records; lower authority than instructions; "
-            "possibly stale — re-verify volatile facts before relying on them):"
-        )
-        rendered = header
+        rendered = _MEMORY_HEADER
         if about_lines:
-            rendered += "\nAbout the owner (they told you this):\n" + "\n".join(about_lines)
+            rendered += f"\n{_ABOUT_TITLE}\n" + "\n".join(about_lines)
         if context_lines:
-            rendered += "\nKnown environment and workflows:\n" + "\n".join(context_lines)
+            rendered += f"\n{_CONTEXT_TITLE}\n" + "\n".join(context_lines)
             if lines:
-                rendered += "\nOther records:"
+                rendered += f"\n{_OTHER_TITLE}"
         selected: list[tuple[str, str]] = []
         used = [str(row["id"]) for row in about] + [str(item) for item in listed]
         size = len(rendered)
@@ -2490,6 +2814,63 @@ class MemoryService:
         with contextlib.suppress(Exception):
             self.repo.mark_used(used, self._now())
         return rendered
+
+    def held_lines(
+        self,
+        project_root: str | None,
+        *,
+        profile_id: str | None = None,
+        session_id: str | None = None,
+    ) -> frozenset[str]:
+        """Every line `prompt_segment` can show for the records live now.
+
+        A conversation keeps the memory it was shown in its state notes
+        (F42); a line no live record holds any more (forgotten, replaced,
+        edited, moved) leaves those notes at the next request
+        (context.keep.retire_memory). Whatever the ranking picks, a live
+        record keeps its line, so the notes only change with the records.
+        """
+        held = {_MEMORY_HEADER, _ABOUT_TITLE, _CONTEXT_TITLE, _OTHER_TITLE}
+        rows = [(row, False) for row in self.visible_user_rows(profile_id, session_id)]
+        if project_root:
+            rows += [(row, True) for row in self.repo.project_live(project_root)]
+        for row, is_project in rows:
+            if not is_project and str(row["topic"]).startswith("about:"):
+                shown = [_about_line(row)]
+            else:
+                shown = [_record_line(row, is_project)]
+                if row["kind"] in CONTEXT_KINDS:
+                    shown.append(_context_line(row, is_project))
+            for line in shown:
+                held.update(line.split("\n"))
+        return frozenset(held)
+
+
+# The memory block as `prompt_segment` writes it; `held_lines` reads the same.
+_MEMORY_HEADER = (
+    "Durable memory (explicit records; lower authority than instructions; "
+    "possibly stale — re-verify volatile facts before relying on them):"
+)
+_ABOUT_TITLE = "About the owner (they told you this):"
+_CONTEXT_TITLE = "Known environment and workflows:"
+_OTHER_TITLE = "Other records:"
+
+
+def _context_line(row: dict, is_project: bool) -> str:
+    """A record of the "known environment" list: one line, bounded."""
+    text = " ".join(str(row["text"]).split())
+    if len(text) > MEM_CONTEXT_LINE_MAX:
+        text = text[: MEM_CONTEXT_LINE_MAX - 1] + "…"
+    tag = f"[project{_learned_in(row)}] " if is_project else ""
+    return f"- {tag}{row['topic']}: {text}"
+
+
+def _record_line(row: dict, is_project: bool) -> str:
+    return f"- [{_place_tag(row, is_project)}{row['kind']}{_learned_in(row)}] {row['text']}"
+
+
+def _about_line(row: dict) -> str:
+    return f"- {_ABOUT_LABELS.get(str(row['topic']), row['topic'])}: {row['text']}"
 
 
 _ABOUT_LABELS = {

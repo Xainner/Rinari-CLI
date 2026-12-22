@@ -137,6 +137,21 @@ class MemoryRepository:
             (superseded_by, updated_at, memory_id),
         )
 
+    def user_superseded_by(self, memory_id: str) -> list[dict]:
+        """The records `memory_id` replaced, newest first."""
+        rows = self._db.query(
+            "SELECT * FROM user_memory WHERE superseded_by = ? ORDER BY updated_at DESC, id",
+            (memory_id,),
+        )
+        return [dict(r) for r in rows]
+
+    def user_restore(self, memory_id: str, updated_at: str) -> None:
+        """Make a replaced record current again (its replacement was undone)."""
+        self._db.execute(
+            "UPDATE user_memory SET superseded_by = NULL, updated_at = ? WHERE id = ?",
+            (updated_at, memory_id),
+        )
+
     def user_update(self, memory_id: str, fields: dict, updated_at: str) -> None:
         if not fields:
             return
@@ -276,6 +291,17 @@ class MemoryRepository:
     def suppressed_message_ids(self, session_id: str) -> set[str]:
         rows = self._db.query(
             "SELECT message_id FROM memory_source_suppressions WHERE session_id = ?",
+            (session_id,),
+        )
+        return {str(row["message_id"]) for row in rows}
+
+    def forgotten_before_deletion(self, session_id: str) -> set[str]:
+        """`suppressed_message_ids` without the marks deleting the conversation
+        left on every owner message, whose time is the deletion's."""
+        rows = self._db.query(
+            "SELECT s.message_id FROM memory_source_suppressions s "
+            "LEFT JOIN memory_conversation_controls c ON c.session_id = s.session_id "
+            "WHERE s.session_id = ? AND (c.deleted_at IS NULL OR s.created_at < c.deleted_at)",
             (session_id,),
         )
         return {str(row["message_id"]) for row in rows}
@@ -502,6 +528,23 @@ class MemoryRepository:
             "UPDATE project_memory SET superseded_by = ?, updated_at = ? "
             "WHERE project_root = ? AND id = ? AND superseded_by IS NULL",
             (superseded_by, updated_at, project_root, memory_id),
+        )
+
+    def project_superseded_by(self, project_root: str, memory_id: str) -> list[dict]:
+        """The project records `memory_id` replaced, newest first."""
+        rows = self._db.query(
+            "SELECT * FROM project_memory WHERE project_root = ? AND superseded_by = ? "
+            "ORDER BY updated_at DESC, id",
+            (project_root, memory_id),
+        )
+        return [dict(r) for r in rows]
+
+    def project_restore(self, project_root: str, memory_id: str, updated_at: str) -> None:
+        """Make a replaced project record current again."""
+        self._db.execute(
+            "UPDATE project_memory SET superseded_by = NULL, updated_at = ? "
+            "WHERE project_root = ? AND id = ?",
+            (updated_at, project_root, memory_id),
         )
 
     def project_delete(self, project_root: str, memory_id: str) -> bool:

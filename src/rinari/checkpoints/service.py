@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 from rinari.application.context import AppContext
 from rinari.checkpoints import core
+from rinari.shared.copies import own_copy, work_tree
 from rinari.shared.errors import InvalidUsageError
 
 CHECKPOINT_ID_PREFIX = "ckpt"
@@ -31,7 +33,12 @@ class CheckpointService:
             )
         return resolved
 
-    def _baselines(self, session_id: str) -> dict[str, tuple[str, str | None]]:
+    def _baselines(self, session_id: str, root: Path) -> dict[str, tuple[str, str | None]]:
+        session = self._ctx.session_repo.get(session_id)
+        if session is not None and own_copy(session.project_root_snapshot, root):
+            # A copy starts from the last commit: what the project had pending
+            # is not in it, and all that changes there is the agent's.
+            return {}
         rows = self._ctx.worktree_repo.list(session_id)
         return {r.path: (r.git_status, r.blob_sha) for r in rows}
 
@@ -43,10 +50,8 @@ class CheckpointService:
             return session.id
         best = None
         for session in self._ctx.session_repo.list(kind="PROJECT", limit=50):
-            if (
-                session.project_root_snapshot
-                and Path(session.project_root_snapshot).resolve() == root
-            ):
+            tree = work_tree(session.project_root_snapshot, session.current_cwd)
+            if tree is not None and tree.resolve() == root:
                 best = session
                 break
         if best is None:
@@ -60,7 +65,7 @@ class CheckpointService:
     def create(self, path: str | Path, *, label: str = "", session_id: str | None = None) -> dict:
         root = self._root(path)
         sid = self._session_for(root, session_id)
-        entries = core.classify_worktree(root, self._baselines(sid))
+        entries = core.classify_worktree(root, self._baselines(sid, root))
         agent_changes = sum(1 for e in entries if e.ownership == core.OWNERSHIP_AGENT)
         user_owned = sum(1 for e in entries if e.ownership != core.OWNERSHIP_AGENT)
         checkpoint = self.repo.insert(
@@ -148,7 +153,7 @@ class CheckpointService:
         checkpoint = self.repo.get(checkpoint_id)
         if checkpoint is None:
             raise InvalidUsageError(f"Checkpoint not found: {checkpoint_id}")
-        files = self.repo.files(checkpoint_id)
+        files = [_entry(row).to_dict() for row in self.repo.files(checkpoint_id)]
         return {**checkpoint, "files": files}
 
     def remove(self, checkpoint_id: str) -> bool:
@@ -178,41 +183,52 @@ class CheckpointService:
     ) -> dict:
         root = self._root(path)
         checkpoint = self.resolve_target(root, checkpoint_id)
-        files = self.repo.files(checkpoint["id"])
-        entries = [
-            core.CheckpointEntry(
-                path=row["path"],
-                ownership=row["ownership"],
-                prior_status=row["prior_status"],
-                prior_sha=None,
-                prior_bytes=row.get("prior_bytes"),
-                exists=(row["prior_bytes"] is not None),
-            )
-            for row in files
-        ]
+        entries = [_entry(row) for row in self.repo.files(checkpoint["id"])]
+        operations = core.plan_restore(entries, allow_mixed=allow_mixed, root=root)
         if preview:
-            operations = core.plan_restore(entries, allow_mixed=allow_mixed)
             return {
                 "checkpoint_id": checkpoint["id"],
                 "preview": True,
                 "operations": [op.to_dict() for op in operations],
             }
-        operations = core.plan_restore(entries, allow_mixed=allow_mixed)
         applied: list[str] = []
         skipped: list[dict] = []
         for op, entry in zip(operations, entries, strict=True):
-            if op.action == "restore":
-                action = core.apply_restore(root, entry)
-                if action != "noop":
-                    applied.append(op.path)
-            elif op.action == "skip":
-                skipped.append({"path": op.path, "reason": op.reason, "ownership": op.ownership})
+            if op.action in ("restore", "delete"):
+                try:
+                    if core.apply_restore(root, entry) != "noop":
+                        applied.append(op.path)
+                    continue
+                except OSError as exc:
+                    # One file in use does not leave the rest half way.
+                    reason = f"could not be written: {exc.strerror or exc}"
+                    op = replace(op, action="skip", reason=reason, code="failed")
+            if op.action == "skip":
+                skipped.append(op.to_dict())
         return {
             "checkpoint_id": checkpoint["id"],
             "preview": False,
             "applied": applied,
             "skipped": skipped,
         }
+
+
+def _entry(row: dict) -> core.CheckpointEntry:
+    """A kept path. Until 0.4.6 a folder or a file that could not be read was kept
+    like one that was not there, and a big one only up to the limit."""
+    content, source = row["prior_bytes"], row["prior_source"]
+    if source == core.KEPT and content is None:
+        source = core.ABSENT if "D" in row["prior_status"] else core.NOT_KEPT
+    if content is not None and len(content) >= core.MAX_SNAPSHOT_BYTES:
+        content = None
+    return core.CheckpointEntry(
+        path=row["path"],
+        ownership=row["ownership"],
+        prior_status=row["prior_status"],
+        prior_sha=None,
+        prior_bytes=content,
+        exists=source != core.ABSENT,
+    )
 
 
 def _now(clock) -> str:

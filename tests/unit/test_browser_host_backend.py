@@ -47,9 +47,11 @@ class FakeBridge:
         self.answer: dict = {}
         #: Qué levantar en vez de contestar, para probar el camino de fallo.
         self.raises: BaseException | None = None
+        #: Lo que la app dijo al registrarse que sabe hacer.
+        self.announced = {"browser_native_view_v1"}
 
     def capabilities(self) -> set[str]:
-        return {"browser_native_view_v1"}
+        return self.announced
 
     def request(self, operation, params, **kw):
         self.calls.append((operation, params))
@@ -70,6 +72,7 @@ class TestAllowlist:
             ("Page.navigate", "page.navigate"),
             ("Page.captureScreenshot", "page.screenshot"),
             ("Runtime.evaluate", "page.evaluate"),
+            ("Runtime.callFunctionOn", "page.evaluateOnNode"),
             ("Accessibility.getFullAXTree", "page.a11y"),
             ("DOM.getBoxModel", "page.boxModel"),
             ("Input.dispatchMouseEvent", "page.mouse"),
@@ -95,7 +98,8 @@ class TestAllowlist:
             "Target.closeTarget",
             "Browser.getVersion",
             "Page.crash",
-            "Runtime.callFunctionOn",
+            # Devuelve un `objectId`, un handle a la página: no sale del host.
+            "DOM.resolveNode",
             "Emulation.setDeviceMetricsOverride",
         ],
     )
@@ -106,6 +110,12 @@ class TestAllowlist:
         assert raised.value.code == "BROWSER_UNSUPPORTED"
         # Lo importante no es el error, es que no se envió nada.
         assert fake.calls == []
+
+    def test_un_elemento_se_señala_por_su_nodo_si_la_app_sabe(self) -> None:
+        host, fake = backend()
+        assert not host.runs_on_nodes  # app anterior a 0.4.6: por su caja
+        fake.announced = {"browser_native_view_v1", "browser_element_ids_v1"}
+        assert host.runs_on_nodes
 
     def test_un_metodo_nuevo_en_el_manager_no_pasa_por_existir(self) -> None:
         # Fail-closed: si mañana `manager.py` emite otro método CDP, aparece

@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import codecs
 import contextlib
+import errno
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -82,26 +84,143 @@ def _waits_for_a_person(command: Any) -> bool:
 
 
 def resolve_argv(command: Any, env: dict[str, str]) -> Any:
-    """Find argv[0] on PATH the way a Windows shell would.
+    """What to start for a command: a text for the shell, or a program's words.
+
+    Find argv[0] on PATH the way a Windows shell would.
 
     Without a shell, CreateProcess only finds `.exe` files: `npm`, `npx` or
     `yarn` are `.cmd` scripts, so `argv: ["npm", "test"]` failed with
-    FileNotFoundError before running anything. `shutil.which` applies PATHEXT
-    against the PATH the process will get. Only PATH is searched, like
-    PowerShell: a `git.cmd` inside the project must not stand in for git. A
-    name with a directory, or one that is not found, is left alone and fails
-    exactly as before.
-    """
-    if sys.platform != "win32" or not isinstance(command, list) or not command:
-        return command
-    program = command[0]
-    if not program or os.path.dirname(program):
-        return command
-    import shutil
+    FileNotFoundError before running anything. PATHEXT is applied against the
+    PATH the process will get. The project is not searched, like PowerShell: a
+    `git.cmd` inside it must not stand in for git, nor with `rinari` running in
+    its terminal. A name with a directory is left alone.
 
-    search = env.get("PATH") or env.get("Path") or os.environ.get("PATH", "")
-    found = shutil.which(program, path=search)
-    return [found, *command[1:]] if found else command
+    Two kinds of program read their command line in their own way, and get their
+    words as they are: a `.cmd` or `.bat` in a line for cmd, and Git's bash its
+    script in `env`, which is changed for that. Raises `CannotStart` for words
+    that a `.cmd` cannot be given.
+    """
+    if sys.platform != "win32" or not command:
+        return command
+    if isinstance(command, str):
+        # Without the `@`, cmd takes `git status` for a `git status.bat` there,
+        # and next to it the `2` of `2>nul dir` for a program.
+        return "@ " + command
+    program = command[0]
+    if not os.path.dirname(program):
+        system = os.environ.get("SYSTEMROOT") or r"C:\Windows"
+        places = (
+            env.get("PATH") or env.get("Path") or "",
+            # Where Windows looks by itself, but for the folder this process is in.
+            os.environ.get("PATH", ""),
+            os.path.dirname(sys.executable),
+            os.path.join(system, "System32"),
+            system,
+        )
+        program = _on_path(program, os.pathsep.join(places))
+        if program is None:
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), command[0])
+    given = command[1:]
+    if program.lower().endswith((".cmd", ".bat")):
+        return _batch_line(program, given)
+    if _is_msys_shell(program):
+        from rinari.policy.command_line import sh_operand
+
+        at, asked, _ = sh_operand(given)
+        if asked and at < len(given):
+            env[_SCRIPT] = given[at]
+            if any(map(_SHOWS_ITS_LINES.fullmatch, given[:at])):
+                again = f'"$BASH" "${{@:1:$0}}" "${_SCRIPT}" "${{@:$0+1}}"'
+                rest = [*given[:at], *given[at + 1 :]]
+                given = ["-c", f"export -n {_SCRIPT}; exec {again}", str(at), *rest]
+            else:
+                given[at] = f'export -n {_SCRIPT}; eval "${_SCRIPT}"'
+    return [program, *given]
+
+
+# cmd looks for a program in its folder before PATH, unless this is set: with a
+# command that only reads, which is never asked, that ran the project's `git.cmd`.
+NOT_FROM_ITS_FOLDER = {"NoDefaultCurrentDirectoryInExePath": "1"}
+
+
+def _on_path(program: str, path: str) -> str | None:
+    """`shutil.which` on Windows, but for the folder this process is in, which it
+    looks in first."""
+    pathext = os.environ.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD"
+    kinds = [kind for kind in pathext.split(";") if kind]
+    if program.lower().endswith(tuple(kind.lower() for kind in kinds)):
+        kinds = [""]
+    elif os.path.splitext(program)[1]:
+        kinds.append("")
+    for folder in path.split(os.pathsep):
+        folder = folder.strip().strip('"')
+        if not program or not os.path.isabs(folder):
+            continue
+        for kind in kinds:
+            found = os.path.join(folder, program + kind)
+            if os.path.isfile(found):
+                return found
+    return None
+
+
+class CannotStart(ValueError):
+    """Why a command cannot be given to its program, in words for the model."""
+
+
+def start_error(exc: Exception) -> str | None:
+    """What the model can put right when a command did not start, if anything."""
+    if isinstance(exc, CannotStart):
+        return str(exc)
+    # Windows says it as «file not found», as if the program were missing.
+    if getattr(exc, "winerror", None) == 206 or getattr(exc, "errno", None) == errno.E2BIG:
+        return (
+            "The command is too long for this system to start it, and nothing ran. "
+            "Write it to a file and run that file."
+        )
+    return None
+
+
+def _batch_line(script: str, given: list[str]) -> str:
+    """The line that gives a `.cmd` (npm, npx, yarn) its words as they are.
+
+    Windows starts one with cmd, which reads the words again: `react@^18` lost
+    its `^`, `react@>=18` wrote a file and `a&b` ran `b`. Nothing of that has a
+    meaning in quotes, where a quote is `""`; `%%cd:~,%` is a `%` and nothing
+    more. A word without any of it goes bare: scripts compare `"%1"`.
+    """
+    words = []
+    for word in (script, *given):
+        if "\r" in word or "\n" in word:
+            raise CannotStart(
+                f"{os.path.basename(script)} is a cmd script, and cmd ends a line at the first "
+                "line break: it cannot be given one inside an argument. Nothing ran. Write the "
+                "text to a file, or run the program that the script starts."
+            )
+        if word is script or not re.fullmatch(r"[\w#$*+\-./:?@\\]*[\w#$*+\-./:?@]", word):
+            word = re.sub(r'(\\*)"', r'\1\1""', word)
+            word = re.sub(r"(\\+)$", r"\1\1", word).replace("%", "%%cd:~,%")
+            word = f'"{word}"'
+        words.append(word)
+    cmd = os.environ.get("COMSPEC") or "cmd.exe"
+    return f'"{cmd}" /d /e:ON /v:OFF /s /c "{" ".join(words)}"'
+
+
+# Bash takes its command line apart by itself on Windows: it drops one of each
+# two `\\`, expands `{a,b}` and cuts a script after some 8 000 characters, with
+# exit code 0 when that is in the middle of a document. A variable arrives whole.
+_SCRIPT = "RINARI_SCRIPT"
+# With these it would show the line that runs the variable, or not run it: a
+# second bash is given them, as only the first one is started by Windows.
+_SHOWS_ITS_LINES = re.compile(r"-[A-Za-z]*[nvx].*|--verbose|noexec|verbose|xtrace")
+
+
+def _is_msys_shell(program: str) -> bool:
+    """Git's bash or MSYS2's or Cygwin's; not WSL's, which gets no variables."""
+    folder, name = os.path.split(program)
+    return name.lower().removesuffix(".exe") in ("bash", "sh") and any(
+        os.path.isfile(os.path.join(folder, *at))
+        for at in (("msys-2.0.dll",), ("cygwin1.dll",), ("..", "usr", "bin", "msys-2.0.dll"))
+    )
 
 
 SHELLS = ("default", "cmd", "powershell", "bash", "sh")
@@ -127,7 +246,7 @@ def shell_argv(command: Any, shell: Any) -> Any:
     if shell == "cmd":
         if sys.platform != "win32":
             raise ValueError("cmd is only available on Windows")
-        return [os.environ.get("COMSPEC") or "cmd.exe", "/d", "/s", "/c", command]
+        return command  # the default there; in a list its quotes would get a `\`
     if shell in ("bash", "sh"):
         program = _bash() if shell == "bash" else shutil.which("sh") or _bash()
         if not program:
@@ -370,6 +489,8 @@ def shell_exec(input: dict, ctx: ToolContext) -> ToolResult:
         env.update({str(k): str(v) for k, v in input["env"].items()})
     if ctx.environment:
         env.update(ctx.environment)
+    if _only_reads(input):
+        env.update(NOT_FROM_ITS_FOLDER)
 
     cwd_arg = input.get("cwd")
     if cwd_arg:
@@ -415,6 +536,8 @@ def shell_exec(input: dict, ctx: ToolContext) -> ToolResult:
     try:
         process, job = popen_in_job(resolve_argv(command, env), **kwargs)
     except (OSError, ValueError) as exc:
+        if reason := start_error(exc):
+            return _fail(ToolErrorCode.INVALID_ARGUMENT, reason)
         return _fail(
             ToolErrorCode.DEPENDENCY_ERROR, f"Failed to start process: {exc.__class__.__name__}"
         )
@@ -541,11 +664,14 @@ def shell_exec(input: dict, ctx: ToolContext) -> ToolResult:
     if verifies is not None:
         # Review 2026-12 B2: the check the model declared leaves its own
         # evidence, without a verify.record call that repeats the run. Only
-        # exit 0 counts, even with expect_exit: a red expected is no pass.
-        if cancelled or timed_out:
+        # exit 0 is a pass; a red is recorded as failed, and one past its time
+        # as an error, so a pass of another check cannot hide it (2026-12
+        # review). A red the model expected (a test that must fail before the
+        # fix) and a run the owner stopped say nothing about the work.
+        if cancelled:
             data.update(_not_recorded(input, "it did not finish"))
-        elif exit_code != 0:
-            data.update(_not_recorded(input, f"it exited with {exit_code}"))
+        elif exit_code != 0 and data.get("as_expected"):
+            data.update(_not_recorded(input, f"it exited with {exit_code}, as expected"))
         else:
             from rinari.tools.definition import command_text
             from rinari.tools.native.verify import record_command_evidence
@@ -556,16 +682,30 @@ def shell_exec(input: dict, ctx: ToolContext) -> ToolResult:
                 command_text(input),
                 stdout.tail_text(),
                 stderr.tail_text(),
+                cwd=cwd,
+                exit_code=None if timed_out else exit_code,
             )
-    if cancelled:
-        result = _fail(ToolErrorCode.CANCELLED, "Command cancelled", data=data)
-    elif timed_out:
-        result = _fail(
-            ToolErrorCode.TIMEOUT,
-            timeout_message(timeout),
-            retryable=True,
-            data=data,
-        )
+    if cancelled or timed_out:
+        code = ToolErrorCode.CANCELLED if cancelled else ToolErrorCode.TIMEOUT
+        message = "Command cancelled" if cancelled else timeout_message(timeout)
+        if timed_out and verifies is not None:
+            # A check that did not finish proves nothing either way: running
+            # it again is how to know, never something to be wary of (2026-12
+            # review).
+            message = (
+                f"{message}: the check did not finish. Run it again with more time or a "
+                "narrower scope"
+            )
+            result = _fail(code, message, retryable=True, data=data)
+        elif _only_reads(input):
+            # Reading again reads the same: a timeout may simply be tried again.
+            result = _fail(code, message, retryable=timed_out, data=data)
+        else:
+            # It ran until it was stopped: part of it (a push, a deploy, a
+            # write) may be done, and repeating it could do it twice.
+            from rinari.tools.outcome import uncertain_data, uncertain_message
+
+            result = _fail(code, uncertain_message(message), data=uncertain_data(data))
     else:
         result = _ok(data)
     from dataclasses import replace
@@ -577,6 +717,17 @@ def _follow_ups(ctx: ToolContext) -> dict:
     from rinari.tools.native.process import _follow_ups as process_follow_ups
 
     return process_follow_ups(ctx)
+
+
+def _only_reads(input: dict) -> bool:
+    """A command that only lists, reads or searches (the read-only profile's test)."""
+    from rinari.policy.read_only_commands import reads_only
+    from rinari.tools.definition import command_env, command_shell, command_text
+
+    try:
+        return not command_env(input) and reads_only(command_text(input), command_shell(input))
+    except Exception:
+        return False
 
 
 def _not_recorded(input: dict, why: str) -> dict:
@@ -644,8 +795,8 @@ def shell_tools() -> list[ToolDefinition]:
                         "type": "string",
                         "enum": ["test", "lint", "build"],
                         "description": (
-                            "This is the project's test, lint or build check: exit 0 "
-                            "records it as evidence."
+                            "The project's test, lint or build check: its result (pass "
+                            "or fail) is recorded."
                         ),
                     },
                 },

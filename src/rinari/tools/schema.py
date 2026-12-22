@@ -197,17 +197,31 @@ def drop_empty_optionals(schema: Any, value: Any) -> tuple[Any, list[str]]:
     a key required at the top level is never touched; a key required only by
     one `oneOf`/`anyOf` alternative is dropped when it is empty and another
     alternative is fully given with real values.
+
+    Only a property the contract itself declares is an optional argument. The
+    keys of an open map (`env`, `headers`, `body_json`, the `arguments` a tool
+    forwards) are the user's data, where `""` is a value (an empty variable,
+    an empty field): they pass as sent, as an object or as JSON text.
     """
     if not isinstance(schema, dict) or not isinstance(value, dict):
         return value, []
     required = set(schema.get("required") or ())
+    clauses = [
+        clause
+        for key in ("oneOf", "anyOf", "allOf")
+        for clause in schema.get(key) or ()
+        if isinstance(clause, dict)
+    ]
     branches = [
         set(clause.get("required") or ())
         for key in ("oneOf", "anyOf")
         for clause in schema.get(key) or ()
         if isinstance(clause, dict)
     ]
-    properties = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+    properties = dict(schema["properties"]) if isinstance(schema.get("properties"), dict) else {}
+    for clause in clauses:
+        for key, sub in (clause.get("properties") or {}).items():
+            properties.setdefault(key, sub)
     satisfied = [b for b in branches if b and all(not _empty(value.get(k, None)) for k in b)]
     in_branch = set().union(*branches) if branches else set()
     keep = set().union(*satisfied) if satisfied else set()
@@ -215,14 +229,15 @@ def drop_empty_optionals(schema: Any, value: Any) -> tuple[Any, list[str]]:
     for key, item in value.items():
         # Only empty text: a `null` in a typed field stays invalid (the
         # contract of test_builtin_tool_validation), and `[]`/`{}` are values.
-        if key in required or item != "":
+        if key in required or item != "" or key not in properties:
             continue
         if key in in_branch and (not satisfied or key in keep):
             continue  # its own alternative may need it ("" can be a real new_string)
         del result[key]
         dropped.append(key)
     notes = [f"ignored empty optional {', '.join(sorted(dropped))}"] if dropped else []
-    # The same inside objects and lists of objects (files[].expected_hash).
+    # The same inside objects and lists of objects (files[].expected_hash);
+    # an object whose schema declares no properties is data and stays whole.
     for key, item in list(result.items()):
         sub = properties.get(key)
         if not isinstance(sub, dict):

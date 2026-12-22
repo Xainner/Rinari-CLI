@@ -147,8 +147,44 @@ def test_shell_timeout_reports_its_origin(project) -> None:
     result = runtime.execute("shell.exec", {"argv": sleep, "timeout_s": 1}, ctx)
 
     assert result.error.code is ToolErrorCode.TIMEOUT
-    assert result.error.message == "Command exceeded timeout_s=1s and was terminated"
+    assert result.error.message.startswith("Command exceeded timeout_s=1s and was terminated")
     assert result.data["timeout"] == {"requested_s": 1, "effective_s": 1.0, "source": "argument"}
+
+
+def test_a_command_cut_by_its_timeout_may_have_done_part_of_its_work(project) -> None:
+    from rinari.tools.outcome import MAY_HAVE_HAPPENED
+
+    tmp_path, root, _ = project
+    ctx = _ctx(tmp_path, root, profile="full-access")
+    runtime, _ = _runtime(ctx, tmp_path, answer="y")
+    # Anything that is not a plain reader: a deploy, a push, a script.
+    work = [sys.executable, "-c", "import time; time.sleep(30)"]
+
+    result = runtime.execute("shell.exec", {"argv": work, "timeout_s": 1}, ctx)
+
+    assert result.error.code is ToolErrorCode.TIMEOUT
+    assert result.error.retryable is False
+    assert MAY_HAVE_HAPPENED in result.error.message
+    assert result.data["outcome"] == "unknown"
+
+
+def test_a_reading_command_cut_by_its_timeout_stays_retryable(project, monkeypatch) -> None:
+    from rinari.policy import read_only_commands
+    from rinari.tools.outcome import MAY_HAVE_HAPPENED
+
+    tmp_path, root, _ = project
+    ctx = _ctx(tmp_path, root, profile="full-access")
+    runtime, _ = _runtime(ctx, tmp_path, answer="y")
+    # The read-only profile's own test decides what only reads.
+    monkeypatch.setattr(read_only_commands, "reads_only", lambda command, shell: True)
+    slow_read = [sys.executable, "-c", "import time; time.sleep(30)"]
+
+    result = runtime.execute("shell.exec", {"argv": slow_read, "timeout_s": 1}, ctx)
+
+    assert result.error.code is ToolErrorCode.TIMEOUT
+    assert result.error.retryable is True
+    assert MAY_HAVE_HAPPENED not in result.error.message
+    assert "outcome" not in result.data
 
 
 def test_effective_timeout_respects_the_tool_deadline(project) -> None:
@@ -296,6 +332,85 @@ def test_required_and_nullable_keys_are_never_dropped() -> None:
     )
     assert value == {"content": "", "note": None, "tags": []}
     assert notes == ["ignored empty optional cwd"]
+
+
+def test_empty_strings_inside_open_objects_reach_the_tool_as_sent(project) -> None:
+    """An empty environment variable, an empty JSON field and an empty value in a
+    forwarded row were deleted before the tool ran: any `{"type": "object"}`
+    was read as a contract whose every key was an optional argument."""
+    tmp_path, root, _ = project
+    ctx = _ctx(tmp_path, root)
+    runtime, _ = _runtime(ctx, tmp_path, answer="y")
+    tool, calls = _counting_tool(
+        "x.opens",
+        {
+            "type": "object",
+            "properties": {
+                "env": {"type": "object"},
+                "body_json": {"type": "object"},
+                "rows": {"type": "array", "items": {"type": "object"}},
+                "files": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "expected_hash": {"type": "string"},
+                        },
+                        "required": ["path"],
+                        "additionalProperties": False,
+                    },
+                },
+                "note": {"type": "string"},
+            },
+        },
+    )
+    runtime.registry.register(tool)
+
+    as_objects = runtime.execute(
+        "x.opens",
+        {
+            "env": {"EMPTY": "", "SET": "1"},
+            "body_json": {"name": "", "n": 1},
+            "rows": [{"a": "", "b": "x"}],
+            "files": [{"path": "a.txt", "expected_hash": ""}],
+            "note": "",
+        },
+        ctx,
+    )
+    as_text = runtime.execute(
+        "x.opens",
+        {"env": '{"EMPTY": ""}', "body_json": '{"name": "", "n": 1}', "rows": '[{"a": ""}]'},
+        ctx,
+    )
+
+    assert as_objects.ok and as_text.ok, (as_objects.error, as_text.error)
+    first, second = calls
+    assert first["env"] == {"EMPTY": "", "SET": "1"}
+    assert first["body_json"] == {"name": "", "n": 1}
+    assert first["rows"] == [{"a": "", "b": "x"}]
+    # What the contract declares optional still counts as absent when empty.
+    assert first["files"] == [{"path": "a.txt"}] and "note" not in first
+    assert second == {"env": {"EMPTY": ""}, "body_json": {"name": "", "n": 1}, "rows": [{"a": ""}]}
+
+
+def test_the_real_open_maps_keep_their_empty_values() -> None:
+    from rinari.tools.catalog import builtin_catalog
+    from rinari.tools.native.job_watch import INPUT_SCHEMA as JOB_WATCH
+    from rinari.tools.schema import drop_empty_optionals
+
+    registry = builtin_catalog()
+    schemas = {name: registry.get(name).input_schema for name in registry.names()}
+    schemas["job.watch"] = JOB_WATCH
+    for name, arguments in {
+        "http.request": {"url": "http://localhost:1/", "body_json": {"comment": ""}},
+        "process.start": {"command": "x", "env": {"DEBUG": ""}},
+        "environment.use": {"arguments": {"cursor": ""}},
+        "job.watch": {"server": "s", "tool": "t", "arguments": {"cursor": ""}},
+        "documents.create": {"spec": {"title": "", "blocks": [{"text": ""}]}},
+    }.items():
+        value, notes = drop_empty_optionals(schemas[name], arguments)
+        assert value == arguments and notes == [], name
 
 
 def test_patching_a_missing_file_outside_says_so_before_asking(project) -> None:

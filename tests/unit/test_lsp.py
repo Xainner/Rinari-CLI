@@ -9,6 +9,7 @@ network or installed language server.
 from __future__ import annotations
 
 import contextlib
+import os
 import sys
 import time
 from pathlib import Path
@@ -86,6 +87,31 @@ def proj(tmp_path: Path) -> Path:
         "from x import y\n\ndef alpha(x):\n    return x\n", encoding="utf-8"
     )
     return root
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="npm installs cmd scripts on Windows")
+def test_a_server_that_is_a_cmd_script_starts_and_ends(proj, tmp_path, monkeypatch) -> None:
+    from rinari.tools.native.process_identity import started_at
+
+    programs = tmp_path / "programs"
+    programs.mkdir()
+    (programs / "server.py").write_text(
+        "import os, pathlib, runpy\n"
+        "pathlib.Path(__file__).with_name('pid').write_text(str(os.getpid()))\n"
+        f"runpy.run_path({str(FIXTURE)!r}, run_name='__main__')\n",
+        encoding="utf-8",
+    )
+    (programs / "fake-langserver.cmd").write_text(
+        f'@"{sys.executable}" "%~dp0server.py" %*\r\n', encoding="utf-8"
+    )
+    monkeypatch.setenv("PATH", f"{programs};{os.environ['PATH']}")
+    spec = LspServerSpec(name="fake", languages=("python",), command=("fake-langserver",))
+    client = _client(spec, proj)
+    assert client.server_info["name"] == "fake"
+    server = int((programs / "pid").read_text())
+    assert started_at(server) is not None
+    client.close()
+    assert started_at(server) is None
 
 
 # -- framing ------------------------------------------------------------------

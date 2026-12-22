@@ -176,11 +176,18 @@ def test_legacy_summary_does_not_invent_a_cut():
 
 
 def test_latest_owner_message_cannot_be_silently_discarded(app_ctx):
-    service, ctx, caller, calls, rebuild = setup(app_ctx)
-    ctx.history.append(ChatMessage.user("required " * 4000))
-    with pytest.raises(ContextPreparationError):
-        prepare(service, ctx, rebuild(ctx), caller, rebuild, lambda *_: None, CancellationToken())
-    assert not calls
+    """Too large for the window, it goes cut to its beginning and end with a line
+    saying where to read it whole (lote 0.4.6): never dropped, and the compaction
+    no longer fails because of it."""
+    service, ctx, caller, _calls, rebuild = setup(app_ctx)
+    owner = ChatMessage.user("required " * 4000)
+    ctx.history.append(owner)
+    result = prepare(
+        service, ctx, rebuild(ctx), caller, rebuild, lambda *_: None, CancellationToken()
+    )
+    [sent] = [m for m in result.messages if m.message_id == owner.message_id]
+    assert sent.content.startswith("required required")
+    assert "left out here to fit the context window. Read it whole: artifact.read" in sent.content
 
 
 def test_database_reload_uses_exact_persisted_projection(app_ctx):

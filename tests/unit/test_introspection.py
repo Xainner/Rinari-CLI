@@ -199,6 +199,116 @@ def test_failed_and_cancelled_turns_are_named(world):
     assert outcomes == ["failed", "cancelled"]
 
 
+def test_a_turn_that_stopped_on_its_own_says_why_and_is_not_called_cancelled(world):
+    services, _model, session, event, _message = world
+
+    def stopped(sid, tid, kind, reason, said):
+        event(sid, "turn.started", {"message": "x", "mode": "build"}, tid)
+        event(sid, "AgentTurnCompleted", {"kind": kind, "budget": {}})
+        event(sid, "turn.stopped", {"reason": reason, "details": {"content": said}}, tid)
+
+    session("ses_loop", "Loop")
+    stopped("ses_loop", "turn_loop", "loop", "loop", "Stopped: persistent loop detected.")
+    session("ses_wait", "Waits")
+    event("ses_wait", "approval.requested", {"approval_id": "a1"}, "turn_wait")
+    event("ses_wait", "approval.expired", {"approval_id": "a1", "paused": True}, "turn_wait")
+    paused = "Paused: nobody answered in time the approval for «npm publish»."
+    stopped("ses_wait", "turn_wait", "approval_expired", "approval_expired", paused)
+    view = Introspection(services)
+    (loop,) = view.session("ses_loop")["turns"]
+    assert loop["outcome"] == "stopped"
+    assert loop["stopped"] == {"reason": "loop", "why": "Stopped: persistent loop detected."}
+    waits = view.turn("turn_wait", session_id="ses_wait")
+    assert waits["outcome"] == "paused"
+    assert waits["stopped"] == {"reason": "approval_expired", "why": paused}
+    assert "anomalies" not in waits  # it waits for the owner: nothing went wrong
+    last = {row["id"]: row["last_turn"] for row in view.sessions()["sessions"]}
+    assert last["ses_loop"] == "stopped" and last["ses_wait"] == "paused"
+
+
+def test_an_approval_closed_by_cancelling_its_turn_is_not_one_nobody_answered(world):
+    services, _model, session, event, _message = world
+    session("ses_cut", "Cut")
+    event("ses_cut", "turn.started", {"message": "x"}, "turn_cut")
+    event("ses_cut", "approval.requested", {"approval_id": "a1"}, "turn_cut")
+    closed = {"approval_id": "a1", "reason": "turn_cancelled"}
+    event("ses_cut", "approval.expired", closed, "turn_cut")
+    event("ses_cut", "turn.cancelled", {}, "turn_cut")
+    (turn,) = Introspection(services).session("ses_cut")["turns"]
+    assert turn["outcome"] == "cancelled"
+    assert "anomalies" not in turn and "stopped" not in turn
+
+
+@pytest.mark.parametrize("reason", ["timeout", "turn_cancelled"])
+def test_the_end_of_a_turn_says_which_approvals_nobody_answered(world, reason):
+    # A subagent's is closed as `turn_cancelled` when it is cut at its limit.
+    services, _model, session, event, _message = world
+    said = "Nobody answered an approval in time: that step was not done."
+    for sid, unanswered in (("ses_left", ["fs.write: a.txt"]), ("ses_later", [])):
+        session(sid, "Asks")
+        event(sid, "turn.started", {"message": "x"}, sid)
+        event(sid, "approval.requested", {"approval_id": "a1"}, sid)
+        event(sid, "approval.expired", {"approval_id": "a1", "reason": reason}, sid)
+        event(sid, "approval.requested", {"approval_id": "a2"}, sid)
+        event(sid, "approval.resolved", {"approval_id": "a2", "decision": "deny"}, sid)
+        event(sid, "turn.completed", {"content": "Hecho.", "unanswered": unanswered}, sid)
+        (turn,) = Introspection(services).session(sid)["turns"]
+        assert (said in turn.get("anomalies", [])) is bool(unanswered)
+
+
+def test_what_a_subagent_records_is_not_another_turn_nor_this_ones_end(world):
+    # Its loop writes in the conversation that sent it, marked `agent_session`.
+    services, _model, session, event, _message = world
+    session("ses_sub", "Delegates")
+    of_it = {"agent_session": "ses_sub-agt_001"}
+    event("ses_sub", "turn.started", {"message": "x"}, "turn_before")
+    event("ses_sub", "AgentTurnStarted", {"preview": "x", "turn_index": 0})
+    event("ses_sub", "AgentTurnCompleted", {"budget": {}})
+    event("ses_sub", "turn.completed", {"content": "Hecho."}, "turn_before")
+    event("ses_sub", "turn.started", {"message": "revisa"}, "turn_now")
+    event("ses_sub", "AgentTurnStarted", {"preview": "revisa", "turn_index": 1})
+    event("ses_sub", "AgentTurnStarted", {"preview": "TASK", "turn_index": 0, **of_it})
+    event("ses_sub", "AgentTurnCompleted", {"kind": "empty_response", "budget": {}, **of_it})
+    view = Introspection(services)
+    [row] = view.sessions()["sessions"]
+    assert row["turns"] == 2 and row["last_turn"] == "completed"  # this one is still going
+    turns = view.session("ses_sub")["turns"]
+    assert [turn["outcome"] for turn in turns] == ["answered", "running"]
+    event("ses_sub", "AgentTurnCompleted", {"budget": {}})
+    event("ses_sub", "turn.completed", {"content": "Revisado."}, "turn_now")
+    now = view.turn("turn_now", session_id="ses_sub", detail="events")
+    assert now["outcome"] == "answered" and now["answer"] == "Revisado."
+    assert [e["type"] for e in now["events"] if e["data"].get("agent_session")] == [
+        "AgentTurnStarted",
+        "AgentTurnCompleted",
+    ]
+
+
+def test_a_terminal_turn_that_ran_out_of_budget_reads_as_stopped(world):
+    # The terminal writes no turn.stopped: its own end event says the kind.
+    services, _model, session, event, _message = world
+    session("ses_cap", "Terminal")
+    event("ses_cap", "AgentTurnStarted", {"preview": "task", "turn_index": 0})
+    event("ses_cap", "AgentTurnCompleted", {"kind": "budget", "turn_index": 0})
+    view = Introspection(services)
+    (turn,) = view.session("ses_cap")["turns"]
+    assert turn["outcome"] == "stopped" and turn["stopped"] == {"reason": "emergency_limit"}
+    assert view.sessions()["sessions"][0]["last_turn"] == "stopped"
+
+
+def test_a_turn_that_went_on_without_an_unanswered_approval_says_so(world):
+    # Work nobody waits for (a scheduled run) goes on without the step.
+    services, _model, session, event, _message = world
+    session("ses_run", "Scheduled")
+    event("ses_run", "turn.started", {"message": "x"}, "turn_run")
+    event("ses_run", "approval.requested", {"approval_id": "a1"}, "turn_run")
+    event("ses_run", "approval.expired", {"approval_id": "a1"}, "turn_run")
+    event("ses_run", "turn.completed", {"content": "Hecho, sin publicar."}, "turn_run")
+    (turn,) = Introspection(services).session("ses_run")["turns"]
+    assert turn["outcome"] == "answered" and "stopped" not in turn
+    assert turn["anomalies"] == ["Nobody answered an approval in time: that step was not done."]
+
+
 def test_sessions_are_found_by_title_message_and_model(world):
     services, _model, session, event, message = world
     session("ses_1", "Saturno processes")

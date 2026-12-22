@@ -301,13 +301,16 @@ def session_import(
     with services(ctx) as s:
         from pathlib import Path
 
-        from rinari.cli.session_export import import_session
+        from rinari.cli.session_export import forgotten_note, import_document
 
-        record = import_session(s, Path(path).read_text(encoding="utf-8"))
+        result = import_document(s, Path(path).read_text(encoding="utf-8"))
+        record, left_out = result.record, forgotten_note(result.forgotten)
         if is_json(ctx):
-            emit_json(success_envelope("session.import", session_dict(record)))
+            emit_json(success_envelope("session.import", session_dict(record), left_out))
             return
         typer.echo(f"imported {record.id} ({record.kind})")
+        for line in left_out:
+            typer.echo(line)
 
 
 def _json(document) -> str:

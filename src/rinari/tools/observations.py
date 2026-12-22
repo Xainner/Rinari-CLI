@@ -171,6 +171,10 @@ def project_result(result: ToolResult, *, tool: str, budget: int, spill, force=F
     for key in kept:
         if key in data:
             projected[key] = data[key]
+    # What the operation came to is read from the whole result and goes in
+    # before any text, so the excerpt only gets the room left after it.
+    summary = status_summary(data)
+    projected.update(summary)
     slots = []
 
     def collect(source, target):
@@ -208,6 +212,21 @@ def project_result(result: ToolResult, *, tool: str, budget: int, spill, force=F
         collect(data, projected)
     candidate = replace(result, data=projected, artifacts=tuple(artifacts), truncated=True)
     if size(candidate) > budget:
+        # No room for any excerpt: the reference and the outcome alone, so a
+        # tight budget never turns what happened into something else.
+        bare = replace(
+            result,
+            data={
+                "result_ref": uri,
+                "delivery_partial": True,
+                **{key: data[key] for key in ("exit_code", "running") if key in data},
+                **summary,
+            },
+            artifacts=(*result.artifacts, artifacts[len(result.artifacts)]),
+            truncated=True,
+        )
+        if size(bare) <= budget:
+            return bare
         # Full evidence is durable even when mandatory batch metadata cannot fit.
         return replace(
             candidate,
@@ -246,6 +265,48 @@ def project_result(result: ToolResult, *, tool: str, budget: int, spill, force=F
             break
         remaining = pending
     return candidate
+
+
+#: Fields that say what an operation came to (2026-12 review). A big output
+#: kept the exit code and dropped `as_expected`, so a red the model asked for
+#: read as a failure; an HTTP status, a stop, a document still blocked and the
+#: evidence a check recorded went the same way.
+STATUS_KEYS = (
+    "state",
+    "status",
+    "success",
+    # `unknown`: a failure that may already have happened (a write past its
+    # time), so the model checks before it repeats it (2026-12 review).
+    "outcome",
+    "reason",
+    "next_action",
+    "as_expected",
+    "expected_exit",
+    "stop_requested",
+    "evidence",
+    "finalized",
+    "blocked_by",
+)
+_STATUS_TEXT_CHARS = 300
+_STATUS_ITEMS = 10
+_STATUS_VALUE_CHARS = 1000
+
+
+def status_summary(data: dict) -> dict:
+    """The status fields of a result, bounded so they always fit beside a reference."""
+    summary: dict = {}
+    for key in STATUS_KEYS:
+        value = data.get(key)
+        if value is None:
+            continue
+        if isinstance(value, str) and len(value) > _STATUS_TEXT_CHARS:
+            value = value[: _STATUS_TEXT_CHARS - 1] + "…"
+        elif isinstance(value, list) and len(value) > _STATUS_ITEMS:
+            value = [*value[:_STATUS_ITEMS], f"… {len(value) - _STATUS_ITEMS} more"]
+        if len(json.dumps(value, ensure_ascii=False, default=str)) > _STATUS_VALUE_CHARS:
+            continue  # never the outcome itself: a structure too big to be a status
+        summary[key] = value
+    return summary
 
 
 _TEXT_KEYS = ("stdout", "stderr", "text", "markdown", "body", "content", "value")

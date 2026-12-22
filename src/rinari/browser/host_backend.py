@@ -42,6 +42,9 @@ _OPERATIONS: dict[str, str] = {
     "Page.navigate": "page.navigate",
     "Page.captureScreenshot": "page.screenshot",
     "Runtime.evaluate": "page.evaluate",
+    # Una función sobre un nodo de la captura, que viaja por su `backendNodeId`:
+    # el host lo resuelve y suelta el `objectId`, que nunca sale de allí.
+    "Runtime.callFunctionOn": "page.evaluateOnNode",
     "Accessibility.getFullAXTree": "page.a11y",
     "DOM.getBoxModel": "page.boxModel",
     "Input.dispatchMouseEvent": "page.mouse",
@@ -81,6 +84,7 @@ _MUTATING = {
     "page.mouse",
     "page.key",
     "page.evaluate",
+    "page.evaluateOnNode",
     "context.newPage",
     "context.closePage",
     # Cambiar de pestaña no muta el DOM, pero sí cambia **qué página** recibe
@@ -167,6 +171,10 @@ class _MutationLease:
         return False
 
 
+#: Lo que anuncia el host que sabe correr una función sobre un nodo concreto
+#: (app 0.4.6). A una app anterior no se le pide: allí se busca por su caja.
+NODE_CAPABILITY = "browser_element_ids_v1"
+
 #: Cuánto tiene que llevar el dueño sin tocar el navegador para que el agente
 #: lo retome (decisión del dueño, plan 0.4.0 #46).
 OWNER_IDLE_S = 3.0
@@ -246,6 +254,11 @@ class HostBackend:
     @property
     def connected(self) -> bool:
         return not self._closed and self._bridge.available
+
+    @property
+    def runs_on_nodes(self) -> bool:
+        """¿La app de delante sabe señalar un elemento por su nodo?"""
+        return NODE_CAPABILITY in self._bridge.capabilities()
 
     def status(self) -> dict[str, Any]:
         """Metadata segura: ni endpoints, ni cookies, ni ids internos del host."""

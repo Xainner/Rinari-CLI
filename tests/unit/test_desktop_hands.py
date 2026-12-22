@@ -660,6 +660,218 @@ def test_what_cannot_be_undone_is_classified_to_be_confirmed(tmp_path):
     assert tools["desktop.snapshot"].classify({}).capability == "desktop.read"
 
 
+def test_an_irreversible_action_is_granted_by_its_effect_and_app(tmp_path):
+    _backend, _host, tools = _setup()
+    look = _look(tools, tmp_path)
+    send = tools["desktop.click"].classify({"ref": _ref(look, "«Enviar»"), "effect": "send"})
+    assert send.grant_key == "send|outlook"
+    # A window named by a piece of its title is its app.
+    keys = tools["desktop.key"].classify(
+        {"keys": "ctrl+enter", "effect": "send", "window": "Correo nuevo"}
+    )
+    assert keys.target == "send|press ctrl+enter — OUTLOOK" and keys.grant_key == "send|outlook"
+
+
+def test_the_card_of_an_irreversible_action_shows_what_and_where(tmp_path):
+    from rinari.policy.approvals import ApprovalEngine
+    from rinari.policy.sandbox import FilesystemSandbox, ProcessLimits
+    from rinari.shared.clock import FakeClock
+    from rinari.tools.definition import ToolContext
+    from rinari.tools.registry import ToolRegistry
+    from rinari.tools.runtime import ToolRuntime
+
+    _backend, _host, tools = _setup()
+    asked = []
+    registry = ToolRegistry()
+    for tool in tools.values():
+        registry.register(tool)
+    runtime = ToolRuntime(
+        registry,
+        PolicyEngine(),
+        ApprovalEngine(prompt=lambda request: (asked.append(request), "n")[1]),
+    )
+    ctx = ToolContext(
+        session_id="s1",
+        kind="CHAT",
+        cwd=tmp_path,
+        project_root=None,
+        user_home=tmp_path,
+        profile=PermissionProfile.WORKSPACE,
+        sandbox=FilesystemSandbox(tmp_path, (tmp_path,)),
+        limits=ProcessLimits(),
+        artifact_root=tmp_path,
+        clock=FakeClock(),
+    )
+    look = _look(tools, tmp_path)
+    runtime.execute("desktop.click", {"ref": _ref(look, "«Enviar»"), "effect": "send"}, ctx)
+    [request] = asked
+    assert request.rule_id == "desktop_commit"
+    assert request.target == "send|click «Enviar» (button) — OUTLOOK"
+    assert request.grant_target == "send|outlook"
+
+
+class _ThreeApps(FakeHands):
+    """Outlook (201), a chat app (203) and a browser (204): any can be in front."""
+
+    def windows(self):
+        return [
+            *super().windows(),
+            WindowInfo(
+                203, "general | Slack", "slack", focused=self.front == 203, extra={"pid": 70}
+            ),
+            WindowInfo(
+                204, "Banco - Google Chrome", "chrome", focused=self.front == 204, extra={"pid": 80}
+            ),
+        ]
+
+
+def _gated(tmp_path, answers, backend=None, grants=None):
+    """The desktop tools behind the real policy and approvals. Each answer
+    answers one card; a callable one can change the desktop while it waits."""
+    from rinari.policy.approvals import ApprovalEngine
+    from rinari.policy.sandbox import FilesystemSandbox, ProcessLimits
+    from rinari.shared.clock import FakeClock
+    from rinari.tools.definition import ToolContext
+    from rinari.tools.registry import ToolRegistry
+    from rinari.tools.runtime import ToolRuntime
+
+    backend = backend or _ThreeApps()
+    tools = {tool.name: tool for tool in desktop_tools(DesktopHost(backend, confirm=True))}
+    registry = ToolRegistry()
+    for tool in tools.values():
+        registry.register(tool)
+    asked = []
+
+    def prompt(request):
+        asked.append(request)
+        answer = answers.pop(0) if answers else "n"
+        return answer() if callable(answer) else answer
+
+    approvals = ApprovalEngine(prompt=prompt, session_grants=grants)
+    runtime = ToolRuntime(registry, PolicyEngine(), approvals)
+    ctx = ToolContext(
+        session_id="s1",
+        kind="CHAT",
+        cwd=tmp_path,
+        project_root=None,
+        user_home=tmp_path,
+        profile=PermissionProfile.WORKSPACE,
+        sandbox=FilesystemSandbox(tmp_path, (tmp_path,)),
+        limits=ProcessLimits(),
+        artifact_root=tmp_path,
+        clock=FakeClock(),
+    )
+    return backend, tools, runtime, ctx, asked
+
+
+def test_typing_without_a_ref_asks_for_the_app_in_front_not_the_one_looked_at(tmp_path):
+    backend, tools, runtime, ctx, asked = _gated(tmp_path, ["s", "n"])
+    look = _look(tools, tmp_path)
+    send = {"ref": _ref(look, "«Enviar»"), "effect": "send"}
+    assert runtime.execute("desktop.click", send, ctx).ok
+    backend.events.clear()
+    backend.front = 203  # the chat app, which nobody looked at
+    typed = runtime.execute(
+        "desktop.type", {"text": "te quiero", "submit": True, "effect": "send"}, ctx
+    )
+    assert len(asked) == 2
+    assert asked[1].target == 'send|type "te quiero" and press Enter — slack'
+    assert asked[1].grant_target == "send|slack"
+    assert not typed.ok and _mouse(backend) == []
+
+
+def test_a_key_without_a_window_asks_for_each_app_in_front(tmp_path):
+    backend, tools, runtime, ctx, asked = _gated(tmp_path, ["s", "n", "n"])
+    _look(tools, tmp_path)
+    assert runtime.execute("desktop.key", {"keys": "enter", "effect": "send"}, ctx).ok
+    assert asked[0].target == "send|press enter — OUTLOOK"
+    for front in (203, 204):
+        backend.events.clear()
+        backend.front = front
+        pressed = runtime.execute("desktop.key", {"keys": "enter", "effect": "send"}, ctx)
+        assert not pressed.ok and _mouse(backend) == []
+    assert [request.grant_target for request in asked] == [
+        "send|outlook",
+        "send|slack",
+        "send|chrome",
+    ]
+
+
+def test_one_window_named_in_different_ways_is_asked_for_once(tmp_path):
+    _backend, tools, runtime, ctx, asked = _gated(tmp_path, ["s"])
+    look = _look(tools, tmp_path)
+    assert runtime.execute(
+        "desktop.click", {"ref": _ref(look, "«Enviar»"), "effect": "send"}, ctx
+    ).ok
+    for window in ("201", "Outlook", "Correo nuevo", "Correo nuevo - Outlook"):
+        args = {"keys": "ctrl+enter", "effect": "send", "window": window}
+        pressed = runtime.execute("desktop.key", args, ctx)
+        assert pressed.ok, pressed.error
+    assert len(asked) == 1
+
+
+@pytest.mark.parametrize(
+    ("tool", "args"),
+    [
+        ("desktop.type", {"text": "te quiero", "submit": True, "effect": "send"}),
+        ("desktop.key", {"keys": "enter", "effect": "send"}),
+    ],
+)
+def test_nothing_goes_to_another_app_that_came_to_the_front_while_the_card_waited(
+    tmp_path, tool, args
+):
+    backend = _ThreeApps()
+
+    def approved_as_the_chat_app_comes_forward():
+        backend.front = 203
+        return "y"
+
+    _backend, tools, runtime, ctx, asked = _gated(
+        tmp_path, [approved_as_the_chat_app_comes_forward], backend
+    )
+    _look(tools, tmp_path)
+    result = runtime.execute(tool, args, ctx)
+    assert asked[0].grant_target == "send|outlook"
+    assert not result.ok and result.error.details["reason"] == "focus"
+    assert "«slack»" in result.error.message and "«OUTLOOK»" in result.error.message
+    assert _mouse(backend) == []
+
+
+def test_when_no_app_is_known_the_grant_covers_exactly_what_the_card_showed(tmp_path):
+    backend, _host, tools = _setup()
+    backend.front = None
+    keys = tools["desktop.key"].classify({"keys": "enter", "effect": "send"})
+    assert keys.target == "send|press enter" and keys.grant_key == keys.target
+
+
+@pytest.mark.parametrize("rule_id", ["desktop_commit", None])
+def test_a_grant_kept_from_before_its_binding_covers_a_send_and_nothing_else(tmp_path, rule_id):
+    """A conversation's (or a task's, with no rule) grant from before grants
+    named an effect: it keeps covering a send, so a scheduled task that sends
+    still runs, but never a delete, a purchase or a publication."""
+    from rinari.policy.approvals import ApprovalGrant, GrantScope
+
+    kept = [ApprovalGrant("desktop.commit", GrantScope.SESSION, None, "s1", rule_id=rule_id)]
+    backend, tools, runtime, ctx, asked = _gated(tmp_path, ["n", "n", "n"], grants=kept)
+    look = _look(tools, tmp_path)
+    for effect, control in (
+        ("delete", "«informe.pdf»"),
+        ("buy", "«Enviar»"),
+        ("publish", "«Enviar»"),
+    ):
+        result = runtime.execute(
+            "desktop.click", {"ref": _ref(look, control), "effect": effect}, ctx
+        )
+        assert not result.ok and asked[-1].target.startswith(f"{effect}|")
+    assert len(asked) == 3 and _mouse(backend) == []
+    assert runtime.execute(
+        "desktop.click", {"ref": _ref(look, "«Enviar»"), "effect": "send"}, ctx
+    ).ok
+    assert len(asked) == 3
+    # Bound to that send from now on.
+    assert kept[0].target == "send|outlook"
+
+
 def test_the_owner_can_turn_the_confirmation_off(tmp_path):
     _backend, _host, tools = _setup(confirm=False)
     look = _look(tools, tmp_path)

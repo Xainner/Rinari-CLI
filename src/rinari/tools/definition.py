@@ -7,6 +7,7 @@ envelope; error codes follow the standard error classes in tools.md 62.
 
 from __future__ import annotations
 
+import re
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -141,6 +142,10 @@ class ToolResult:
                 else "exited_zero"
             )
             envelope["task_verified"] = False
+        if self.ok and process.get("success") is False:
+            # The call worked and the other side refused it (an HTTP 4xx/5xx):
+            # `ok` keeps the first fact, this the second.
+            envelope["outcome"] = "rejected"
         if self.ok:
             envelope["data"] = self.data
         else:
@@ -301,10 +306,17 @@ class ClassifiedAction:
         cwd: str | None = None,
         cost_basis: str | None = None,
         mcp: Any = None,
+        grant_key: str | None = None,
+        bound_to: str | None = None,
+        shell: str | None = None,
+        env: tuple[str, ...] = (),
     ) -> None:
         self.capability = capability
         self.target = target
         self.mode = mode
+        # What «allow for this conversation» binds to when that is narrower
+        # than the rule: an irreversible desktop effect in one app (effect|app).
+        self.grant_key = grant_key
         # MCP calls: the tool's annotations and the owner's setting
         # (policy.mcp_tools.McpToolFacts, C5).
         self.mcp = mcp
@@ -314,6 +326,15 @@ class ClassifiedAction:
         # Shell-like actions: the folder the command runs in, when the call
         # names one (`cwd` argument). Policy judges paths from there.
         self.cwd = cwd
+        # And what reads the command (policy.command_line): the same text is
+        # not the same commands in cmd, PowerShell and bash. None: not known.
+        self.shell = shell
+        # The variables the call sets for it (command_env).
+        self.env = env
+        # What the card (or a grant) covered when it is a place that can change
+        # before the action runs: the app an input on this PC goes to. The
+        # handler checks right before acting that it is still that one.
+        self.bound_to = bound_to
 
     @property
     def fs_path(self) -> str | None:
@@ -325,7 +346,8 @@ class ClassifiedAction:
 
 
 class TurnState:
-    """Per-turn facts the policy needs. Subagents share their parent's.
+    """Per-turn facts the policy needs. Subagents share their parent's, through
+    a view of their own (`for_agent`) for what is only theirs.
 
     `external_content` turns on once the turn has read something from outside
     the machine (a web page, an internet API, an MCP result): from then on,
@@ -349,9 +371,157 @@ class TurnState:
         # subagents share this state and keep waiting.
         self.owner_wrote = threading.Event()
         self.owner_session: str | None = None
+        # The owner's conversation waits for this turn (set by the host):
+        # an approval nobody answers pauses it there, where going on
+        # without that step would decide for them. `unanswered` is the
+        # step it paused on, and the turn ends after that round.
+        self.attended = False
+        self.unanswered: dict[str, Any] | None = None
+        # The steps an approval of the turn (or of a subagent) asked for and
+        # nobody answered in time, each with how it is told. None once that same
+        # step was answered after all, or let through by what the owner allowed
+        # since. `asking` is how many cards are open for each step.
+        self.lapsed: dict[tuple[str, ...], str | None] = {}
+        self.asking: dict[tuple[str, ...], list[str]] = {}
+        self._settled: set[tuple[str, ...]] = set()
+        # What the turn wrote and looked at, in order (2026-12 review): a
+        # manual check counts as observed only when what the turn delivered
+        # was looked at after its last write (`looked_since_last_write`).
+        # Paths are normalized (`work_path`); `page` is the local page the
+        # browser last loaded this turn, None after a page on the web. A copy
+        # of the project that an agent works in is a tree of its own: what is
+        # done in it says nothing about the project, nor the other way round.
+        self.written: set[str] = set()
+        self.page: str | None = None
+        # The blocker the model last gave verify.evaluate this turn (None once
+        # it evaluates again without one): the turn's verdict is BLOCKED too.
+        self.blocked: str | None = None
+        # Its subagents note theirs here too, each from its own thread.
+        self._lock = threading.Lock()
+        self._step = 0
+        # The last write in each tree (`copy_of`, "" for the project).
+        self._last_write: dict[str, int] = {}
+        # The last look at each (kind, target, tree): a cap on the log forgot
+        # the look at what was delivered once enough other reads came after it.
+        self._looks: dict[tuple[str, str, str], int] = {}
+        # Commands that ended well, by text and folder: their step.
+        self._runs: dict[tuple[str, str], int] = {}
 
     def owner_is_waiting(self, session_id: str | None) -> bool:
         return self.owner_wrote.is_set() and session_id == self.owner_session
+
+    def pauses_unanswered(self, session_id: str | None) -> bool:
+        """Whether an approval nobody answered pauses the turn. Only for the
+        conversation's own calls (a subagent goes on and reports), and not
+        while a message of the owner waits to be read: they are there."""
+        return self.attended and session_id == self.owner_session and not self.owner_wrote.is_set()
+
+    def note_asked(self, step: tuple[str, ...], who: str) -> None:
+        """A card opens for `step`, asked by the session `who`; `note_closed`
+        when it is gone."""
+        with self._lock:
+            self.asking.setdefault(step, []).append(who)
+
+    def note_closed(self, step: tuple[str, ...], who: str) -> None:
+        with self._lock:
+            askers = self.asking.get(step, [])
+            if who in askers:
+                askers.remove(who)
+            if not askers:
+                self.asking.pop(step, None)
+                self._settled.discard(step)
+
+    def is_asking(self, who: str) -> bool:
+        """Whether a card of `who` waits for the owner's answer."""
+        with self._lock:
+            return any(who in askers for askers in self.asking.values())
+
+    def note_answered(self, step: tuple[str, ...]) -> None:
+        """The owner answered `step`, or it needed no answer: it no longer lapses,
+        nor does another card open for it (two agents asked for the same)."""
+        with self._lock:
+            if step in self.asking:
+                self._settled.add(step)
+            if step in self.lapsed:
+                self.lapsed[step] = None
+
+    def note_lapse(self, step: tuple[str, ...], told: str) -> None:
+        """Nobody answered `step` in time, or before who asked was given up on."""
+        with self._lock:
+            self.lapsed[step] = None if step in self._settled else told
+
+    def for_agent(self) -> AgentTurnState:
+        """The turn's state as a subagent sees it (`AgentTurnState`)."""
+        return AgentTurnState(self)
+
+    def note_write(self, paths) -> None:
+        from rinari.shared.copies import copy_of
+
+        paths = set(paths)
+        with self._lock:
+            self._step += 1
+            self._last_write.update(dict.fromkeys(map(copy_of, paths), self._step))
+            self.written.update(paths)
+
+    def note_look(self, kind: str, target: str, folder: str | None = None) -> None:
+        """`kind` file (a file read back) or page (a local page the browser
+        showed). An address says nothing of whose page it is: it is of the tree
+        of `folder`, where who looked works."""
+        from rinari.shared.copies import copy_of
+
+        tree = copy_of(folder if "://" in target else target)
+        with self._lock:
+            self._step += 1
+            self._looks[(kind, target, tree)] = self._step
+
+    def note_run(self, command: str, cwd: str) -> None:
+        """A command that ended well in `cwd`: exit 0, no failure in its output."""
+        with self._lock:
+            self._step += 1
+            self._runs[(command, cwd)] = self._step
+
+    def ran_since_last_write(self, command: str, cwd: str = "") -> bool:
+        """Whether `command` (run in `cwd`), or a broader run of it, ended well
+        after the turn's last write in that tree."""
+        import os
+
+        from rinari.shared.copies import copy_of
+        from rinari.verify.gate import broader_command
+
+        tree = copy_of(cwd)
+        with self._lock:
+            last = self._last_write.get(tree, 0)
+            runs = [run for run, step in self._runs.items() if step > last]
+        return any(
+            copy_of(folder) == tree and broader_command(text, folder, command, cwd, os.path.exists)
+            for text, folder in runs
+        )
+
+    def looked_since_last_write(self, root: str | None = None) -> bool:
+        """Whether the turn looked at what it delivered in the tree of `root`
+        after its last write there: a file it wrote, read back; a local page
+        (served on this machine, or a page file it wrote or inside `root`).
+        With no write seen, a look at anything inside `root` counts. `root` is
+        normalized as `work_path`."""
+        import os
+
+        from rinari.shared.copies import copy_of
+
+        prefix = root.rstrip(os.sep) + os.sep if root else None
+        tree = copy_of(root)
+        with self._lock:
+            last = self._last_write.get(tree, 0)
+            looks = [look for look, step in self._looks.items() if step > last]
+            written = {path for path in self.written if copy_of(path) == tree}
+        for kind, target, place in looks:
+            if place != tree:
+                continue
+            inside = prefix is not None and (target + os.sep).startswith(prefix)
+            if target in written or (kind == "page" and (inside or "://" in target)):
+                return True
+            if not written and inside:
+                return True
+        return False
 
     def mark_external(self, source: str, origin: str | None = None) -> None:
         """`origin` says who the content came from (`mcp:<server>` for a
@@ -360,6 +530,44 @@ class TurnState:
         self.origins.add(origin or source or "unknown")
         if source and source not in self.sources and len(self.sources) < 20:
             self.sources.append(source)
+
+
+class AgentTurnState:
+    """The turn's state as one subagent sees it (2026-12 review).
+
+    The turn's facts stay shared: what any agent wrote is the turn's writes,
+    and what it read, ran, presented or met from outside counts for the turn
+    (in a copy of its own, for that copy: `TurnState` keeps each tree apart).
+    What is the agent's own is kept here: the blocker it reported to
+    verify.evaluate (a child neither sets nor clears its parent's), the page
+    its own browser last loaded, the approval its turn pauses on (none: only
+    the conversation pauses) and the message of the owner that ends a wait
+    (none: they write to the conversation, and its own instructions read here
+    would clear the mark of a message still to read there).
+    """
+
+    _OWN = frozenset({"blocked", "page", "unanswered", "owner_wrote"})
+
+    def __init__(self, turn: TurnState) -> None:
+        object.__setattr__(self, "_turn", getattr(turn, "_turn", turn))
+        object.__setattr__(self, "blocked", None)
+        object.__setattr__(self, "page", None)
+        object.__setattr__(self, "unanswered", None)
+        object.__setattr__(self, "owner_wrote", threading.Event())
+
+    def __getattr__(self, name: str):
+        if name == "_turn" or name.startswith("__"):
+            raise AttributeError(name)
+        return getattr(self._turn, name)
+
+    def __setattr__(self, name: str, value) -> None:
+        if name in self._OWN:
+            object.__setattr__(self, name, value)
+        else:
+            setattr(self._turn, name, value)
+
+    def for_agent(self) -> AgentTurnState:
+        return AgentTurnState(self._turn)
 
 
 # Live output sink: (stream_name, text_chunk) as bytes arrive from a process.
@@ -395,6 +603,14 @@ class ToolContext:
     # TurnState of the running turn (untrusted-content guard); None outside a
     # turn, which the policy reads as "nothing external seen".
     turn_state: Any = None
+    # `(ctx) -> ctx` with the session's permissions as they are now (profile,
+    # read profile, sandbox), for a turn whose owner may change them while it
+    # runs: the runtime applies it before each call. None: they stay fixed.
+    current_permissions: Any = None
+    # The actions this call was classified as, as the policy and the owner
+    # judged them; set by the runtime when it runs the call, for a handler to
+    # check right before acting that they still hold (`ClassifiedAction.bound_to`).
+    actions: tuple = ()
     # Session-scoped PtyRegistry (tools.native.pty); None on platforms without
     # a POSIX pty or for CHAT sessions that disable interactive processes.
     pty: Any = None
@@ -521,15 +737,70 @@ class ToolContext:
     # earlier result the model still sees. None reads normally (tests, hosts
     # without an AgentLoop).
     reads: Any = None
+    # The skills a sub-agent activated for its run, `name -> (version,
+    # procedure)`: it has no session record to pin them on. None in a
+    # conversation, whose record keeps them.
+    skill_pins: dict[str, tuple[str, str]] | None = None
     artifact_store: Any = None
     vision_allowed: bool = False
     image_slots: int | None = None  # Deprecated compatibility field; no session quota.
+
+
+def work_path(value: Any, base: Path | str | None) -> str | None:
+    """A local path as `TurnState` keeps it (absolute, real, case-normalized);
+    None for an address (artifact://, rev_…, a URL) or nothing."""
+    import os
+
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if "://" in text or text.startswith("rev_"):
+        return None
+    path = Path(text).expanduser()
+    if not path.is_absolute() and base is not None:
+        path = Path(base) / path
+    return os.path.normcase(os.path.realpath(path))
 
 
 def command_cwd(input: dict[str, Any]) -> str | None:
     """The `cwd` argument of a shell-like call, if it names one."""
     value = input.get("cwd")
     return value if isinstance(value, str) and value.strip() else None
+
+
+def command_shell(arguments: dict) -> str:
+    """What reads the command of a shell-like call: none of the shells an `argv`."""
+    import sys
+
+    from rinari.policy.command_line import NO_SHELL
+
+    if isinstance(arguments.get("argv"), list):
+        return NO_SHELL
+    shell = str(arguments.get("shell") or "default")
+    if shell == "default":
+        return "cmd" if sys.platform == "win32" else "sh"
+    return shell
+
+
+# Variables of language, colour and time zone: no program is run for them.
+_ENV_OF_LOOKS = re.compile(
+    r"LANG|LANGUAGE|LC_\w+|TZ|TERM|COLUMNS|LINES|CI|NO_COLOR|FORCE_COLOR|CLICOLOR(?:_FORCE)?"
+    r"|PYTHON(?:IOENCODING|UTF8|UNBUFFERED)",
+    re.IGNORECASE,
+)
+
+
+def command_env(arguments: dict) -> tuple[str, ...]:
+    """The variables a shell-like call sets, as `NAME=value`: with `PATH` or
+    `GIT_EXTERNAL_DIFF` the same text runs another program."""
+    env = arguments.get("env")
+    if not isinstance(env, dict):
+        return ()
+    return tuple(
+        f"{name}={value}"
+        for name, value in sorted(env.items())
+        if not _ENV_OF_LOOKS.fullmatch(str(name))
+    )
 
 
 def command_text(arguments: dict) -> str:
@@ -607,7 +878,13 @@ class ToolDefinition:
         if self.name in ("fs.write", "fs.patch"):
             return ClassifiedAction("fs.write", str(input.get("path") or ""))
         if self.name == "shell.exec":
-            return ClassifiedAction("shell.exec", command_text(input), cwd=command_cwd(input))
+            return ClassifiedAction(
+                "shell.exec",
+                command_text(input),
+                cwd=command_cwd(input),
+                shell=command_shell(input),
+                env=command_env(input),
+            )
         if self.name.startswith("git."):
             return ClassifiedAction("git.local", self.project_target(input))
         if "network.outbound" in self.capabilities or self.namespace in ("web", "http", "browser"):

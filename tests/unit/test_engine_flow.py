@@ -32,6 +32,7 @@ from rinari.engine_protocol.flow import (
 )
 from rinari.engine_protocol.server import EngineServer
 from rinari.models.types import ModelRequest, ModelResponse, ProviderCapabilities, StopReason
+from rinari.verify.gate import evaluate_gate
 
 # -- pure projection --------------------------------------------------------------
 
@@ -97,8 +98,16 @@ def test_turn_facts_fold_events_into_the_facts_a_flow_needs() -> None:
                 "turn.changes.completed",
                 {"files": [{"path": "a.ts", "kind": "created"}, {"path": "b.ts"}]},
             ),
-            _event("t1", "verification.completed", {"outcome": "done"}),
-            _event("t1", "verification.completed", {"outcome": "failed"}),
+            # As the completion gate writes them: in lower case none was ever counted.
+            *(
+                _event("t1", "verification.completed", evaluate_gate(records=records).to_dict())
+                for records in (
+                    [{"kind": "test", "result": "passed"}],
+                    [{"kind": "test", "result": "failed"}],
+                    [{"kind": "lint", "result": "passed"}],  # PARTIAL: the tests are missing
+                    [],  # nothing recorded: neither passed nor failed
+                )
+            ),
             _event("t1", "approval.requested", {"approval_id": "apr_1"}),
         ],
     )
@@ -115,7 +124,7 @@ def test_turn_facts_fold_events_into_the_facts_a_flow_needs() -> None:
     assert facts.agents == {"explore": 2}
     assert [f["path"] for f in facts.files] == ["a.ts", "b.ts"]
     assert facts.files[1]["kind"] == "modified"
-    assert (facts.verification_passed, facts.verification_failed) == (1, 1)
+    assert (facts.verification_passed, facts.verification_failed) == (1, 2)
     # A finished turn is never "waiting on you", even with a dangling request.
     assert facts.pending_interventions == 0
     assert facts.origin_peer is False

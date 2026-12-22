@@ -277,7 +277,7 @@ class StreamableHttpTransport(McpTransport):
         try:
             sent = json.loads(payload)
         except ValueError as exc:
-            raise TransportError("TRANSPORT_IO", "invalid outgoing frame") from exc
+            raise TransportError("TRANSPORT_IO", "invalid outgoing frame", sent=False) from exc
         expected = sent.get("id") if isinstance(sent, dict) else None
         method = sent.get("method") if isinstance(sent, dict) else None
         if cancellation is None:

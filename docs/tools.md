@@ -184,13 +184,17 @@ Otras correcciones del mismo lote:
 - `memory.propose {text, topic, kind?: environment|workflow|preference|fact, scope?: user|project}`
   guarda un dato estable aprendido trabajando (hosts, puertos, rutas, cómo se arranca o
   prueba un proyecto, comandos que funcionan en esta máquina) sin citar al dueño. Según
-  el ajuste `learned_facts` (`ask` por defecto, `auto`) queda como propuesta en el chat
+  el ajuste `learned_facts` (`auto` por defecto desde 0.4.6, `ask`) queda como propuesta en el chat
   o se guarda con procedencia `learned:session/<id>`; lo sensible y lo aprendido tras
   leer contenido externo siempre es propuesta. `scope=project` sin proyecto pasa a
   `user` con una nota. Rechaza secretos (también las formas que oculta el redactor) y
   responde `already_known`, `already_proposed`, `declined` o `forgotten` en vez de
-  duplicar. Un subagente no propone: lo reporta en su resultado. Detalle en
-  `docs/harness.md` §73.1.
+  duplicar; un dato con otro valor nunca es duplicado. Solo reemplaza un registro si lo
+  corrige en el mismo almacén y lugar (mismas palabras, un solo valor cambiado, al
+  final); si no, se guarda aparte y `similar: [{id, scope, text, revision}]` nombra los
+  registros que quizá dicen lo mismo de otra forma, con una nota para olvidar ese
+  (`memory.forget`) si el dato nuevo lo corrige. Un subagente no propone: lo reporta en
+  su resultado. Detalle en `docs/harness.md` §73.1.
 - Skills: un `# Procedure` vacío seguido de encabezados de su mismo nivel
   (`## Procedure` + `## Paso 1`) los adopta como subsecciones; `##`/`###` bajo
   `# Procedure` ya eran contenido. Si aun así falta el procedimiento, el error
@@ -989,11 +993,13 @@ PTY (Windows) `pty.start` devuelve `DEPENDENCY_ERROR` señalando `process.*`
 ## 21. Agents & Subagents
 
 ### Lifecycle
-- `agent.spawn`
-- `agent.status`
+- `agent.spawn`: trabaja en la misma carpeta que quien lo abre, o en una copia
+  propia (`use_worktree`) hecha del último commit de esa carpeta
+- `agent.status` y `agent.wait`: si el agente espera un permiso del usuario, el
+  resultado lo dice en `note` (no está atascado)
 - `agent.list`
-- `agent.wait`
-- `agent.cancel`
+- `agent.cancel`: un agente cancelado después de ese aviso deja su paso «sin
+  respuesta», y una ejecución programada termina bloqueada
 - `agent.result`
 
 ### Communication
@@ -1043,13 +1049,17 @@ PTY (Windows) `pty.start` devuelve `DEPENDENCY_ERROR` señalando `process.*`
 ### Verification (fase 3)
 - `shell.exec` con `verifies` (`test`, `lint` o `build`, revisión de
   herramientas 2026-12, B2): el modelo declara que la orden es la
-  comprobación del proyecto y, si sale con 0, el Engine guarda la evidencia
-  él mismo (`kind`, `passed`, la orden y el final de la salida como
-  detalle). Nunca se deduce del texto de la orden. La puerta aplica las
+  comprobación del proyecto y el Engine guarda la evidencia él mismo
+  (`kind`, la orden y el final de la salida como detalle): `passed` con
+  salida 0, `failed` con otra salida y `error` si pasó su tiempo (revisión
+  2026-12). Nunca se deduce del texto de la orden. La puerta aplica las
   comprobaciones de siempre: un «0 passed» o una línea `FAILED` con salida 0
-  cuenta como fallo, y editar después la deja caducada. Con salida distinta
-  de 0 no se guarda nada; con `background=true` se rechaza (no hay código de
-  salida que leer). El resultado de la orden trae `evidence`.
+  cuenta como fallo («0 failed» no), y editar después la deja caducada. Un
+  fallo solo se resuelve con un pase posterior de la misma orden en la misma
+  carpeta; el pase de otra comprobación no lo tapa. No se guarda un rojo que
+  el modelo esperaba (`expect_exit`) ni una orden que el dueño detuvo; con
+  `background=true` se rechaza (no hay código de salida que leer). El
+  resultado de la orden trae `evidence` (`recorded`, `result`, `why`).
 - `verify.plan` — decide qué verificar para un set de files cambiados
   (targeted tests vía test-map del repo index o convenciones, adjacent tests,
   escalada a la suite completa si cambió config/shared, risk level,
@@ -1057,11 +1067,20 @@ PTY (Windows) `pty.start` devuelve `DEPENDENCY_ERROR` señalando `process.*`
 - `verify.record` — persiste una unidad de evidencia de validación
   (`kind` ∈ test|lint|typecheck|build|schema|manual|custom,
   `result` ∈ passed|failed|error|skipped + command/summary/detail). Queda
-  para lo que no es una orden (una comprobación manual).
+  para lo que no es una orden (una comprobación manual). Un `manual`
+  `passed` cuenta solo si, después de su última escritura, el turno miró lo
+  que entregó (leyó un archivo que escribió, abrió o capturó una página
+  local, validó un documento); si no, queda «declarado, no observado» y el
+  resultado trae `counts_as: declared` con el porqué. Una comprobación hecha en
+  una copia del proyecto (un subagente con `use_worktree`, un chat hijo) es de
+  esa copia: el resultado trae `counts_as: copy` y no dice nada del proyecto
+  hasta que se fusione su rama.
 - `verify.evaluate` — evalúa el completion gate con la evidencia más
   reciente: `DONE | IMPLEMENTED_UNVERIFIED | PARTIAL | BLOCKED | FAILED`.
-  Rechaza falso-éxito (marca de failure en la salida de un `passed`) y
-  "no tests ran".
+  Solo un pase es evidencia (`skipped` no); un fallo de cualquier tipo
+  impide `DONE`. Rechaza falso-éxito (marca de failure en la salida de un
+  `passed`) y "no tests ran". Su `blocked_reason` queda también en el
+  veredicto del turno.
 
 Notas: los tools clasifican como `state.read`/`state.write` (persistencia de
 evidencia local, sin efecto externo) y nunca piden approval. `verify.plan` y
@@ -1575,7 +1594,7 @@ registrado, no una instrucción.
 |---|---|
 | `rinari.status` | versiones, home, proveedores (sin secretos), contexto, soul y skills; modelos solo con `provider` o `include_models` |
 | `rinari.sessions` | buscar sesiones por título o texto de mensajes (`query`), `kind`, `since`, `model`; turnos y estado del último |
-| `rinari.session` | ficha y turnos de una sesión (`current` = la de este turno): resultado, tokens, herramientas, respuesta y anomalías |
+| `rinari.session` | ficha y turnos de una sesión (`current` = la de este turno): resultado (y por qué, si se detuvo solo o quedó en pausa), tokens, herramientas, respuesta y anomalías |
 | `rinari.turn` | un turno por su id, sin conocer la sesión; `detail: "events"` añade los eventos crudos, paginados |
 | `rinari.diary` | qué pasó un día o un tramo de hasta 31 (`day`, `until`): cada chat con lo pedido y cómo terminó, y lo que Presencia hizo sola; `query` busca en los últimos 31 días |
 
@@ -1700,6 +1719,16 @@ Every important result should be traceable to:
 - `mcp.call`
 - `mcp.read_resource`
 - `mcp.subscribe`
+
+El resultado de una herramienta de un conector conserva cada elemento
+(revisión 2026-12): el texto queda como texto; una imagen, un audio o un
+archivo incrustado (`resource` con `blob`) se guarda como artefacto de la
+conversación (`artifact` con su dirección, `mime_type`, `bytes`) y nunca va
+como base64; las imágenes (hasta 4 por resultado) llegan además al modelo,
+como una captura del navegador. Un `resource` con texto conserva `uri` y
+`text`, y un `resource_link` su `uri` y `name`. Más allá de 8 elementos o de
+16 MiB por elemento, o en un llamador que no guarda archivos (bandejas,
+tareas programadas), el elemento se nombra con su tipo, su tamaño y `note`.
 
 ---
 
@@ -2264,6 +2293,16 @@ the last 256 requests and are not durable exactly-once guarantees across restart
   `shell.exec(background=true)` starts the existing process service. Process cwd
   defaults to the session, stdin is closed, and `process.list(running_only=true)`
   filters completed handles.
+  The program that `shell` names gets the text of `command` as it is, or it does not
+  start and says that the text is too long. On Windows, Git's bash finds it in the
+  variable `RINARI_SCRIPT`, which none of its commands gets: on its command line it
+  lost a `\` of each two and what came after some 8 000 characters. `bash -n`,
+  `-x` and `-v` check or show that text and nothing else. cmd takes `git status`
+  for the command it is, also in a folder that has a file `git status.bat`.
+  A `.cmd` or `.bat` (npm, npx, yarn) gets the words of `argv` as they are too, but
+  for a line break, which cmd cannot give it: the call says so and runs nothing.
+  stdio MCP servers, language servers, `rinari verify` and `rinari sandbox exec`
+  start one the same way.
   For SSH, keep the remote program as one literal argv element so the local
   shell never expands remote variables. For example,
   `{"argv":["ssh","logs-host","awk '{print $1}' /var/log/app.log"]}` sends

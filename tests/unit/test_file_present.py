@@ -225,3 +225,45 @@ def test_a_long_caption_is_trimmed_not_refused(ctx, seen):
     assert result.ok, result.error
     shown = seen[0][1]["items"][0]["caption"]
     assert len(shown) == MAX_CAPTION_CHARS and caption.startswith(shown)
+
+
+# -- 2026-12 review: «presented» only when a card went out ------------------------------
+
+
+def _one_image(ctx) -> dict:
+    target = ctx.cwd / "shot.png"
+    target.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 64)
+    return {"items": [{"path": "shot.png"}]}
+
+
+def test_with_no_place_to_show_a_file_nothing_is_presented(ctx):
+    """A subagent (no activity sink) heard «presented: 1» and nothing was shown."""
+    import dataclasses
+    import types
+
+    state = types.SimpleNamespace(presented=set())
+    quiet = dataclasses.replace(ctx, activity_sink=None, turn_state=state)
+    result = TOOL.handler(_one_image(quiet), quiet)
+    assert result.ok
+    assert result.data["presented"] == 0 and result.data["not_shown"] == 1
+    assert "no place to show files" in result.data["note"]
+    assert state.presented == set()  # still unshown: the turn's end may show it
+
+
+def test_a_card_that_failed_is_not_counted_as_shown(ctx):
+    import dataclasses
+    import types
+
+    def broken(name, payload):
+        raise RuntimeError("the window is gone")
+
+    shown: list[dict] = []
+    state = types.SimpleNamespace(presented=set())
+    failing = dataclasses.replace(ctx, activity_sink=broken, turn_state=state)
+    assert TOOL.handler(_one_image(failing), failing).data["presented"] == 0
+    working = dataclasses.replace(
+        ctx, activity_sink=lambda name, payload: shown.append(payload), turn_state=state
+    )
+    again = TOOL.handler(_one_image(working), working)
+    assert again.data["presented"] == 1 and "already_shown" not in again.data
+    assert len(shown) == 1

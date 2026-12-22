@@ -1,6 +1,7 @@
 """Validated image references; encoded bytes exist only at the provider boundary."""
 
 import base64
+import functools
 import hashlib
 import io
 from dataclasses import dataclass
@@ -78,6 +79,45 @@ class ImageReference:
             output = io.BytesIO()
             image.save(output, format="JPEG", quality=90)
         return base64.b64encode(output.getvalue()).decode("ascii")
+
+
+def unsendable(image: ImageReference) -> str | None:
+    """Why `image` cannot go in a model request, or None when it can.
+
+    It is the check every request makes (`encoded`), remembered per version of
+    the file, so a conversation pays for it once (2026-12 review).
+    """
+    try:
+        stat = image.path.stat()
+    except OSError:
+        return "its file is gone"
+    return _verdict(
+        str(image.path),
+        image.sha256,
+        stat.st_size,
+        stat.st_mtime_ns,
+        limit("image_bytes", 10 * 1024**2),
+        limit("image_pixels", 40_000_000),
+    )
+
+
+@functools.lru_cache(maxsize=256)
+def _verdict(path, sha256, _size, _mtime, _bytes, _pixels) -> str | None:
+    from PIL import Image, UnidentifiedImageError
+
+    try:
+        ImageReference("", Path(path), sha256, "").encoded()
+    except FileNotFoundError:
+        return "its file is gone"
+    except UnidentifiedImageError:
+        return "unsupported image format"
+    except Image.DecompressionBombError:
+        return "image exceeds pixel limit"
+    except ValueError as exc:
+        return (str(exc) or "unreadable image")[:80].lower()
+    except Exception:
+        return "unreadable image"
+    return None
 
 
 def references(store, session_id, attachments, *, validate=True):

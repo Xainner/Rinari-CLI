@@ -28,6 +28,8 @@ import json
 from typing import Any
 
 from rinari import presence
+from rinari.application import diary
+from rinari.engine_protocol.message_desk import NOT_CONFIRMED
 from rinari.shared.clock import now_iso
 
 STATE_FILE = "presence.json"
@@ -60,6 +62,8 @@ def _rows(ctx: Any, table: str, order: str, limit: int | None) -> list[dict[str,
 
 def collect(ctx: Any, memory: Any) -> dict[str, Any]:
     """Everything that is her outside her conversation, to put in the package."""
+    with contextlib.suppress(Exception):
+        diary.drop_forgotten(ctx)
     state: dict[str, Any] = {"version": STATE_VERSION}
     for name, (table, order, limit) in _TABLES.items():
         state[name] = _rows(ctx, table, order, limit)
@@ -153,6 +157,11 @@ def _arrived(
         row["undo_json"] = "[]"
         if row.get("status") == "running":
             row["status"] = "interrupted"
+    if name == "replies" and row.get("status") == "sending":
+        # It may or may not have gone before she moved: never sent again on
+        # its own, the owner decides (presence_reply_check_v1).
+        row["status"] = "unconfirmed"
+        row["error"] = NOT_CONFIRMED["moved"]
     return row
 
 

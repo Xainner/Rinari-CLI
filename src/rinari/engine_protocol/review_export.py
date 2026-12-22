@@ -12,12 +12,14 @@ from __future__ import annotations
 import io
 import json
 import platform
+import re
 import zipfile
 from pathlib import Path
 from typing import Any
 
 from rinari import __version__
 from rinari.engine_protocol.errors import INVALID_PARAMS, EngineProtocolError
+from rinari.memory.forgotten import Readable
 from rinari.shared.clock import now_iso
 from rinari.shared.redaction import redact_text
 
@@ -66,9 +68,18 @@ def review_files(services: Any, params: dict[str, Any]) -> dict[str, str]:
     record = services.sessions.show(session_id)
     home = str(Path.home()) if anonymize else None
 
-    # From one message on: its time is the start of everything else.
+    # From one message on: its time is the start of everything else. What the
+    # owner forgot stays out, with every event of the turns that held it.
     since: str | None = None
     messages = services.ctx.message_repo.list(record.id)
+    events = services.ctx.event_repo.list(record.id)
+    memory = getattr(services, "memory", None)
+    view = (
+        memory.redact_for_export(record, messages, events)
+        if memory is not None
+        else Readable(messages, events)
+    )
+    messages = view.messages
     if from_seq is not None:
         start = next((message for message in messages if message.seq >= from_seq), None)
         since = start.created_at if start else None
@@ -81,11 +92,7 @@ def review_files(services: Any, params: dict[str, Any]) -> dict[str, str]:
         since = min(started) if started else None
         if since is not None:
             messages = [message for message in messages if str(message.created_at) >= since]
-    events = [
-        event
-        for event in services.ctx.event_repo.list(record.id)
-        if since is None or str(event.created_at) >= since
-    ]
+    events = [event for event in view.events if since is None or str(event.created_at) >= since]
 
     def line(value: dict[str, Any]) -> str:
         return _clean(json.dumps(value, ensure_ascii=False, default=str), home)
@@ -124,8 +131,14 @@ def review_files(services: Any, params: dict[str, Any]) -> dict[str, str]:
     if checklist is not None:
         try:
             current = checklist.get(record.id)
-            if current is not None:
-                files["checklist.json"] = line(current.as_dict())
+            # The steps of a forgotten turn say what it was about.
+            hidden = view.redacted and (
+                current is not None
+                and (not current.turn_id or current.turn_id in view.hidden_turns)
+            )
+            if current is not None and not hidden:
+                steps = current.as_dict()
+                files["checklist.json"] = line(steps if include_messages else _without_text(steps))
         except Exception:
             pass
     try:
@@ -161,6 +174,7 @@ def review_files(services: Any, params: dict[str, Any]) -> dict[str, str]:
     return files
 
 
+#: What was said even when it is one word: «Hola», a title, a search term.
 _TEXT_KEYS = {
     "content",
     "message",
@@ -170,23 +184,36 @@ _TEXT_KEYS = {
     "observation",
     "arguments",
     "result",
+    "preview",
+    "title",
+    "label",
+    "owner_message",
+    "query",
+    "queries",
+    "pattern",
+    "topic",
 }
 
 
-def _without_text(payload: Any) -> Any:
-    """Without what was said: the events keep their shape, not the words."""
-    if isinstance(payload, dict):
+def _without_text(value: Any, key: str = "") -> Any:
+    """Without what was said: the events keep their shape, not the words.
+
+    A string with a space in it is words wherever it is (a command, an output,
+    a step, a diff): keys come and go, and the package must not depend on each
+    one being listed. Names, ids, codes, paths and times stay.
+    """
+    if isinstance(value, str):
+        said = value and (key in _TEXT_KEYS or key == "answers" or re.search(r"\s", value))
+        return "[texto omitido]" if said else value
+    if isinstance(value, dict):
+        # The answers to a question are kept by the question's own id.
         return {
-            key: (
-                "[texto omitido]"
-                if key in _TEXT_KEYS and isinstance(value, str)
-                else _without_text(value)
-            )
-            for key, value in payload.items()
+            name: _without_text(item, key if key == "answers" else name)
+            for name, item in value.items()
         }
-    if isinstance(payload, list):
-        return [_without_text(item) for item in payload]
-    return payload
+    if isinstance(value, list):
+        return [_without_text(item, key) for item in value]
+    return value
 
 
 def _readme(
@@ -205,7 +232,10 @@ def _readme(
     if messages:
         lines.append("- messages.jsonl: el texto de los mensajes (la conversación completa).")
     else:
-        lines.append("- Sin el texto de los mensajes: los eventos lo dicen como «[texto omitido]».")
+        lines.append(
+            "- Sin lo que se dijo ni lo que leyeron o escribieron las herramientas: "
+            "donde iba, dice «[texto omitido]»."
+        )
     lines += [
         "- usage.json: el informe de uso.",
         "- checklist.json: la lista de pasos.",

@@ -13,7 +13,11 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from rinari.shared.copies import COPIES_DIR
+
 SKIP_DIRS = {
+    # A copy of the project that an agent works in is no part of it.
+    COPIES_DIR,
     ".git",
     ".hg",
     ".svn",

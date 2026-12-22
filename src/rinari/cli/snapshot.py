@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from rinari.models.types import Usage
+from rinari.shared.copies import work_tree
 
 if TYPE_CHECKING:  # pragma: no cover
     from rinari.cli.agent_runtime import AgentSession
@@ -244,7 +245,7 @@ def build_snapshot(session: AgentSession) -> RuntimeSnapshot:
         from rinari.projects.git import git_state
 
         try:
-            state = git_state(root)
+            state = git_state(work_tree(root, record.current_cwd) or root)
             if state.available:
                 branch = state.branch or branch
                 dirty = state.dirty

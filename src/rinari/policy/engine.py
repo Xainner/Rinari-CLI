@@ -42,12 +42,26 @@ reading from a connector and calling the same connector again does not.
 
 from __future__ import annotations
 
+import os
 import re
+from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from rinari.policy.approvals import exact_binding, grant_folder
+from rinari.policy.command_line import (
+    ASSIGNMENT,
+    Command,
+    CommandLine,
+    pieces,
+    program_name,
+    read_line,
+    readings,
+    words,
+)
 from rinari.policy.mcp_tools import (
     DECISION_ALLOW,
     DECISION_ASK,
@@ -57,7 +71,8 @@ from rinari.policy.mcp_tools import (
     RULE_TOOL_ASK,
     McpToolFacts,
 )
-from rinari.policy.read_only_commands import reads_only
+from rinari.policy.read_only_commands import is_reader, reads_only
+from rinari.policy.shell_text import NOT_A_FILE, ListItem
 
 if TYPE_CHECKING:
     from rinari.policy.network import NetworkPolicy
@@ -145,6 +160,11 @@ class SessionScope:
     # Folder a shell-like command runs in when the call names its own `cwd`;
     # None means it runs in the session's cwd.
     command_cwd: Path | None = None
+    # The shell that reads it (policy.command_line): the same text is not the
+    # same commands in cmd, PowerShell and a POSIX shell. None: not known.
+    command_shell: str | None = None
+    # The variables the call sets for it (`NAME=value`): part of what runs.
+    command_env: tuple[str, ...] = ()
     # A project's other trusted working folders: inside them is inside the
     # project, exactly as the primary root. Untrusted ones are not listed.
     extra_roots: tuple[Path, ...] = ()
@@ -172,6 +192,10 @@ class PolicyDecision:
     # `capability`: a session grant covers later targets of the same
     # capability (legacy). `exact`: every grant is bound to this target only.
     binding_mode: str = "capability"
+    # What a grant of a path-bound rule covers (approvals.PATH_BOUND): the
+    # folders the call writes to or runs in, one per line; for an exact one,
+    # what makes it that exact call.
+    grant_target: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -180,8 +204,17 @@ class ShellRisk:
 
     local_mutation: bool = False
     external_path_targets: tuple[str, ...] = ()
+    # Those of them it deletes.
+    external_deletes: tuple[str, ...] = ()
+    # What a grant for those writes covers (approvals.grant_folder), and
+    # whether one of them cannot be read (a variable, something the shell
+    # expands) or names a folder as wide as home: then only this exact command.
+    write_folders: tuple[str, ...] = ()
+    unbound_writes: bool = False
     remote_git_mutation: bool = False
     destructive: bool = False
+    # One of its deletes takes a folder and everything in it.
+    recursive_delete: bool = False
     sensitive_target: bool = False
     private_target: bool = False
     confidence: str = "low"
@@ -204,49 +237,343 @@ SYSTEM_RULES: tuple[str, ...] = (
 )
 
 # The catastrophic list (plan-permisos-v4): refused in every mode, never asked.
-_ROOT_TARGET = r"""(?:/|/\*|~/?|\$HOME/?|[A-Za-z]:[\\/]?\*?|[A-Za-z]:[\\/]\.?)"""
-CATASTROPHIC: tuple[tuple[re.Pattern[str], str], ...] = (
+# The system root, a whole drive or the home folder, with all that is in it.
+_ROOT = re.compile(
+    r"(?:~|\$HOME|\$\{HOME\}|\$env:(?:USERPROFILE|SYSTEMDRIVE)|%(?:USERPROFILE|SYSTEMDRIVE)%"
+    r"|[A-Z]:|(?=/))[\\/]*(?:\.|\*(?:\.\*)?)?",
+    re.IGNORECASE,
+)
+_DISK = re.compile(
+    r"/dev/(?:sd|hd|nvme|r?disk|mmcblk|xvd|vd)[\w/]|\\\\\.\\PhysicalDrive\d", re.IGNORECASE
+)
+# `mkfs.ext4`, `mkfs.xfs`...; `mkfs.py` is a file.
+_FORMATS_A_DISK = re.compile(
+    r"mkfs(?:\.(?:\w*fs(?:\d|plus)?|\w*fat|ext\d|msdos|minix|udf|lustre|reiser4))?"
+    r"|format-volume|clear-disk|initialize-disk"
+)
+_WRITES_A_DISK = "writes straight to a physical disk"
+# What of the list is no command with its words.
+_IN_A_TEXT = (
     (
-        re.compile(
-            r"\brm\s+(?:-[A-Za-z]*\s+)*-[A-Za-z]*[rR][A-Za-z]*\s+(?:-[A-Za-z-]+\s+)*"
-            rf"""["']?{_ROOT_TARGET}["']?(?:\s|$)"""
-        ),
-        "deletes the system root or the home folder",
+        re.compile(rf">\s*(?:{_DISK.pattern})|\\\\\.\\PhysicalDrive\d", re.IGNORECASE),
+        _WRITES_A_DISK,
     ),
-    (
-        re.compile(
-            r"\b(?:Remove-Item|rm|del|rd|rmdir|ri)\b[^|;&\n]*(?:-Recurse|/s)[^|;&\n]*"
-            r"""\s["']?[A-Za-z]:[\\/]?\*?["']?(?:\s|$)""",
-            re.IGNORECASE,
-        ),
-        "deletes a whole drive",
-    ),
-    (re.compile(r"\bmkfs(?:\.\w+)?\b"), "formats a disk"),
-    (re.compile(r"(?:^|[;&|]\s*)format(?:\.com)?\s+[A-Za-z]:", re.IGNORECASE), "formats a drive"),
-    (
-        re.compile(r"\bFormat-Volume\b|\bClear-Disk\b|\bInitialize-Disk\b", re.IGNORECASE),
-        "formats or wipes a disk",
-    ),
-    (re.compile(r"\bdiskpart\b", re.IGNORECASE), "repartitions disks"),
-    (
-        re.compile(r"\bdd\b[^|;&\n]*\bof=/dev/(?:sd|hd|nvme|disk|rdisk|mmcblk|xvd|vd)\w*"),
-        "writes straight to a physical disk",
-    ),
-    (
-        re.compile(r">\s*/dev/(?:sd|hd|nvme|disk|rdisk|mmcblk)\w*"),
-        "writes straight to a physical disk",
-    ),
-    (re.compile(r"\\\\\.\\PhysicalDrive\d", re.IGNORECASE), "writes straight to a physical disk"),
     (re.compile(r":\s*\(\s*\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:"), "is a fork bomb"),
 )
+# `D:`, `D:/`, `D:/q`, `D:/fs:ntfs/q`.
+_FORMAT_THIS = re.compile(
+    r"[A-Z]:(?:[\\/]?|(?:/(?:[qlcxrd]|(?:[aifnpstv]|fs|l|dax|txf):[^\\/]*))+)", re.IGNORECASE
+)
+# What goes on with a path: `~/"My files"`, `~/{a,b}` are not the home folder.
+_OPENS_IN_A_PATH = re.compile(r"(?<=[\\/])(?:[\"'`](?=[^\s\"'`])|\{(?=\w)|\\\n(?=\S))")
+_APART = re.compile(r"(?:[;&|\n(){}`\"'!]|::)+")
+_JOINED_TEXT = re.compile(r"\A(?:-[A-Za-z](?=[^-])|--[\w-]+=)")
 
 
-def catastrophic(command: str) -> str | None:
-    """Why `command` is on the catastrophic list, or None."""
-    for pattern, why in CATASTROPHIC:
-        if pattern.search(command or ""):
-            return why
+def _wipes(given: Sequence[str]) -> str | None:
+    """Why one command, as its words, is on the catastrophic list."""
+    name, rest = program_name(given[0]), given[1:]
+    if name in _DELETE_VERBS:
+        if _takes_the_folder(rest) and any(map(_ROOT.fullmatch, rest)):
+            return "deletes the system root, a whole drive or the home folder"
+    elif _FORMATS_A_DISK.fullmatch(name):
+        return "formats a disk"
+    elif name in ("format", "format.com"):
+        if any(map(_FORMAT_THIS.fullmatch, rest)):
+            return "formats a drive"
+    elif name == "diskpart":
+        return "repartitions disks"
+    elif name == "dd" and any(_DISK.match(word[3:]) for word in rest if word.startswith("of=")):
+        return _WRITES_A_DISK
     return None
+
+
+def _named(text: str) -> list[str]:
+    """What a text names of the catastrophic list, wherever it is in it."""
+    found = [why for pattern, why in _IN_A_TEXT for _ in pattern.finditer(text)]
+
+    def opens(quote: re.Match[str]) -> str:
+        if len(quote[0]) > 1 or quote[0] == "{":
+            return ""
+        line = text.rfind("\n", 0, quote.start()) + 1
+        return quote[0] if text.count(quote[0], line, quote.start()) % 2 else ""
+
+    for piece in _APART.split(_OPENS_IN_A_PATH.sub(opens, text)):
+        given = piece.split()
+        seen: set[str] = set()
+        for index, word in enumerate(given):
+            word = word.rpartition("=")[2]  # GIT_PAGER=mkfs
+            name = program_name(word)
+            if name in seen or not (
+                name in _DELETE_VERBS
+                or name in ("format", "format.com", "diskpart", "dd")
+                or _FORMATS_A_DISK.fullmatch(name)
+            ):
+                continue
+            seen.add(name)  # what follows a second one was already looked at
+            if why := _wipes([word, *given[index + 1 :]]):
+                found.append(why)
+                break
+    return found
+
+
+def catastrophic(command: str, shell: str | None = None, hops: int = 0) -> str | None:
+    """Why `command` is on the catastrophic list, or None. A search, a commit
+    message or a note that only names one of those commands is not. `hops`: the
+    machines it goes through."""
+    if hops > 3:
+        return next(iter(_named(command)), None)
+    lines = readings(*_as_read(command, shell))
+    there = dict.fromkeys(_payload(each) for line in lines for each in line.commands)
+    return next((why for line in lines if (why := _destroys(command, line))), None) or next(
+        (why for text in there if text and (why := catastrophic(text, hops=hops + 1))), None
+    )
+
+
+def _destroys(command: str, line: CommandLine) -> str | None:
+    written = list(line.outputs)
+    for each in line.commands:
+        if each.program in _WRITE_VERBS:
+            written += _paths(each)[0]
+        if each.program and (why := _wipes(each.words[each.at :])):
+            return why
+    if any(map(_DISK.match, written)):
+        return _WRITES_A_DISK
+    # And whatever else the text names has to be only text in it: a word of a
+    # command that runs none of its words, a comment, a document.
+    left = Counter(_named(command or ""))
+    if not left:
+        return None
+    if not line.closed:
+        return next(iter(left))
+    # `ssh host "$x"`: what runs over there is not in the text.
+    only_text = all(_takes_text(each) and "$" not in _payload(each) for each in line.commands)
+    for each in line.commands:
+        said = [
+            *_named(_as_text(each.words)),
+            *(why for text in each.reads for why in _named(text)),
+        ]
+        if not said:
+            continue
+        # `GIT_PAGER="..." git log`; or its text goes on to another command.
+        runs = bool(each.program) and bool(_named(_as_text(each.words[: each.at])))
+        passes = each.passes or not each.program or each.program in ("for", "select")
+        if runs or not _takes_text(each) or (passes and not only_text):
+            return said[0]
+        left.subtract(said)
+    for text in (*line.comments, *line.inputs, *line.outputs):
+        left.subtract(_named(text))
+    return next((why for why, times in left.items() if times > 0), None)
+
+
+def _as_text(given: Sequence[str]) -> str:
+    """The words of a command as one text, a quoted one apart from the others
+    and from the option before it (`-m"..."`)."""
+    return " ".join(
+        "\n" + _JOINED_TEXT.sub(r"\g<0>\n", word) + "\n" if " " in word else word for word in given
+    )
+
+
+# Commands that take their words as text or as names, next to the readers of
+# read_only_commands: they never run them.
+_TEXT_COMMANDS = frozenset(
+    {
+        "cd",
+        "chdir",
+        "pushd",
+        "popd",
+        "set-location",
+        "printf",
+        "write-output",
+        "write-host",
+        "man",
+        "get-help",
+        "get-command",
+        "gcm",
+        "true",
+        "test",
+        "[",
+        "[[",
+        "for",
+        "select",
+        "case",
+        "sleep",
+        "sed",
+        "awk",
+        "uniq",
+        "comm",
+        "jq",
+        "more",
+        "curl",
+        "chmod",
+        "apropos",
+        "whatis",
+        "where-object",
+        "?",
+        "foreach-object",
+        "%",
+        "out-null",
+        "out-string",
+        "tee",
+        "tee-object",
+        "set-content",
+        "add-content",
+        "out-file",
+    }
+)
+_TEXT_VERBS = {
+    "git": frozenset(
+        {
+            "add",
+            "blame",
+            "branch",
+            "checkout",
+            "cherry-pick",
+            "commit",
+            "describe",
+            "diff",
+            "fetch",
+            "grep",
+            "log",
+            "ls-files",
+            "merge",
+            "mv",
+            "pull",
+            "push",
+            "restore",
+            "rev-parse",
+            "revert",
+            "rm",
+            "shortlog",
+            "show",
+            "stash",
+            "status",
+            "switch",
+            "tag",
+            "worktree",
+        }
+    ),
+    "gh": frozenset(
+        {
+            "api",
+            "gist",
+            "issue",
+            "label",
+            "pr",
+            "project",
+            "release",
+            "repo",
+            "run",
+            "search",
+            "workflow",
+        }
+    ),
+}
+# Options of those that name a program to run.
+_GIT_RUNS = re.compile(
+    r"-[A-Za-z]*O.*|-c|--(?:op|ex|textc|upl|rece|config-env).*|ext::.*", re.DOTALL
+)
+_RUNS_A_PROGRAM = {
+    "git": _GIT_RUNS,
+    "gh": _GIT_RUNS,  # it gives git what follows `--`
+    "man": re.compile(r"-[a-zA-Z]*[PH].*|--(?:pa|ht).*", re.DOTALL),
+    # `-o ProxyCommand=...`, `-o "LocalCommand ..."`.
+    "ssh": re.compile(r".*\wcommand\b.*", re.DOTALL | re.IGNORECASE),
+    # `s/a/b/e`, `1e ls`.
+    "sed": re.compile(r"(?!-\w*$)(?:.*\W)?[gpiImM\d]*e[gpiImM\d]*(?:[\s;}].*)?", re.DOTALL),
+    "awk": re.compile(r"(?!-F).*(?:system|getline|\|.).*", re.DOTALL),
+}
+
+
+def _takes_text(command: Command) -> bool:
+    """Whether it takes its words as text, so naming a command there runs
+    nothing. Anything this does not know may run them."""
+    if not command.program or is_reader(command.words[command.at :]):
+        return True
+    program, given = command.words[command.at].lower().removesuffix(".exe"), command.given
+    runs = _RUNS_A_PROGRAM.get(program)
+    if runs is not None and any(map(runs.fullmatch, given)):
+        return False
+    if program in _TEXT_VERBS:
+        rest = _git_words(given) if program == "git" else given
+        return bool(rest) and rest[0] in _TEXT_VERBS[program]
+    if program == "command":
+        return given[:1] in (("-v",), ("-V",))
+    # What ssh runs over there is looked at on its own; a test runner looks
+    # for the tests with that name, and `rm`, `mv`... take names of files.
+    return (
+        program == "ssh"
+        # `%` is one only in PowerShell: `xargs -I% sh -c %`.
+        or (program in _TEXT_COMMANDS and not (command.shell == "sh" and program in "%?"))
+        or program in _WRITE_VERBS
+        or _test_runner(command) is not None
+    )
+
+
+def _git_words(given: Sequence[str]) -> Sequence[str]:
+    """What git is asked, from its verb on: without `-C folder`, `--no-pager`..."""
+    at = 0
+    while at < len(given) and given[at].startswith("-"):
+        at += 2 if given[at] in ("-C", "-c", "--git-dir", "--work-tree", "--namespace") else 1
+    return given[at:]
+
+
+#: `ssh.run` gives its script as it is, on another machine: `ssh host 'script`.
+REMOTE_SCRIPT = "ssh"
+
+
+def _as_read(command: str, shell: str | None) -> tuple[str, str | None]:
+    """What runs, here or on the machine `ssh.run` goes to, and what reads it."""
+    if shell == REMOTE_SCRIPT:
+        return (command or "").partition("'")[2], None
+    return command or "", shell
+
+
+def _read(command: str, shell: str | None) -> CommandLine:
+    return read_line(*_as_read(command, shell))
+
+
+# Those that take code of their own, and the options they take it in.
+_INTERPRETER = re.compile(r"python[\d.]*|py|node|tsx|deno|bun|perl|ruby|php|lua")
+_CODE = re.compile(r"-[A-Za-z]{0,3}[cepr]|--(?:eval|print)")
+_JOINED_CODE = re.compile(r"-[cepr].|--(?:eval|print)=")
+# And those that run what they are given on another machine.
+_ELSEWHERE = frozenset({"ssh", "docker", "podman", "nerdctl", "kubectl", "lxc", "vagrant", "adb"})
+
+
+def _may_run(command: Command) -> list[str]:
+    """The texts that a command is given and may run, for all this knows."""
+    if not command.program:
+        return []
+    values = [word.partition("=")[2] for word in command.words[: command.at]]
+    given, reads = list(command.given), command.reads
+    if _takes_text(command) or command.program in _ELSEWHERE:
+        given, reads = [], ()
+    elif any(_INTERPRETER.fullmatch(program_name(word)) for word in (command.program, *given)):
+        after = zip(("", *given), given, strict=False)
+        given = [
+            word
+            for before, word in after
+            if not (_CODE.fullmatch(before) or _JOINED_CODE.match(word))
+        ]
+        reads = ()
+    return [
+        *(_JOINED_TEXT.sub("", text) for text in (*values, *given) if " " in text.strip()),
+        *reads,
+    ]
+
+
+def _all_it_may_run(command: str, shell: str | None) -> CommandLine:
+    """The commands of a line, with those in the texts that a program is given
+    and may run: `git rebase --exec "..."`, `hyperfine "..."`, `make -f - <<EOF`."""
+    line = _read(command, shell)
+    texts = dict.fromkeys(text for each in line.commands for text in _may_run(each))
+    found = [pieces(text) for text in texts]
+    return replace(
+        line,
+        commands=(*line.commands, *(command for each in found for command in each.commands)),
+        outputs=(*line.outputs, *(name for each in found for name in each.outputs)),
+    )
 
 
 # Choices: hard-list asks never offer a lasting grant.
@@ -378,8 +705,6 @@ def _looks_path(piece: str) -> bool:
 
 
 def _expand(piece: str) -> str:
-    import os
-
     if piece.lower().startswith("$env:"):
         piece = "$" + piece[5:]  # PowerShell's $env:NAME
     return os.path.expanduser(os.path.expandvars(piece))
@@ -395,8 +720,6 @@ def engine_home_targets(command: str, scope: SessionScope) -> list[Path]:
     first and run after) cannot be seen in its text: this check stops a
     direct reach and is no substitute for an operating-system sandbox.
     """
-    import os
-
     home = scope.engine_home
     if home is None:
         return []
@@ -414,7 +737,7 @@ def engine_home_targets(command: str, scope: SessionScope) -> list[Path]:
             found.append(path)
 
     note(base)
-    text = command or ""
+    text = "\n".join((*scope.command_env, command or ""))
     # A quoted path may hold blanks: the whole quote is a piece too.
     quoted = [a or b for a, b in _QUOTED.findall(text)]
     for piece in [*quoted, *_PIECES.split(text)]:
@@ -428,70 +751,139 @@ def engine_home_targets(command: str, scope: SessionScope) -> list[Path]:
     return found
 
 
-def classify_git_remote(command: str) -> str | None:
-    """Return 'force' | 'remote' if any shell segment mutates a remote.
+# `--force`, `--force-with-lease`, `-fu`, `+main`.
+_FORCED_PUSH = re.compile(r"--force.*|-[a-zA-Z]*f[a-zA-Z]*|\+.+")
 
-    Splitting on shell separators avoids false positives on strings that
-    merely mention `git push` (echo git push, echo "git push").
+
+def classify_git_remote(command: str, shell: str | None = None) -> str | None:
+    """Return 'force' | 'remote' if any of its commands mutates a remote.
+
+    One that merely mentions `git push` does not (echo git push, a commit
+    message).
     """
-    for segment in re.split(r"[;|&]+|\|\|", command):
-        segment = segment.strip()
-        if not re.match(r"^\s*(env\s+)?git\s+push\b", segment):
+    found = None
+    for each in _all_it_may_run(command or "", shell).commands:
+        asked = _git_words(each.given) if each.program == "git" else ()
+        if asked[:1] != ("push",):
             continue
-        if re.search(r"\s(--force\b|-f\b|--force-with-lease\b)", segment):
+        if any(map(_FORCED_PUSH.fullmatch, asked)):
             return "force"
-        return "remote"
-    return None
+        found = "remote"
+    return found
 
 
-_MUTATING_SHELL = re.compile(
-    r"(?:^|[;&|]\s*)(?:sudo\s+)?(?:cp|mv|rm|mkdir|touch|install|tee|"
-    r"copy|move|del|erase|md|rd|rmdir|set-content|add-content|out-file|"
-    r"new-item|remove-item|move-item|copy-item|rename-item)\b",
-    re.IGNORECASE,
-)
-_DESTRUCTIVE_SHELL = re.compile(
-    r"(?:^|[;&|]\s*)(?:sudo\s+)?(?:rm|del|erase|rd|rmdir|remove-item)\b",
-    re.IGNORECASE,
-)
-_CMD_SWITCH_VERBS = frozenset(
-    {"copy", "move", "del", "erase", "md", "rd", "rmdir", "mkdir", "xcopy", "robocopy"}
-)
-# Inspection commands that change nothing: the only ones that run without
-# asking in a folder outside the workspace. A single command, no chaining or
-# redirection (checked separately), and git only with its read verbs.
-_INSPECTION_SHELL = re.compile(
-    r"^\s*(?:ls|dir|pwd|cat|type|head|tail|wc|stat|file|tree|where|which|"
-    r"rg|grep|findstr|get-childitem|get-content|get-item|get-location|"
-    r"resolve-path|test-path|"
-    r"git\s+(?:status|log|diff|show|branch|rev-parse|remote|ls-files|blame)"
-    r")\b(?:\s|$)",
-    re.IGNORECASE,
-)
-_CHAINING = re.compile(r"[;&|`]|\$\(|>")
-_REDIRECT_TARGET = re.compile(r"(?<!>)>>?\s*(?:\"([^\"]+)\"|'([^']+)'|([^\s;&|]+))")
-_PATH_TOKEN = re.compile(r"(?:\"([^\"]+)\"|'([^']+)'|([^\s;&|]+))")
-
-
-# Copying reads its sources and writes only its destination; moving changes
-# both, so `move`/`mv` keep every path (plan 0.4.0 v2, V2-2).
+# Commands that write the paths they name, with their aliases in each shell.
 _COPY_VERBS = frozenset({"cp", "copy", "xcopy", "robocopy", "copy-item", "cpi"})
+_DELETE_VERBS = frozenset({"rm", "del", "erase", "rd", "rmdir", "remove-item", "ri"})
+_WRITE_VERBS = (
+    _COPY_VERBS
+    | _DELETE_VERBS
+    | frozenset({"mv", "move", "move-item", "mi", "ren", "rename", "rename-item", "rni"})
+    | frozenset({"mkdir", "md", "new-item", "ni", "touch", "install", "tee", "tee-object"})
+    | frozenset({"set-content", "add-content", "ac", "out-file"})
+)
+# Of those, the ones that are given what they write too, and the options (or
+# how they begin) that take something else than a path.
+_CONTENT_VERBS = frozenset({"set-content", "add-content", "ac", "out-file", "new-item", "ni"})
+_NO_PATHS = (
+    " credential delimiter encoding erroraction exclude filter include inputobject itemtype name"
+    " stream target type value width"
+)
+# PowerShell takes `-Path:C:\x` too.
+_JOINED_VALUE = re.compile(r"(-[A-Za-z]+):(.+)", re.DOTALL)
+# cmd.exe verbs take /switches (move /y, del /q, robocopy /mir): not paths.
+_CMD_SWITCHES = {
+    **dict.fromkeys(
+        ("copy", "move", "ren", "rename", "del", "erase", "md", "rd", "rmdir", "mkdir"),
+        re.compile(r"/[A-Za-z?]{1,2}"),
+    ),
+    **dict.fromkeys(("xcopy", "robocopy"), re.compile(r"/[A-Za-z?]+(?::.*)?")),
+}
+
+
+def _paths(command: Command) -> tuple[list[str], list[str]]:
+    """The paths that one of the commands above changes, and the others."""
+    program, given = command.program, list(command.given)
+    # `/x` is a path for a POSIX shell, and never one for cmd's own verbs.
+    switch = _CMD_SWITCHES.get(program) if command.shell != "sh" else None
+    if switch is not None and command.shell == "cmd":
+        switch = re.compile(r"/.*", re.DOTALL)
+    elif command.shell not in ("sh", "cmd"):
+        joined = (_JOINED_VALUE.fullmatch(token) for token in given)
+        given = [
+            part
+            for token, found in zip(given, joined, strict=True)
+            for part in (found.groups() if found else (token,))
+        ]
+    if program in _CONTENT_VERBS:
+        return _content_paths(program, given), []
+    arguments = [
+        token
+        for token in given
+        if not token.startswith("-") and not (switch and switch.fullmatch(token))
+    ]
+    if program not in _COPY_VERBS:
+        return arguments, []
+    if program == "robocopy" and any(token.lower() == "/l" for token in given):
+        return [], arguments  # it only lists them
+    if command.shell == "powershell" and program in ("cp", "copy", "cpi"):
+        program = "copy-item"
+    written = _copy_destination(program, given, arguments)
+    return written, [token for token in arguments if token not in written]
+
+
+def _content_paths(program: str, given: list[str]) -> list[str]:
+    """`Set-Content path text`: the text is no path."""
+    named: list[str] = []
+    others: list[str] = []
+    option, has_text = "", False
+    for token in given:
+        if re.match(r"-[A-Za-z]", token):
+            option = token[1:].lower()
+            continue
+        if option and f" {option}" in _NO_PATHS:
+            has_text = has_text or option[0] in "iv"
+        elif option in ("path", "literalpath", "filepath"):
+            named.append(token)
+        else:
+            others.append(token)
+        option = ""
+    if program not in ("new-item", "ni") and not has_text and len(named) + len(others) > 1:
+        others = others[:-1]
+    return named + others
 
 
 def _copy_destination(verb: str, raw: list[str], positional: list[str]) -> list[str]:
     """The path a copy writes: `-Destination`/`-t` when named, robocopy's
-    second argument, else the last one."""
+    second argument, else the last one. Its sources are only read; moving
+    changes both, so `move`/`mv` keep every path (plan 0.4.0 v2, V2-2)."""
     for index, token in enumerate(raw):
         lowered = token.lower()
-        if lowered in ("-destination", "-t", "--target-directory") and index + 1 < len(raw):
+        if (
+            lowered in ("-t", "--target-directory") or re.fullmatch(r"-des\w*", lowered)
+        ) and index + 1 < len(raw):
             return [raw[index + 1]]
         if lowered.startswith("--target-directory="):
             return [token.split("=", 1)[1]]
     if verb == "robocopy":
         return positional[1:2]
-    if verb in ("copy-item", "cpi") and len(positional) >= 2:
-        return [positional[1]]
+    if verb in ("copy-item", "cpi") and (written := _second_argument(raw)):
+        return written
     return positional[-1:]
+
+
+def _second_argument(given: list[str]) -> list[str]:
+    """What `Copy-Item a, b c` is given after its sources, which are one."""
+    found: list[str] = []
+    option = ""
+    for token in given:
+        if re.match(r"-[A-Za-z]", token):
+            option = token[1:].lower()
+            continue
+        if not isinstance(token, ListItem) and not (option and f" {option}" in _NO_PATHS):
+            found.append(token)
+        option = ""
+    return found[1:2]
 
 
 def _local_part(command: str) -> str:
@@ -500,60 +892,41 @@ def _local_part(command: str) -> str:
     return match.group(0) if match else command
 
 
-# Git verbs that only read the repository, for read-only sessions. No
-# `branch`/`remote` (they also create), nothing that writes a file
-# (`--output`) or runs a configured external program (`--ext-diff`,
-# `--textconv`), one command without chaining or redirection.
-_GIT_READ = re.compile(
-    r"^\s*git\s+(?:status|log|diff|show|rev-parse|ls-files|blame|shortlog)(?:\s|$)",
-    re.IGNORECASE,
-)
-_GIT_READ_UNSAFE = re.compile(r"--(?:output|ext-diff|textconv)", re.IGNORECASE)
-
-
-def _git_reads_only(command: str) -> bool:
+def _is_inspection(command: str, shell: str | None = None) -> bool:
+    """It changes nothing, so it runs without asking also in a folder outside
+    the workspace."""
+    lists = {("git", "branch"), ("git", "remote")}
+    line = _read(command, shell)
     return (
-        bool(_GIT_READ.match(command))
-        and not _CHAINING.search(command)
-        and not _GIT_READ_UNSAFE.search(command)
+        line.plain
+        and not line.outputs
+        and bool(line.commands)
+        and all(
+            is_reader(each.words)
+            or (each.words[:2] in lists and all(word.startswith("-") for word in each.words[2:]))
+            for each in line.commands
+        )
     )
 
 
-def _is_inspection(command: str) -> bool:
-    command = _local_part(command)
-    return bool(_INSPECTION_SHELL.match(command)) and not _CHAINING.search(command)
-
-
-_DELETE_VERBS = frozenset({"rm", "del", "erase", "rd", "rmdir", "remove-item", "ri"})
 # rm's own one-letter options: `-rf`, `-fr`, `-Rv` are clusters of them, while
 # a PowerShell parameter (`-Force`) is a word.
 _RM_FLAGS = frozenset("rRfivdI")
 
 
-def _recursive_delete(command: str) -> bool:
+def _takes_the_folder(options: Sequence[str]) -> bool:
     """A delete that takes a whole folder with it: `rm -r`, `rmdir /s`,
     `rd /s`, `del /s`, `Remove-Item -Recurse` (and its `rm`/`ri` aliases)."""
-    try:
-        segments = _segments(_local_part(command or ""))
-    except ValueError:
-        return bool(_DESTRUCTIVE_SHELL.search(command or "")) and bool(
-            re.search(r"\s(?:-[a-z]*r[a-z]*|--recursive|/s|-rec\w*)(?:\s|$)", command or "", re.I)
-        )
-    for tokens in segments:
-        while tokens and _program(tokens[0]) in {"sudo", "env", "nohup", "time"}:
-            tokens = tokens[1:]
-        if not tokens or _program(tokens[0]) not in _DELETE_VERBS:
-            continue
-        for token in tokens[1:]:
-            lowered = token.lower()
-            if lowered in ("/s", "--recursive", "-r") or lowered.startswith("-rec"):
-                return True
-            if (
-                re.fullmatch(r"-[A-Za-z]{2,5}", token)
-                and set(token[1:]) <= _RM_FLAGS
-                and set(token[1:]) & {"r", "R"}
-            ):
-                return True
+    for token in options:
+        lowered = token.lower()
+        if lowered in ("/s", "--recursive", "-r") or lowered.startswith("-rec"):
+            return True
+        if (
+            re.fullmatch(r"-[A-Za-z]{2,5}", token)
+            and set(token[1:]) <= _RM_FLAGS
+            and set(token[1:]) & {"r", "R"}
+        ):
+            return True
     return False
 
 
@@ -564,45 +937,57 @@ _PACKAGE_MANAGERS = frozenset({"npm", "yarn", "pnpm"})
 _BUILD_TOOLS = frozenset({"mvn", "mvnw", "gradle", "gradlew"})
 
 
-def detect_test_runner(command: str) -> str | None:
+# Options of theirs that name another program to run.
+_RUNS_WITH = re.compile(r"--?[\w.-]*(?:command|exec|launcher|runner|shell|tool)")
+
+
+def detect_test_runner(command: str, shell: str | None = None) -> str | None:
     """The test runner a single, unchained command runs (`pytest`,
     `npm test`, `cargo test`...), or None."""
-    text = re.sub(r"\s+2>&1\s*$", "", (command or "").strip())
-    if not text or _CHAINING.search(text):
+    line = read_line(command, shell)
+    # Read by several shells it is one command all the same, but for its `\`.
+    said = {tuple(word.replace("\\", "") for word in each.words) for each in line.commands}
+    if not line.plain or line.outputs or len(said) != 1:
         return None
-    try:
-        segments = _segments(text)
-    except ValueError:
+    return next(filter(None, map(_test_runner, line.commands)), None)
+
+
+def _test_runner(command: Command) -> str | None:
+    if not all(map(ASSIGNMENT.match, command.words[: command.at])):
+        return None  # only FOO=1 pytest
+    program, rest = command.program, [token.lower() for token in command.given]
+    asked = [token for token in rest if not token.startswith("-")]
+    if any(map(_RUNS_WITH.match, rest)) or (program == "cargo" and "--config" in " ".join(rest)):
         return None
-    if len(segments) != 1:
-        return None
-    tokens = segments[0]
-    while tokens and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tokens[0]):
-        tokens = tokens[1:]  # FOO=1 pytest
-    if not tokens:
-        return None
-    program, rest = _program(tokens[0]), [token.lower() for token in tokens[1:]]
-    words = [token for token in rest if not token.startswith("-")]
     runner = None
     if program in _PYTHONS:
-        if "-m" in rest and rest.index("-m") + 1 < len(rest):
-            runner = "pytest" if rest[rest.index("-m") + 1] == "pytest" else None
-    elif program == "pytest" or (program == "uv" and words[:2] == ["run", "pytest"]):
+        runner = "pytest" if _python_module(command.given) == "pytest" else None
+    elif program == "pytest" or (program == "uv" and asked[:2] == ["run", "pytest"]):
         runner = "pytest"
-    elif program in _PACKAGE_MANAGERS and (words[:1] == ["test"] or words[:2] == ["run", "test"]):
+    elif program in _PACKAGE_MANAGERS and (asked[:1] == ["test"] or asked[:2] == ["run", "test"]):
         runner = f"{program} test"
-    elif (program == "npx" and words[:2] == ["vitest", "run"]) or (
-        program == "vitest" and words[:1] == ["run"]
+    elif (program == "npx" and asked[:2] == ["vitest", "run"]) or (
+        program == "vitest" and asked[:1] == ["run"]
     ):
         runner = "vitest"
-    elif program in {"cargo", "go", "dotnet"} and words[:1] == ["test"]:
+    elif program in {"cargo", "go", "dotnet"} and asked[:1] == ["test"]:
         runner = f"{program} test"
-    elif program in _BUILD_TOOLS and words[:1] == ["test"]:
+    elif program in _BUILD_TOOLS and asked[:1] == ["test"]:
         runner = f"{program.removesuffix('w')} test"
     # pytest deletes the folder given as --basetemp: that run is asked alone.
     if runner == "pytest" and any(token.startswith("--basetemp") for token in rest):
         return None
     return runner
+
+
+def _python_module(given: Sequence[str]) -> str:
+    """The module `python -X utf8 -m pytest` runs; none for a script or `-c`."""
+    at = 0
+    while at < len(given) and given[at].startswith("-") and given[at][:2] not in ("-c", "-m"):
+        at += 2 if given[at] in ("-X", "-W") else 1
+    if given[at : at + 1] and given[at].startswith("-m"):
+        return given[at][2:] or "".join(given[at + 1 : at + 2])
+    return ""
 
 
 # ssh options that take a value (`ssh -p 22 -i key host cmd`): the host is the
@@ -620,83 +1005,77 @@ class RemoteAction:
     payload: str = ""  # what runs over there, for `exec`
 
 
-def _segments(command: str) -> list[list[str]]:
-    """The command's simple commands, split at `;`, `&&`, `||`, `|` and `&`,
-    with quotes respected (a quoted ssh payload stays one token)."""
-    import shlex
-
-    lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|")
-    lexer.whitespace_split = True
-    lexer.escape = ""  # Windows paths keep their backslashes
-    segments: list[list[str]] = [[]]
-    for token in lexer:
-        if token and set(token) <= set(";&|"):
-            segments.append([])
-        else:
-            segments[-1].append(token)
-    return [segment for segment in segments if segment]
-
-
-def _program(token: str) -> str:
-    name = re.split(r"[\\/]", token)[-1].lower()
-    return name[:-4] if name.endswith(".exe") else name
-
-
-def remote_actions(command: str) -> list[RemoteAction]:
+def remote_actions(command: str, shell: str | None = None) -> list[RemoteAction]:
     """What in `command` runs on, or copies to or from, another machine.
 
     The local analysis only sees `ssh host`: the payload runs over there and
     `scp` moves files between machines, so neither is a local command in the
-    workspace. A command that cannot be tokenized but names ssh, scp or rsync
-    still counts, with an unknown host.
+    workspace. A command that cannot be read but names ssh, scp or rsync still
+    counts, with an unknown host.
     """
-    try:
-        segments = _segments(command or "")
-    except ValueError:
+    if shell == REMOTE_SCRIPT:
+        start, _, script = command.partition("'")
+        return [RemoteAction("exec", start.removeprefix("ssh").strip() or "?", script)]
+    line = _all_it_may_run(command or "", shell)
+    if not line.closed:
         if re.search(r"(?:^|[\s;&|\\/])(?:ssh|scp|rsync)(?:\.exe)?\s", command or "", re.I):
             return [RemoteAction("exec", "?", command)]
         return []
-    found: list[RemoteAction] = []
-    for tokens in segments:
-        while tokens and _program(tokens[0]) in {"sudo", "env", "nohup", "time"}:
-            tokens = tokens[1:]
-        if not tokens:
-            continue
-        program = _program(tokens[0])
-        if program == "ssh":
-            host, index = None, 1
-            while index < len(tokens):
-                token = tokens[index]
-                if token == "--":
-                    index += 1
-                    break
-                if token.startswith("-") and len(token) > 1:
-                    if token[-1] in _SSH_VALUE_OPTIONS and len(token) == 2:
-                        index += 1  # its value is the next token
-                    index += 1
-                    continue
+    return list(filter(None, dict.fromkeys(map(_remote_action, line.commands))))
+
+
+def _payload(command: Command) -> str:
+    """What `ssh host ...` runs over there."""
+    action = _remote_action(command) if command.program == "ssh" else None
+    return action.payload if action is not None else ""
+
+
+def _remote_action(command: Command) -> RemoteAction | None:
+    program, given = command.program, command.given
+    if program == "ssh":
+        index = 0
+        while index < len(given):
+            token = given[index]
+            if token == "--":
+                index += 1
                 break
-            if index < len(tokens):
-                host, payload = tokens[index], " ".join(tokens[index + 1 :])
-                found.append(RemoteAction("exec", host, payload))
-        elif program in {"scp", "rsync"}:
-            paths = [token for token in tokens[1:] if not token.startswith("-")]
-            if not paths:
+            if token.startswith("-") and len(token) > 1:
+                if token[-1] in _SSH_VALUE_OPTIONS and len(token) == 2:
+                    index += 1  # its value is the next token
+                index += 1
                 continue
-            target = paths[-1]
-            if _REMOTE_PATH.match(target) and not re.match(r"^[A-Za-z]:[\\/]", target):
-                found.append(RemoteAction("send", target.split(":", 1)[0]))
-            elif any(
-                _REMOTE_PATH.match(p) and not re.match(r"^[A-Za-z]:[\\/]", p) for p in paths[:-1]
-            ):
-                source = next(p for p in paths[:-1] if _REMOTE_PATH.match(p))
-                found.append(RemoteAction("fetch", source.split(":", 1)[0]))
-    return found
+            break
+        if index < len(given):
+            payload = " ".join(given[index + 1 :])
+            if command.reads:  # `ssh host <<EOF`: what it reads goes there too
+                end = "WHAT IT READS"
+                said = (text.rstrip("\n") for text in command.reads)
+                payload = "\n".join([f"{payload or 'sh'} <<'{end}'", *said, end])
+            return RemoteAction("exec", given[index], payload)
+    elif program in {"scp", "rsync"}:
+        paths = [token for token in given if not token.startswith("-")]
+        if not paths:
+            return None
+        target = paths[-1]
+        if _REMOTE_PATH.match(target) and not re.match(r"^[A-Za-z]:[\\/]", target):
+            return RemoteAction("send", target.split(":", 1)[0])
+        for source in paths[:-1]:
+            if _REMOTE_PATH.match(source) and not re.match(r"^[A-Za-z]:[\\/]", source):
+                return RemoteAction("fetch", source.split(":", 1)[0])
+    return None
 
 
 _HOME_PREFIX = re.compile(
     r"^(?:~|\$HOME|\$\{HOME\}|\$env:USERPROFILE|%USERPROFILE%)(?=[\\/]|$)", re.I
 )
+
+
+#: A write target the shell expands into something the classifier cannot read:
+#: a variable, a command or an expression can name any folder.
+_UNREADABLE_TARGET = re.compile(r"[$`]|%[^%\s]+%")
+
+#: A pattern (`a|b`) or a script, not the name of a file.
+_SCRIPT_TEXT = re.compile(r"[|\n]")
 
 
 def _home_expanded(value: str, scope: SessionScope) -> str:
@@ -708,62 +1087,104 @@ def _home_expanded(value: str, scope: SessionScope) -> str:
     return str(home) + value[match.end() :]
 
 
+# No system opens a longer path.
+_LONGEST_PATH = 4096
+
+
+def _leads_to(path: Path, places: Sequence[Path] = ()) -> tuple[Path, bool]:
+    """Where a path leads, and whether the disk said so: a text too long to be
+    a path is not worth asking about each folder in it."""
+    if os.name == "nt":  # which takes `.` and `..` out before it looks
+        path = Path(os.path.abspath(path))
+        # Another machine, unless one of these `places` is there: Windows would
+        # go out to look for it, and `taskkill //PID 1` looks like one.
+        share = path.drive.lower()
+        machine = share[:2] == "\\\\" and share[2:3] not in ("?", ".")
+        if machine and all(share != each.drive.lower() for each in places):
+            return path, True
+    if len(str(path)) > _LONGEST_PATH:
+        return Path(os.path.abspath(path)), False
+    return path.resolve(), True
+
+
 def classify_shell_risk(command: str, scope: SessionScope) -> ShellRisk:
     """Recognise obvious filesystem mutation targets across common shells."""
 
-    command = _local_part(command)
-    remote = classify_git_remote(command)
-    mutation = bool(_MUTATING_SHELL.search(command) or _REDIRECT_TARGET.search(command))
-    destructive = bool(_DESTRUCTIVE_SHELL.search(command))
-    candidates: list[str] = []
-    reads: list[str] = []
-    for match in _REDIRECT_TARGET.finditer(command):
-        candidates.append(next(value for value in match.groups() if value is not None))
-    if mutation:
-        for segment in re.split(r"[;&|]+", command):
-            if not _MUTATING_SHELL.search(segment):
-                continue
-            tokens = [
-                next(value for value in match.groups() if value is not None)
-                for match in _PATH_TOKEN.finditer(segment)
-            ]
-            # cmd.exe verbs take /switches (move /y, del /q): not paths.
-            cmd_verb = bool(tokens) and tokens[0].lower() in _CMD_SWITCH_VERBS
-            arguments = [
-                token
-                for token in tokens[1:]
-                if not token.startswith("-")
-                and not (cmd_verb and re.fullmatch(r"/[A-Za-z?]{1,2}", token))
-            ]
-            verb = _program(tokens[0]) if tokens else ""
-            if verb in _COPY_VERBS:
-                written = _copy_destination(verb, tokens[1:], arguments)
-                # The sources are only read: still checked for secrets and
-                # private data, never counted as writes outside.
-                reads.extend(token for token in arguments if token not in written)
-                arguments = written
-            candidates.extend(arguments)
+    shell = scope.command_shell
+    remote = classify_git_remote(command, shell)
+    # Each command of the line: `a && cp x C:\out`, a second line, what a
+    # shell or a program that may run it is given. Never what is only text in
+    # it, nor what runs on another machine.
+    line = CommandLine() if shell == REMOTE_SCRIPT else _all_it_may_run(command or "", shell)
+    mutation = bool(line.outputs)
+    destructive = recursive = False
+    # In order, each once: what it writes, and what it only reads.
+    candidates = dict.fromkeys(line.outputs)
+    reads = dict.fromkeys(line.inputs)
+    deleted: set[str] = set()
+    for each in line.commands:
+        if each.program not in _WRITE_VERBS:
+            continue
+        mutation = True
+        # The sources of a copy are only read: still checked for secrets and
+        # private data, never counted as writes outside.
+        written, others = _paths(each)
+        reads.update(dict.fromkeys(others))
+        if each.program in _DELETE_VERBS:
+            destructive = True
+            recursive = recursive or _takes_the_folder(each.given)
+            deleted.update(written)
+        candidates.update(dict.fromkeys(written))
     # What every command reads is checked for secrets too: `cat ~/.ssh/id_rsa`
     # or `type %USERPROFILE%\.ssh\id_rsa` read a key without writing anything,
     # and only the paths of writing commands were looked at (found with the
-    # read-only classifier, audit 2026-11 D1).
-    for segment in re.split(r"[;&|]+", command):
-        tokens = [
-            next(value for value in match.groups() if value is not None)
-            for match in _PATH_TOKEN.finditer(segment)
-        ]
-        reads.extend(
-            token
-            for token in tokens[1:]
-            if not token.startswith("-") and token not in candidates and token not in reads
-        )
+    # read-only classifier, audit 2026-11 D1). In the whole text, a script
+    # that another program is given included.
+    pieces = [words(piece)[1:] for piece in re.split(r"[;&|]+", _local_part(command or ""))]
+    # And as each command here is given them: a word with a bar or more than
+    # one line is a pattern or a script, not a path.
+    pieces += [
+        [word for word in each.words[each.at + 1 :] if not _SCRIPT_TEXT.search(word)]
+        for each in line.commands
+        if each.program != "ssh"
+    ]
+    # And what its variables hold: `cat "$KEY"`.
+    pieces += [words(each.partition("=")[2]) for each in scope.command_env]
+    for piece in pieces:
+        reads.update(dict.fromkeys(token for token in piece if not token.startswith("-")))
+    if shell is None and os.sep == "\\":
+        # A POSIX shell takes `C:\x` for `C:x`: that is no other path.
+        for path in [path for path in candidates if "\\" in path]:
+            candidates.pop(path.replace("\\", ""), None)
     external: list[str] = []
+    external_deletes: list[str] = []
+    folders: list[str] = []
+    unbound = False
+    grant_home = scope.user_home if scope.user_home is not None else Path.home()
+    root = scope.root.resolve() if scope.root is not None else None
+    home = scope.user_home.resolve() if scope.user_home is not None else None
+    if root is not None and root == home:
+        root = None  # a chat opened at $HOME has no implicit workspace
+    # Where it may write, and what it may not touch.
+    allowed = [each for extra in scope.extra_roots if (each := extra.resolve()) != home]
+    allowed += [root] if root is not None else []
+    hidden = [each.resolve() for each in scope.private_roots]
+    base = scope.cwd
+    if scope.command_cwd is not None:
+        base = scope.command_cwd  # relative paths are relative to where it runs
+    elif scope.root is not None and scope.kind == "PROJECT":
+        base = scope.root
     sensitive = False
     private = False
-    for raw, writes in [(item, True) for item in candidates] + [(item, False) for item in reads]:
+    for raw, writes in [
+        *((item, True) for item in candidates),
+        *((item, False) for item in reads if item not in candidates),
+    ]:
         value = _home_expanded(raw.strip().rstrip(",)"), scope)
-        if not value or value in {"-", "/dev/null"} or value.upper() in {"NUL", "NUL:"}:
+        if value in ("", "-") or NOT_A_FILE.fullmatch(value):
             continue
+        if writes and _UNREADABLE_TARGET.search(value):
+            unbound = True
         if value.startswith("~"):
             value = str(Path(value).expanduser())
         looks_path = (
@@ -775,40 +1196,35 @@ def classify_shell_risk(command: str, scope: SessionScope) -> ShellRisk:
         if not looks_path:
             continue
         try:
-            if scope.command_cwd is not None:
-                base = scope.command_cwd  # relative paths are relative to where it runs
-            elif scope.root is not None and scope.kind == "PROJECT":
-                base = scope.root
-            else:
-                base = scope.cwd
-            candidate = Path(value)
-            resolved = (base / candidate if not candidate.is_absolute() else candidate).resolve()
+            resolved, known = _leads_to(base / value, (*allowed, *hidden))
         except (OSError, RuntimeError, ValueError):
             continue
         sensitive = sensitive or is_system_secret(resolved)
-        private = private or _inside_any(resolved, scope.private_roots)
-        if not writes:
-            continue
-        root = scope.root.resolve() if scope.root is not None else None
-        home = scope.user_home.resolve() if scope.user_home is not None else None
-        if root is not None and root == home:
-            root = None  # a chat opened at $HOME has no implicit workspace
-        inside_extra = any(
-            resolved == extra.resolve() or extra.resolve() in resolved.parents
-            for extra in scope.extra_roots
-            if home is None or extra.resolve() != home
-        )
-        if not inside_extra and (
-            root is None or not (resolved == root or root in resolved.parents)
-        ):
+        private = private or any(resolved.is_relative_to(each) for each in hidden)
+        if writes and not (known and any(resolved.is_relative_to(each) for each in allowed)):
             rendered = str(resolved)
             if rendered not in external:
                 external.append(rendered)
+            if raw in deleted and rendered not in external_deletes:
+                external_deletes.append(rendered)
+            try:
+                directory = value.endswith(("/", "\\")) or resolved.is_dir()
+            except OSError:
+                directory = False
+            folder = grant_folder(resolved, directory, grant_home) if known else None
+            if folder is None:
+                unbound = True
+            elif str(folder) not in folders:
+                folders.append(str(folder))
     return ShellRisk(
         local_mutation=mutation,
         external_path_targets=tuple(external),
+        external_deletes=tuple(external_deletes),
+        write_folders=tuple(sorted(folders)),
+        unbound_writes=unbound,
         remote_git_mutation=remote is not None,
         destructive=destructive,
+        recursive_delete=recursive,
         sensitive_target=sensitive,
         private_target=private,
         confidence="high" if mutation and candidates else "low",
@@ -873,25 +1289,24 @@ class PolicyEngine:
             return guarded
         read_only = scope.profile is PermissionProfile.READ_ONLY
         if read_only and capability == CAPABILITY_SHELL:
-            # Git's own read verbs in the workspace change nothing: a review
-            # with subagents asked the owner 12 times for `git status` and the
-            # like (owner's demo, 2026-11-02).
-            if _git_reads_only(command or "") and self._command_cwd_outside(scope) is None:
-                return self._allow(
-                    capability, "read-only: git only reads", risk, risk_class, command
-                )
             # Listing, reading, searching and counting, chained or piped, in
-            # any shell (audit 2026-11 D1: 12 of 16 approvals of a review were
-            # `dir`, `type`, `rg`...). It fails toward asking, and a secret,
-            # the Engine's own files or another folder are still asked.
-            if reads_only(command or "") and self._command_cwd_outside(scope) is None:
+            # any shell, git's own read verbs included (audit 2026-11 D1: 12 of
+            # 16 approvals of a review were `dir`, `type`, `rg`, and another
+            # one asked 12 times for `git status`). It fails toward asking, and
+            # a secret, the Engine's own files or another folder are still
+            # asked.
+            if (
+                reads_only(command or "", scope.command_shell)
+                and not scope.command_env
+                and self._command_cwd_outside(scope) is None
+            ):
                 shell_risk = classify_shell_risk(command or "", scope)
                 if not (
                     shell_risk.sensitive_target
                     or shell_risk.private_target
                     or shell_risk.local_mutation
                     or shell_risk.destructive
-                    or remote_actions(command or "")
+                    or remote_actions(command or "", scope.command_shell)
                 ):
                     return self._allow(
                         capability,
@@ -912,10 +1327,12 @@ class PolicyEngine:
                 risk_class=risk_class,
                 target=target,
             )
-            hard = usual.action is PolicyAction.DENY or (
-                usual.action is PolicyAction.ASK and not usual.reusable
-            )
-            runner = detect_test_runner(command or "")
+            if usual.action is PolicyAction.DENY:
+                # The catastrophic list and private restoration data are
+                # refused in every mode: read-only never offers them.
+                return usual
+            hard = usual.action is PolicyAction.ASK and not usual.reusable
+            runner = detect_test_runner(command or "", scope.command_shell)
             if (
                 runner is not None
                 and usual.action is PolicyAction.ALLOW
@@ -1223,6 +1640,7 @@ class PolicyEngine:
         rule_id="default",
         choices=CHOICES_LASTING,
         binding_mode="capability",
+        grant_target=None,
     ) -> PolicyDecision:
         return PolicyDecision(
             action=PolicyAction.ASK,
@@ -1235,6 +1653,7 @@ class PolicyEngine:
             reusable=choices is not CHOICES_HARD,
             choices=choices,
             binding_mode=binding_mode,
+            grant_target=grant_target,
         )
 
     def _hard(
@@ -1337,7 +1756,7 @@ class PolicyEngine:
         send data out after external content from another source asks for
         this session at most, whatever the setting.
         """
-        name = f"{facts.server}/{facts.tool}"
+        name = facts.name
         by = "for this tool" if facts.decision_source == "tool" else "for this server"
         if facts.decision == DECISION_DENY:
             return self._deny(
@@ -1618,6 +2037,8 @@ class PolicyEngine:
             risk=risk,
             risk_class=risk_class,
             rule_id="write_outside_root",
+            # Its folder, or the file itself in a folder as wide as home.
+            grant_target=str(grant_folder(resolved, False, self._home(scope))),
         )
 
     # -- shell ---------------------------------------------------------------
@@ -1629,7 +2050,8 @@ class PolicyEngine:
         risk: str,
         risk_class: str,
     ) -> PolicyDecision:
-        why = catastrophic(command or "")
+        shell = scope.command_shell
+        why = catastrophic(command or "", shell)
         if why is not None:
             return self._deny(
                 CAPABILITY_SHELL,
@@ -1639,8 +2061,11 @@ class PolicyEngine:
                 risk_class="local-destructive",
                 rule_id="catastrophic",
             )
-        remote = classify_git_remote(command or "")
-        if remote == "force":
+        remote = classify_git_remote(command or "", shell)
+        machines = remote_actions(command or "", shell)
+        if remote == "force" or any(
+            classify_git_remote(action.payload) == "force" for action in machines
+        ):
             return self._hard(
                 scope,
                 CAPABILITY_SHELL,
@@ -1674,24 +2099,14 @@ class PolicyEngine:
             return self._deny(
                 CAPABILITY_SHELL, "read-only profile cannot execute commands", target=command
             )
-        machines = remote_actions(command or "")
         if machines:
             # What runs on another machine is not a local command in the
             # workspace (V2-7): the local analysis only saw `ssh host`.
             hosts = ", ".join(dict.fromkeys(action.host for action in machines))
-            for action in machines:
-                why = catastrophic(action.payload) if action.payload else None
-                if why is not None:
-                    return self._deny(
-                        CAPABILITY_SHELL,
-                        f"on the catastrophic list on {action.host}: the command {why}",
-                        target=command,
-                        risk="critical",
-                        risk_class="remote-destructive",
-                        rule_id="catastrophic",
-                    )
             if any(
-                action.payload and _DESTRUCTIVE_SHELL.search(action.payload) for action in machines
+                each.program in _DELETE_VERBS
+                for action in machines
+                for each in read_line(action.payload).commands
             ):
                 return self._hard(
                     scope,
@@ -1727,11 +2142,11 @@ class PolicyEngine:
                     risk_class="communication",
                     rule_id="shell_send",
                 )
-        if shell_risk.destructive and shell_risk.external_path_targets:
+        if shell_risk.external_deletes:
             return self._hard(
                 scope,
                 CAPABILITY_SHELL,
-                "deletes outside the project: " + ", ".join(shell_risk.external_path_targets[:3]),
+                "deletes outside the project: " + ", ".join(shell_risk.external_deletes[:3]),
                 target=command,
                 rule_id="delete_outside_root",
                 risk_class="local-destructive",
@@ -1759,29 +2174,49 @@ class PolicyEngine:
             )
         if scope.profile is PermissionProfile.FULL_ACCESS:
             return self._allow(CAPABILITY_SHELL, "full-access: local command", risk, risk_class)
+        # A folder and everything in it: never covered by what the owner
+        # allowed for another command, wherever that one writes or runs.
+        recursive = shell_risk.recursive_delete
+        choices = CHOICES_SESSION if recursive else CHOICES_LASTING
         if shell_risk.local_mutation and shell_risk.external_path_targets:
             return self._ask(
                 CAPABILITY_SHELL,
                 "command writes outside the workspace: "
-                + ", ".join(shell_risk.external_path_targets[:3]),
+                + ", ".join(shell_risk.external_path_targets[:3])
+                + (", and deletes a folder and everything in it" if recursive else ""),
                 target=command,
-                risk=risk,
-                risk_class=risk_class,
+                risk="high" if recursive else risk,
+                risk_class="local-destructive" if recursive else risk_class,
                 rule_id="shell_external_mutation",
+                choices=choices,
+                **self._shell_binding(
+                    scope,
+                    command,
+                    shell_risk.write_folders,
+                    recursive or shell_risk.unbound_writes,
+                ),
             )
         outside = self._command_cwd_outside(scope)
-        if outside is not None and not _is_inspection(command or ""):
+        if outside is not None and (scope.command_env or not _is_inspection(command or "", shell)):
             # Runs in another folder: `npm install`, `git commit`, a build...
             # change things there without any path token to check.
+            folder = grant_folder(Path(outside), True, self._home(scope))
             return self._ask(
                 CAPABILITY_SHELL,
                 f"command runs outside the workspace (in {outside})",
                 target=command,
-                risk=risk,
-                risk_class=risk_class,
+                risk="high" if recursive else risk,
+                risk_class="local-destructive" if recursive else risk_class,
                 rule_id="shell_cwd_outside",
+                choices=choices,
+                **self._shell_binding(
+                    scope,
+                    command,
+                    (str(folder),) if folder is not None else (),
+                    folder is None or recursive or shell_risk.unbound_writes,
+                ),
             )
-        if shell_risk.destructive and _recursive_delete(command or ""):
+        if recursive:
             # A folder and everything in it, inside the project: asked in
             # project mode (full access does not ask). The session answer
             # holds for this exact command only.
@@ -1877,6 +2312,27 @@ class PolicyEngine:
         base = scope.root if scope.root is not None and scope.kind == "PROJECT" else scope.cwd
         candidate = Path(path)
         return (base / candidate if not candidate.is_absolute() else candidate).resolve()
+
+    @staticmethod
+    def _home(scope: SessionScope) -> Path:
+        return scope.user_home if scope.user_home is not None else Path.home()
+
+    @staticmethod
+    def _shell_binding(
+        scope: SessionScope, command: str | None, folders: tuple[str, ...], unbound: bool
+    ) -> dict[str, Any]:
+        """What a grant of a command that writes or runs outside covers: the
+        folders, or exactly this command in its folder when one of them cannot
+        be read or would be as wide as home."""
+        if unbound or not folders:
+            cwd = scope.command_cwd if scope.command_cwd is not None else scope.cwd
+            try:
+                where = str(Path(cwd).resolve()) if cwd is not None else ""
+            except (OSError, RuntimeError, ValueError):
+                where = str(cwd)
+            exact = exact_binding(where, "\n".join((*scope.command_env, command or "")))
+            return {"binding_mode": "exact", "grant_target": exact}
+        return {"grant_target": "\n".join(folders)}
 
     def _command_cwd_outside(self, scope: SessionScope) -> str | None:
         """The command's own cwd when it lies outside the workspace, else None.

@@ -22,6 +22,8 @@ from typing import Any
 
 import httpx
 
+from rinari.shared.errors import RinariError
+
 #: The five operations the tools expose.
 OPERATIONS = ("generate", "edit", "variations", "upscale", "remove_background")
 SIZES = ("auto", "1024x1024", "1024x1536", "1536x1024")
@@ -37,13 +39,24 @@ REMOVE_BACKGROUND_PROMPT = (
 )
 
 
-class ImageConnectorError(RuntimeError):
-    """A connector failed; `code` is a ToolErrorCode value."""
+#: Estimates that cost the owner nothing more: a lost answer is asked for again.
+FREE = ("included", "local")
+#: The answers of whoever stands between Rinari and the service: it never said
+#: how the work ended.
+_LOST_BY_GATEWAY = frozenset({502, 504, 524})
 
-    def __init__(self, code: str, message: str, *, retryable: bool = False) -> None:
+
+class ImageConnectorError(RuntimeError):
+    """A connector failed; `code` is a ToolErrorCode value. `uncertain`: no one
+    said whether the image was made, and charged for (tools.outcome)."""
+
+    def __init__(
+        self, code: str, message: str, *, retryable: bool = False, uncertain: bool = False
+    ) -> None:
         super().__init__(message)
         self.code = code
-        self.retryable = retryable
+        self.retryable = retryable and not uncertain
+        self.uncertain = uncertain
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,6 +92,9 @@ class ImageBatch:
     #: is shown before running instead).
     cost_usd: float | None
     model: str
+    #: What was asked for and did not come, and why. What did come is kept: it
+    #: was paid for.
+    missing: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,6 +140,66 @@ class ImageConnector:
             return self.client_factory()
         return httpx.Client(timeout=timeout)
 
+    def free(self, job: ImageJob) -> bool:
+        """Whether asking for it again costs the owner nothing more."""
+        return self.estimate(job).basis in FREE
+
+    def failure(self, job: ImageJob, exc: Exception) -> ImageConnectorError:
+        """A failed call, for the one who asked: an answer that was lost may
+        hide an image that was made, and charged for."""
+        if isinstance(exc, ImageConnectorError):
+            return exc
+        if isinstance(exc, RinariError):  # its own words: a sign-in, a missing key
+            return ImageConnectorError(
+                exc.machine_code, f"{self.label}: {exc.message}", retryable=exc.retryable
+            )
+        free = self.free(job)
+        if not isinstance(exc, httpx.HTTPError):
+            return ImageConnectorError(
+                "PROVIDER_ERROR",
+                f"{self.label}: its answer could not be read ({type(exc).__name__})",
+                uncertain=not free,
+            )
+        from rinari.http.client import IDEMPOTENT_METHODS, never_sent, transport_failure
+
+        if isinstance(exc, httpx.LocalProtocolError):
+            refused = transport_failure(exc, 0)
+            return ImageConnectorError(refused.code, f"{self.label}: {refused.message}")
+        method = _method(exc)
+        lost = method not in IDEMPOTENT_METHODS and not never_sent(exc, method)
+        kind = type(exc).__name__
+        return ImageConnectorError(
+            "TIMEOUT" if isinstance(exc, httpx.TimeoutException) else "NETWORK_ERROR",
+            f"{self.label} did not answer ({kind})"
+            if lost
+            else f"{self.label} could not be reached ({kind})",
+            retryable=True,
+            uncertain=lost and not free,
+        )
+
+    def _each(
+        self, job: ImageJob, one: Callable[[], list[ImageOutput]]
+    ) -> tuple[list[ImageOutput], str]:
+        """One call per image, for the services that make one at a time. Each
+        is paid for on its own: a later one that fails does not lose the rest."""
+        count = max(1, min(job.count, 4))
+        outputs: list[ImageOutput] = []
+        why = ""
+        for _ in range(count):
+            try:
+                outputs.extend(one())
+            except Exception as exc:
+                if not outputs:
+                    raise
+                failed = self.failure(job, exc)
+                why = f": {failed}"
+                if failed.uncertain:
+                    why += ". That one may have been made, and charged, anyway"
+                break
+        if not outputs or len(outputs) >= count:
+            return outputs, ""
+        return outputs, f"{len(outputs)} of the {count} images asked for came{why}"
+
 
 def effective_prompt(job: ImageJob) -> str:
     if job.operation == "variations":
@@ -133,7 +209,19 @@ def effective_prompt(job: ImageJob) -> str:
     return job.prompt
 
 
-def _http_error(response: httpx.Response, service: str) -> ImageConnectorError:
+def _method(source: httpx.Response | httpx.HTTPError) -> str:
+    """The method behind an answer or a failure: a POST, the one that makes
+    images, when it does not say."""
+    try:
+        return source.request.method.upper()
+    except RuntimeError:
+        return "POST"
+
+
+def _http_error(
+    response: httpx.Response, service: str, *, free: bool = False
+) -> ImageConnectorError:
+    """An answer of 400 or more. `free`: asking again costs nothing more."""
     detail = ""
     try:
         body = response.json()
@@ -157,7 +245,10 @@ def _http_error(response: httpx.Response, service: str) -> ImageConnectorError:
     if status == 400 and "safety" in str(detail).lower():
         return ImageConnectorError("POLICY_DENIED", f"{service} refused the request: {detail}")
     return ImageConnectorError(
-        "PROVIDER_ERROR", f"{service} answered {status}. {detail}".strip(), retryable=status >= 500
+        "PROVIDER_ERROR",
+        f"{service} answered {status}. {detail}".strip(),
+        retryable=status >= 500,
+        uncertain=status in _LOST_BY_GATEWAY and not free and _method(response) == "POST",
     )
 
 
@@ -361,22 +452,25 @@ class ChatGPTImagesConnector(ImageConnector):
                 "AUTH_REQUIRED", f"{self.label} has no signed-in subscription"
             )
         token = self.token()
-        outputs: list[ImageOutput] = []
         with self._client(300) as client:
             model = self._model(client, token)
             payload = self._payload(model, job)
-            # The hosted tool makes one image per call.
-            for _ in range(max(1, min(job.count, 4))):
+
+            def one() -> list[ImageOutput]:
+                nonlocal token
                 image, failed = self._one(client, token, payload)
                 if failed is not None and failed.status_code == 401 and self.refresh is not None:
                     token = self.refresh(token)
                     image, failed = self._one(client, token, payload)
                 if failed is not None:
-                    raise _http_error(failed, self.label)
+                    raise _http_error(failed, self.label, free=True)
                 if image is None:
                     raise ImageConnectorError("PROVIDER_ERROR", f"{self.label} returned no image")
-                outputs.append(image)
-        return ImageBatch(tuple(outputs), 0.0, model)
+                return [image]
+
+            # The hosted tool makes one image per call.
+            outputs, missing = self._each(job, one)
+        return ImageBatch(tuple(outputs), 0.0, model, missing)
 
     def check(self) -> dict[str, Any]:
         if self.token is None:

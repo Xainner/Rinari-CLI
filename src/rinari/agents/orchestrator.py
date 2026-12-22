@@ -38,6 +38,28 @@ _terminal_states = ("completed", "failed", "cancelled", "budget")
 _SUCCESS_STATES = ("completed",)
 
 
+#: How long a run stopped at its deadline gets to end. Most end at once, and
+#: say what they had done; one that does not is named without it.
+STOP_GRACE_S = 2.0
+_PAST_DEADLINE = "It ran past its deadline and was stopped: its part is not done."
+
+
+class Returned(str):
+    """What delegated work brought back, as the model reads it.
+
+    `delivered()` marks it read: call it once it is in the conversation the
+    model reads, never before (2026-12 review).
+    """
+
+    def __new__(cls, text: str, delivered: Callable[[], None]) -> Returned:
+        value = super().__new__(cls, text)
+        value._delivered = delivered
+        return value
+
+    def delivered(self) -> None:
+        self._delivered()
+
+
 class OrchestratorError(Exception):
     def __init__(self, code: str, message: str) -> None:
         super().__init__(message)
@@ -71,6 +93,11 @@ class AgentResult:
         return self.status in _SUCCESS_STATES
 
 
+def agent_session(session_id: str, agent_id: str) -> str:
+    """The id a subagent's own work goes by (its context, its browser, its files)."""
+    return f"{session_id}-{agent_id}"
+
+
 @dataclass
 class SubagentRunSpec:
     agent_id: str
@@ -89,6 +116,12 @@ class SubagentRunSpec:
     # Spawning turn's BudgetMeter for the hierarchical ledger (P0.10);
     # None keeps the legacy standalone meter.
     parent_budget: Any | None = None
+    # The turn that started it (TurnState): the agent works with its facts.
+    turn_state: Any | None = None
+
+    @property
+    def agent_session(self) -> str:
+        return agent_session(self.session_id, self.agent_id)
 
 
 class SubagentRunner(Protocol):
@@ -208,6 +241,8 @@ class AgentOrchestrator:
         self._project_root_value: Path | None = None
         self._collected_results: set[str] = set()
         self._announced: set[tuple[str, int]] = set()
+        # Runs already named to the model as stopped at their deadline.
+        self._named_late: set[tuple[str, int]] = set()
 
     def seed_nicknames(self, names) -> None:
         """Nicknames given in earlier turns of this conversation: never repeated (#73)."""
@@ -230,6 +265,7 @@ class AgentOrchestrator:
         depth: int = 1,
         timeout_s: float = 600.0,
         parent_budget: Any | None = None,
+        turn_state: Any | None = None,
     ) -> str:
         with self._lock:
             if self._spawned_total >= self.max_total:
@@ -269,6 +305,7 @@ class AgentOrchestrator:
             token=token,
             worktree=self._prepare_worktree(definition, agent_id, use_worktree),
             parent_budget=parent_budget,
+            turn_state=turn_state,
             nickname=nickname,
         )
         state = {
@@ -307,33 +344,80 @@ class AgentOrchestrator:
         with self._lock:
             return [self._status_dict(s) for s in self._agents.values()]
 
-    def collect_for_final(self, cancel: CancellationToken) -> str | None:
-        """Join delegated work before finalizing; keep user cancellation responsive."""
+    def collect_for_final(self, cancel: CancellationToken) -> Returned | None:
+        """Join delegated work before finalizing; keep user cancellation responsive.
+
+        Every run the model has not heard from: each finished one with its
+        report, and each one stopped at its deadline named as such, once, with
+        what it had done if it ends within `STOP_GRACE_S`. A stuck run used to
+        raise and lose the reports of the others, already marked delivered
+        (2026-12 review). Nothing is marked here: the text returned does it
+        (`Returned.delivered`) once the model has it.
+        """
         import json
         from dataclasses import asdict
 
-        collected = []
+        collected: list[dict] = []
+        reports: list[str] = []
+        late: list[tuple[str, int]] = []
         for item in self.list():
             agent_id = item["id"]
             if agent_id in self._collected_results:
                 continue
-            while True:
-                cancel.throw_if_cancelled()
-                try:
-                    result = self.wait(agent_id, timeout_s=0.1)
-                    break
-                except OrchestratorError as exc:
-                    if exc.code != "AGENT_NOT_TERMINAL":
-                        raise
-                    state = self._state(agent_id)
-                    if time.monotonic() - state["started_at"] > state["timeout_s"]:
-                        self.cancel(agent_id, reason="timeout")
-                        raise TimeoutError(
-                            "Subagent did not finish within its execution deadline"
-                        ) from exc
-            self._collected_results.add(agent_id)
-            collected.append({"agent_id": agent_id, **asdict(result)})
-        return json.dumps(collected, ensure_ascii=True) if collected else None
+            state = self._state(agent_id)
+            run = (agent_id, state.get("follow_ups", 0))
+            named = run in self._named_late
+            result, stopped = self._ended(state, cancel, grace_s=0 if named else STOP_GRACE_S)
+            if named and (result is None or result.status == "cancelled"):
+                continue  # already said; its end reaches the model as a one-line notice
+            if result is None:
+                late.append(run)
+                collected.append(
+                    {
+                        "agent_id": agent_id,
+                        "agent": state["agent"],
+                        "objective": state["objective"],
+                        "status": "timeout",
+                        "summary": _PAST_DEADLINE,
+                    }
+                )
+                continue
+            reports.append(agent_id)
+            entry = {"agent_id": agent_id, **asdict(result)}
+            if stopped and result.status == "cancelled":
+                entry["status"] = "timeout"
+                entry["summary"] = f"{_PAST_DEADLINE}\n{result.summary}".strip()
+            collected.append(entry)
+        if not collected:
+            return None
+
+        def delivered() -> None:
+            self._collected_results.update(reports)
+            self._named_late.update(late)
+
+        return Returned(json.dumps(collected, ensure_ascii=True), delivered)
+
+    def _ended(
+        self, state: dict, cancel: CancellationToken, *, grace_s: float
+    ) -> tuple[AgentResult | None, bool]:
+        """A run's result once it ends, and whether it was stopped here. One past
+        its deadline is stopped and gets `grace_s` to end; None if it has not."""
+        stopped_at = None
+        while True:
+            cancel.throw_if_cancelled()
+            try:
+                return self.wait(state["id"], timeout_s=0.1), stopped_at is not None
+            except OrchestratorError as exc:
+                if exc.code != "AGENT_NOT_TERMINAL":
+                    raise
+            now = time.monotonic()
+            if now - state["started_at"] <= state["timeout_s"]:
+                continue
+            if stopped_at is None:
+                stopped_at = now
+                self.cancel(state["id"], reason="timeout")
+            if now - stopped_at >= grace_s:
+                return None, True
 
     def completion_notices(self) -> list[str]:
         """One line per agent run that ended since the last call.
@@ -392,7 +476,7 @@ class AgentOrchestrator:
         state = self._state(agent_id)
         if state["state"] in _terminal_states:
             return False
-        state["token"].cancel()
+        state["token"].cancel(reason)
         state["state"] = f"cancelling ({reason})"
         return True
 
@@ -409,6 +493,7 @@ class AgentOrchestrator:
         text: str,
         *,
         parent_budget: Any | None = None,
+        turn_state: Any | None = None,
         steer_id: str | None = None,
     ) -> str:
         """Hand a follow-up instruction to an agent; say how it gets it.
@@ -443,6 +528,7 @@ class AgentOrchestrator:
                 token=CancellationToken(),
                 messages=queue.Queue(),
                 parent_budget=parent_budget if parent_budget is not None else spec.parent_budget,
+                turn_state=turn_state if turn_state is not None else spec.turn_state,
             )
             thread = threading.Thread(target=self._run_agent, args=(agent_id,), daemon=True)
             state.update(
@@ -708,6 +794,7 @@ __all__ = [
     "AgentOrchestrator",
     "AgentResult",
     "OrchestratorError",
+    "Returned",
     "SubagentRunSpec",
     "SubagentRunner",
     "extract_evidence",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 
@@ -148,9 +149,17 @@ def _run_exec(ctx: typer.Context, command: list[str], project: str | None, yes: 
             if answer not in ("y", "yes"):
                 typer.echo("cancelled")
                 return
+        from rinari.tools.native.shell import resolve_argv
+
+        env = dict(os.environ)
         try:
             proc = subprocess.run(
-                command, cwd=workdir, capture_output=True, text=True, timeout=limits.timeout_s
+                resolve_argv(command, env),
+                cwd=workdir,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=limits.timeout_s,
             )
             out = proc.stdout[: limits.max_output_bytes]
             err = proc.stderr[: limits.max_output_bytes]

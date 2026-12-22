@@ -311,7 +311,9 @@ CAPABILITIES: dict[str, bool] = {
     # and pauses the rules that work for it (paused_rules), agency.team.unarchive
     # resumes them, agency.team.list {archived: true}, and agency.team.delete /
     # agency.agent.delete remove an archived team or agent with its
-    # conversations, rules and memory.
+    # conversations, rules and memory. Since 0.4.6 the owner acting in a team
+    # of a profile «Detener a todos» halted resumes that team alone, and
+    # agency.team.list adds `halted` (nothing of the team starts now).
     "agency_audit_v1": True,
     # How a team works on its own (replan 22-oct, phases 2 to 4): the team's
     # `manual` (agency.team.update patch, read by every post); routines
@@ -324,6 +326,9 @@ CAPABILITIES: dict[str, bool] = {
     # {kind: flow, state: started | step | done, flow, step?, run_id}); and
     # agency.team.overview {team_id}: members, routines, flows and runs, the
     # board's counts, recent activity and spend today and over 7 days.
+    # Since 0.4.6 a run keeps the flow as it was when it started (its name,
+    # steps, doers and approvals: editing or re-saving the flow reaches only
+    # later runs), and a step saved with no approval is the chief's to approve.
     "agency_team_work_v1": True,
     # A scheduled task's `notify` (all | problems | none, default all): how much
     # its runs notify the owner; every schedule.run.* event and the run's turn
@@ -385,7 +390,10 @@ CAPABILITIES: dict[str, bool] = {
     # (agents, reuse of the owner's own, team, chief, project, trusted work
     # folders, flow, routines) and undoes it on failure; agency.team.setup.get
     # / .resolve keep its «To get started» list. Routines of kind "flow" start
-    # a flow with no model.
+    # a flow with no model. Since 0.4.6 a reused read-only agent as the chief
+    # keeps its card: only its post in the new team works in the project
+    # (workspace), and agency.agent.update moves the posts' mode only when the
+    # card's mode changes.
     "agency_team_builder_v1": True,
     # Plan «Entornos» (E1). The hello's `environment` {id, name, name_set,
     # public_key}: the random id of <home>/home-id (home_id stays the digest of
@@ -488,6 +496,41 @@ CAPABILITIES: dict[str, bool] = {
     # opens no listener here and answers its redirect_uri; the host listens on
     # its own computer and passes the query with provider.auth.callback.
     "provider_auth_relay_v1": True,
+    # Stop means stop (0.4.6): Presencia turned off (presence.set enabled false)
+    # starts no turn in her conversation but the owner's own typing. A channel
+    # message (operation.start with a channel, or memory_origin other than
+    # interactive) is refused with PRESENCE_OFF; a scheduled run there ends
+    # blocked with reason "presence_off"; reports and deliveries wait and reach
+    # her once she is on again. A scheduled run whose task was cancelled,
+    # switched off or deleted while it waited in a queue never starts.
+    "presence_off_v1": True,
+    # session.permission.set and session.mode.set reach a running turn: each
+    # tool call is judged, and runs, with the permissions the session has at
+    # that moment. An approval still waiting that they refuse is withdrawn:
+    # approval.resolved {decision: "deny", reason: "permission_changed"}.
+    "permission_live_v1": True,
+    # «Allow for this conversation» binds where the rule is: an irreversible
+    # action on this PC to its effect and app, a write or a command outside the
+    # project to the folders it writes to or runs in (a file in the home folder
+    # to that file); a different action, app or folder asks again. Such a card
+    # (approval.requested) carries grant_target (`effect|app`, or the folders,
+    # one per line),
+    # and a desktop action's card its target `effect|what — app`. A grant kept
+    # from before is bound to the first call it covers. schedule.grant keeps
+    # the card's rule_id and binding (optional approval_id picks the card).
+    "grant_binding_v1": True,
+    # Presencia's replies keep where they go: an approved one whose
+    # conversation changed goes back to pending (error says what changed), and
+    # one whose send is not known is `unconfirmed` (never resent on its own).
+    # presenceReply.destination; presence.proposal.resolve takes mark_sent, and
+    # send/discard on an unconfirmed reply.
+    "presence_reply_check_v1": True,
+    # An approval nobody answered within the hour pauses a turn the owner's
+    # conversation waits for: approval.expired carries paused: true and the
+    # turn ends turn.stopped {reason: "approval_expired", recoverable: true,
+    # details.stop.approval}. A goal pauses with that reason; a conversation
+    # another one opened is `waiting`. Other work goes on without the step.
+    "approval_pause_v1": True,
 }
 
 

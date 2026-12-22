@@ -1192,6 +1192,12 @@
             "null"
           ]
         },
+        "work_root": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "git_branch": {
           "type": [
             "string",
@@ -2650,6 +2656,12 @@
           ]
         },
         "source": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "outcome": {
           "type": [
             "string",
             "null"
@@ -7820,13 +7832,23 @@
     },
     "presenceInboxItem": {
       "type": "object",
-      "description": "An event Presencia kept. title is who it is about (a chat, a task, a server) and detail the line worth keeping: the client words the rest. status: matched (an order wants her), woke (a turn of hers took it), filed (kept for the owner) or seen.",
+      "description": "An event Presencia kept. title is who it is about (a chat, a task, a server) and detail the line worth keeping: the client words the rest. outcome is how a scheduled run ended (schedule.run.completed only: the event is the same for all). status: matched (an order wants her), woke (a turn of hers took it), filed (kept for the owner) or seen.",
       "properties": {
         "id": {
           "type": "string"
         },
         "event": {
           "type": "string"
+        },
+        "outcome": {
+          "type": "string",
+          "enum": [
+            "completed",
+            "failed",
+            "blocked",
+            "cancelled",
+            "skipped"
+          ]
         },
         "category": {
           "type": "string",
@@ -8685,7 +8707,7 @@
     },
     "presenceReply": {
       "type": "object",
-      "description": "A reply she proposed or sent. kind proposal (status pending, then approved, sending, sent, discarded or failed) or sent (how auto by a rule, approved by the owner, asked in a chat).",
+      "description": "A reply she proposed or sent. kind proposal (status pending, then approved, sending, sent, discarded or failed; unconfirmed when it is not known whether a send went, presence_reply_check_v1) or sent (how auto by a rule, approved by the owner, asked in a chat).",
       "properties": {
         "id": {
           "type": "string"
@@ -8723,7 +8745,8 @@
             "sending",
             "sent",
             "discarded",
-            "failed"
+            "failed",
+            "unconfirmed"
           ]
         },
         "how": {
@@ -8776,6 +8799,60 @@
         },
         "updated_at": {
           "type": "string"
+        },
+        "reason": {
+          "description": "Why it waits for the owner again, as a code to translate (presence_reply_check_v1): conversation_changed (it came back), not_reached (her turns to send it ended before a check said ready), or for an unconfirmed one not_recorded, turn_failed, turn_stopped, restarted, moved, elsewhere or after_return. null when there is none.",
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "seen_who": {
+          "description": "Who the other conversation was with, when it was someone else than who it answers.",
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "destination": {
+          "description": "Where it goes (presence_reply_check_v1), for the owner to look at that conversation: url, origin and target_id of a page in her browser, environment of a page on another computer, server and tool of a connector. null once it is sent, discarded or failed.",
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "url": {
+                  "type": "string"
+                },
+                "origin": {
+                  "type": "string"
+                },
+                "target_id": {
+                  "type": "string"
+                },
+                "environment": {
+                  "type": "string"
+                },
+                "server": {
+                  "type": "string"
+                },
+                "tool": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [

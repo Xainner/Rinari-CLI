@@ -18,7 +18,9 @@ Desde una conversación (CLI o escritorio) basta con pedirlo: «revisa la sesió
 `ses_…`» o «¿por qué el último turno no respondió?». La skill `rinari-handbook`
 usa `rinari.session` y `rinari.turn`, de solo lectura, y marca anomalías
 conocidas (salida cobrada sin texto ni herramientas, turno sin evento final,
-aprobación sin resolver). Sus recetas están en
+aprobación sin resolver o que nadie respondió a tiempo). Un turno que se detuvo
+solo sale `stopped`, o `paused` si espera una aprobación, con el motivo en
+`stopped.why`; `cancelled` es solo el que alguien detuvo. Sus recetas están en
 `src/rinari/assets/skills/rinari-handbook/references/recipes.md`.
 
 ## Config

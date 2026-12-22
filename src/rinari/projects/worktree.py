@@ -19,6 +19,7 @@ import hashlib
 from pathlib import Path
 
 from rinari.projects._git_process import capture_git
+from rinari.shared.git_names import status_entries
 
 MAX_HASH_BYTES = 16 * 1024 * 1024
 GIT_TIMEOUT_S = 10.0
@@ -30,24 +31,12 @@ def snapshot_worktree(root: Path) -> dict[str, tuple[str, str | None]]:
     Returns {repo-relative path: (porcelain status, sha256 or None)}.
     """
     root = root.resolve()
-    output = capture_git(root, ["status", "--porcelain"], timeout_s=GIT_TIMEOUT_S)
-    if output is None:
-        return {}
+    output = capture_git(root, ["status", "--porcelain=v1", "-z"], timeout_s=GIT_TIMEOUT_S)
     entries: dict[str, tuple[str, str | None]] = {}
-    for line in output.splitlines():
-        if not line or line.startswith("## "):
-            continue
-        status = line[:2].strip()
-        raw_path = line[3:]
-        # Renames appear as "old -> new"; own the destination.
-        if " -> " in raw_path and status.startswith(("R", "C")):
-            raw_path = raw_path.split(" -> ", 1)[1]
-        raw_path = raw_path.strip().strip('"')
-        if not raw_path:
-            continue
-        is_dir = raw_path.endswith("/")
-        rel = raw_path.rstrip("/")
-        entries[rel] = (status, None if is_dir else _sha256_bounded(root / rel))
+    for code, path in status_entries(output or ""):
+        rel = path.rstrip("/")
+        sha = None if path.endswith("/") else _sha256_bounded(root / rel)
+        entries[rel] = (code.strip(), sha)
     return entries
 
 

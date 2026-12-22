@@ -343,6 +343,10 @@ _PROPOSE_MESSAGES = {
     "declined": "The owner declined this fact before; do not propose it again.",
     "forgotten": "The owner removed this fact from memory; do not propose it again.",
 }
+_SIMILAR_NOTE = (
+    "Saved beside records that may say the same thing (`similar`): if this fact corrects "
+    "one of them, forget that one (memory.forget with its scope, id and revision)."
+)
 
 
 def memory_propose(input: dict, ctx: ToolContext) -> ToolResult:
@@ -389,8 +393,9 @@ def memory_propose(input: dict, ctx: ToolContext) -> ToolResult:
         )
     notes: tuple[str, ...] = ()
     root = None
+    here = _project_root(ctx)
     if scope == "project":
-        root = _project_root(ctx) if kind != "preference" else None
+        root = here if kind != "preference" else None
         if root is None:
             notes = (
                 ("a preference belongs to the owner: proposed as a user fact",)
@@ -419,6 +424,7 @@ def memory_propose(input: dict, ctx: ToolContext) -> ToolResult:
             untrusted_reason=untrusted_reason,
             place=place,
             place_ref=place_ref,
+            context_root=str(here) if here is not None else None,
         )
     except Exception as exc:
         message = getattr(exc, "message", str(exc))
@@ -439,6 +445,11 @@ def memory_propose(input: dict, ctx: ToolContext) -> ToolResult:
         data.update(_where("user", (record or candidate or {}).get("place") or place))
     if status == "saved":
         data["action"] = result.get("action")
+        if result.get("replaced"):
+            data["replaced"] = result["replaced"]  # the earlier values it corrected
+        if result.get("similar"):
+            data["similar"] = result["similar"]
+            notes = (*notes, _SIMILAR_NOTE)
         if result.get("action") in ("created", "superseded"):
             emit_remembered(ctx, record)
     elif status == "pending" and candidate is not None:

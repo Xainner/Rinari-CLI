@@ -11,6 +11,7 @@ from typing import Any
 
 from rinari.policy.engine import SessionScope, classify_shell_risk, is_sensitive_file
 from rinari.shared.clock import now_iso
+from rinari.shared.copies import COPIES_DIR, work_tree
 
 MAX_SNAPSHOT_BYTES = 16 * 1024 * 1024
 MAX_SCAN_FILES = 5000
@@ -18,7 +19,18 @@ MAX_SCAN_BYTES = 64 * 1024 * 1024
 MAX_TURN_SNAPSHOT_BYTES = 64 * 1024 * 1024
 MAX_DIFF_CHARS = 500_000
 SKIP_DIRS = frozenset(
-    {".git", "node_modules", ".venv", "__pycache__", "dist", "build", "target", ".cache"}
+    {
+        # What happens in an agent's own copy is followed there, not as the project's.
+        COPIES_DIR,
+        ".git",
+        "node_modules",
+        ".venv",
+        "__pycache__",
+        "dist",
+        "build",
+        "target",
+        ".cache",
+    }
 )
 
 
@@ -78,7 +90,7 @@ class TurnChangeTracker:
             return ToolObservation(tool, {str(target): state}, ())
         if tool not in {"shell.exec", "process.start"}:
             return None
-        from rinari.tools.definition import command_text
+        from rinari.tools.definition import command_env, command_shell, command_text
 
         command = command_text(arguments)
         scope = SessionScope(
@@ -89,15 +101,16 @@ class TurnChangeTracker:
             user_home=ctx.user_home,
             worktree=ctx.worktree,
             private_roots=ctx.private_roots,
+            command_shell=command_shell(arguments),
         )
         risk = classify_shell_risk(command, scope)
-        if not risk.local_mutation:
+        if not risk.local_mutation and not command_env(arguments):
             return None
         self.mutating_tool_seen = True
         cwd = self._resolve(arguments.get("cwd"), ctx.cwd) or ctx.cwd.resolve()
         roots: list[Path] = []
         if ctx.project_root is not None and self._inside(cwd, ctx.project_root):
-            roots.append(ctx.project_root.resolve())
+            roots.append(work_tree(ctx.project_root, ctx.cwd, cwd).resolve())
         elif cwd.is_dir():
             roots.append(cwd)
         targets = [Path(value) for value in risk.external_path_targets]
@@ -124,9 +137,11 @@ class TurnChangeTracker:
             self.before.setdefault(key, state)
         return ToolObservation(tool, before, tuple(roots), complete)
 
-    def after_tool(self, observation: ToolObservation | None) -> None:
+    def after_tool(self, observation: ToolObservation | None) -> list[str]:
+        """Record what the tool changed; returns the paths it changed."""
         if observation is None:
-            return
+            return []
+        changed: list[str] = []
         keys = set(observation.before)
         for root in observation.roots:
             states, scanned_all = scan(root)
@@ -143,6 +158,8 @@ class TurnChangeTracker:
                 continue
             self.before.setdefault(key, prior)
             self.after[key] = current
+            changed.append(key)
+        return changed
 
     def live_files(self) -> list[dict[str, Any]]:
         """What this turn has changed so far, before `finalize()` records it.
@@ -297,12 +314,8 @@ class TurnChangeTracker:
             reason = "snapshot_too_large"
         elif not within_budget:
             reason = "snapshot_budget_exceeded"
-        root = (
-            Path(self.record.project_root_snapshot).resolve()
-            if self.record.project_root_snapshot
-            else None
-        )
-        path = self._display_path(after.path, root)
+        root = work_tree(self.record.project_root_snapshot, self.record.current_cwd)
+        path = self._display_path(after.path, root.resolve() if root else None)
         return {
             "path": path,
             "absolute_path": str(after.path),

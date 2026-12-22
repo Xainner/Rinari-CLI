@@ -66,17 +66,27 @@ def test_a_check_that_exits_zero_leaves_its_evidence_and_the_gate_says_done(app_
     assert _gate(ctx, evidence).outcome == OUTCOME_DONE
 
 
-def test_a_check_that_exits_non_zero_leaves_nothing(app_ctx, tmp_path):
+def test_a_check_that_exits_non_zero_is_recorded_as_failed(app_ctx, tmp_path):
+    """A red left nothing, so a pass of another check hid it (2026-12 review)."""
     ctx = _ctx(app_ctx, tmp_path)
     result = shell_exec({"argv": _printing("1 failed", code=1), "verifies": "test"}, ctx)
     assert result.data["exit_code"] == 1
-    assert result.data["evidence"] == {"recorded": False, "why": "it exited with 1"}
-    # An expected red is still no pass.
+    evidence = result.data["evidence"]
+    assert evidence["recorded"] is True and evidence["result"] == "failed"
+    assert "or a broader run of it, passes again" in evidence["why"]
+    (record,) = ctx.validation.latest(ctx.project_root)
+    assert record["result"] == "failed" and record["summary"].startswith("test: exit 1")
+    assert _gate(ctx, evidence).outcome == OUTCOME_FAILED
+    # A red the model expected (the test that must fail before the fix) is
+    # no evidence either way.
     expected = shell_exec(
         {"argv": _printing("1 failed", code=1), "verifies": "test", "expect_exit": 1}, ctx
     )
-    assert expected.data["evidence"]["recorded"] is False
-    assert ctx.validation.latest(ctx.project_root) == []
+    assert expected.data["evidence"] == {
+        "recorded": False,
+        "why": "it exited with 1, as expected",
+    }
+    assert len(ctx.validation.latest(ctx.project_root)) == 1
 
 
 def test_exit_zero_with_a_failure_text_counts_as_a_failure(app_ctx, tmp_path):
@@ -109,6 +119,27 @@ def test_nothing_is_inferred_from_the_command_text(app_ctx, tmp_path):
     result = shell_exec({"command": f'"{sys.executable}" -c "print(\'pytest: 3 passed\')"'}, ctx)
     assert result.ok and "evidence" not in result.data
     assert ctx.validation.latest(ctx.project_root) == []
+
+
+def test_a_check_past_its_time_says_to_run_it_again(app_ctx, tmp_path):
+    """The timeout said «check its result before repeating it», which kept a
+    model from running a check again (2026-12 review)."""
+    ctx = _ctx(app_ctx, tmp_path)
+    slow = [sys.executable, "-c", "import time; time.sleep(30)"]
+    result = shell_exec({"argv": slow, "verifies": "test", "timeout_s": 1}, ctx)
+    assert not result.ok and result.error.retryable
+    assert "the check did not finish. Run it again with more time or a narrower scope" in (
+        result.error.message
+    )
+    assert "before repeating" not in result.error.message
+    assert "outcome" not in result.data
+    assert result.data["evidence"]["counts_as"] == "unfinished"
+    decision = _gate(ctx, result.data["evidence"])
+    assert decision.outcome == OUTCOME_IMPLEMENTED_UNVERIFIED
+    assert decision.reasons[0].startswith("did not finish in its time")
+    # A command that is no check still warns before it is repeated.
+    plain = shell_exec({"argv": slow, "timeout_s": 1}, ctx)
+    assert "before repeating" in plain.error.message
 
 
 def test_lint_and_build_checks_are_recorded_with_their_kind(app_ctx, tmp_path):

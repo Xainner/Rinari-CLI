@@ -2,13 +2,23 @@
 
 The document is a plain JSON file. It contains the session record, the full
 message history, and the event trace. Secrets never appear: only references.
+What the owner had forgotten never leaves either: the messages its memory
+privacy actions hid, the events of their turns and an automatic title made
+from them stay out (memory/forgotten.py), and importing a document of this
+home drops what has been forgotten since it was written. A conversation that
+was deleted comes back from its document: deleting it is not forgetting what
+it said.
 """
 
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
+from rinari.memory.forgotten import Readable, readable
 from rinari.shared.errors import ConfigurationError, InvalidUsageError
 
 EXPORT_VERSION = "1"
@@ -22,14 +32,20 @@ def export_session(s, ref: str | None) -> dict:
         record = records[0]
     else:
         record = s.sessions.show(ref)
+    memory = getattr(s, "memory", None)
     messages = s.ctx.message_repo.list(record.id)
     events = s.ctx.event_repo.list(record.id)
+    view = (
+        memory.redact_for_export(record, messages, events)
+        if memory is not None
+        else Readable(messages, events)
+    )
     return {
         "version": EXPORT_VERSION,
         "session": {
             "id": record.id,
             "kind": record.kind,
-            "title": record.title,
+            "title": None if view.title_hidden else record.title,
             "project_root": record.project_root_snapshot,
             "created_cwd": record.created_cwd,
             "current_cwd": record.current_cwd,
@@ -45,6 +61,10 @@ def export_session(s, ref: str | None) -> dict:
         },
         "messages": [
             {
+                # Who it was in this home: a re-import here leaves out what was
+                # forgotten after the export.
+                "id": getattr(m, "id", None),
+                "turn_id": getattr(m, "turn_id", None),
                 "role": m.role,
                 "content": m.content,
                 "tool_call_id": m.tool_call_id,
@@ -64,16 +84,74 @@ def export_session(s, ref: str | None) -> dict:
                 "created_at": m.created_at,
                 "origin": m.origin,
             }
-            for m in messages
+            for m in view.messages
         ],
         "events": [
             {"seq": e.seq, "type": e.type, "payload": e.payload, "created_at": e.created_at}
-            for e in events
+            for e in view.events
         ],
     }
 
 
+def _as_it_stands(s, data: dict[str, Any], document: dict[str, Any]) -> Readable:
+    """A document written in this home: what its conversation forgot stays out.
+
+    The suppression ledger outlives the conversation itself, so a document
+    exported before the owner forgot something does not bring it back.
+    """
+    rows = [
+        SimpleNamespace(
+            id=str(m.get("id") or f"imported-{index}"),
+            turn_id=m.get("turn_id") if isinstance(m.get("turn_id"), str) else None,
+            role=m.get("role", "user"),
+            content=m.get("content") if isinstance(m.get("content"), str) else "",
+            created_at=m.get("created_at") or "",
+            origin=m.get("origin") if isinstance(m.get("origin"), dict) else None,
+            message=m,
+        )
+        for index, m in enumerate(document.get("messages") or [])
+        if isinstance(m, dict)
+    ]
+    names = [
+        SimpleNamespace(
+            type=e.get("type"),
+            payload=e.get("payload"),
+            created_at=e.get("created_at") or "",
+            turn_id=None,
+        )
+        for e in document.get("events") or []
+        if isinstance(e, dict) and e.get("type") == "SessionRenamed"
+    ]
+    memory = getattr(s, "memory", None)
+    source_id = data.get("id")
+    forgotten = (
+        memory.repo.forgotten_before_deletion(source_id)
+        if memory is not None and isinstance(source_id, str) and source_id
+        else set()
+    )
+    return readable(rows, names, forgotten, data.get("title"))
+
+
+@dataclass(frozen=True, slots=True)
+class ImportedSession:
+    record: Any
+    #: Messages left out: forgotten in this home after the document was written.
+    forgotten: int = 0
+
+
+def forgotten_note(count: int) -> list[str]:
+    """What an import says of the messages it left out."""
+    if not count:
+        return []
+    messages = "1 message" if count == 1 else f"{count} messages"
+    return [f"left out {messages} you had forgotten since that export"]
+
+
 def import_session(s, text: str):
+    return import_document(s, text).record
+
+
+def import_document(s, text: str) -> ImportedSession:
     try:
         document = json.loads(text)
     except json.JSONDecodeError as exc:
@@ -89,10 +167,11 @@ def import_session(s, text: str):
     from rinari.storage.records import SessionMessageRecord, SessionRecord
 
     now = now_iso(s.ctx.clock)
+    view = _as_it_stands(s, data, document)
     record = SessionRecord(
         id=s.ctx.ids.new("ses"),
         kind=data.get("kind", "CHAT"),
-        title=data.get("title") or "imported session",
+        title=(None if view.title_hidden else data.get("title")) or "imported session",
         project_id=None,
         project_root_snapshot=data.get("project_root"),
         created_cwd=data.get("created_cwd") or data.get("current_cwd") or str(Path.cwd()),
@@ -116,7 +195,7 @@ def import_session(s, text: str):
     )
     s.ctx.session_repo.insert(record)
     messages = []
-    for i, m in enumerate(document.get("messages") or [], start=1):
+    for i, m in enumerate((row.message for row in view.messages), start=1):
         # The wire shape the message rows store: dicts, never ToolCall objects
         # (json.dumps could not write those, and the import failed).
         tool_calls = [
@@ -144,7 +223,14 @@ def import_session(s, text: str):
         )
     if messages:
         s.ctx.message_repo.append_many(record.id, messages)
-    return record
+    return ImportedSession(record, forgotten=len(document.get("messages") or []) - len(messages))
 
 
-__all__ = ["EXPORT_VERSION", "export_session", "import_session"]
+__all__ = [
+    "EXPORT_VERSION",
+    "ImportedSession",
+    "export_session",
+    "forgotten_note",
+    "import_document",
+    "import_session",
+]

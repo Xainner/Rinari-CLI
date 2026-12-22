@@ -46,6 +46,7 @@ from rinari.tools.definition import (
 )
 from rinari.tools.native.fs import _resolve_read
 from rinari.tools.native.web import _guard, _ok, _validate_url
+from rinari.tools.outcome import OUTCOME_UNKNOWN
 
 _CODE_MAP: dict[str, ToolErrorCode] = {
     "BROWSER_DEPENDENCY": ToolErrorCode.DEPENDENCY_ERROR,
@@ -78,6 +79,16 @@ _CODE_MAP: dict[str, ToolErrorCode] = {
     # La identidad validada por el Engine ya no coincide cuando el host va a
     # entregar el fichero a la página. No se reintenta con una ruta mutable.
     "UPLOAD_CHANGED": ToolErrorCode.CONFLICT,
+    # The page is in the way: another element covers the one to click, it is
+    # out of sight, two lie in one place, it takes no click or text (disabled,
+    # read-only) or the focus left it while typing. Nothing was done but the
+    # characters `typed` before.
+    "TARGET_COVERED": ToolErrorCode.CONFLICT,
+    "TARGET_NOT_VISIBLE": ToolErrorCode.CONFLICT,
+    "TARGET_AMBIGUOUS": ToolErrorCode.CONFLICT,
+    "NOT_EDITABLE": ToolErrorCode.CONFLICT,
+    "FOCUS_MOVED": ToolErrorCode.CONFLICT,
+    "OPTION_NOT_FOUND": ToolErrorCode.NOT_FOUND,
 }
 _RETRYABLE = {ToolErrorCode.TIMEOUT, ToolErrorCode.DEPENDENCY_ERROR}
 
@@ -137,8 +148,9 @@ def _browser_failure(exc: BrowserError, manager: BrowserManager | None) -> ToolR
             "browser_error": exc.code,
             # Se dice en los datos, no sólo en el texto: el runtime y el
             # modelo tienen que poder distinguir «no pasó» de «no se sabe».
-            "outcome": "unknown" if exc.uncertain else "failed",
+            "outcome": OUTCOME_UNKNOWN if exc.uncertain else "failed",
             "diagnostics": diagnostics,
+            **(exc.details or {}),
         },
         error=ToolErrorInfo(code=code, message=exc.message, retryable=_retryable_for(exc, code)),
     )
@@ -1148,7 +1160,8 @@ def browse_tools() -> list[ToolDefinition]:
         ToolDefinition(
             name="browser.type",
             description=(
-                "Focus a field and type text as key events (max 200 chars); optionally press Enter."
+                "Focus a field and type text as key events (max 200 chars; a line break is "
+                "Shift+Enter); optionally press Enter."
             ),
             input_schema={
                 "type": "object",

@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 import pytest
 
 from rinari.models.types import ModelRequest, ModelResponse, ProviderCapabilities, StopReason
-from rinari.providers.errors import ProviderError, ProviderErrorCode
+from rinari.providers.errors import ProviderError, ProviderErrorCode, classify_stream_error
 from rinari.runtime.agent import AgentLoop
 from rinari.runtime.model_caller import SessionModelGateway
 from tests.unit import test_agent_loop as base
@@ -102,6 +102,79 @@ def test_without_a_fallback_the_failure_is_the_turns(env) -> None:
     loop = AgentLoop(gateway, env["runtime"], env["assembler"])
     with pytest.raises(ProviderError):
         loop.turn(env["ctx"], "hola")
+
+
+def _http_error(status: int, message: str = "something went wrong") -> ProviderError:
+    import httpx
+
+    from rinari.providers.errors import classify_http_error
+
+    url = "https://provider.test/v1/chat/completions"
+    response = httpx.Response(
+        status, json={"error": {"message": message}}, request=httpx.Request("POST", url)
+    )
+    return classify_http_error(response, url)
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        pytest.param(_http_error(500), id="500"),
+        pytest.param(_http_error(503), id="503"),
+        pytest.param(_http_error(408), id="408"),
+        pytest.param(_http_error(429), id="429-rate"),
+        pytest.param(_http_error(402), id="402-quota"),
+        pytest.param(_http_error(400, "Your credit balance is too low"), id="400-no-credit"),
+        pytest.param(_http_error(403, "insufficient balance on the account"), id="403-no-credit"),
+        pytest.param(ProviderError("slow", code=ProviderErrorCode.TIMEOUT), id="timeout"),
+        pytest.param(
+            ProviderError("cut", code=ProviderErrorCode.STREAM_INTERRUPTED), id="stream-cut"
+        ),
+    ],
+)
+def test_an_outage_or_a_spent_quota_may_move_to_the_fallback(failure) -> None:
+    from rinari.runtime.agent import _fallback_reason
+
+    assert _fallback_reason(failure) is not None
+
+
+def test_a_network_error_may_move_to_the_fallback() -> None:
+    from rinari.runtime.agent import _fallback_reason
+    from rinari.shared.errors import NetworkError
+
+    assert _fallback_reason(NetworkError("connection reset")) == "NETWORK"
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        pytest.param(_http_error(400, "messages: unexpected field"), id="400-bad-request"),
+        pytest.param(_http_error(401, "invalid api key"), id="401"),
+        pytest.param(_http_error(403, "forbidden"), id="403"),
+        pytest.param(_http_error(404, "no such model"), id="404"),
+        pytest.param(_http_error(405, "method not allowed"), id="405"),
+        pytest.param(
+            classify_stream_error({"type": "invalid_request_error", "message": "bad field"}),
+            id="400-inside-the-stream",
+        ),
+        pytest.param(
+            classify_stream_error({"code": 401, "message": "User not found."}),
+            id="401-inside-the-stream",
+        ),
+    ],
+)
+def test_a_refused_request_or_credential_never_moves_the_conversation(env, failure) -> None:
+    from rinari.runtime.agent import _fallback_reason
+
+    assert _fallback_reason(failure) is None
+    primary = Scripted("main", [failure])
+    fallback = Scripted("backup", [_answer("no debería")])
+    loop, activity, _ = _loop(env, primary, fallback)
+    with pytest.raises(ProviderError):
+        loop.turn(env["ctx"], "hola")
+    # The history never reached the other provider.
+    assert fallback.requests == []
+    assert not any(n == "model.fallback" for n, _ in activity)
 
 
 # -- the settings ----------------------------------------------------------------------

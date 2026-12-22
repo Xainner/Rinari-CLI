@@ -1527,16 +1527,19 @@ class McpService:
         project: Path | None = None,
         *,
         cancellation: Any = None,
+        keep: Any = None,
     ) -> dict:
         """Call one tool. `cancellation` (the turn's token) ends the wait with
-        `MCP_CANCELLED` and tells the server (`notifications/cancelled`)."""
+        `MCP_CANCELLED` and tells the server (`notifications/cancelled`).
+        `keep(data, mime, label)` stores the bytes of an image, audio or file
+        the result carries and returns where (see `_content_summary`)."""
         client = self._client(name, project, cancellation=cancellation)
         try:
             result = client.call_tool(tool, arguments, cancellation=cancellation)
         except McpError as exc:
             self._failed_call(name, client, exc)
             raise _plain(exc, name)  # noqa: B904 - the same error, or said plainly
-        payload: dict = {"content": _content_summary(result.get("content"))}
+        payload: dict = {"content": _content_summary(result.get("content"), keep)}
         # Structured output is any JSON value the negotiated version allows;
         # never restrict it artificially to dict/list (§7).
         if "structuredContent" in result and result["structuredContent"] is not None:
@@ -1750,19 +1753,91 @@ def _optional_count(client: McpClient, kind: str, capabilities: dict) -> int | N
     return len(items)
 
 
-def _content_summary(content) -> list[dict]:
+#: What a result's media may take (2026-12 review): beyond this an item is
+#: named, with its size, but not kept.
+MAX_KEPT_ITEMS = 8
+MAX_KEPT_BYTES = 16 * 1024 * 1024
+
+
+def _content_summary(content, keep=None) -> list[dict]:
+    """The content of a tool result, for the model: every item is accounted for.
+
+    Text stays text. An image, audio or embedded file (base64) is never inlined:
+    `keep(data, mime, label)` stores it and returns its address (an artifact
+    the model can look at or present), or the address and a note when the
+    model is not shown it (an image no request can carry), and without a
+    keeper (or past the limits) the item is named with its type and size. An
+    embedded resource keeps its uri and its text; a resource link its uri and
+    name. Only text was kept before, and a resource's uri was read from the
+    wrong place, so a screenshot or a file a connector returned vanished.
+    """
+    import base64
+
     if not isinstance(content, list):
         return []
     summary: list[dict] = []
-    for item in content:
-        if (
-            isinstance(item, dict)
-            and item.get("type") == "text"
-            and isinstance(item.get("text"), str)
-        ):
+    kept = 0
+    for index, item in enumerate(content):
+        if not isinstance(item, dict):
+            continue
+        kind = item.get("type")
+        if kind == "text" and isinstance(item.get("text"), str):
             summary.append({"type": "text", "text": item["text"]})
-        elif isinstance(item, dict) and item.get("type") == "resource":
-            summary.append({"type": "resource", "uri": item.get("uri")})
+            continue
+        if kind == "resource_link":
+            link = {"type": "resource_link", "uri": item.get("uri")}
+            for key, out in (
+                ("name", "name"),
+                ("mimeType", "mime_type"),
+                ("description", "description"),
+            ):
+                if isinstance(item.get(key), str):
+                    link[out] = item[key]
+            summary.append(link)
+            continue
+        if kind == "resource":
+            resource = item.get("resource") if isinstance(item.get("resource"), dict) else {}
+            entry = {"type": "resource", "uri": resource.get("uri") or item.get("uri")}
+            mime = resource.get("mimeType")
+            if isinstance(mime, str):
+                entry["mime_type"] = mime
+            if isinstance(resource.get("text"), str):
+                entry["text"] = resource["text"]
+                summary.append(entry)
+                continue
+            encoded = resource.get("blob")
+        elif kind in ("image", "audio"):
+            entry = {"type": kind}
+            mime = item.get("mimeType")
+            if isinstance(mime, str):
+                entry["mime_type"] = mime
+            encoded = item.get("data")
+        else:
+            summary.append(
+                {"type": str(kind or "unknown"), "note": "content of this type is not shown"}
+            )
+            continue
+        if not isinstance(encoded, str) or not encoded:
+            summary.append(entry)
+            continue
+        size = len(encoded) * 3 // 4
+        entry["bytes"] = size
+        if keep is None:
+            entry["note"] = "not kept: this caller keeps no files"
+        elif kept >= MAX_KEPT_ITEMS or size > MAX_KEPT_BYTES:
+            entry["note"] = "not kept: past the limit for one result"
+        else:
+            try:
+                data = base64.b64decode(encoded, validate=False)
+                entry["bytes"] = len(data)
+                kept_as = keep(data, str(mime or ""), f"{kind}-{index + 1}")
+                if isinstance(kept_as, tuple):  # kept, with what the model should know
+                    kept_as, entry["note"] = kept_as
+                entry["artifact"] = kept_as
+                kept += 1
+            except Exception as exc:  # unreadable or unstorable: say so, keep going
+                entry["note"] = f"not kept: {type(exc).__name__}"
+        summary.append(entry)
     return summary
 
 

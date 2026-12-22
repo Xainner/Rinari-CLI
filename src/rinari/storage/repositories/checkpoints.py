@@ -58,10 +58,9 @@ class CheckpointRepository:
         out = []
         for row in rows:
             data = dict(row)
-            if data.get("prior_blob"):
-                data["prior_bytes"] = base64.b64decode(data.pop("prior_blob"))
-            else:
-                data["prior_bytes"] = None
+            blob = data.pop("prior_blob")
+            # An empty file has its content too: "".
+            data["prior_bytes"] = base64.b64decode(blob) if blob is not None else None
             out.append(data)
         return out
 
@@ -70,13 +69,14 @@ class CheckpointRepository:
             """
             INSERT INTO checkpoint_files
                 (checkpoint_id, path, ownership, prior_source, prior_status, prior_blob)
-            VALUES (?, ?, ?, 'snapshot', ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?)
             """,
             [
                 (
                     checkpoint_id,
                     entry.path,
                     entry.ownership,
+                    entry.source,
                     entry.prior_status,
                     base64.b64encode(entry.prior_bytes).decode()
                     if entry.prior_bytes is not None

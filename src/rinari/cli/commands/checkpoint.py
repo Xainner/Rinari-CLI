@@ -7,6 +7,7 @@ import typer
 from rinari.cli.deps import is_json, services, with_error_handling
 
 from ..output import emit_json, success_envelope
+from .undo import print_operations
 
 app = typer.Typer(help="Checkpoint agent-owned changes.", no_args_is_help=True)
 
@@ -93,7 +94,7 @@ def restore(
     ctx: typer.Context,
     checkpoint_id: str = typer.Argument(None, help="Checkpoint ID (default: latest)."),
     project: str = ProjectOpt,
-    preview: bool = typer.Option(False, "--preview"),
+    preview: bool = typer.Option(False, "--preview", "--dry-run", help="Change nothing."),
     allow_mixed: bool = typer.Option(False, "--allow-mixed"),
 ) -> None:
     """Restore agent-owned paths from a checkpoint."""
@@ -104,8 +105,11 @@ def restore(
         if is_json(ctx):
             emit_json(success_envelope("checkpoint.restore", result))
             return
-        verb = "would restore" if preview else "restored"
-        typer.echo(f"{verb} {result['checkpoint_id']}: {len(result['applied'])} path(s).")
+        if preview:
+            typer.echo(f"{result['checkpoint_id']} (preview):")
+            print_operations(result["operations"])
+            return
+        typer.echo(f"restored {result['checkpoint_id']}: {len(result['applied'])} path(s).")
         for path in result["applied"]:
             typer.echo(f"  restored  {path}")
         for item in result["skipped"]:

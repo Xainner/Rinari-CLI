@@ -57,6 +57,7 @@ class McpError(Exception):
         *,
         http_status: int | None = None,
         hint: str | None = None,
+        uncertain: bool = False,
     ) -> None:
         super().__init__(message)
         # MCP_NOT_CONNECTED | MCP_PROTOCOL | MCP_TIMEOUT | MCP_DEPENDENCY
@@ -70,15 +71,25 @@ class McpError(Exception):
         self.http_status = http_status
         # Stable machine-readable key for the client UI (see docs/commands.md).
         self.hint = hint
+        # The request reached the server and no answer came back (a timeout,
+        # a cut connection, a cancel): it may have been carried out. Whoever
+        # knows whether the call only reads decides if it may be repeated
+        # (mcp.adapter, tools.outcome).
+        self.uncertain = uncertain
 
     @staticmethod
-    def from_transport(exc: TransportError) -> McpError:
+    def from_transport(exc: TransportError, *, after_request: bool = False) -> McpError:
         return McpError(
             _transport_code(exc),
             exc.message,
             retryable=exc.code in _RETRYABLE,
             http_status=exc.http_status,
             hint=exc.hint or _DEFAULT_HINTS.get(exc.code),
+            uncertain=(
+                after_request
+                and exc.code in _UNANSWERED
+                and getattr(exc, "sent", None) is not False
+            ),
         )
 
 
@@ -227,7 +238,7 @@ class McpClient:
                 # The session or the process is gone: the next use reconnects
                 # (the service drops clients that are no longer connected).
                 self.close()
-            raise McpError.from_transport(exc) from exc
+            raise McpError.from_transport(exc, after_request=True) from exc
         if message.has_error:
             error = message.error or {}
             if int(error.get("code") or 0) == -32601:
@@ -316,6 +327,8 @@ _TRANSPORT_CODES = {
     "TRANSPORT_UNSUPPORTED": "MCP_TRANSPORT_UNSUPPORTED",
 }
 _RETRYABLE = frozenset({"TRANSPORT_TIMEOUT", "TRANSPORT_UNREACHABLE", "TRANSPORT_SESSION_EXPIRED"})
+# The request was out and the answer never came: the server may have done it.
+_UNANSWERED = frozenset({"TRANSPORT_TIMEOUT", "TRANSPORT_IO"})
 _DEFAULT_HINTS = {
     "TRANSPORT_START": "check_command_installed",
     "TRANSPORT_TIMEOUT": "server_slow_or_unresponsive",
@@ -333,7 +346,7 @@ def _call_cancelled(method: str, *, sent: bool) -> McpError:
             f"MCP request {method} was cancelled with the turn; the server was told to stop, "
             "but it may already have done part of the work. Check before repeating it."
         )
-    return McpError("MCP_CANCELLED", message, hint="cancelled")
+    return McpError("MCP_CANCELLED", message, hint="cancelled", uncertain=sent)
 
 
 def _transport_code(exc: TransportError) -> str:

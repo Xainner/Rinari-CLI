@@ -8,6 +8,7 @@ import io
 import itertools
 import json
 import types
+from dataclasses import replace
 from pathlib import Path
 
 import httpx
@@ -337,6 +338,32 @@ def test_an_image_the_model_never_presents_is_shown_when_the_turn_ends(
     assert cards[0]["items"][0]["uri"] == result.data["images"][0]["uri"]
     _present_unshown(ctx)
     assert [name for name, _ in events].count("file.presented") == 1
+
+
+def test_an_image_a_subagent_made_and_could_not_show_is_shown_when_the_turn_ends(
+    server, tmp_path, monkeypatch
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"data": [{"b64_json": base64.b64encode(_png()).decode()}]})
+
+    _openai_images(handler, monkeypatch)
+    connector = {"id": "openai", "kind": "openai", "label": "OpenAI", "api_key": "sk-x"}
+    chosen = {"connectors": [connector], "default_connector": "openai"}
+    assert _call(server, "images.settings.set", chosen)["ok"]
+    events: list = []
+    ctx = _ctx(server, tmp_path, _session(server), events)
+    child = replace(ctx, turn_state=ctx.turn_state.for_agent(), activity_sink=None)
+    made = ImageHost(server._services).run("generate", {"prompt": "a moon"}, child)
+    assert made.ok, made.error
+    from rinari.cli.agent_runtime import _present_unshown
+    from rinari.tools.native.present import present_tools
+
+    [image] = made.data["images"]
+    told = present_tools()[0].handler({"items": [{"path": image["path"]}]}, child)
+    assert told.ok and told.data["presented"] == 0 and events == []
+    _present_unshown(ctx)
+    [card] = [payload for name, payload in events if name == "file.presented"]
+    assert [item["uri"] for item in card["items"]] == [image["uri"]]
 
 
 def test_the_session_spend_cap_stops_a_paid_image_before_asking(server, tmp_path) -> None:

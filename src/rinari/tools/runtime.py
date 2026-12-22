@@ -26,6 +26,7 @@ from typing import Any
 from rinari.policy.approvals import ApprovalEngine, ApprovalRequest
 from rinari.policy.engine import (
     CAPABILITY_NETWORK,
+    CAPABILITY_SHELL,
     PolicyAction,
     PolicyEngine,
     SessionScope,
@@ -48,6 +49,8 @@ from rinari.tools.definition import (
     ToolErrorCode,
     ToolErrorInfo,
     ToolResult,
+    TurnState,
+    work_path,
 )
 from rinari.tools.registry import ToolRegistry
 from rinari.tools.schema import (
@@ -107,6 +110,17 @@ def grant_scope_key(ctx: ToolContext) -> str:
     return LOOSE_CHATS
 
 
+def _current_permissions(ctx: ToolContext) -> ToolContext:
+    """`ctx` with the session's permissions as they are now (see ToolContext)."""
+    refresh = getattr(ctx, "current_permissions", None)
+    if refresh is None:
+        return ctx
+    try:
+        return refresh(ctx)
+    except Exception:  # unreadable now: the ones the turn started with
+        return ctx
+
+
 def scope_from_context(ctx: ToolContext) -> SessionScope:
     return SessionScope(
         kind=ctx.kind,
@@ -125,6 +139,58 @@ def scope_from_context(ctx: ToolContext) -> SessionScope:
         engine_home_open=tuple(getattr(ctx, "engine_home_open", ()) or ()),
         engine_home_readable=tuple(getattr(ctx, "engine_home_readable", ()) or ()),
     )
+
+
+# A longer text, or one of several lines, is what a call carries (a message, a
+# page) and not what names it.
+_NAMES_CHARS = 200
+
+
+def _names(value: Any) -> Any:
+    """What the arguments of a call name: without its long texts, nor how long
+    it may take."""
+    if isinstance(value, dict):
+        return {k: _names(v) for k, v in value.items() if not str(k).startswith("timeout")}
+    if isinstance(value, list):
+        return [_names(item) for item in value]
+    if isinstance(value, str) and (len(value) > _NAMES_CHARS or "\n" in value):
+        return "…"
+    return value
+
+
+def _place(path: str | None, base: Path | str | None) -> str:
+    """A path to compare. It does not look at the disk: nobody allowed it yet, and
+    it may be on another machine."""
+    return os.path.normcase(os.path.abspath(Path(base or ".") / os.path.expanduser(path or "")))
+
+
+def _asked_step(tool, action, arguments: dict, ctx: ToolContext) -> tuple[str, ...]:
+    """Which step an approval is about: the same one when it is asked again, and
+    not another with the same target (one command in two folders, two messages
+    through one connector). A file is its path, a command its text, folder and
+    variables, and what is done in an app of this computer that app, since its
+    controls are named anew at each look. Anything else is what it names.
+    """
+    capability, target = action.capability, str(action.target or "")
+    if capability.startswith("fs."):
+        return capability, _place(target, ctx.cwd)
+    if capability == CAPABILITY_SHELL:
+        return capability, target, _place(action.cwd, ctx.cwd), *action.env
+    if capability.startswith("desktop."):
+        return capability, str(action.grant_key or target)
+    return capability, tool.name, json.dumps(_names(arguments), sort_keys=True, default=str)
+
+
+def _told_step(tool, decision, action, arguments: dict) -> str:
+    """How a step nobody answered is told, with its folder when the call names one."""
+    facts = getattr(action, "mcp", None)
+    target = decision.target or (facts.name if facts is not None else action.target)
+    if not target:
+        # What it does and to which control of a page, never what it writes there.
+        control = _names(str(arguments.get("selector") or ""))
+        target = " ".join(part for part in (tool.name, control) if part)
+    where = f" ({action.cwd})" if action.capability == CAPABILITY_SHELL and action.cwd else ""
+    return f"{decision.capability}: {target}{where}"
 
 
 def _external_source(action, tool, ctx=None) -> tuple[str, str] | None:
@@ -159,6 +225,78 @@ def _external_source(action, tool, ctx=None) -> tuple[str, str] | None:
     if action.capability == "desktop.read" and action.target == "screen":
         # What apps and pages show (a look at the owner's screen, level 3).
         return "desktop screen", "desktop:screen"
+    return None
+
+
+# What the turn writes and looks at, by tool (2026-12 review): the completion
+# gate counts a manual check only after the turn looked at what it delivered.
+# Decided by the tool, never by a file's type.
+_WRITES = frozenset({"fs.write", "fs.patch"})
+_FILE_LOOKS = frozenset(
+    {
+        "fs.read",
+        "fs.read_lines",
+        "fs.read_image",
+        "fs.read_pdf_pages",
+        "documents.read",
+        "documents.inspect",
+        "documents.render",
+        "documents.validate",
+        "documents.review",
+    }
+)
+_PAGE_LOADS = frozenset({"browser.open", "browser.navigate"})
+_PAGE_LOOKS = frozenset({"browser.snapshot", "browser.screenshot"})
+
+
+def _note_work(tool_name: str, arguments: dict, ctx: ToolContext, result=None) -> None:
+    state = ctx.turn_state
+    data = getattr(result, "data", None)
+    if tool_name == "shell.exec" and isinstance(data, dict) and data.get("exit_code") == 0:
+        # A command that ended well backs a pass the model records by hand. A
+        # pipe hides the exit code of what it filters («pytest | tail»): the
+        # output says whether something failed.
+        from rinari.tools.definition import command_text
+        from rinari.verify.gate import is_false_success
+
+        shown = f"{data.get('stdout') or ''}\n{data.get('stderr') or ''}"
+        if not is_false_success({"result": "passed", "detail": shown}):
+            folder = work_path(str(data.get("cwd") or ctx.cwd or ""), None) or ""
+            state.note_run(command_text(arguments), folder)
+    elif tool_name in _WRITES:
+        rows = arguments.get("files") if isinstance(arguments.get("files"), list) else [arguments]
+        paths = [
+            path
+            for row in rows
+            if isinstance(row, dict) and (path := work_path(row.get("path"), ctx.cwd))
+        ]
+        if paths:
+            state.note_write(paths)
+    elif tool_name in _FILE_LOOKS:
+        key = "document" if tool_name.startswith("documents.") else "path"
+        values = arguments.get("paths") if isinstance(arguments.get("paths"), list) else []
+        for value in [arguments.get(key), *values]:
+            if path := work_path(value, ctx.cwd):
+                state.note_look("file", path)
+    elif tool_name in _PAGE_LOADS:
+        state.page = _local_page(arguments.get("url"), ctx)
+        if state.page:
+            state.note_look("page", state.page, work_path(str(ctx.cwd or ""), None))
+    elif tool_name in _PAGE_LOOKS and state.page:
+        state.note_look("page", state.page, work_path(str(ctx.cwd or ""), None))
+
+
+def _local_page(url: object, ctx: ToolContext) -> str | None:
+    """The page a navigation loads when it is on this machine: a local file
+    (normalized path) or an address served here (loopback); None otherwise."""
+    from rinari.browser.local_pages import local_page_path
+    from rinari.library.kinds import is_loopback
+
+    local = local_page_path(url)
+    if local is not None:
+        return work_path(local, ctx.cwd)
+    if isinstance(url, str) and url.startswith(("http://", "https://")) and is_loopback(url):
+        return url.split("#", 1)[0]
     return None
 
 
@@ -260,6 +398,13 @@ APPROVAL_EXPIRED_TEXT = (
     "Nobody answered the approval in time: the owner did not deny it. Do not call it "
     "their decision. Tell them what you need it for and ask again when they are back, "
     "or go on without it."
+)
+#: The same when the turn pauses there (audit A7), for the model to read once
+#: the owner continues.
+APPROVAL_PAUSED_TEXT = (
+    "Nobody answered the approval in time, so the turn paused here: the owner did not "
+    "deny it. When they continue, make this call again to ask them again, unless what "
+    "they say changes the plan."
 )
 
 
@@ -519,6 +664,9 @@ class ToolRuntime:
         `quiet`: nothing is recorded and a call that would ask returns None.
         """
         tool_name = tool.name
+        # The owner may change the session's permissions while the turn runs:
+        # each call is judged, and runs, with the ones they have now.
+        ctx = _current_permissions(ctx)
         if tool.manifest.get("source") not in _DYNAMIC_SOURCES:
             # A native tool ignores keys it does not declare. Running anyway
             # hides a wrong call: timeout_ms instead of timeout_s ran with the
@@ -584,36 +732,11 @@ class ToolRuntime:
                 )
         approved: list[str] = []
         for action in actions:
-            scope = scope_from_context(ctx)
-            if getattr(action, "cwd", None):
-                with contextlib.suppress(Exception):  # the tool reports a bad cwd itself
-                    scope = dataclasses.replace(
-                        scope, command_cwd=ctx.sandbox.resolve(action.cwd, base=ctx.cwd)
-                    )
             if tool_name.startswith("channel.") and ctx.channel_host is None:
                 return self._error(ctx, ToolErrorCode.PERMISSION_DENIED, "No channel binding")
             if not quiet:
                 self._event("PolicyChecked", {"tool": tool_name, "capability": action.capability})
-            decision = self.policy.decide(
-                action.capability,
-                scope,
-                path=action.fs_path,
-                command=action.command,
-                host=action.target if action.capability == CAPABILITY_NETWORK else None,
-                risk=tool.risk,
-                risk_class=tool.side_effects,
-                # The approval of an image shows its connector and cost (#28).
-                # What the owner judges on the card: an image's connector and cost
-                # (#28), the script a page would run (V2-13).
-                target=(
-                    action.target
-                    if action.capability in ("media.generate", "browser.mutate")
-                    else None
-                ),
-                network_mode=getattr(action, "mode", None) or "read",
-                cost_basis=getattr(action, "cost_basis", None),
-                mcp=getattr(action, "mcp", None),
-            )
+            decision = self._decide(tool, action, ctx)
             if quiet:
                 if decision.action is not PolicyAction.ALLOW:
                     return None
@@ -636,14 +759,60 @@ class ToolRuntime:
                         decision.action.value,
                         decision.reason,
                     )
+            turn = ctx.turn_state if hasattr(ctx.turn_state, "note_lapse") else TurnState()
+            if decision.action is not PolicyAction.ASK and (turn.lapsed or turn.asking):
+                # Judged without asking by now (the owner changed the permissions).
+                turn.note_answered(_asked_step(tool, action, arguments, ctx))
             if decision.action is PolicyAction.DENY:
                 return self._error(ctx, ToolErrorCode.POLICY_DENIED, decision.reason)
             if decision.action is PolicyAction.ASK:
-                granted, ctx = self._request_approval(
-                    tool, decision, ctx, tool_call_id, mcp=getattr(action, "mcp", None)
-                )
+                recheck = self._recheck(tool, action, ctx)
+                step = _asked_step(tool, action, arguments, ctx)
+                turn.note_asked(step, ctx.session_id)
+                try:
+                    granted, ctx = self._request_approval(
+                        tool,
+                        decision,
+                        ctx,
+                        tool_call_id,
+                        mcp=getattr(action, "mcp", None),
+                        recheck=recheck,
+                        grant_target=getattr(action, "grant_key", None) or decision.grant_target,
+                    )
+                except CancelledError:
+                    # A subagent has less time than an approval waits, and who started
+                    # it may give up on it before: its step is one nobody answered.
+                    # Cut by the owner, nobody needs the answer.
+                    if getattr(ctx.cancellation, "reason", "") in ("timeout", "unanswered"):
+                        turn.note_lapse(step, _told_step(tool, decision, action, arguments))
+                    raise
+                else:
+                    if granted is None:
+                        turn.note_lapse(step, _told_step(tool, decision, action, arguments))
+                    else:
+                        turn.note_answered(step)
+                finally:
+                    turn.note_closed(step, ctx.session_id)
                 if granted is None:
-                    return self._error(ctx, ToolErrorCode.APPROVAL_EXPIRED, APPROVAL_EXPIRED_TEXT)
+                    paused = getattr(ctx.turn_state, "unanswered", None) is not None
+                    return self._error(
+                        ctx,
+                        ToolErrorCode.APPROVAL_EXPIRED,
+                        APPROVAL_PAUSED_TEXT if paused else APPROVAL_EXPIRED_TEXT,
+                    )
+                # Judged again with the permissions the owner has now: they may
+                # have changed after the call was judged, even before its card
+                # was shown (nothing withdrew it then). Still «ask» is what
+                # was just answered: never asked twice.
+                refused = recheck() if recheck is not None else None
+                if refused:
+                    # Withdrawn, or refused, under the owner's new permissions.
+                    return self._error(
+                        ctx,
+                        ToolErrorCode.POLICY_DENIED,
+                        "The conversation's permissions changed while this waited for "
+                        f"approval: {refused}",
+                    )
                 if not granted:
                     return self._error(ctx, ToolErrorCode.APPROVAL_DENIED, decision.reason)
                 approved.append(decision.reason)
@@ -652,8 +821,11 @@ class ToolRuntime:
         # cannot claim it needed no extra permission.
         approval_notes = tuple(f"approved_by_owner: {reason}" for reason in approved)
 
+        # What was judged goes with the call: a handler checks it still holds.
+        judged = dataclasses.replace(ctx, actions=tuple(actions))
+
         def run():
-            result = self._execute_authorized(tool, arguments, ctx, tool_call_id)
+            result = self._execute_authorized(tool, arguments, judged, tool_call_id)
             return self._with_notes(result, approval_notes) if approval_notes else result
 
         # A call the owner approved does not reuse a run started before (function 8).
@@ -672,6 +844,55 @@ class ToolRuntime:
 
         run_and_mark.approved = bool(approved)
         return run_and_mark
+
+    def _decide(self, tool: ToolDefinition, action, ctx: ToolContext):
+        env = getattr(action, "env", ())
+        scope = dataclasses.replace(
+            scope_from_context(ctx), command_shell=getattr(action, "shell", None), command_env=env
+        )
+        if getattr(action, "cwd", None):
+            with contextlib.suppress(Exception):  # the tool reports a bad cwd itself
+                scope = dataclasses.replace(
+                    scope, command_cwd=ctx.sandbox.resolve(action.cwd, base=ctx.cwd)
+                )
+        decision = self.policy.decide(
+            action.capability,
+            scope,
+            path=action.fs_path,
+            command=action.command,
+            host=action.target if action.capability == CAPABILITY_NETWORK else None,
+            risk=tool.risk,
+            risk_class=tool.side_effects,
+            # What the owner judges on the card: an image's connector and cost
+            # (#28), the script a page would run (V2-13), the effect and the
+            # control and app of an action on this PC.
+            target=(
+                action.target
+                if action.capability in ("media.generate", "browser.mutate")
+                or action.capability.startswith("desktop.")
+                else None
+            ),
+            network_mode=getattr(action, "mode", None) or "read",
+            cost_basis=getattr(action, "cost_basis", None),
+            mcp=getattr(action, "mcp", None),
+        )
+        if env and decision.action is PolicyAction.ASK:
+            # The owner sees, and an exact grant keeps, what the call sets for it.
+            shown = "\n".join((*env, decision.target or ""))
+            decision = dataclasses.replace(decision, target=shown)
+        return decision
+
+    def _recheck(self, tool: ToolDefinition, action, ctx: ToolContext):
+        """Why the session's permissions as they are now refuse this action
+        (None while it still only asks); None when they cannot change."""
+        if ctx.current_permissions is None:
+            return None
+
+        def recheck() -> str | None:
+            again = self._decide(tool, action, _current_permissions(ctx))
+            return again.reason if again.action is PolicyAction.DENY else None
+
+        return recheck
 
     def _execute_authorized(self, tool, arguments, ctx, tool_call_id):
         tool_name = tool.name
@@ -710,6 +931,9 @@ class ToolRuntime:
                 break
             if cancellation is not None:
                 cancellation.throw_if_cancelled()
+        if result.ok and ctx.turn_state is not None:
+            with contextlib.suppress(Exception):  # a courtesy to the gate, never a failed call
+                _note_work(tool_name, arguments, ctx, result)
         return self._postprocess(result, ctx, tool_call_id, tool)
 
     def _check_output_schema(
@@ -889,7 +1113,11 @@ class ToolRuntime:
             execution_context.reset(scope_token)
             if call_ctx.change_tracker is not None:
                 with contextlib.suppress(Exception):
-                    call_ctx.change_tracker.after_tool(observation)
+                    changed = call_ctx.change_tracker.after_tool(observation)
+                    if changed and call_ctx.turn_state is not None:
+                        # A command that rewrote files is a write too (2026-12
+                        # review): a look before it saw an older delivery.
+                        call_ctx.turn_state.note_write(work_path(path, None) for path in changed)
 
         if not isinstance(result, ToolResult):
             result = ToolResult(ok=True, data=result)
@@ -905,9 +1133,12 @@ class ToolRuntime:
         tool_call_id: str,
         *,
         mcp=None,
+        recheck=None,
+        grant_target=None,
     ) -> tuple[bool, ToolContext]:
         scope_key = grant_scope_key(ctx)
         on_always = self._save_tool_allow(decision, ctx, mcp)
+        pauses = getattr(ctx.turn_state, "pauses_unanswered", None)
         request = ApprovalRequest(
             capability=decision.capability,
             description=f"{tool.name}: {decision.reason}",
@@ -926,6 +1157,10 @@ class ToolRuntime:
             ),
             binding_mode=decision.binding_mode,
             on_always=on_always,
+            recheck=recheck,
+            grant_target=grant_target,
+            user_home=str(ctx.user_home) if ctx.user_home is not None else None,
+            pauses=(lambda: pauses(ctx.session_id)) if callable(pauses) else None,
         )
         outcome = self.approvals.check(request)
         self._event(
@@ -936,8 +1171,15 @@ class ToolRuntime:
                 "reason": outcome.reason,
                 "scope": outcome.grant.scope.value if outcome.grant else None,
                 **({"expired": True} if outcome.expired else {}),
+                **({"paused": True} if outcome.paused else {}),
             },
         )
+        if outcome.paused:
+            ctx.turn_state.unanswered = {
+                "tool": tool.name,
+                "capability": decision.capability,
+                "description": self._redactor.redact(request.description),
+            }
         if not outcome.granted:
             # None: nobody answered (M-11), which the call site says apart from a «no».
             return (None if outcome.expired else False), ctx

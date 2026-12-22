@@ -8,8 +8,9 @@ these ends it:
   turn the verification gate evaluated, the gate says DONE. Any other gate
   outcome keeps the goal going, with the gate's reasons in the next note;
 - Rinari reports it blocked (it needs the owner);
-- three iterations in a row without progress (no files changed, no new
-  checklist revision, the same summary): stalled, never an endless loop;
+- three iterations in a row without progress (no files changed, the same
+  checklist steps and statuses, the same summary): stalled, never an
+  endless loop;
 - a cap the owner set runs out (turns, minutes, tokens);
 - the owner pauses or ends it, or presses Stop (paused).
 
@@ -98,11 +99,17 @@ class TurnOutcome:
     error_code: str = ""
     error_message: str = ""
     recoverable: bool = False
+    #: Why a stopped turn stopped (`TurnResult.stop_reason`).
+    stop_reason: str = ""
     gate: dict[str, Any] | None = None
     tokens: int = 0
     seconds: float = 0.0
     files_changed: int = 0
     checklist_revision: int | None = None
+    #: What the checklist says (its steps and their statuses), without its
+    #: revision: a write with the same steps (a settle, the same list sent
+    #: again) bumps the revision and is no progress (2026-12 review).
+    checklist_signature: str | None = None
 
 
 def _clean_budget(raw: Any) -> dict[str, int]:
@@ -220,6 +227,10 @@ class GoalService:
             "remaining": " ".join(str(remaining or "").split())[:600],
             "iteration": current.iteration,
         }
+        if "_signature" in current.assessment:
+            # The last iteration's progress, for the stall check: a report
+            # replaced it, so the same report every turn never looked quiet.
+            assessment["_signature"] = current.assessment["_signature"]
         return self._update(current, assessment=assessment)
 
     # -- the turn ended ----------------------------------------------------------
@@ -249,6 +260,11 @@ class GoalService:
             state = "waiting_limits" if limits else "paused"
             reason = outcome.error_message or outcome.error_code or "the turn failed"
             return self._update(current, state=state, reason=reason[:300], **fields), False
+        if outcome.stop_reason == "approval_expired":
+            # Nobody answered an approval it needs: another iteration would ask
+            # and wait again. The owner resumes it when they are back.
+            goal = self._update(current, state="paused", reason="approval_expired", **fields)
+            return goal, False
         if reported and assessment.get("status") == "blocked":
             reason = assessment.get("remaining") or assessment.get("summary") or ""
             return self._update(current, state="blocked", reason=reason, **fields), False
@@ -266,7 +282,7 @@ class GoalService:
         signature = [
             assessment.get("summary") if reported else None,
             outcome.files_changed,
-            outcome.checklist_revision,
+            outcome.checklist_signature,
         ]
         previous = current.assessment.get("_signature")
         quiet = (

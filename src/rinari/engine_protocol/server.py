@@ -58,9 +58,11 @@ from rinari.engine_protocol.snapshots import (
 )
 from rinari.engine_protocol.turns import TurnManager
 from rinari.engine_protocol.workspace import InvalidGitError, git_diff, git_files
+from rinari.memory.forgotten import starts_turn
 from rinari.models.router import ModelRouter
 from rinari.projects.detector import is_home_root
 from rinari.projects.git_head import HEADS
+from rinari.shared.copies import COPIES_DIR, work_tree
 from rinari.shared.errors import (
     ConflictError,
     InvalidUsageError,
@@ -1495,12 +1497,15 @@ class EngineServer:
         # The page may start inside a turn whose user message was forgotten:
         # that turn's first rows come along so the redaction sees them.
         lead = []
-        if window and window[0].turn_id and window[0].role != "user":
-            lead = [
-                row
-                for row in repo.list_for_turns(record.id, [window[0].turn_id])
-                if row.seq < window[0].seq
-            ]
+        if window and not starts_turn(window[0]):
+            if window[0].turn_id:
+                lead = [
+                    row
+                    for row in repo.list_for_turns(record.id, [window[0].turn_id])
+                    if row.seq < window[0].seq
+                ]
+            elif opener := repo.last_sent_before(record.id, window[0].seq):
+                lead = [opener]
         kept, redacted = self._services.memory.redact_history([*lead, *window])
         first = window[0].seq if window else None
         kept = [row for row in kept if first is None or row.seq >= first]
@@ -1778,7 +1783,7 @@ class EngineServer:
                 TURN_RUNNING,
                 "Finish active turns before forgetting durable personal memory.",
             )
-        self._memory_reject_unknown(params, {"id", "expected_revision"})
+        self._memory_reject_unknown(params, {"id", "expected_revision", "undo"})
         memory_id = self._memory_id(params)
         expected_revision = params.get("expected_revision")
         if (
@@ -1789,6 +1794,11 @@ class EngineServer:
             raise EngineProtocolError(
                 INVALID_PARAMS, "Param 'expected_revision' must be a positive integer."
             )
+        # «Deshacer» on the card of a save puts back what the save replaced;
+        # forgetting from anywhere else never does.
+        undo = params.get("undo", False)
+        if not isinstance(undo, bool):
+            raise EngineProtocolError(INVALID_PARAMS, "Param 'undo' must be a boolean.")
         from rinari.memory.service import MemoryConflictError
 
         if target is not None and target.get("scope") == "project":
@@ -1796,7 +1806,10 @@ class EngineServer:
 
             try:
                 forgotten = self._services.memory.forget_project(
-                    target["project_root"], memory_id, expected_revision=expected_revision
+                    target["project_root"],
+                    memory_id,
+                    expected_revision=expected_revision,
+                    undo=undo,
                 )
             except MemoryConflictError as exc:
                 raise EngineProtocolError("CONFLICT", exc.message) from exc
@@ -1812,7 +1825,7 @@ class EngineServer:
                         "Cancel the active conversation turn before forgetting its memory.",
                     )
             forgotten = self._services.memory.forget_user(
-                memory_id, expected_revision=expected_revision
+                memory_id, expected_revision=expected_revision, undo=undo
             )
         except MemoryConflictError as exc:
             raise EngineProtocolError("CONFLICT", exc.message) from exc
@@ -2302,6 +2315,7 @@ class EngineServer:
         self._turns.emit_external(
             event("session.mode.changed", {"session_id": record.id, "mode": record.mode})
         )
+        self._turns.withdraw_unfit_approvals(record.id)
         return {"session": session_to_dict(record)}
 
     def _session_permission_get(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -2660,6 +2674,9 @@ class EngineServer:
                 },
             )
         )
+        # A running turn already judges its next call with these permissions;
+        # an approval still waiting that they refuse is withdrawn.
+        self._turns.withdraw_unfit_approvals(record.id)
         return {"session": view}
 
     # -- flow (project_flow_v1) ----------------------------------------------------
@@ -3555,15 +3572,26 @@ class EngineServer:
         if not isinstance(query, str) or not isinstance(limit, int) or isinstance(limit, bool):
             raise EngineProtocolError(INVALID_PARAMS, "Invalid query or limit.")
         record = self._services.sessions.show(session_id)
-        root = Path(record.project_root_snapshot or record.current_cwd).resolve()
+        root = work_tree(record.project_root_snapshot, record.current_cwd)
+        root = (root or Path(record.current_cwd)).resolve()
         needle = query.strip().lower()
-        ignored = {".git", "node_modules", "target", "dist", "build", ".venv", "__pycache__"}
+        ignored = {
+            ".git",
+            "node_modules",
+            "target",
+            "dist",
+            "build",
+            ".venv",
+            "__pycache__",
+            COPIES_DIR,
+        }
         matches: list[dict[str, Any]] = []
         try:
             for path in root.rglob("*"):
-                if any(part in ignored for part in path.parts) or not path.is_file():
+                inside = path.relative_to(root)
+                if any(part in ignored for part in inside.parts) or not path.is_file():
                     continue
-                relative = path.relative_to(root).as_posix()
+                relative = inside.as_posix()
                 if needle and needle not in relative.lower():
                     continue
                 if _is_supported_text_file(path):
@@ -3887,9 +3915,20 @@ class EngineServer:
                 self._turns.autonomy.paused()
             self._turns.emit_external(event("presence.autonomy.changed", {"what": "settings"}))
         if value is not None:
+            was_on = presence.enabled(self._services.ctx)
             presence.set_enabled(self._services.ctx, value)
+            if not value:
+                # Off is off: her automation turn in flight stops (the owner's
+                # own turn finishes) and nothing starts another (owner, 0.4.6).
+                self._turns.presence_stopped(presence.session_id(self._services.ctx))
             # The host watches her inboxes only while she is on (plan 0.4.6 §11.2).
             self._turns.emit_external(event("presence.autonomy.changed", {"what": "settings"}))
+            if value and not was_on:
+                view = self._presence_view()
+                # What came for her while she was off reaches her now, once.
+                self._turns.presence_resumed((view.get("session") or {}).get("id"))
+                self._teams.tick()
+                return {"presence": view}
         return {"presence": self._presence_view()}
 
     def _presence_moved(self, handler: Any) -> Any:
@@ -5010,7 +5049,9 @@ class EngineServer:
             return self._plan_turn_start(
                 session_id, plan_origin, reasoning_effort, image_refs, attachment_metadata, params
             )
-        request, command_name = self._expand_command(session_id, params.get("command"), message)
+        request, command_name, effects = self._expand_command(
+            session_id, params.get("command"), message
+        )
         origin = None
         if command_name:
             from rinari.commands import find_command
@@ -5039,6 +5080,7 @@ class EngineServer:
             command=command_name,
             origin=origin,
             via=parse_via(params.get("via")),
+            start_effects=effects,
         )
 
     def _plan_turn_start(
@@ -5062,12 +5104,8 @@ class EngineServer:
         record = self._services.sessions.show(session_id)
         plan = plan_turns.find_plan(self._services.ctx.db, record.id, origin["plan_turn_id"])
         implement = origin["source"] == "plan_implement"
+        # Its mode applies when its turn starts: never to a turn still running.
         mode = SESSION_MODE_BUILD if implement else SESSION_MODE_PLAN
-        if record.mode != mode:
-            record = self._services.sessions.set_mode(record.id, mode)
-            self._turns.emit_external(
-                event("session.mode.changed", {"session_id": record.id, "mode": record.mode})
-            )
         origin = {**origin, "plan_title": plan.title}
         if implement:
             steps = plan_turns.plan_steps(plan.content)
@@ -5089,6 +5127,7 @@ class EngineServer:
             allow_unconfirmed_vision=params.get("allow_unconfirmed_vision") is True,
             origin=origin,
             seed_checklist=seed,
+            start_effects={"mode": mode},
         )
 
     def _command_list(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -5108,12 +5147,17 @@ class EngineServer:
             commands = [item for item in commands if item.get("name") != "fork"]
         return {"commands": commands}
 
-    def _expand_command(self, session_id: str, command: Any, typed: str) -> tuple[str, str]:
+    def _expand_command(
+        self, session_id: str, command: Any, typed: str
+    ) -> tuple[str, str, dict[str, Any] | None]:
         """`/review x`, `/test`, `/pdf-tools x`: the Engine turns the command the
-        owner typed into the model's message, switching the mode or pinning
-        the skill first. The typed text stays the message shown in the chat."""
+        owner typed into the model's message. The typed text stays the message
+        shown in the chat. The mode it switches to and the skill it pins are
+        checked here and returned, to apply when ITS turn starts: a command
+        sent while another turn runs, queued or refused, changes nothing in
+        the turn that runs."""
         if command is None:
-            return typed, ""
+            return typed, "", None
         if not isinstance(command, dict) or not isinstance(command.get("name"), str):
             raise EngineProtocolError(INVALID_PARAMS, "Param 'command' must be {name, text?}.")
         text = command.get("text") or ""
@@ -5130,17 +5174,17 @@ class EngineServer:
             raise EngineProtocolError(
                 INVALID_PARAMS, exc.message, details={"command_code": exc.code}
             ) from exc
-        if expanded.mode and expanded.mode != record.mode:
-            record = self._services.sessions.set_mode(record.id, expanded.mode)
-            self._turns.emit_external(
-                event("session.mode.changed", {"session_id": record.id, "mode": record.mode})
-            )
         if expanded.skill:
             try:
-                self._services.skills.activate(expanded.skill, record.id, project)
+                self._services.skills.activatable(expanded.skill, project)
             except SkillError as exc:
                 raise EngineProtocolError(INVALID_PARAMS, exc.message) from exc
-        return expanded.message, command["name"]
+        effects = {
+            key: value
+            for key, value in (("mode", expanded.mode), ("skill", expanded.skill))
+            if value
+        }
+        return expanded.message, command["name"], effects or None
 
     def _target_list(self, params: dict[str, Any]) -> dict[str, Any]:
         from rinari.application.ssh_targets import TargetStore, TargetStoreUnavailable
@@ -5213,7 +5257,9 @@ class EngineServer:
         # A chat message can pin a skill or run a command (`/learn`, a skill by
         # name) and keep its durable operation and its channel, as a desktop
         # turn does with session.turn.start (operation_command_v1).
-        request, command_name = self._expand_command(session_id, params.get("command"), message)
+        request, command_name, effects = self._expand_command(
+            session_id, params.get("command"), message
+        )
         origin = None
         if command_name:
             from rinari.commands import find_command
@@ -5242,6 +5288,7 @@ class EngineServer:
             origin=origin,
             via=via,
             when_busy=when_busy,
+            start_effects=effects,
         )
 
     def _operation_get(self, params: dict[str, Any]) -> dict[str, Any]:

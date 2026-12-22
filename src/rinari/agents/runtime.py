@@ -22,6 +22,7 @@ from rinari.policy.engine import PermissionProfile, PolicyEngine
 from rinari.runtime.agent import AgentContext, AgentLoop
 from rinari.runtime.budget import BudgetMeter, TurnBudgetLimits
 from rinari.runtime.cancellation import CancellationToken
+from rinari.shared.copies import work_tree
 from rinari.shared.errors import CancelledError
 from rinari.tools.native import all_native_tools
 from rinari.tools.registry import ToolRegistry
@@ -117,11 +118,18 @@ class _LinkedToken(CancellationToken):
             or (self._parent is not None and self._parent.cancelled)
         )
 
-    def cancel(self) -> None:
-        super().cancel()
-        self._own.cancel()
+    @property
+    def reason(self) -> str:
+        """The parent's cut takes this one with it: that is the reason then."""
+        if self._parent is not None and self._parent.cancelled:
+            return self._parent.reason
+        return self._own.reason or super().reason
+
+    def cancel(self, reason: str = "") -> None:
+        super().cancel(reason)
+        self._own.cancel(reason)
         if self._parent is not None:
-            self._parent.cancel()
+            self._parent.cancel(reason)
 
     def throw_if_cancelled(self, message: str = "Operation cancelled") -> None:
         # The base implementation checks only the internal flag; the link
@@ -251,9 +259,9 @@ class _SubagentRunner:
             reasoning_effort=effort,
             prepare_context=cfg.prepare_context,
         )
-        base = self._assembler_base(spec, definition, tool_ctx.cwd)
+        base = self._assembler_base(spec, definition, tool_ctx.cwd, registry)
         context = AgentContext(
-            session_id=f"{spec.session_id}-{spec.agent_id}",
+            session_id=spec.agent_session,
             # The model this agent really calls: its measurements carry it, and
             # an empty one made every child measurement unattributable.
             model_ref=str(
@@ -266,6 +274,11 @@ class _SubagentRunner:
             # agent.message: what the coordinator sends while this agent
             # works is read before its next step (it was queued, never read).
             collect_steering=lambda: _coordinator_messages(spec),
+            # The skills it activated stay in its requests (keep_skills).
+            active_skills=lambda: tuple(
+                (name, version, procedure)
+                for name, (version, procedure) in (tool_ctx.skill_pins or {}).items()
+            ),
         )
         parent_budget = getattr(spec, "parent_budget", None)
         own = definition.budget
@@ -431,6 +444,11 @@ class _SubagentRunner:
         for tool in [capability_search_tool(registry), *capability_activation_tools(registry)]:
             if definition.allows(tool.name):
                 registry.register(tool)
+            else:
+                registry.withheld[tool.name] = (
+                    f"This agent ({definition.name}) was not given it; the conversation that "
+                    "started it can run it."
+                )
         # What search finds runs through the door, always inside this child's
         # own restricted registry (F42).
         from rinari.tools.door import DOOR_TOOL, door_tool
@@ -446,63 +464,89 @@ class _SubagentRunner:
 
         definition = spec.definition
         worktree_path: Path | None = spec.worktree.path if spec.worktree else None
-        cwd = worktree_path or (spec.project_root or parent_ctx.cwd)
-        profile = parent_ctx.profile
+        # Of a child conversation with a copy of its own: there, like its parent.
+        cwd = worktree_path or work_tree(spec.project_root, parent_ctx.cwd) or parent_ctx.cwd
         rank = {
             PermissionProfile.READ_ONLY: 0,
             PermissionProfile.WORKSPACE: 1,
             PermissionProfile.FULL_ACCESS: 2,
         }
-        if definition.profile != "inherit":
-            requested = PermissionProfile(definition.profile)
-            if rank[requested] < rank[profile]:
-                profile = requested
         from rinari.policy.sandbox import FilesystemSandbox, working_roots
         from rinari.tools.exposure import ToolExposure
 
-        parent_sandbox = parent_ctx.sandbox
-        unrestricted = profile == PermissionProfile.FULL_ACCESS and parent_sandbox.unrestricted
-        if profile == PermissionProfile.READ_ONLY:
-            write_roots: tuple[Path, ...] = ()
-        elif worktree_path:
-            write_roots = (cwd,)
-        elif parent_sandbox.unrestricted and not unrestricted:
-            # A narrower child of a full-access parent: the parent names no
-            # roots, so the child gets the session's own folders instead of
-            # none (before, it could not write even inside the project).
-            write_roots = working_roots(
-                getattr(parent_ctx, "project_root", None),
-                getattr(parent_ctx, "cwd", None),
-                tuple(getattr(parent_ctx, "extra_project_roots", ()) or ()),
-                getattr(parent_ctx, "user_home", None),
+        def permissions(parent) -> tuple[PermissionProfile, FilesystemSandbox]:
+            """The child's profile and sandbox under the parent's (never wider)."""
+            profile = parent.profile
+            if definition.profile != "inherit":
+                requested = PermissionProfile(definition.profile)
+                if rank[requested] < rank[profile]:
+                    profile = requested
+            parent_sandbox = parent.sandbox
+            unrestricted = profile == PermissionProfile.FULL_ACCESS and parent_sandbox.unrestricted
+            if profile == PermissionProfile.READ_ONLY:
+                write_roots: tuple[Path, ...] = ()
+            elif worktree_path:
+                write_roots = (cwd,)
+            elif parent_sandbox.unrestricted and not unrestricted:
+                # A narrower child of a full-access parent: the parent names no
+                # roots, so the child gets the session's own folders instead of
+                # none (before, it could not write even inside the project).
+                write_roots = working_roots(
+                    getattr(parent, "project_root", None),
+                    getattr(parent, "cwd", None),
+                    tuple(getattr(parent, "extra_project_roots", ()) or ()),
+                    getattr(parent, "user_home", None),
+                )
+            else:
+                write_roots = parent_sandbox.write_roots
+            return profile, FilesystemSandbox(
+                read_root=cwd if worktree_path else parent_sandbox.read_root,
+                write_roots=write_roots,
+                unrestricted=unrestricted,
+                # Reads are free in every profile; the policy still asks for secrets.
+                unrestricted_reads=True,
+                approved_read_roots=parent_sandbox.approved_read_roots,
             )
-        else:
-            write_roots = parent_sandbox.write_roots
-        sandbox = FilesystemSandbox(
-            read_root=cwd if worktree_path else parent_sandbox.read_root,
-            write_roots=write_roots,
-            unrestricted=unrestricted,
-            # Reads are free in every profile; the policy still asks for secrets.
-            unrestricted_reads=True,
-            approved_read_roots=parent_sandbox.approved_read_roots,
-        )
+
+        profile, sandbox = permissions(parent_ctx)
+        parent_refresh = getattr(parent_ctx, "current_permissions", None)
+        current_permissions = None
+        if parent_refresh is not None:
+
+            def current_permissions(ctx):
+                # The session's permissions now, narrowed for this child again.
+                parent_now = parent_refresh(parent_ctx)
+                now, sandbox_now = permissions(parent_now)
+                if now is ctx.profile and parent_now.read_profile is ctx.read_profile:
+                    return ctx
+                return replace(
+                    ctx, profile=now, sandbox=sandbox_now, read_profile=parent_now.read_profile
+                )
+
         token = _LinkedToken(spec.token, getattr(parent_ctx, "cancellation", None))
         from rinari.browser import BrowserManager
         from rinari.tools.activity import activity_output_sink
 
         browser = BrowserManager(
-            session_id=f"{spec.session_id}-{spec.agent_id}",
+            session_id=spec.agent_session,
             home_root=(parent_ctx.user_home or parent_ctx.artifact_root) / ".rinari",
         )
+        # The turn that started it: the context the session was built with has none.
+        parent_state = spec.turn_state or getattr(parent_ctx, "turn_state", None)
         return replace(
             parent_ctx,
             # Tool output spills use this ID as a directory component.
             # Keep it aligned with the browser's portable child namespace.
-            session_id=f"{spec.session_id}-{spec.agent_id}",
+            session_id=spec.agent_session,
+            # The turn's facts, with what is only its own (`AgentTurnState`).
+            turn_state=parent_state.for_agent()
+            if hasattr(parent_state, "for_agent")
+            else parent_state,
             cwd=cwd,
             project_root=spec.project_root,
             profile=profile,
             sandbox=sandbox,
+            current_permissions=current_permissions,
             cancellation=token,
             processes=ProcessRegistry(),
             exposure=ToolExposure(),
@@ -516,6 +560,8 @@ class _SubagentRunner:
             activity_sink=None,
             ask_user=None,
             web_snapshots={},
+            # What this agent activates is its own: no session record holds it.
+            skill_pins={},
             change_tracker=None,
             worktree=None,
             output_sink=activity_output_sink(
@@ -558,7 +604,7 @@ class _SubagentRunner:
                 },
             )
 
-    def _assembler_base(self, spec: SubagentRunSpec, definition, cwd=None) -> Any:
+    def _assembler_base(self, spec: SubagentRunSpec, definition, cwd=None, registry=None) -> Any:
         cfg = self._config
         from rinari.prompts.assembler import AssemblerContext
 
@@ -589,6 +635,7 @@ class _SubagentRunner:
                 "project's instructions and language.\n"
                 f"Finish with a ```json validation block "
                 f'({{ "tests": "passed|failed|skipped" , "lint": ... }}) when you verified.'
+                + _lacking_note(cfg.constitution, registry)
             ),
             soul=cfg.soul,
             project_instructions=instructions,
@@ -633,6 +680,24 @@ def make_subagent_runner(config: SubagentRuntimeConfig) -> _SubagentRunner:
 
 
 __all__ = ["SubagentRuntimeConfig", "_LinkedToken", "make_subagent_runner"]
+
+
+def _lacking_note(constitution: Any, registry: Any) -> str:
+    """One line for the tools the shared guidelines name that this agent was
+    not given (2026-12 review): the constitution told every subagent to keep
+    follow-ups with `followup.suggest`, which no subagent has."""
+    import re
+
+    withheld = getattr(registry, "withheld", None) or {}
+    text = str(getattr(constitution, "text", constitution) or "")
+    named = dict.fromkeys(re.findall(r"`([a-z][a-z0-9_]*\.[a-z][a-z0-9_]*)`", text))
+    lacking = [name for name in named if name in withheld and registry.get(name) is None]
+    if not lacking:
+        return ""
+    return (
+        f"\nThe guidelines above name tools you do not have here ({', '.join(lacking)}): "
+        "put what they would keep in your report instead."
+    )
 
 
 def _coordinator_messages(spec: SubagentRunSpec) -> list:

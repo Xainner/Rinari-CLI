@@ -8,6 +8,7 @@ spawns a local Python process to cover the stdio routing.
 from __future__ import annotations
 
 import json
+import os
 import sys
 import threading
 import time
@@ -498,6 +499,21 @@ for line in sys.stdin:
     if "id" in msg and "method" in msg:
         threading.Thread(target=answer, args=(msg,)).start()
 """
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="npx is a cmd script on Windows")
+def test_stdio_starts_a_server_that_is_a_cmd_script(tmp_path: Path) -> None:
+    (tmp_path / "server.py").write_text(_STDIO_SERVER, encoding="utf-8")
+    (tmp_path / "fake-npx.cmd").write_text(
+        f'@"{sys.executable}" "%~dp0server.py" %*\r\n', encoding="utf-8"
+    )
+    env = {"PATH": f"{tmp_path};{os.environ['PATH']}"}
+    client = McpClient(StdioTransport(["fake-npx", "-y", "server@^1"], env=env), timeout_s=30)
+    client.connect()
+    try:
+        assert client.call_tool("fast")["content"][0]["text"] == "answer-fast"
+    finally:
+        client.close()
 
 
 def test_stdio_answers_by_id_and_hands_notifications_over(tmp_path: Path) -> None:

@@ -216,3 +216,63 @@ def test_model_test_missing_from_catalog(models) -> None:
     models.add("openai-personal", "gpt-other", "gpt-other")
     result = service.test("gpt-other")
     assert result.ok is False
+
+
+def _chat_service(models, completion: dict) -> ModelService:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/chat/completions"):
+            return httpx.Response(200, json=completion)
+        return httpx.Response(200, json={"data": [{"id": "gpt-1"}]})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    service = ModelService(
+        models._ctx, ProviderService(models._ctx, http_client=client), http_client=client
+    )
+    _openai(service._providers)
+    models.add("openai-personal", "gpt-1", "gpt-main")
+    return service
+
+
+def test_model_test_fails_on_an_empty_reply(models) -> None:
+    """An endpoint that answers 200 with nothing passed as «works» (2026-12 review)."""
+    empty = {
+        "choices": [{"message": {"role": "assistant", "content": ""}, "finish_reason": "stop"}]
+    }
+    result = _chat_service(models, empty).test("gpt-main")
+    assert result.ok is False
+    assert "empty reply" in result.detail
+
+
+def test_an_empty_message_item_is_no_answer() -> None:
+    """A Responses reply with only an empty `message` item passed as «works»
+    (2026-12 review): any item but a text counted."""
+    from rinari.application.model_service import _answered
+    from rinari.models.types import ModelItem, ModelResponse
+
+    def reply(*items):
+        return ModelResponse(content="", items=items)
+
+    empty_message = ModelItem("message", data={"role": "assistant", "content": []})
+    blank_text = ModelItem("message", data={"content": [{"type": "output_text", "text": " "}]})
+    assert not _answered(reply(empty_message))
+    assert not _answered(reply(blank_text))
+    assert not _answered(reply(ModelItem("text", data={"text": ""})))
+    said = ModelItem("message", data={"content": [{"type": "output_text", "text": "OK"}]})
+    refused = ModelItem("message", data={"content": [{"type": "refusal", "refusal": "No."}]})
+    assert _answered(reply(said)) and _answered(reply(refused))
+    # A reasoning block is a sign of output, as the docstring says.
+    assert _answered(reply(empty_message, ModelItem("reasoning", data={"summary": []})))
+
+
+def test_model_test_passes_a_reasoning_model_that_spent_its_tokens_thinking(models) -> None:
+    """At 32 output tokens a reasoning model can return no text at all."""
+    thinking = {
+        "choices": [{"message": {"role": "assistant", "content": None}, "finish_reason": "length"}],
+        "usage": {
+            "prompt_tokens": 12,
+            "completion_tokens": 32,
+            "completion_tokens_details": {"reasoning_tokens": 32},
+        },
+    }
+    result = _chat_service(models, thinking).test("gpt-main")
+    assert result.ok is True, result.detail

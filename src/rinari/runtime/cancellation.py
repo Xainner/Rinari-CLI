@@ -12,6 +12,7 @@ from rinari.shared.errors import CancelledError
 class CancellationToken:
     def __init__(self) -> None:
         self._cancelled = False
+        self._reason = ""
         self._callbacks: list[Callable[[], None]] = []
         self._lock = threading.Lock()
 
@@ -34,8 +35,11 @@ class CancellationToken:
         with self._lock, contextlib.suppress(ValueError):
             self._callbacks.remove(callback)
 
-    def cancel(self) -> None:
+    def cancel(self, reason: str = "") -> None:
+        """`reason` says what cut it, when who cancels knows it: the first one stays."""
         with self._lock:
+            if not self._cancelled:
+                self._reason = reason
             self._cancelled = True
             callbacks, self._callbacks = self._callbacks, []
         for callback in callbacks:
@@ -49,6 +53,12 @@ class CancellationToken:
     def reset(self) -> None:
         with self._lock:
             self._cancelled = False
+            self._reason = ""
+
+    @property
+    def reason(self) -> str:
+        with self._lock:
+            return self._reason
 
     @property
     def cancelled(self) -> bool:

@@ -1,7 +1,7 @@
 """Verification tools: record evidence, plan verification, evaluate the gate.
 
 The completion gate is a harness decision, not a model claim. A check command
-run with `shell.exec` `verifies` records its own evidence when it exits 0
+run with `shell.exec` `verifies` records its own evidence, passed or failed
 (`record_command_evidence`); `verify.record` keeps what is not a command (a
 manual check). The planner (`verify.plan`) and the gate preview
 (`verify.evaluate`) are on demand: the harness re-evaluates the gate after
@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from rinari.shared.copies import copy_of, work_tree
 from rinari.tools.definition import (
     RISK_LOW,
     SIDE_EFFECT_LOCAL_REVERSIBLE,
@@ -23,6 +24,7 @@ from rinari.tools.definition import (
     ToolErrorCode,
     ToolErrorInfo,
     ToolResult,
+    work_path,
 )
 
 
@@ -47,6 +49,14 @@ def _root(ctx: ToolContext) -> Path | None:
     return Path(root).resolve()
 
 
+def _tree(ctx: ToolContext, folder: str | Path | None = None) -> Path | None:
+    """The tree a check in `folder` (or where the caller works) is about: the
+    project, or a copy of it. A subagent's checks in its own copy counted for
+    the project, whose tests could be failing (2026-12 review)."""
+    root = _root(ctx)
+    return work_tree(root, ctx.cwd, folder).resolve() if root is not None else None
+
+
 def _classify_evidence(input: dict) -> ClassifiedAction:
     """Validation evidence goes to Rinari's own records, never the workspace:
     a read-only REVIEW records what it ran like any other mode."""
@@ -68,13 +78,30 @@ def _as_str_list(value, *, max_items: int = 200) -> list[str] | None:
 
 def verify_record(input: dict, ctx: ToolContext) -> ToolResult:
     service = _service(ctx)
-    root = _root(ctx)
+    root = _tree(ctx)
     if service is None or root is None:
         return _fail(ToolErrorCode.DEPENDENCY_ERROR, "verification service unavailable")
     kind = input.get("kind")
     result = input.get("result")
     if not isinstance(kind, str) or not isinstance(result, str):
         return _fail(ToolErrorCode.INVALID_ARGUMENT, "kind and result are required strings")
+    meta: dict = {"by": "declared"}
+    passed = result.strip().lower() == "passed"
+    command = str(input.get("command") or "").strip()
+    by_command = kind.strip().lower() in COMMAND_PROVES
+    if passed:
+        # A pass the model only declares proves something only when the
+        # runtime saw, after the turn's last write, what backs it (2026-12
+        # review): the command it names ending well or, for a kind no command
+        # proves, a look at what the turn delivered. A <button> never opened,
+        # or a test never run, was «verified» by a record alone; reading a
+        # file back, or any other command, says nothing about a test.
+        state = getattr(ctx, "turn_state", None)
+        folder = work_path(str(ctx.cwd or root), None) or ""
+        meta["observed"] = state is not None and (
+            (bool(command) and state.ran_since_last_write(command, folder))
+            or (not by_command and state.looked_since_last_write(work_path(str(root), None)))
+        )
     try:
         record = service.record(
             root,
@@ -87,6 +114,7 @@ def verify_record(input: dict, ctx: ToolContext) -> ToolResult:
             if isinstance(input.get("artifact_ref"), str)
             else None,
             session_ref=ctx.session_id,
+            meta=meta,
         )
     except Exception as exc:
         return _fail(ToolErrorCode.INVALID_ARGUMENT, getattr(exc, "message", str(exc)))
@@ -97,32 +125,81 @@ def verify_record(input: dict, ctx: ToolContext) -> ToolResult:
         "summary": record["summary"],
         "created_at": record["created_at"],
     }
+    if passed and not meta["observed"]:
+        data["counts_as"] = "declared"
+        data["why"] = (
+            "nothing this turn delivered was looked at after its last write: open, read "
+            "or capture the result, then record the check again"
+            if not by_command
+            else "that command did not end well after the turn's last write: run the check "
+            "with shell.exec verifies, which records it"
+            if command
+            else "it names no command: record it again with the `command` that proved it, or "
+            "run the check with shell.exec verifies, which records it"
+        )
     return _ok(data)
 
 
 #: What a command can declare it checks (`shell.exec` `verifies`, review 2026-12 B2).
 COMMAND_KINDS = ("test", "lint", "build")
+#: The kinds a command proves: a pass of one recorded by hand needs the command
+#: it names to have ended well after the turn's last write.
+COMMAND_PROVES = ("test", "lint", "typecheck", "build", "schema")
 # The end of a run is where test runners and builds print their summary.
 _STDOUT_TAIL = 3000
 _STDERR_TAIL = 1500
 
 
+def check_identity(command: str, cwd: str | Path | None) -> str:
+    """Which check a command run is: its text with spaces collapsed, and the
+    folder it ran in. A later pass of the same run, or of a broader run of it
+    (`gate.broader_run`), resolves its failure."""
+    import hashlib
+
+    folder = _folder(cwd)
+    text = " ".join(str(command or "").split())
+    return hashlib.sha256(f"{text}\0{folder}".encode()).hexdigest()[:16]
+
+
+def command_meta(command: str, cwd: str | Path | None, **more) -> dict:
+    """What the runtime knows of a check command run, for its record: the
+    check it is and the folder it ran in, so a broader run can be told."""
+    return {"by": "command", "check": check_identity(command, cwd), "cwd": _folder(cwd), **more}
+
+
+def _folder(cwd: str | Path | None) -> str:
+    import os
+
+    return os.path.normcase(os.path.realpath(str(cwd))) if cwd else ""
+
+
 def record_command_evidence(
-    ctx: ToolContext, kind: str, command: str, stdout: str, stderr: str
+    ctx: ToolContext,
+    kind: str,
+    command: str,
+    stdout: str,
+    stderr: str,
+    *,
+    cwd: str | Path | None = None,
+    exit_code: int | None = 0,
 ) -> dict:
-    """Record what a check command that exited 0 showed, as verify.record would.
+    """Record what a check command showed, as verify.record would.
 
     The model declares what the command checks (`verifies`); the Engine never
-    guesses it from the command text. The record says `passed` because the
-    command exited 0, and the completion gate reads its output with the same
-    checks as any other record (`gate.is_false_success`): «0 passed» or a
-    FAILED line still counts as a failure. A later change to the workspace
-    makes it stale, as it does any evidence.
+    guesses it from the command text. Exit 0 records `passed` and another exit
+    `failed`: a failed check stays a failure for the gate until a later pass
+    of the same command in the same folder, or of a broader run of it (2026-12
+    review). A run past its time (`exit_code` None) is kept as `error` marked
+    `unfinished`: it proves nothing either way. The completion gate reads a pass's
+    output with the same checks as any other record (`gate.is_false_success`):
+    «0 passed» or a FAILED line still counts as a failure. A later change to
+    the workspace makes it stale, as it does any evidence. A run in a copy of
+    the project is evidence about that copy, and says so to who works elsewhere.
     """
     from rinari.verify.gate import detect_failure_markers, detect_zero_run, is_false_success
 
     service = _service(ctx)
-    root = _root(ctx)
+    root = _tree(ctx, cwd)
     if service is None or root is None:
         return {"recorded": False, "why": "this session keeps no validation evidence"}
     out = stdout[-_STDOUT_TAIL:].rstrip()
@@ -136,25 +213,48 @@ def record_command_evidence(
         if part
     )
     lines = [line.strip() for line in f"{out}\n{err}".splitlines() if line.strip()]
-    summary = f"{kind}: exit 0" + (f", {lines[-1][:200]}" if lines else "")
+    result = "passed" if exit_code == 0 else "error" if exit_code is None else "failed"
+    ended = "timed out" if exit_code is None else f"exit {exit_code}"
+    summary = f"{kind}: {ended}" + (f", {lines[-1][:200]}" if lines else "")
     try:
         record = service.record(
             root,
             kind=kind,
-            result="passed",
+            result=result,
             command=command,
             summary=summary,
             detail=detail,
             session_ref=ctx.session_id,
+            meta=command_meta(
+                command, cwd or ctx.cwd, **({"unfinished": True} if exit_code is None else {})
+            ),
         )
     except Exception as exc:
         return {"recorded": False, "why": getattr(exc, "message", str(exc))}
-    evidence = {"recorded": True, "id": record["id"], "kind": kind, "result": "passed"}
-    if is_false_success(record):
+    evidence = {"recorded": True, "id": record["id"], "kind": kind, "result": result}
+    if exit_code is None:
+        evidence["counts_as"] = "unfinished"
+        evidence["why"] = (
+            "it did not finish, so it proves nothing either way: run it again with more "
+            "time or a narrower scope"
+        )
+    elif result != "passed":
+        evidence["why"] = (
+            "a failed check counts until this command, or a broader run of it, passes again "
+            "in the same folder"
+        )
+    elif is_false_success(record):
         text = f"{record.get('summary') or ''}\n{record.get('detail') or ''}"
         markers = detect_failure_markers(text) or (["nothing ran"] if detect_zero_run(text) else [])
         evidence["counts_as"] = "failed"
         evidence["why"] = f"the output shows {', '.join(markers[:3])}"
+    if copy_of(root) and root != _tree(ctx):
+        evidence["counts_as"] = "copy"
+        said = f"{evidence['why']}; " if evidence.get("why") else ""
+        evidence["why"] = (
+            f"{said}it ran in a copy of the project, so it says nothing about the project: "
+            "once that branch is merged, run it there"
+        )
     return evidence
 
 
@@ -183,7 +283,7 @@ def verify_plan(input: dict, ctx: ToolContext) -> ToolResult:
 
 def verify_evaluate(input: dict, ctx: ToolContext) -> ToolResult:
     service = _service(ctx)
-    root = _root(ctx)
+    root = _tree(ctx)
     if service is None or root is None:
         return _fail(ToolErrorCode.DEPENDENCY_ERROR, "verification service unavailable")
     kinds = _as_str_list(input.get("required_kinds"), max_items=10)
@@ -226,6 +326,14 @@ def verify_evaluate(input: dict, ctx: ToolContext) -> ToolResult:
         return _fail(ToolErrorCode.INVALID_ARGUMENT, "blocked_reason must be a string")
     if not isinstance(require_evidence, bool) and require_evidence is not None:
         return _fail(ToolErrorCode.INVALID_ARGUMENT, "require_evidence must be a boolean")
+    state = getattr(ctx, "turn_state", None)
+    if state is not None:
+        # The turn's own verdict keeps it (2026-12 review: the tool said
+        # BLOCKED and the turn closed as DONE); evaluating again without one
+        # withdraws it.
+        state.blocked = (
+            blocked_reason.strip() if blocked_reason and blocked_reason.strip() else None
+        )
     try:
         decision = service.evaluate(
             root,
@@ -275,8 +383,8 @@ def verify_tools() -> list[ToolDefinition]:
             description=(
                 "Record one unit of validation evidence for this project: a check that "
                 "is not a command (a manual check), or a run whose shell.exec had no "
-                "verifies. Give kind, result and the meaningful tail of the output as "
-                "detail, before declaring work complete."
+                "verifies (name its command). Give kind, result and the meaningful tail "
+                "of the output as detail, before declaring work complete."
             ),
             input_schema={
                 "type": "object",

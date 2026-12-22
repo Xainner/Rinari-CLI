@@ -13,6 +13,7 @@ from typing import Any
 
 from rinari.policy.sandbox import SandboxViolationError
 from rinari.projects._git_process import run_git
+from rinari.shared.copies import work_tree
 from rinari.tools.definition import (
     RISK_LOW,
     SIDE_EFFECT_NONE,
@@ -35,6 +36,12 @@ def _fail(code: ToolErrorCode, message: str, *, retryable: bool = False) -> Tool
     return ToolResult(
         ok=False, error=ToolErrorInfo(code=code, message=message, retryable=retryable)
     )
+
+
+def _tree(ctx: ToolContext) -> Path:
+    """What git looks at without a `path`: the project, or the copy of it the
+    caller works in (a subagent saw its parent's changes as its own)."""
+    return work_tree(ctx.project_root, ctx.cwd) or Path(ctx.cwd)
 
 
 def _bound(text: str) -> tuple[str, bool]:
@@ -60,7 +67,7 @@ def _run_git(ctx: ToolContext, input: dict, *args: str) -> tuple[int, str, bool]
         except TypeError:
             return _fail(ToolErrorCode.INVALID_ARGUMENT, "path must be a string")
     else:
-        root = str(ctx.project_root) if ctx.project_root is not None else str(ctx.cwd)
+        root = str(_tree(ctx))
     try:
         if ctx.cancellation:
             ctx.cancellation.throw_if_cancelled()
@@ -122,11 +129,7 @@ def git_status(input: dict, ctx: ToolContext) -> ToolResult:
             )
         return result
     _, out, _ = result
-    base = (
-        ctx.sandbox.resolve(input["path"], base=ctx.cwd)
-        if input.get("path")
-        else ctx.project_root or ctx.cwd
-    )
+    base = ctx.sandbox.resolve(input["path"], base=ctx.cwd) if input.get("path") else _tree(ctx)
     branch: str | None = None
     files: list[dict[str, str]] = []
     records = iter(out.split("\0"))

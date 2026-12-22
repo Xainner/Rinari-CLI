@@ -39,7 +39,12 @@ from typing import TYPE_CHECKING, Any
 
 from rinari.agency import AgencyError
 from rinari.agency.teams import OPEN_STATUSES, READY_STATUSES
-from rinari.engine_protocol.errors import AGENT_OVER_BUDGET, INVALID_PARAMS, EngineProtocolError
+from rinari.engine_protocol.errors import (
+    AGENT_OVER_BUDGET,
+    INVALID_PARAMS,
+    PRESENCE_OFF,
+    EngineProtocolError,
+)
 from rinari.engine_protocol.messages import event
 from rinari.shared.errors import NotFoundError
 
@@ -88,6 +93,8 @@ RETRY_BUDGET_S = 600
 RETRY_FAILURE_S = 300
 #: Why nothing starts on a board the owner stopped («Detener a todos»).
 _HALTED = "stopped_by_owner"
+#: What a rule's run says of the mentions that woke nobody: so much, whole names.
+_MISSED_CHARS = 400
 _OWNER = "the owner"
 #: Presencia, when she leaves an errand on the owner's behalf (plan 0.4.6 §9.2).
 RINARI = "Rinari"
@@ -392,6 +399,19 @@ class AgencyTeams:
             self._services.sessions.set_model(session_id, agent["model"], None)
         return session_id
 
+    def chief_post_writes(self, team: dict[str, Any]) -> None:
+        """G-4: a chief is never read-only (it keeps the team set up, routines and
+        flows). For a chief whose card is read-only, only its post in this team works
+        in the project: the card and the agent's other conversations keep theirs."""
+        chief = team.get("chief_agent_id")
+        post = self._repo.post(team["id"], chief) if chief else None
+        agent = self._services.ctx.agency_repo.get(chief) if chief else None
+        if post is None or agent is None or agent["permission_profile"] != "read-only":
+            return
+        self._server._session_permission_set(
+            {"ref": post["session_id"], "permission_profile": "workspace"}
+        )
+
     def _changed(self, team_id: str, change: str) -> None:
         self._turns.emit_external(
             event("agency.team.changed", {"team_id": team_id, "change": change})
@@ -475,17 +495,43 @@ class AgencyTeams:
     def _team_halted(self, team_id: str | None) -> bool:
         team = self._repo.get(team_id) if team_id else None
         return team is not None and self._halts(
-            team, self._halted_profiles(), self._stopped_teams()
+            team, self._halted_profiles(), self._stopped_teams(), self._resumed_teams()
         )
 
     @staticmethod
-    def _halts(team: dict[str, Any], profiles: set[str], stopped: set[str]) -> bool:
-        """Nothing of this team starts: its profile or the team itself is stopped, or archived."""
+    def _halts(
+        team: dict[str, Any],
+        profiles: set[str],
+        stopped: set[str],
+        resumed: set[str] = frozenset(),
+    ) -> bool:
+        """Nothing of this team starts: its profile (unless the owner went back to work
+        in this team, `resumed`) or the team itself is stopped, or it is archived."""
         return (
-            team["rinari_profile_id"] in profiles
+            (team["rinari_profile_id"] in profiles and team["id"] not in resumed)
             or team["id"] in stopped
             or team.get("archived_at") is not None
         )
+
+    def _resumed_teams(self) -> set[str]:
+        from rinari.engine_protocol.agency import RESUMED_TEAMS_KEY
+
+        stored = self._services.ctx.config_repo.get_json(RESUMED_TEAMS_KEY)
+        return set(stored) if isinstance(stored, list) else set()
+
+    def _set_resumed(self, teams: set[str]) -> None:
+        from rinari.engine_protocol.agency import RESUMED_TEAMS_KEY
+        from rinari.shared.clock import now_iso
+
+        self._services.ctx.config_repo.set_json(
+            RESUMED_TEAMS_KEY, sorted(teams), now_iso(self._services.ctx.clock)
+        )
+
+    def _forget_resumed(self, team_ids: set[str]) -> None:
+        """A new stop or «Reanudar» of their profile, or a deleted team: no exception left."""
+        resumed = self._resumed_teams()
+        if resumed & team_ids:
+            self._set_resumed(resumed - team_ids)
 
     def _stopped_teams(self) -> set[str]:
         from rinari.engine_protocol.agency import agency_settings
@@ -559,6 +605,8 @@ class AgencyTeams:
         if by_all:
             self._halted_by_all(self._halted_by_all() | {profile})
         teams = {team["id"] for team in self._repo.list(profile)}
+        # A new stop halts every team again, one the owner went back to work in too.
+        self._forget_resumed(teams)
         directs = {
             agent["session_id"]
             for agent in self._services.agency.list(profile)
@@ -629,7 +677,9 @@ class AgencyTeams:
         by_all = self._halted_by_all()
         if profile in by_all:
             self._halted_by_all(by_all - {profile})
-        restored = self._restore_teams([team["id"] for team in self._repo.list(profile)])
+        teams = [team["id"] for team in self._repo.list(profile)]
+        self._forget_resumed(set(teams))
+        restored = self._restore_teams(teams)
         rules = self._resume_rules(profile)
         self.tick()
         return {"restored_errands": restored, "resumed_rules": rules}
@@ -712,9 +762,17 @@ class AgencyTeams:
             return {"teams": self.list_archived(params)}
         profile = self._server._profile_filter(params)
         stopped = self._stopped_teams()
+        halted = self._halted_profiles()
+        resumed = self._resumed_teams()
         return {
             "teams": [
-                {**self.teams.view(team), "stopped": team["id"] in stopped}
+                {
+                    **self.teams.view(team),
+                    "stopped": team["id"] in stopped,
+                    # Nothing of it starts now: stopped alone, or its profile
+                    # halted and the owner did not go back to work in it.
+                    "halted": self._halts(team, halted, stopped, resumed),
+                }
                 for team in self.teams.list(profile)
             ]
         }
@@ -951,6 +1009,9 @@ class AgencyTeams:
         archived = self._guard(lambda: self.teams.archive(team["id"]))
         self._halt_teams({team["id"]})
         self._drop_queues(team["id"])
+        # Its flow runs end too: never left running on an archived team.
+        for run in self._repo.flow_runs(team["id"], statuses=("running",)):
+            self.work.cancel_run(run["id"])
         # Archived wins over a stop: unarchiving resumes it ready to work.
         paused = self._pause_team_rules(team["id"], PAUSED_BY_TEAM_ARCHIVE)
         for task in self._team_rules(team["id"]):
@@ -1012,6 +1073,7 @@ class AgencyTeams:
         self._repo.delete(team["id"])
         self._drop_queues(team["id"])
         self._set_team_stopped(team["id"], False)
+        self._forget_resumed({team["id"]})
         self._changed(team["id"], "deleted")
         return {
             "deleted": team["id"],
@@ -1103,12 +1165,21 @@ class AgencyTeams:
         return chief if agent is not None and agent.get("archived_at") is None else None
 
     def _owner_acts(self, team: dict[str, Any]) -> None:
-        # The owner's own message, errand or retry in an office resumes a halted
-        # board, as «Reanudar» does.
-        if team["rinari_profile_id"] in self._halted_profiles():
-            self.resume(team["rinari_profile_id"])
+        """The owner's own message, errand, retry or flow in a stopped team, once his
+        request was accepted, puts that team back to work (c00e35e), and only that
+        one: with «Detener a todos», the other teams stay stopped until «Reanudar»
+        (owner, 0.4.6). What the stop blocked or paused of this team goes back."""
+        resumed = self._resumed_teams()
+        halted = team["rinari_profile_id"] in self._halted_profiles()
+        if halted and team["id"] not in resumed:
+            self._set_resumed(resumed | {team["id"]})
+            self._restore_teams([team["id"]])
+            self._resume_team_rules(team["id"], PAUSED_BY_STOP)
+            self._changed(team["id"], "resumed")
         if team["id"] in self._stopped_teams():
             self.resume_team(team["id"])
+        elif halted:
+            self.tick()
 
     def post_message(
         self,
@@ -1187,7 +1258,7 @@ class AgencyTeams:
             event("agency.office.message", {"team_id": team["id"], "message": message})
         )
         outcome: dict[str, str] = {}
-        if author_agent_id and self._halts(team, self._halted_profiles(), self._stopped_teams()):
+        if author_agent_id and self._team_halted(team["id"]):
             # Posted by a turn that ended during «Detener a todos»: it stays in
             # the office, but nothing is queued to fire when the owner resumes.
             outcome = dict.fromkeys(mentions if wake else [], _HALTED)
@@ -1322,12 +1393,22 @@ class AgencyTeams:
                 woken=set(),
                 report=report,
             )
-        missed = [item for item in report.get("not_woken") or [] if item["reason"] != _HALTED]
-        if missed:
-            return "posted, but not woken: " + ", ".join(
-                f"{item['name']} ({item['reason']})" for item in missed
-            )
-        return None
+        missed = [
+            f"{item['name'][:80]} ({item['reason']})"
+            for item in report.get("not_woken") or []
+            if item["reason"] != _HALTED
+        ]
+        if not missed:
+            return None
+        # A text may be full of words with «@» that name nobody (packages, accounts):
+        # the first ones, whole, and how many more.
+        said: list[str] = []
+        for name in missed:
+            if len(", ".join([*said, name])) > _MISSED_CHARS:
+                said.append(f"+{len(missed) - len(said)}")
+                break
+            said.append(name)
+        return "posted, but not woken: " + ", ".join(said)
 
     # -- waiting for a teammate (D-29) -----------------------------------------------------
 
@@ -1468,7 +1549,9 @@ class AgencyTeams:
                 released = True
         return released
 
-    def _retry_blocked(self, halted: set[str], stopped: set[str]) -> None:
+    def _retry_blocked(
+        self, halted: set[str], stopped: set[str], resumed: set[str] = frozenset()
+    ) -> None:
         """Errands a budget or one failure blocked go back to work when their time comes."""
         now = self._clock.now()
         for errand in self._repo.errands(statuses=("blocked",)):
@@ -1476,7 +1559,7 @@ class AgencyTeams:
             if hold.get("retry") not in ("budget", "failure") or hold.get("retry_at", 0) > now:
                 continue
             team = self._repo.get(errand["team_id"])
-            if team is None or self._halts(team, halted, stopped):
+            if team is None or self._halts(team, halted, stopped, resumed):
                 continue
             self._repo.save_errand(
                 errand["id"],
@@ -1626,6 +1709,7 @@ class AgencyTeams:
             payload["detail"] = detail[:300]
         row = team if "rinari_profile_id" in team else self._repo.get(team["id"])
         if row is not None:
+            payload["name"] = row["name"]
             open_notice = next(
                 (
                     item
@@ -1730,8 +1814,9 @@ class AgencyTeams:
         raw = params.get("errand")
         if not isinstance(raw, dict):
             raise EngineProtocolError(INVALID_PARAMS, "Param 'errand' must be an object.")
-        self._owner_acts(team)
+        # Made first: a request that is refused resumes nothing.
         errand = self._guard(lambda: self.teams.create_errand(team["id"], raw))
+        self._owner_acts(team)
         self.post_notice(team, errand, author_agent_id=None)
         self.tick()
         return {"errand": errand}
@@ -1779,7 +1864,41 @@ class AgencyTeams:
                     self._turns.cancel_turn(errand["session_id"])
                 except Exception:  # the turn may have just ended
                     logger.info("agency errand %s: turn already over", errand["id"])
+        if cancelled["status"] == "cancelled":
+            # A flow's step with nothing left open goes on, or its run ends.
+            self.work.step_settled(cancelled)
         return {"errand": cancelled}
+
+    def stop_run_work(self, run: dict[str, Any]) -> None:
+        """A flow run ended cancelled: all of its work stops. Its errands and the
+        ones its agents left each other in its chain end cancelled (a delivered
+        one too, so nobody reviews it), the turns working in that chain are cut
+        and what was queued for it is dropped."""
+        chain = run["chain_id"]
+        now = self._clock.now()
+        # Any team: an errand left to another team keeps the run's chain.
+        for item in self._repo.errands(None, statuses=(*OPEN_STATUSES, "delivered")):
+            if item.get("production_run_id") == run["id"] or item.get("chain_id") == chain:
+                self._repo.save_errand(
+                    item["id"], {**item, "status": "cancelled", "updated_at": now}
+                )
+                if item["team_id"] != run["team_id"]:
+                    self._changed(item["team_id"], "errand")
+        with self._lock:
+            for queue in self._mentions.values():
+                queue[:] = [m for m in queue if (m.get("message") or {}).get("chain_id") != chain]
+            working = [
+                (session_id, live.get("turn_id"))
+                for session_id, live in self._live.items()
+                if live.get("chain_id") == chain
+            ]
+        for session_id, turn_id in working:
+            try:
+                self._turns.cancel_turn(session_id, turn_id=turn_id)
+            except Exception:  # it may have just ended
+                logger.info("agency run %s: turn already over", run["id"])
+        self._persist_queues()
+        self._changed(run["team_id"], "errand")
 
     def errand_retry(self, params: dict[str, Any]) -> dict[str, Any]:
         errand = self._guard(lambda: self.teams.retry(params.get("errand_id")))
@@ -1846,10 +1965,11 @@ class AgencyTeams:
         self._expire_waits()
         halted = self._halted_profiles()
         stopped = self._stopped_teams()
-        self._retry_blocked(halted, stopped)
-        self._tick_direct(halted, stopped)
+        resumed = self._resumed_teams()
+        self._retry_blocked(halted, stopped, resumed)
+        self._tick_direct(halted, stopped, resumed)
         for team in self._repo.list(None):
-            if self._halts(team, halted, stopped):
+            if self._halts(team, halted, stopped, resumed):
                 continue
             for post in self._repo.posts(team["id"]):
                 session_id = post["session_id"]
@@ -1958,6 +2078,10 @@ class AgencyTeams:
         """Start a turn. None when it started, `_BUSY` if one is running, else why it could not."""
         if self._team_halted(live.get("team_id")):
             return _HALTED
+        if self._turns.presence_asleep(session_id):
+            # Presencia turned off: what was delivered to her waits, like a busy
+            # turn, until she is on again (owner, 0.4.6).
+            return _BUSY
         with self._lock:
             if session_id in self._live:
                 return _BUSY
@@ -1980,6 +2104,9 @@ class AgencyTeams:
             if getattr(exc, "code", None) == AGENT_OVER_BUDGET:
                 self._budget_why[session_id] = why
                 return _OVER_BUDGET
+            if getattr(exc, "code", None) == PRESENCE_OFF:
+                # Turned off as it was starting: it waits for her, as above.
+                return _BUSY
             return why
         with self._lock:
             if self._live.get(session_id) is live:
@@ -2015,6 +2142,8 @@ class AgencyTeams:
         errand = self._repo.errand(mention["errand_id"])
         if errand is None or errand["status"] != "delivered":
             return  # reviewed meanwhile (the owner can), or cancelled
+        if not self.work.run_active(errand):
+            return  # its flow run was cancelled: nothing to review
         message = mention["message"]
         deliverer = self._author(message.get("agent_id"))
         prompt = self._delivery_prompt(
@@ -2219,6 +2348,13 @@ class AgencyTeams:
 
     def _start_errand(self, team: dict, post: dict, errand: dict) -> None:
         if self._busy(post["session_id"]):
+            return
+        if not self.work.run_active(errand):
+            # Its flow run was cancelled meanwhile: no turn, it ends cancelled.
+            self._repo.save_errand(
+                errand["id"], {**errand, "status": "cancelled", "updated_at": self._clock.now()}
+            )
+            self._changed(team["id"], "errand")
             return
         checks = "\n".join(f"- {one_line(item, 300)}" for item in errand.get("done_when") or [])
         returned = (
@@ -2572,7 +2708,9 @@ class AgencyTeams:
                     presence_session or requester_agent["session_id"], []
                 ).append({"team_id": team["id"], "errand_id": errand["id"]})
 
-    def _tick_direct(self, halted: set[str], stopped: set[str] = frozenset()) -> None:
+    def _tick_direct(
+        self, halted: set[str], stopped: set[str] = frozenset(), resumed: set[str] = frozenset()
+    ) -> None:
         """Tell an agent, in its direct chat, that the errand it left to a team was delivered."""
         with self._lock:
             ready = [sid for sid, queue in self._direct.items() if queue]
@@ -2588,7 +2726,7 @@ class AgencyTeams:
             errand = self._repo.errand(item["errand_id"])
             if team is None or errand is None or errand["status"] != "delivered":
                 continue
-            if self._halts(team, halted, stopped):
+            if self._halts(team, halted, stopped, resumed):
                 with self._lock:
                     self._direct.setdefault(session_id, []).insert(0, item)
                 continue

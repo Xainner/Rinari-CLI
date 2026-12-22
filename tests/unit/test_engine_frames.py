@@ -211,3 +211,19 @@ def test_oversized_event_is_shortened_or_dropped(monkeypatch) -> None:
     assert stdio._emit(out, many, err) is True
     assert out.getvalue() == ""
     assert "dropped" in err.getvalue()
+
+
+def test_what_cannot_be_written_is_the_error_of_that_request(server, services, monkeypatch) -> None:
+    """One answer with bytes in it ended the loop, and every conversation with it."""
+    monkeypatch.setattr(services.checkpoints, "list", lambda path=None: [b"x"])
+    lines = [_req("bad", "checkpoint.list", {}), _req("next", "session.list", {})]
+    stdout, stderr = io.StringIO(), io.StringIO()
+    stdin = io.StringIO("\n".join(lines) + "\n")
+    assert stdio.run_stdio(server, stdin=stdin, stdout=stdout, stderr=stderr) == 0
+    sent = {line.get("id"): line for line in map(json.loads, stdout.getvalue().splitlines())}
+    assert sent["bad"]["ok"] is False and sent["bad"]["error"]["code"] == "ENGINE_ERROR"
+    assert "checkpoint.list" in sent["bad"]["error"]["message"]
+    assert sent["next"]["ok"] is True
+    out, err = io.StringIO(), io.StringIO()
+    assert stdio._emit(out, {"event": "tool.completed", "payload": {"data": b"x"}}, err) is True
+    assert out.getvalue() == "" and "tool.completed" in err.getvalue()

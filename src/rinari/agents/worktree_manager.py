@@ -5,7 +5,8 @@ AGENTS.md section 19). Each writer runs in `git worktree` under
 `<root>/.rinari-worktrees/<branch>` on branch `rinari/<agent>-<n>`; the
 manager commits the writer's change, extracts the patch + changed files,
 attempts the merge into the main worktree, and reports conflicts. The main
-coordinator integrates; the manager also cleans up when told.
+coordinator integrates; the manager also cleans up when told. What is done in
+one says nothing about the project until then (`shared/copies.py`).
 """
 
 from __future__ import annotations
@@ -17,9 +18,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from rinari.projects._git_process import run_git
+from rinari.shared.copies import COPIES_DIR, COPIES_PREFIX
+from rinari.shared.git_names import listed, status_entries
 
-WORKTREE_PARENT = ".rinari-worktrees"
-BRANCH_PREFIX = "rinari/"
+WORKTREE_PARENT = COPIES_DIR
+BRANCH_PREFIX = f"{COPIES_PREFIX}/"
 
 
 class WorktreeError(Exception):
@@ -68,8 +71,11 @@ def _slugify(text: str) -> str:
 
 
 class WorktreeManager:
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, *, base: Path | None = None) -> None:
+        """`base`: the tree whose last commit a copy starts from, when it is not
+        the project (a child conversation's own copy)."""
         self.root = Path(root)
+        self.base = Path(base) if base is not None else self.root
 
     # -- lifecycle -------------------------------------------------------------
 
@@ -86,14 +92,33 @@ class WorktreeManager:
         parent = wt_path.parent
         parent.mkdir(parents=True, exist_ok=True)
         code, out, err = _run_git(
-            self.root,
-            ["worktree", "add", "-b", branch, str(wt_path)],
+            self.base,
+            ["worktree", "add", "-b", branch, str(wt_path.absolute())],
         )
         if code == TIMED_OUT:
             raise WorktreeError("GIT_TIMEOUT", f"worktree add did not finish: {err}")
         if code != 0:
             raise WorktreeError("WORKTREE_FAILED", f"worktree add failed: {err or out}")
+        self._exclude(f"{WORKTREE_PARENT}/")
         return WorktreeInfo(path=wt_path, branch=branch)
+
+    def _exclude(self, pattern: str) -> None:
+        """The copies live inside the project: git must not list them as new files."""
+        code, out, _ = _run_git(self.root, ["rev-parse", "--git-common-dir"], timeout=15)
+        if code != 0 or not out.strip():
+            return
+        exclude = self.root / out.strip() / "info" / "exclude"
+        with contextlib.suppress(OSError):
+            current = exclude.read_text(encoding="utf-8") if exclude.exists() else ""
+            if pattern not in current.splitlines():
+                exclude.parent.mkdir(parents=True, exist_ok=True)
+                exclude.write_text(
+                    current
+                    + ("" if current.endswith("\n") or not current else "\n")
+                    + pattern
+                    + "\n",
+                    encoding="utf-8",
+                )
 
     def remove(self, info: WorktreeInfo, *, force: bool = False) -> bool:
         args = ["worktree", "remove", str(info.path)]
@@ -127,15 +152,10 @@ class WorktreeManager:
     # -- results ---------------------------------------------------------------
 
     def changed_files(self, info: WorktreeInfo, *, against_base: bool = True) -> list[str]:
-        args = ["status", "--porcelain"]
-        code, out, _ = _run_git(info.path, args)
+        code, out, _ = _run_git(info.path, ["status", "--porcelain=v1", "-z"])
         if code != 0:
             raise WorktreeError("WORKTREE_NOT_FOUND", f"worktree missing: {info.path}")
-        files: list[str] = []
-        for line in out.splitlines():
-            if len(line) > 3 and line[:2].strip():
-                files.append(line[3:].strip().strip('"'))
-        return sorted(set(files))
+        return sorted({path for _, path in status_entries(out)})
 
     def commit_result(self, info: WorktreeInfo, message: str) -> dict:
         """Stage everything in the writer worktree and commit it on its branch."""
@@ -160,10 +180,8 @@ class WorktreeManager:
         return out
 
     def changed_files_against_base(self, info: WorktreeInfo) -> list[str]:
-        code, out, _ = _run_git(info.path, ["diff", "--name-only", "--no-color", "HEAD~1"])
-        if code != 0:
-            return self.changed_files(info)
-        return sorted({line.strip() for line in out.splitlines() if line.strip()})
+        code, out, _ = _run_git(info.path, ["diff", "--name-only", "-z", "HEAD~1"])
+        return listed(out) if code == 0 else self.changed_files(info)
 
     # -- integration --------------------------------------------------------------
 
@@ -172,10 +190,8 @@ class WorktreeManager:
         code, out, err = _run_git(self.root, ["merge", "--no-ff", info.branch])
         if code == 0:
             return {"merged": True, "conflicts": [], "message": "merged cleanly"}
-        conflicts: list[str] = []
-        code2, out2, _ = _run_git(self.root, ["diff", "--name-only", "--diff-filter=U"])
-        if code2 == 0:
-            conflicts = sorted({line.strip() for line in out2.splitlines() if line.strip()})
+        code2, out2, _ = _run_git(self.root, ["diff", "--name-only", "-z", "--diff-filter=U"])
+        conflicts = listed(out2) if code2 == 0 else []
         # Git's own chatter (line-ending warnings, hints) is not the reason.
         reason = "\n".join(
             line
@@ -190,27 +206,18 @@ class WorktreeManager:
 
     def uncommitted_files(self) -> list[str]:
         """Files with changes not committed in the main worktree (its own worktrees aside)."""
-        code, out, _ = _run_git(self.root, ["status", "--porcelain", "--untracked-files=all"])
+        args = ["status", "--porcelain=v1", "-z", "--untracked-files=all"]
+        code, out, _ = _run_git(self.root, args)
         if code != 0:
             return []
-        files: set[str] = set()
-        for line in out.splitlines():
-            if len(line) <= 3:
-                continue
-            path = line[3:].strip().strip('"')
-            if " -> " in path:
-                path = path.split(" -> ", 1)[1].strip('"')
-            if not path.startswith(f"{WORKTREE_PARENT}/"):
-                files.add(path)
-        return sorted(files)
+        paths = {path for _, path in status_entries(out)}
+        return sorted(path for path in paths if not path.startswith(f"{WORKTREE_PARENT}/"))
 
     def branch_files(self, branch: str, base: str | None) -> list[str]:
         """What the branch changes since it left `base` (or since it forked)."""
         spec = f"{base}..{branch}" if base else f"HEAD...{branch}"
-        code, out, _ = _run_git(self.root, ["diff", "--name-only", "--no-color", spec])
-        if code != 0:
-            return []
-        return sorted({line.strip() for line in out.splitlines() if line.strip()})
+        code, out, _ = _run_git(self.root, ["diff", "--name-only", "-z", spec])
+        return listed(out) if code == 0 else []
 
     def abort_merge(self) -> bool:
         code, _, _ = _run_git(self.root, ["merge", "--abort"])

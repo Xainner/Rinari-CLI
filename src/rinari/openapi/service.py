@@ -34,13 +34,17 @@ from .tools import spec_tool_definitions
 class ApiCallError(Exception):
     """Structured invocation failure (code + message)."""
 
-    def __init__(self, code: str, message: str, retryable: bool = False) -> None:
+    def __init__(
+        self, code: str, message: str, retryable: bool = False, *, uncertain: bool = False
+    ) -> None:
         super().__init__(message)
         # AUTH_REQUIRED | INVALID_ARGUMENT | NETWORK_ERROR | TIMEOUT
         # | UPSTREAM_ERROR | SPEC_STALE | SERVER_NOT_FOUND
         self.code = code
         self.message = message
         self.retryable = retryable
+        # The operation may have been carried out (tools.outcome).
+        self.uncertain = uncertain
 
 
 def _now(ctx: AppContext) -> str:
@@ -246,8 +250,11 @@ class ApiService:
                 "SPEC_STALE": ToolErrorCode.DEPENDENCY_ERROR,
                 "SERVER_NOT_FOUND": ToolErrorCode.NOT_FOUND,
             }.get(exc.code, ToolErrorCode.UNKNOWN)
+            from rinari.tools.outcome import uncertain_data
+
             return ToolResult(
                 ok=False,
+                data=uncertain_data() if exc.uncertain else None,
                 error=ToolErrorInfo(code, exc.message, retryable=exc.retryable),
                 origin="openapi",
             )
@@ -305,6 +312,10 @@ def _new_client(home: Any = None) -> Any:
 def _request(
     client: Any, method: str, url: str, headers: dict, query: dict, args: dict, env: _InvocationEnv
 ) -> Any:
+    import httpx
+
+    from rinari.http.client import transport_failure
+
     body = args.get("body") if isinstance(args, dict) else None
     try:
         if method in ("get", "head", "delete"):
@@ -319,12 +330,19 @@ def _request(
             json=body,
             timeout=env.timeout_s,
         )
+    except httpx.HTTPError as exc:
+        # The same rules as http.request: a POST whose answer was lost may have
+        # been carried out, and is not said to be worth repeating.
+        lost = transport_failure(exc, env.timeout_s, method)
+        raise ApiCallError(
+            lost.code, lost.message, retryable=lost.retryable, uncertain=lost.uncertain
+        ) from exc
     except Exception as exc:
-        import httpx
-
-        if isinstance(exc, httpx.TimeoutException):
-            raise ApiCallError("TIMEOUT", "upstream timed out", retryable=True) from exc
-        raise ApiCallError("NETWORK_ERROR", f"request failed: {exc}") from exc
+        # Before it left: a value that cannot travel as written. The text may
+        # quote a header, so only its kind is said.
+        raise ApiCallError(
+            "INVALID_ARGUMENT", f"the request could not be built ({type(exc).__name__})"
+        ) from exc
 
 
 def _clean_query(query: dict) -> dict:

@@ -182,6 +182,12 @@ def schedule_tools(host: ScheduleToolHost):
                 ),
                 origin="schedule",
             )
+        if command and isinstance(args.get("command"), dict) and args["command"].get("env"):
+            return fail(
+                ToolErrorCode.INVALID_ARGUMENT,
+                "The owner confirms the command as they see it, and its env is not shown: "
+                "set the variables in the command itself.",
+            )
         if host.agent_id:
             args["agent_id"] = host.agent_id
         elif args.get("kind") == "tool":

@@ -13,6 +13,8 @@ from pathlib import Path
 
 from rinari.runtime.cancellation import CancellationToken
 
+_CONFIG = ("-c", "core.fsmonitor=false", "-c", "core.quotepath=false")
+
 
 @dataclass(frozen=True, slots=True)
 class GitCommandResult:
@@ -57,9 +59,13 @@ def run_git(
     timeout_s: float,
     cancellation: CancellationToken | None = None,
 ) -> GitCommandResult:
-    """Run one bounded Git probe and preserve a structured failure reason."""
+    """Run one bounded Git probe and preserve a structured failure reason.
+
+    A name with accents comes as it is in what git prints for people (a diff,
+    a `--stat`). A list of files to read back asks for `-z` (`shared.git_names`).
+    """
     return run_process(
-        ["git", "--no-pager", "-c", "core.fsmonitor=false", *args],
+        ["git", "--no-pager", *_CONFIG, *args],
         cwd,
         timeout_s=timeout_s,
         cancellation=cancellation,

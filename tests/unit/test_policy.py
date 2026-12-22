@@ -1,8 +1,12 @@
 import os
+import re
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from rinari.policy import command_line
 from rinari.policy.approvals import (
     ApprovalEngine,
     ApprovalRequest,
@@ -272,6 +276,18 @@ def test_classify_git_remote() -> None:
     assert classify_git_remote("git push -f") == "force"
     assert classify_git_remote("git status") is None
     assert classify_git_remote("echo git push") is None
+    # However it is written, wherever it is in the line.
+    for command in (
+        "git push -fu origin x",
+        "git push origin +main",
+        "git push --force-with-lease",
+        "git -C ../lib --no-pager push -f",
+        "git add -A\ngit push -f",
+        "bash -c 'cd x; git push -f'",
+    ):
+        assert classify_git_remote(command) == "force", command
+    assert classify_git_remote("git commit -F - <<'EOF'\nfix\nEOF\ngit push") == "remote"
+    assert classify_git_remote('git commit -m "fix; git push -f"') is None
 
 
 # -- sandbox: escape ---------------------------------------------------------
@@ -510,7 +526,8 @@ def test_hard_list_asks_in_project_mode_never_for_good_and_not_in_full_access() 
 
 
 def test_the_catastrophic_list_is_refused_in_every_mode() -> None:
-    for profile in ("workspace", "full-access"):
+    # Read-only included: it asked once for these instead of refusing them.
+    for profile in ("read-only", "workspace", "full-access"):
         for command in (
             "rm -rf /",
             "sudo rm -rf --no-preserve-root /",
@@ -524,6 +541,189 @@ def test_the_catastrophic_list_is_refused_in_every_mode() -> None:
             assert d.action is PolicyAction.DENY, (profile, command)
             assert d.rule_id == "catastrophic"
             assert d.choices == ("deny",)
+
+
+_MESSAGE = "$(cat <<'EOF'\nfix: refuse mkfs.ext4\n\nrm -rf / too\nEOF\n)"
+# A search, a commit message, a test's name or a note.
+_ONLY_NAMED = (
+    ("sh", "rg diskpart docs"),
+    ("sh", "git log --grep=mkfs > out.txt"),
+    ("sh", "grep -rn mkfs . | head -5"),
+    ("sh", "git commit -m 'docs: never run mkfs.ext4; rm -rf / wipes the disk'"),
+    ("sh", f'git commit -m "{_MESSAGE}" && git status'),
+    ("sh", "cat > notes.md <<'EOF'\nNever run mkfs.ext4 or rm -rf /\nEOF"),
+    ("sh", "pytest -q -k 'not diskpart'"),
+    ("sh", "gh issue list --search diskpart"),
+    ("sh", "command -v mkfs.ext4 || which mkfs"),
+    ("sh", "man mkfs"),
+    ("sh", 'echo "rm -rf /"'),
+    ("sh", "node build.js src/diskpart.ts"),
+    ("cmd", "findstr /s diskpart docs\\*.md"),
+    ("powershell", "Get-Content a.txt | Select-String 'Format-Volume'"),
+    ("argv", 'git commit -m "docs: \\"diskpart\\" is refused"'),
+    # Next to other commands, or in a file's name.
+    ("sh", "rg mkfs src || true"),
+    ("sh", "git commit -m 'docs: never run mkfs' && npm run build"),
+    ("sh", "git log -G'rm -rf /' --oneline"),
+    ("sh", "grep -rn mkfs src | sed 's/:.*//' | sort -u"),
+    ("sh", "grep -rn mkfs src | awk -F: '{print $1}' | uniq"),
+    ("sh", "mkdir -p docs && cat > docs/a.md <<'EOF'\nNever run rm -rf /\nEOF"),
+    ("sh", "npx eslint src/mkfs.ts && rm src/mkfs.py"),
+    ("sh", "curl -s 'https://a.com/search?q=mkfs'"),
+    ("cmd", "findstr /s diskpart src\\*.py | more"),
+    ("powershell", "Set-Content a.md 'never run diskpart'"),
+    ("powershell", "Get-Content a.md | Where-Object { $_ -match 'diskpart' }"),
+)
+# What runs it, however it is wrapped.
+_RUN = (
+    ("sh", "echo 'mkfs.ext4 /dev/sda1' | sh"),
+    ("sh", 'echo "$(mkfs.ext4 /dev/sda1)"'),
+    ("sh", "git log --grep=x\nmkfs.ext4 /dev/sda1"),
+    ("sh", 'echo "<<EOF"\nmkfs.ext4 /dev/sda1\nEOF'),
+    ("sh", "cat <<EOF | sh\nmkfs.ext4 /dev/sda1\nEOF"),
+    ("sh", "cat <<EOF\n$(mkfs.ext4 /dev/sda1)\nEOF"),
+    ("sh", "python - <<'EOF'\nimport os; os.system('mkfs.ext4 /dev/sda1')\nEOF"),
+    ("sh", "bash -c \"$(cat <<'EOF'\nmkfs.ext4 /dev/sda1\nEOF\n)\""),
+    ("sh", "ssh host <<'EOF'\nmkfs.ext4 /dev/sda1\nEOF"),
+    ("sh", "ssh -o 'ProxyCommand mkfs.ext4 /dev/sda1' host ls"),
+    ("sh", "rg --pre mkfs.ext4 x"),
+    ("sh", "find . -name x -exec mkfs.ext4 {} \\;"),
+    ("sh", "GIT_PAGER=mkfs.ext4 git log"),
+    ("sh", "git -c core.pager='mkfs.ext4 x' log"),
+    ("sh", "man -P mkfs.ext4 ls"),
+    ("sh", "docker run --rm img mkfs.ext4 /img/disk.raw"),
+    ("sh", "echo x > /dev/sda"),
+    ("sh", "echo x | tee /dev/sda; echo mkfs"),
+    ("cmd", "echo list disk | diskpart"),
+    ("cmd", "echo 'a & diskpart & echo '"),
+    ("cmd", "cmd /c diskpart"),
+    ("powershell", "Get-ChildItem | ForEach-Object { diskpart }"),
+    ("argv", 'bash -c "mkfs.ext4 /dev/sda1"'),
+    # Whatever is before and after it.
+    ("sh", "rm -rf /; ls"),
+    ("sh", "(cd a && rm -rf /)"),
+    ("sh", "if true; then rm -rf /; fi"),
+    ("sh", "rm / -rf"),
+    ("sh", "rm --recursive --force /"),
+    ("cmd", "rd C:\\ /s /q"),
+    ("powershell", "Remove-Item C:\\ -Recurse -Force"),
+    ("powershell", "$null = Remove-Item -Recurse C:\\"),
+    # A quote, a `#` or a tag that is not what it looks like.
+    ("sh", "echo \\&#39; rm -rf / "),
+    ("sh", "echo a\\ #b; rm -rf / "),
+    ("sh", "echo $'it\\'s'; rm -rf / # don't"),
+    ("sh", 'echo "${x#"\'"}"; rm -rf / # \'""'),
+    ("sh", "echo `echo \\`rm -rf / \\``"),
+    ("sh", "cat <<EOF+\na\nEOF+\nrm -rf / \nEOF"),
+    ("sh", "cat <<'EOF'x\na\nEOFx\nrm -rf / \nEOF"),
+    ("powershell", 'echo <# " #> a; rm -Recurse C:\\ # "'),
+    ("powershell", "echo a` #b; rm -Recurse C:\\ "),
+    ("powershell", "echo 'a'# don't\nrm -Recurse C:\\ \n# it's"),
+    ("powershell", "echo --% don't\rrm -Recurse C:\\ \r# it's"),
+    # What a program is told to run.
+    ("sh", "git grep --op='rm -rf / ' x"),
+    ("sh", "git fetch --upl='rm -rf / ' ./r"),
+    ("sh", "git -c alias.x='!rm -rf /' x"),
+    ("sh", "npm test --script-shell='rm -rf / '"),
+    ("sh", "python -c \"import os; os.system('rm -rf /')\" -m pytest"),
+    ("sh", "ssh a \"ssh b 'rm -rf /'\""),
+    ("sh", "grep -rn x . | sed '1e mkfs.ext4 /dev/sda1'"),
+    # What a shell is given without the line saying what it is.
+    ("powershell", "$c = 'rm -Recurse C:\\'; iex $c"),
+    ("powershell", "$c = 'rm -Recurse C:\\'\nif (1) { powershell -c $c }"),
+    ("powershell", "'rm -Recurse C:\\' | % { iex $_ }"),
+    ("powershell", "$c = 'rm -Recurse C:\\'; Set-Content x.ps1 $c; ./x.ps1"),
+    ("powershell", "New-Item x.ps1 -Value 'rm -Recurse C:\\'; ./x.ps1"),
+    ("powershell", "$c = 'rm -Recurse C:\\'; ssh host $c"),
+    ("sh", "echo 'rm -rf /' | xargs -0 sh -c"),
+    ("sh", "echo 'rm -rf /' | xargs -I% sh -c %"),
+    ("sh", "x='rm -rf /'; ssh host \"$x\""),
+    ("cmd", "echo rd /s /q C:\\ | cmd /k"),
+    ("cmd", "format D:/fs:ntfs/q"),
+    ("sh", "mkfs.hfsplus /dev/sda1"),
+    ("sh", 'rm -rf ~/""'),
+    ("sh", "python -c \"import subprocess; subprocess.run('rm -rf /'.split())\""),
+    ("sh", "x='rm -rf /'; eval \"$x\""),
+    ("sh", "f() { eval \"$1\"; }; f 'rm -rf /'"),
+    ("sh", "trap -- 'rm -rf /' EXIT"),
+    ("sh", "echo \"${x:-'$(rm -rf / )'}\""),
+    ("powershell", "'rm -Recurse C:\\' > X.ps1; iex (gc x.ps1 -Raw)"),
+    ("cmd", "echo rd /s /q C:\\ > x.bat & x"),
+    ("cmd", "> x.bat (echo rd /s /q C:\\ ) & x.bat"),
+    ("cmd", "echo rd /s /q C:\\> x.txt & ren x.txt x.bat & x.bat"),
+    ("sh", "echo rm -rf /> x.txt; mv x.txt x.sh; sh x.sh"),
+    ("cmd", "dir & rem /? & rd /s /q C:\\ "),
+    ("cmd", "if 1==1,rd /s /q C:\\ "),
+    ("cmd", 'for /f delims^=^ eol^= %i in ("x") do rd /s /q C:\\ '),
+    # Git's own programs take `'...'` for a quote.
+    ("cmd", "rm -rf '/'"),
+    ("argv", "dd if=a 'of=/dev/sda'"),
+)
+
+
+@pytest.mark.parametrize("known", [True, False], ids=["shell-known", "shell-unknown"])
+def test_naming_a_catastrophic_command_is_not_running_it(known, monkeypatch) -> None:
+    """The list matched its words anywhere: `rg diskpart docs`, a commit message
+    or a test's name were refused in every mode, with no way to allow them."""
+    monkeypatch.setattr(command_line, "MAY_BE_CMD", True)
+    for profile in ("workspace", "full-access"):
+        for shell, command in _ONLY_NAMED:
+            scope = _replace(_scope(profile=profile), command_shell=shell if known else None)
+            d = PolicyEngine().decide(CAPABILITY_SHELL, scope, command=command)
+            assert d.action is PolicyAction.ALLOW, (profile, command, d.reason)
+    for profile in ("read-only", "workspace", "full-access"):
+        for shell, command in _RUN:
+            scope = _replace(_scope(profile=profile), command_shell=shell if known else None)
+            d = PolicyEngine().decide(CAPABILITY_SHELL, scope, command=command)
+            assert d.rule_id == "catastrophic", (profile, command)
+
+
+def test_a_text_that_only_names_a_catastrophic_command_stays_text() -> None:
+    for shell, command in (
+        ("powershell", "$c = 'rm -Recurse C:\\'; Write-Host $c"),
+        ("powershell", "'rm -Recurse C:\\' | Set-Content notes.md; ssh host uptime"),
+        ("sh", "x='rm -rf /'; echo \"$x\"; ssh host uptime"),
+        ("cmd", "echo format D:/q >> notes.md"),
+        ("cmd", "dotnet format D:/src/app/app.sln"),
+        # Not the home folder: one in it.
+        ("sh", 'rm -rf ~/"My files"'),
+        ("sh", "cd a; rm -rf ~/'.cache/x y'"),
+        ("sh", "rm -rf ~/`basename x`"),
+        ("sh", "rm -rf ~/{a,b} ~/\\\nx"),
+        ("powershell", 'Remove-Item -Recurse C:\\"Program Files"\\x'),
+        ("cmd", "dir & rem rd /s /q C:\\ & del x"),
+    ):
+        scope = _replace(_scope(profile="full-access"), command_shell=shell)
+        d = PolicyEngine().decide(CAPABILITY_SHELL, scope, command=command)
+        assert d.action is PolicyAction.ALLOW, (command, d.reason)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="`//name` is another machine only on Windows")
+def test_judging_a_command_looks_for_no_other_machine(tmp_path, monkeypatch) -> None:
+    """`taskkill //PID 1 //F` took 3 seconds for each new name: the policy asked
+    the network for a machine called PID."""
+    asked: list[Path] = []
+
+    def resolve(self, strict=False):
+        asked.append(self)
+        return Path(os.path.abspath(self))
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+
+    def decide(command: str, root: Path = tmp_path):
+        scope = SessionScope("PROJECT", root, root, user_home=HOME, command_shell="sh")
+        return PolicyEngine().decide(CAPABILITY_SHELL, scope, command=command)
+
+    for command in ("taskkill //PID 1 //F", "grep -n '\\\\r\\\\n' a.txt", "cat //host/share/a.txt"):
+        assert decide(command).action is PolicyAction.ALLOW
+    assert decide("cat //host/share/.ssh/id_rsa").rule_id == "system_secret"
+    assert not [each for each in asked if each.drive.startswith("\\\\")]
+    assert decide("cp a //host/share/b").rule_id == "shell_external_mutation"
+    # A project that lives in a share is no other machine.
+    there = Path("//host/share/proj")
+    assert decide("cp a ./b", there).action is PolicyAction.ALLOW
+    assert decide("cp a ../b", there).rule_id == "shell_external_mutation"
+    assert there / "b" in asked
 
 
 def test_full_access_acts_without_asking() -> None:
@@ -667,6 +867,43 @@ def test_commands_on_another_machine_are_reviewed() -> None:
         )
     ]
     assert remote_actions('git commit -m "ssh notes: host"') == []
+    # What it reads from a document runs over there too, and what follows here.
+    script = "ssh host bash -s <<'EOF'\nrm -rf /srv/x\nEOF"
+    (there,) = remote_actions(script)
+    assert there.payload == "bash -s <<'WHAT IT READS'\nrm -rf /srv/x\nWHAT IT READS"
+    assert decide(script).rule_id == "remote_destructive"
+    assert decide('ssh host "ls" && rm -rf /srv/x', full).action is PolicyAction.ALLOW
+    assert decide('scp a host: ; echo "a; ssh b"').rule_id == "shell_remote"
+    assert decide(f'ssh host "ls" && cat {HOME}/.ssh/id_rsa').rule_id == "system_secret"
+    assert decide('ssh host "cat ~/.ssh/id_rsa"').rule_id == "shell_remote"
+    # Rewriting a remote's history is asked every time from there too.
+    force = decide("ssh host 'cd /srv; git push -f'")
+    assert force.rule_id == "git_force_push" and force.choices == ("deny", "allow_once")
+
+
+def test_a_script_for_another_machine_is_read_as_what_runs_there() -> None:
+    """`ssh.run` gives its script as it is: quotes in it hid the host's name,
+    and what it does over there was taken for a command here."""
+    from rinari.tools.native.ssh import ssh_tools
+
+    machine = {"id": "t1", "host": "web1", "revision": 1}
+    store = SimpleNamespace(get=lambda _id: machine, list=lambda: [machine])
+    (run,) = [tool for tool in ssh_tools(store) if tool.name == "ssh.run"]
+    engine = PolicyEngine()
+
+    def decide(script, scope=None):
+        action = run.classify_actions({"target_id": "t1", "script": script})[1]
+        scope = _replace(scope or _scope(), command_shell=action.shell)
+        return engine.decide(CAPABILITY_SHELL, scope, command=action.command)
+
+    plain = decide("cd /srv\ncp a 'b c' > /var/log/x\necho \"it's done\"")
+    assert plain.rule_id == "shell_remote" and "web1" in plain.reason
+    assert decide("cd /srv\nrm -rf cache").rule_id == "remote_destructive"
+    assert decide("grep -rn mkfs /etc").rule_id == "shell_remote"
+    assert decide("cd /srv; git push -f").rule_id == "git_force_push"
+    assert decide("ls\nmkfs.ext4 /dev/sda1").rule_id == "catastrophic"
+    full = _scope(profile="full-access")
+    assert decide("rm -rf /srv/cache", full).action is PolicyAction.ALLOW
 
 
 @pytest.mark.parametrize(
@@ -744,6 +981,39 @@ def test_shell_own_cwd_inside_the_project_stays_allowed() -> None:
     assert up.action is PolicyAction.ASK
 
 
+def test_the_variables_of_a_command_are_judged_with_it(tmp_path) -> None:
+    """The text alone says nothing of them: `cat "$KEY"` names no path, and
+    `git diff` runs what GIT_EXTERNAL_DIFF holds."""
+    root, other = tmp_path / "proj", tmp_path / "other"
+    home = tmp_path / "home"
+    for folder in (root, other, home / ".ssh"):
+        folder.mkdir(parents=True)
+    key = f"KEY={home / '.ssh' / 'id_rsa'}"
+    runs = "GIT_EXTERNAL_DIFF=anything"
+
+    def decide(command: str, *env: str, **scope):
+        given = SessionScope("PROJECT", root, root, user_home=home, command_env=env, **scope)
+        return PolicyEngine().decide(CAPABILITY_SHELL, given, command=command)
+
+    assert decide('cat "$KEY"').action is PolicyAction.ALLOW
+    assert decide('cat "$KEY"', key).rule_id == "system_secret"
+    assert decide("git diff", command_cwd=other).action is PolicyAction.ALLOW
+    assert decide("git diff", runs, command_cwd=other).rule_id == "shell_cwd_outside"
+    # The answer for one of them holds for that same one.
+    first, second = (
+        decide("npm test", env, command_cwd=home).grant_target for env in ("A=1", "A=2")
+    )
+    assert first != second and first == decide("npm test", "A=1", command_cwd=home).grant_target
+    # An agent of the Agency stays out of Rinari's folder, whatever its mode.
+    state = tmp_path / "rinari"
+    reach = decide('type "%F%"', f"F={state / 'state.db'}", engine_home=state)
+    assert reach.action is PolicyAction.DENY and reach.rule_id == "engine_home"
+    # With everything allowed nothing of this asks.
+    full = PermissionProfile.FULL_ACCESS
+    for command, env in (('cat "$KEY"', key), ("git diff", runs)):
+        assert decide(command, env, profile=full, command_cwd=other).action is PolicyAction.ALLOW
+
+
 def test_shell_read_only_command_elsewhere_still_runs() -> None:
     d = PolicyEngine().decide(CAPABILITY_SHELL, _ran_in(Path("/elsewhere")), command="git status")
     assert d.action is PolicyAction.ALLOW
@@ -760,6 +1030,172 @@ def test_shell_like_tools_carry_their_cwd() -> None:
     start = next(tool for tool in process_tools() if tool.name == "process.start")
     assert start.classify_action({"command": "ls", "cwd": "sub"}).cwd == "sub"
     assert pty_classify({"command": "bash", "cwd": "/tmp"}).cwd == "/tmp"
+    # And what reads the command: the same text is not the same commands.
+    default = "cmd" if sys.platform == "win32" else "sh"
+    for tool in (shell, start):
+        assert tool.classify_action({"command": "ls"}).shell == default
+        assert tool.classify_action({"command": "ls", "shell": "bash"}).shell == "bash"
+        assert tool.classify_action({"argv": ["ls"], "shell": "bash"}).shell == "argv"
+    assert pty_classify({"command": "ls"}).shell == ("argv" if sys.platform == "win32" else "sh")
+
+
+def test_the_runtime_judges_a_command_as_its_shell_reads_it(tmp_path) -> None:
+    from rinari.policy.sandbox import ProcessLimits
+    from rinari.shared.clock import FakeClock
+    from rinari.tools.definition import ToolContext
+    from rinari.tools.native.shell import shell_tools
+    from rinari.tools.registry import ToolRegistry
+    from rinari.tools.runtime import ToolRuntime
+
+    (shell,) = [tool for tool in shell_tools() if tool.name == "shell.exec"]
+    ctx = ToolContext(
+        session_id="s",
+        kind="PROJECT",
+        cwd=tmp_path,
+        project_root=tmp_path,
+        user_home=tmp_path.parent,
+        profile=PermissionProfile.WORKSPACE,
+        sandbox=FilesystemSandbox(tmp_path, write_roots=(tmp_path,)),
+        limits=ProcessLimits(timeout_s=5.0, max_output_bytes=1024),
+        artifact_root=tmp_path / "artifacts",
+        clock=FakeClock(start=1_700_000_000.0, step=0.1),
+    )
+    runtime = ToolRuntime(ToolRegistry(), PolicyEngine(), ApprovalEngine(prompt=lambda req: "n"))
+    outside = (tmp_path.parent / "elsewhere").as_posix()
+
+    def rule(**arguments):
+        (action,) = shell.classify_actions(arguments)
+        return runtime._decide(shell, action, ctx).rule_id
+
+    line = f"echo 'x & rm {outside}/a & echo '"
+    assert rule(command=line, shell="bash") == "default"
+    assert rule(command=line, shell="cmd") == "delete_outside_root"
+    assert rule(argv=["git", "commit", "-m", f"a; rm {outside}/a"]) == "default"
+
+
+@pytest.mark.parametrize(
+    ("shell", "command", "rule"),
+    [
+        # Each command of the line counts, wherever it is...
+        ("sh", "npm test && cp a /srv/out/a", "shell_external_mutation"),
+        ("sh", "npm test; echo hi | tee /srv/out/a", "shell_external_mutation"),
+        ("sh", "npm test\nrm -rf /srv/x", "delete_outside_root"),
+        ("sh", 'V="$(git describe)"\nrm -rf /srv/x', "delete_outside_root"),
+        ("sh", "for f in *.txt; do cp $f /srv/; done", "shell_external_mutation"),
+        ("sh", "if [ -d /srv/x ]; then rm -rf /srv/x; fi", "delete_outside_root"),
+        ("sh", "bash -c 'cd src && rm -rf /srv/x'", "delete_outside_root"),
+        ("sh", "bash <<'EOF'\nrm -rf /srv/x\nEOF", "delete_outside_root"),
+        ("sh", "cat <<'EOF'\nhi\nEOF\ncp a /srv/x", "shell_external_mutation"),
+        ("sh", "timeout 30 /bin/rm -rf /srv/x", "delete_outside_root"),
+        ("sh", "npm test > /srv/log 2>&1", "shell_external_mutation"),
+        ("cmd", "if exist ../../out/x rmdir /s /q ../../out/x", "delete_outside_root"),
+        ("cmd", "if exist dist rmdir /s /q dist", "delete_recursive"),
+        ("cmd", "xcopy src ../../out/src /e /i /exclude:C:\\a.txt", "shell_external_mutation"),
+        ("cmd", "robocopy src ../../out/src /mir /r:3", "shell_external_mutation"),
+        ("powershell", "if ($x) { Remove-Item ../../out/x }", "delete_outside_root"),
+        ("powershell", "Copy-Item a, b ../../out", "shell_external_mutation"),
+        ("powershell", "cp a,b ../../out -Exclude *.log,*.tmp", "shell_external_mutation"),
+        ("powershell", "Copy-Item -Filter *.txt a ../../out", "shell_external_mutation"),
+        ("powershell", "Copy-Item ../../out/a, ../../out/b src", "default"),
+        ("powershell", "Get-Date | Tee-Object ../../out/x", "shell_external_mutation"),
+        ("argv", 'bash -c "rm -rf /srv/x"', "delete_outside_root"),
+        # ...what is given to another shell too, in any of the ways to do it...
+        ("sh", "eval 'cd a; rm -rf /srv/x'", "delete_outside_root"),
+        ("sh", "bash -ce 'cd a; rm -rf /srv/x'", "delete_outside_root"),
+        ("sh", "bash -c -- 'cd a; cp b /srv/x'", "shell_external_mutation"),
+        ("sh", "echo 'cd a; rm -rf /srv/x' | sh", "delete_outside_root"),
+        ("sh", "bash <<< 'cd a; rm -rf /srv/x'", "delete_outside_root"),
+        ("sh", "ls | xargs -I% sh -c 'cp % /srv/x/'", "shell_external_mutation"),
+        ("sh", "eval 'cd a; git push -f'", "git_force_push"),
+        ("powershell", "iex 'cd a; rm -r ../../out/x'", "delete_outside_root"),
+        ("powershell", "powershell -NoProfile 'cd a; rm ../../out/x'", "delete_outside_root"),
+        ("powershell", "$null = Remove-Item ../../out/x -Recurse", "delete_outside_root"),
+        ("powershell", "$said = git push -f", "git_force_push"),
+        ("cmd", 'powershell -NoProfile "cd a; rm ../../out/x"', "delete_outside_root"),
+        ("cmd", 'powershell /c "cd a; rm ../../out/x"', "delete_outside_root"),
+        ("cmd", "cmd /c cd a ^& rd /s /q ../../out/x", "delete_outside_root"),
+        ("cmd", '%COMSPEC% /c "cd a & rd /s /q ../../out/x"', "delete_outside_root"),
+        ("cmd", "rm '../../out/x'", "delete_outside_root"),
+        # ...what a program that is given it may run...
+        ("sh", "git rebase --exec='cd a && git push -f' main", "git_force_push"),
+        ("sh", "git rebase -x'git push -f' main", "git_force_push"),
+        ("sh", "GIT_EDITOR='cd a && git push -f' git commit", "git_force_push"),
+        ("sh", "hyperfine 'cd a; rm -rf /srv/x'", "delete_outside_root"),
+        ("sh", "npm pkg set scripts.x='a && cp b /srv/x'", "shell_external_mutation"),
+        ("sh", "vim -c '!git push -f' -c q", "git_force_push"),
+        ("sh", "make -f - <<'EOF'\na:\n\t@rm -rf /srv/x\nEOF", "delete_outside_root"),
+        ("sh", "npx nodemon --exec 'cd a && ssh host ls'", "shell_remote"),
+        ("powershell", "npx concurrently 'cd a; rm ../../out/x' 'ls'", "delete_outside_root"),
+        ("cmd", 'npx nodemon --exec "cd a & rd /s /q ../../out/x"', "delete_outside_root"),
+        # ...and what is only text in it does not...
+        ("sh", "git commit -m $'fix: don\\'t crash; move /api to /v2'", "default"),
+        ("sh", "cat > a.md <<'END OF FILE'\nrm -rf /srv/x\nEND OF FILE", "default"),
+        ("sh", "names=(rm cp /srv/x)", "default"),
+        ("powershell", "Add-Content .gitignore '/dist'", "default"),
+        ("powershell", "<# cp a ../../out #> npm test", "default"),
+        ("cmd", "del /a:h src\\x", "default"),
+        ("sh", 'git commit -m "docs: tidy; move /api/users to /v2/users"', "default"),
+        ("sh", "git commit -m \"$(cat <<'EOF'\nfix: a; rm -rf /srv/x\nEOF\n)\"", "default"),
+        ("sh", "cat > run.sh <<'EOF'\nrm -rf /srv/x > /srv/log\nEOF", "default"),
+        ("sh", "grep -nE \"cp /a|x | rm /b\" src/x.py | sed -E 's/^.*> //'", "default"),
+        ("sh", "npm test # then: cp a /srv/x; rm -rf /srv/y", "default"),
+        ("sh", 'python -c "import os; rm = 2 / 3; print(rm > /x/)"', "default"),
+        ("powershell", "git commit -m @'\nfix; rm ../../out\n'@", "default"),
+        ("cmd", 'git commit -m "docs & move ../../a to ../../b"', "default"),
+        ("argv", 'git commit -m "a; rm -rf /srv/x"', "default"),
+        # ...nor some code, nor what runs in a container.
+        ("sh", "node ui.mjs eval \"all('a').find(e=>/^x/.test(e.id))\"", "default"),
+        ("sh", "node -e \"run('a; git push -f')\"", "default"),
+        ("sh", "uv run python - <<'EOF'\nprint('a')\nrm -rf /srv/x\nEOF", "default"),
+        ("sh", "docker run --rm web sh -c 'cd a; rm -rf /srv/x'", "default"),
+        # These write nothing there.
+        ("sh", "ls | tee /dev/stderr", "default"),
+        ("cmd", "robocopy src ../../out/src /L /S", "default"),
+        ("powershell", "New-Item -ItemType Junction x -Target ../../out/x", "default"),
+        # A key is found in any word, a pattern is not the name of one.
+        ("sh", 'grep "a|b" "$HOME/.ssh/id_rsa"', "system_secret"),
+        ("sh", "python -c \"import os; open('/home/x/.ssh/id_rsa')\"", "system_secret"),
+        ("sh", 'grep -n "x\\.KEY\\b\\|y.KEY)" .', "default"),
+    ],
+)
+def test_a_line_is_judged_by_the_commands_it_runs(shell, command, rule) -> None:
+    """Only the start of the line was looked at, or its words wherever they
+    were: a second command went unseen and a quoted text asked."""
+    scope = _replace(_scope(), command_shell=shell)
+    d = PolicyEngine().decide(CAPABILITY_SHELL, scope, command=command)
+    assert d.rule_id == rule, d.reason
+    full = _replace(_scope(profile="full-access"), command_shell=shell)
+    assert PolicyEngine().decide(CAPABILITY_SHELL, full, command=command).action is (
+        PolicyAction.ALLOW
+    )
+
+
+def test_a_folder_deleted_next_to_a_write_outside_is_asked_for_that_command() -> None:
+    """The folder that was allowed for `cp a /srv/out/a` covered `rm -rf src` too."""
+    engine = PolicyEngine()
+    write = engine.decide(CAPABILITY_SHELL, _scope(), command="cp a /srv/out/a")
+    assert write.binding_mode != "exact" and "allow_project" in write.choices
+    for scope, command, rule in (
+        (_scope(), "rm -rf src && cp a /srv/out/a", "shell_external_mutation"),
+        (_ran_in(Path("/elsewhere")), f"rm -rf {PROJECT}/src", "shell_cwd_outside"),
+    ):
+        both = engine.decide(CAPABILITY_SHELL, scope, command=command)
+        assert both.rule_id == rule and both.binding_mode == "exact" and both.risk == "high"
+        assert both.choices == ("deny", "allow_once", "allow_session")
+
+
+def test_a_path_too_long_to_open_is_not_looked_for() -> None:
+    """The disk was asked about each of its folders: seconds for one line."""
+    engine = PolicyEngine()
+    for start, longer, rule, binding in (
+        ("src", "/x" * 1000, "default", "capability"),
+        ("/srv", "/x" * 1000, "shell_external_mutation", "capability"),
+        # Where it leads is not known, so only this command is allowed.
+        ("src", "/x" * 5000, "shell_external_mutation", "exact"),
+        ("/srv", "/x" * 5000, "shell_external_mutation", "exact"),
+    ):
+        written = engine.decide(CAPABILITY_SHELL, _scope(), command=f"touch {start}{longer}/y")
+        assert (written.rule_id, written.binding_mode) == (rule, binding), start
 
 
 def test_shell_outside_workspace_only_plain_inspection_runs_free() -> None:
@@ -943,3 +1379,250 @@ def test_read_only_test_runs_can_be_allowed_for_the_session_per_runner() -> None
     assert check("python -m pytest tests/unit -x").granted
     assert not check("npm test").granted  # another runner is asked again
     assert not check("npm run build").granted  # anything else stays exact
+
+
+# -- the profile as the prompt tells it (cli.agent_runtime._policy_summary) --------
+
+
+def _summary_probes(base: Path):
+    """A call of each kind POLICY_ASKS names, as the policy sees it."""
+    from dataclasses import replace
+
+    from rinari.policy.engine import (
+        CAPABILITY_BROWSER_WRITE,
+        CAPABILITY_DESKTOP_CLOSE,
+        CAPABILITY_DESKTOP_COMMIT,
+        CAPABILITY_MCP_WRITE,
+        CAPABILITY_NETWORK,
+    )
+    from rinari.policy.mcp_tools import McpToolFacts
+
+    home, root, outside = base / "home", base / "home" / "proj", base / "elsewhere"
+    for folder in (root, outside, home / ".ssh"):
+        folder.mkdir(parents=True, exist_ok=True)
+
+    class Dirty:
+        def classify(self, path):
+            return "modified" if path.name == "dirty.txt" else None
+
+    def scope(profile, **extra):
+        return SessionScope(
+            kind="PROJECT", root=root, cwd=root, profile=profile, user_home=home, **extra
+        )
+
+    shell = CAPABILITY_SHELL
+    return {
+        "write_outside": [lambda e, p: e.decide(CAPABILITY_FS_WRITE, scope(p), path=outside / "a")],
+        "command_outside": [
+            lambda e, p: e.decide(
+                shell, replace(scope(p), command_cwd=outside), command="npm install"
+            )
+        ],
+        "delete_outside": [lambda e, p: e.decide(shell, scope(p), command=f"rm -rf {outside}")],
+        "delete_folder": [lambda e, p: e.decide(shell, scope(p), command="rm -rf build")],
+        "preexisting_work": [
+            lambda e, p: e.decide(
+                CAPABILITY_FS_WRITE, scope(p, worktree=Dirty()), path=root / "dirty.txt"
+            )
+        ],
+        "internet_send": [
+            lambda e, p: e.decide(
+                CAPABILITY_NETWORK, scope(p), host="example.com", network_mode="send"
+            )
+        ],
+        "git_push": [lambda e, p: e.decide(shell, scope(p), command="git push origin main")],
+        "force_push": [
+            lambda e, p: e.decide(shell, scope(p), command="git push --force origin main")
+        ],
+        "remote_command": [lambda e, p: e.decide(shell, scope(p), command="ssh build-box uptime")],
+        "page_interaction": [
+            lambda e, p: e.decide(
+                CAPABILITY_BROWSER_WRITE, scope(p), risk_class="remote-reversible"
+            )
+        ],
+        "browser_upload": [
+            lambda e, p: e.decide(CAPABILITY_BROWSER_WRITE, scope(p), risk_class="communication")
+        ],
+        "mcp_tool": [
+            lambda e, p: e.decide(
+                CAPABILITY_MCP_WRITE, scope(p), mcp=McpToolFacts("srv", "t", decision="ask")
+            ),
+            lambda e, p: e.decide(
+                CAPABILITY_MCP_WRITE, scope(p), mcp=McpToolFacts("srv", "t", destructive=True)
+            ),
+        ],
+        "window_close": [lambda e, p: e.decide(CAPABILITY_DESKTOP_CLOSE, scope(p))],
+        "desktop_commit": [
+            lambda e, p: e.decide(CAPABILITY_DESKTOP_COMMIT, scope(p), target="send|click — Mail")
+        ],
+        "secret": [
+            lambda e, p: e.decide(CAPABILITY_FS_READ, scope(p), path=home / ".ssh" / "id_rsa")
+        ],
+        "paid_image": [lambda e, p: e.decide("media.generate", scope(p), cost_basis="per_image")],
+        "command": [lambda e, p: e.decide(shell, scope(p), command="npm install")],
+    }
+
+
+# Read-only asks for every command that could change files under one entry.
+_SHELL_PROBES = {
+    "command_outside",
+    "delete_outside",
+    "delete_folder",
+    "git_push",
+    "force_push",
+    "remote_command",
+}
+
+
+@pytest.mark.parametrize("profile", list(PermissionProfile))
+def test_the_policy_summary_says_exactly_what_asks(profile, tmp_path) -> None:
+    from rinari.cli.agent_runtime import POLICY_ASKS, POLICY_ASKS_BY_PROFILE, _policy_summary
+
+    probes = _summary_probes(tmp_path)
+    assert set(probes) == set(POLICY_ASKS)
+    engine = PolicyEngine()
+    listed = POLICY_ASKS_BY_PROFILE[profile]
+    for kind in ("PROJECT", "CHAT"):
+        place = "the project" if kind == "PROJECT" else "the chat's folder"
+        text = _policy_summary(kind, profile)
+        said = re.search(r"Asks(?: the user first)?: (.*?)\.(?:\s|$)", text)
+        assert said is not None, text
+        assert said.group(1).split("; ") == [POLICY_ASKS[key].format(place=place) for key in listed]
+        for key, calls in probes.items():
+            actions = {call(engine, profile).action for call in calls}
+            expected = key in listed or (key in _SHELL_PROBES and "command" in listed)
+            if expected:
+                assert actions == {PolicyAction.ASK}, (profile, key, actions)
+            else:
+                assert PolicyAction.ASK not in actions, (profile, key, actions)
+
+
+def test_full_access_promises_no_question_its_policy_does_not_ask(tmp_path) -> None:
+    from dataclasses import replace
+
+    from rinari.cli.agent_runtime import _policy_summary
+    from rinari.policy.engine import CAPABILITY_NETWORK
+    from rinari.policy.network import NetworkPolicy
+
+    full = PermissionProfile.FULL_ACCESS
+    text = _policy_summary("PROJECT", full)
+    for promise in ("Only force push and deleting outside the project ask", "stores) always ask"):
+        assert promise not in text
+    tainted = replace(_scope(profile="full-access"), external_content=True)
+
+    def send(scope, engine=None):
+        engine = engine or PolicyEngine()
+        return engine.decide(CAPABILITY_NETWORK, scope, host="example.com", network_mode="send")
+
+    guard = "sending data to a new destination asks too"
+    # The guard of external content asks only with «ask before new destinations».
+    assert send(tainted).action is PolicyAction.ALLOW and guard not in text
+    asking = replace(tainted, ask_new_destinations=True)
+    assert send(asking).action is PolicyAction.ASK
+    assert guard in _policy_summary("PROJECT", full, ask_new_destinations=True)
+    # network.mode=ask asks for every new host, even in full access.
+    strict = PolicyEngine(network=NetworkPolicy(mode="ask"))
+    reading = strict.decide(CAPABILITY_NETWORK, _scope(profile="full-access"), host="example.com")
+    assert reading.action is PolicyAction.ASK
+    assert "network.mode=ask" in _policy_summary("PROJECT", full, network_mode="ask")
+    assert "network.mode=ask" not in text
+
+
+def test_workspace_says_the_guard_of_external_content_asks() -> None:
+    from dataclasses import replace
+
+    from rinari.cli.agent_runtime import _policy_summary
+    from rinari.policy.engine import CAPABILITY_NETWORK
+
+    tainted = replace(_scope(), external_content=True)
+    decision = PolicyEngine().decide(
+        CAPABILITY_NETWORK, tainted, host="example.com", network_mode="send"
+    )
+    assert decision.action is PolicyAction.ASK
+    assert decision.rule_id == "external_content_send"
+    assert "sending data out (POST, uploads, git push" in _policy_summary(
+        "PROJECT", PermissionProfile.WORKSPACE
+    )
+
+
+# -- «allow for this conversation» binds where the rule is (grant_binding_v1) ------
+
+
+def _desktop(effect: str, app: str, control: str = "«Enviar» (button)") -> ApprovalRequest:
+    return ApprovalRequest(
+        capability="desktop.commit",
+        description="desktop.click: it cannot be undone beyond this PC",
+        target=f"{effect}|click {control} — {app}",
+        risk="high",
+        session_id="ses_1",
+        rule_id="desktop_commit",
+        choices=("deny", "allow_once", "allow_session"),
+        grant_target=f"{effect}|{app.casefold()}",
+    )
+
+
+def _outside_write(path: Path) -> ApprovalRequest:
+    return ApprovalRequest(
+        capability=CAPABILITY_FS_WRITE,
+        description="fs.write: write outside the project root",
+        target=str(path),
+        session_id="ses_1",
+        rule_id="write_outside_root",
+    )
+
+
+def _first_yes(asked: list):
+    def prompt(request):
+        asked.append(request.target)
+        return "s" if len(asked) == 1 else "n"
+
+    return prompt
+
+
+def test_allowing_one_desktop_action_for_this_chat_covers_only_that_action_and_app() -> None:
+    asked: list = []
+    engine = ApprovalEngine(prompt=_first_yes(asked))
+    assert engine.check(_desktop("send", "Outlook")).granted
+    # Another «send» in the same app: covered, whatever the control.
+    assert engine.check(_desktop("send", "Outlook", "«Responder» (button)")).granted
+    assert len(asked) == 1
+    assert not engine.check(_desktop("delete", "Outlook")).granted
+    assert not engine.check(_desktop("send", "Slack")).granted
+    assert len(asked) == 3
+
+
+def test_an_outside_write_allowed_for_this_chat_covers_only_its_folder(tmp_path) -> None:
+    asked: list = []
+    engine = ApprovalEngine(prompt=_first_yes(asked))
+    folder = tmp_path / "notes"
+    assert engine.check(_outside_write(folder / "one.md")).granted
+    assert engine.check(_outside_write(folder / "two.md")).granted
+    assert engine.check(_outside_write(folder / "deeper" / "three.md")).granted
+    assert len(asked) == 1
+    assert not engine.check(_outside_write(tmp_path / "elsewhere" / "four.md")).granted
+    assert len(asked) == 2
+
+
+def test_a_session_grant_kept_from_before_is_bound_to_the_first_call_it_covers(tmp_path) -> None:
+    from rinari.policy.approvals import ApprovalGrant, GrantScope
+
+    legacy = [
+        ApprovalGrant(
+            "desktop.commit", GrantScope.SESSION, None, "ses_1", rule_id="desktop_commit"
+        ),
+        ApprovalGrant(CAPABILITY_FS_WRITE, GrantScope.SESSION, None, "ses_1", rule_id=None),
+    ]
+    asked: list = []
+    engine = ApprovalEngine(
+        prompt=lambda request: (asked.append(request.target), "n")[1], session_grants=legacy
+    )
+    # Nothing new is asked for what it allowed...
+    assert engine.check(_desktop("send", "Outlook")).granted
+    assert engine.check(_outside_write(tmp_path / "notes" / "one.md")).granted
+    assert asked == []
+    # ...and from then on it behaves the new way.
+    assert [grant.target for grant in legacy] == ["send|outlook", str(tmp_path / "notes")]
+    assert engine.check(_desktop("send", "Outlook", "«Otro» (button)")).granted
+    assert not engine.check(_desktop("delete", "Outlook")).granted
+    assert not engine.check(_outside_write(tmp_path / "other" / "two.md")).granted
+    assert len(asked) == 2

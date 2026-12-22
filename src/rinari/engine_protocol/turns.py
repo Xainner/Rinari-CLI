@@ -40,7 +40,7 @@ from rinari.engine_protocol.messages import event
 from rinari.engine_protocol.operations import OperationStore
 from rinari.engine_protocol.token_usage import TurnTokenTracker
 from rinari.models.types import ChatMessage
-from rinari.policy.approvals import ApprovalRequest
+from rinari.policy.approvals import ApprovalRequest, session_binding
 from rinari.policy.engine import PermissionProfile
 from rinari.shared.clock import now_iso
 from rinari.shared.errors import CancelledError, RinariError
@@ -55,10 +55,16 @@ logger = logging.getLogger(__name__)
 #: How long an approval waits for an answer, from any window: an hour, like a
 #: question (owner, 2026-11-29). Then the Engine answers «no».
 APPROVAL_TIMEOUT_S = 3600.0
+#: Automatic turns that go on with what the owner asked in that conversation: a
+#: process it left running ended, or the sessions it opened, the chats it watched
+#: or the errands it sent to other environments reported.
+GOES_ON = ("process_exit", "child_report", "chat_report", "errand_report")
 APPROVAL_POLL_S = 0.05
 PREPARATION_TIMEOUT_S = 20.0
 PREPARATION_POLL_S = 0.05
 MAX_DELTA_CHARS = 8000
+#: How much of what an approval wanted the end of a turn says (`unanswered`).
+UNANSWERED_CHARS = 300
 MAX_DETAIL_CHARS = 2000
 MAX_STREAM_CHARS = 64_000
 _TOOL_ENDS = frozenset({"tool.completed", "tool.failed", "tool.cancelled"})
@@ -138,6 +144,8 @@ class _QueuedPrompt:
     remote_target: dict | None = None
     via: dict | None = None
     command: str = ""
+    # What its command brings (mode, skill): applied when it starts.
+    start_effects: dict | None = None
     allow_unconfirmed_vision: bool = False
 
 
@@ -244,10 +252,34 @@ class _PendingApproval:
     reusable: bool = True
     # What approval.requested said, for approval.list (a window that connects later).
     card: dict[str, Any] = field(default_factory=dict)
+    # ApprovalRequest.recheck: why the session's permissions now refuse it.
+    recheck: Any = None
+    # Set when a change of permissions withdrew it (the reason the policy gave).
+    withdrawn: str | None = None
+    # What «allow for this conversation» binds to (approvals.session_binding)
+    # when narrower than the rule; «allow for this task» keeps the same.
+    binding: str | None = None
 
 
 # Events whose text is the owner's, not the model's or a tool's.
 _OWNER_TEXT_EVENTS = ("steer.", "question.")
+
+
+def _turn_state(turn: Any) -> Any:
+    """What the running turn knows of itself (TurnState); None before it has a session."""
+    if turn.session is None:
+        return None
+    return getattr(getattr(turn.session.context, "tool_ctx", None), "turn_state", None)
+
+
+def _attended(origin: dict[str, Any] | None) -> bool:
+    """Whether the owner's conversation waits for the turn (audit A7).
+
+    An approval nobody answers pauses such a turn. What runs with nobody
+    waiting (a scheduled run, a team's work, an errand of another
+    environment, Presencia on her own) goes on without that step and says so."""
+    kind = (origin or {}).get("kind") or "user"
+    return kind == "user" or (kind == "automation" and origin.get("source") in GOES_ON)
 
 
 def _safe_detail(value: Any) -> Any:
@@ -347,6 +379,18 @@ class TurnManager:
         # Told what «Vaciar» took out of a session's queue: a scheduled run
         # waiting there ends cancelled, set by the schedule runner.
         self.queue_cleared: Any = None
+        # Asked before a queued entry starts: (session_id, origin) -> False when
+        # it must not run any more (its scheduled task was cancelled meanwhile),
+        # set by the schedule runner.
+        self.queue_admit: Any = None
+        # Asked whether an automation turn is one the owner asked for at that
+        # moment (origin) -> bool: a scheduled task's «Ejecutar ahora». It runs in
+        # Presencia's conversation while she is off, like his own typing; set by
+        # the schedule runner.
+        self.owner_asked: Any = None
+        # session_id -> the processes whose end could not wake Presencia while
+        # she was off: turned on again, they wake her.
+        self._asleep_exits: dict[str, Any] = {}
         # approval_id -> {status, decision}: an answer that arrives after it
         # closed learns what was decided (R14), not its own decision back.
         self._closed_approvals: dict[str, dict[str, Any]] = {}
@@ -481,9 +525,7 @@ class TurnManager:
         Also when it failed or was cancelled: never the previous turn's value
         (#75). Before the turn had a session, its origin's mark is all there is.
         """
-        state = None
-        if turn.session is not None:
-            state = getattr(getattr(turn.session.context, "tool_ctx", None), "turn_state", None)
+        state = _turn_state(turn)
         if state is not None:
             external = bool(getattr(state, "external_content", False))
         else:
@@ -501,7 +543,8 @@ class TurnManager:
         """
         if self._closing:
             return "refused"
-        if self.has_active_turn(session_id):
+        if self.has_active_turn(session_id) or self.presence_asleep(session_id):
+            # Presencia off: what finished waits for her like a busy turn.
             return "busy"
         now = time.monotonic()
         with self._lock:
@@ -523,7 +566,9 @@ class TurnManager:
         except EngineProtocolError as exc:
             with self._lock, contextlib.suppress(ValueError):
                 self._wakes[session_id].remove(now)
-            return "busy" if exc.code == errors.TURN_RUNNING else "refused"
+            # Presencia turned off while it was starting: it waits for her too.
+            busy = exc.code in (errors.TURN_RUNNING, errors.PRESENCE_OFF)
+            return "busy" if busy else "refused"
         return "started"
 
     def _wake_after_exit(self, session_id: str, processes: Any) -> None:
@@ -535,6 +580,11 @@ class TurnManager:
         pending = processes.pending_wakes()
         if not pending:
             return
+        if self.presence_asleep(session_id):
+            # Turned on again, they wake her (`presence_resumed`).
+            with self._lock:
+                self._asleep_exits[session_id] = processes
+            return
         names = ", ".join(handle.name or handle.id for handle in pending)
         codes = sorted({handle.exit_code for handle in pending if handle.exit_code is not None})
         message = (
@@ -543,12 +593,119 @@ class TurnManager:
             "Its output is in the process note. Continue with what you were waiting for, "
             "or tell the owner the result."
         )
-        self.wake(
+        woken = self.wake(
             session_id,
             message,
             {"kind": "automation", "source": "process_exit", "source_label": names[:200]},
             message,
         )
+        if woken == "busy" and self.presence_asleep(session_id):
+            # Turned off while it was starting: kept for when she is on again.
+            with self._lock:
+                self._asleep_exits[session_id] = processes
+
+    # -- Presencia turned off (owner, 0.4.6) -----------------------------------
+    # Off means no model call in her conversation by any path but the owner's
+    # own typing. What comes for her meanwhile (reports, deliveries, ended
+    # processes) is kept and reaches her once when she is turned on again.
+
+    def presence_asleep(self, session_id: str | None) -> bool:
+        """Whether `session_id` is Presencia's conversation and she is turned off.
+
+        The one admission check of every automation path that would start a
+        turn there (and of channel messages)."""
+        if not session_id:
+            return False
+        from rinari import presence
+
+        try:
+            record = self._services.sessions.show(session_id)
+        except Exception:
+            return False
+        return presence.is_presence(record) and not presence.enabled(self._services.ctx)
+
+    def _owner_asked_for(self, origin: dict[str, Any] | None) -> bool:
+        """Whether an automation turn is one the owner asked for just now
+        (`owner_asked`): it is treated as his own turn."""
+        hook = self.owner_asked
+        if hook is None or not origin:
+            return False
+        try:
+            return bool(hook(origin))
+        except Exception:
+            logger.exception("owner-asked check failed")
+            return False
+
+    def _refuse_while_asleep(
+        self,
+        session_id: str,
+        channel: dict | None,
+        memory_origin: str,
+        origin: dict[str, Any] | None = None,
+    ) -> None:
+        """Only the owner's own action (his typing in the app or a window of the
+        server, or a run he asked for just now; never a channel or an
+        automation) starts a turn in her conversation while she is off."""
+        if channel is None and memory_origin == "interactive":
+            return
+        if not self.presence_asleep(session_id):
+            return
+        if channel is None and self._owner_asked_for(origin):
+            return
+        raise EngineProtocolError(
+            errors.PRESENCE_OFF,
+            "Presencia is turned off: turn her on to talk to her from here.",
+            details={"session_id": session_id},
+        )
+
+    def presence_stopped(self, session_id: str | None) -> str | None:
+        """She was turned off: an automation turn in flight in her conversation
+        stops, like the autonomy brake. The owner's own turn (typed here or
+        sent from a channel) finishes. Returns the cancelled turn id."""
+        if not session_id:
+            return None
+        with self._lock:
+            turn = next(
+                (
+                    active
+                    for active in self._turns.values()
+                    if active.session_id == session_id and not active.done.is_set()
+                ),
+                None,
+            )
+        if turn is None or turn.memory_origin != "automation" or self._owner_asked_for(turn.origin):
+            return None
+        # Her autonomous turn stops as with the brake (kept as cancelled in
+        # «Hice sola»); any other automation turn there stops too.
+        self.autonomy.paused()
+        with contextlib.suppress(EngineProtocolError):
+            self.cancel_turn(session_id, turn_id=turn.turn_id)
+        return turn.turn_id
+
+    def presence_resumed(self, session_id: str | None) -> None:
+        """She was turned on again: what waited for her while she was off reaches
+        her now, each thing as it would while she is on, and nothing twice. A
+        report starts a turn and the other reports are steered into it; an ended
+        process joins through that turn's process note; an Agency delivery waits
+        for her to be free and starts its own (the board's tick)."""
+        if not session_id or self._closing or self.presence_asleep(session_id):
+            return
+        wakes = (
+            lambda: self.hands.wake(session_id),
+            lambda: self.errands.wake(session_id),
+            # A child's turn the owner wrote too: its quiet wait may have ended
+            # while she was off, and nothing else would bring it to her.
+            lambda: self.children.wake(session_id, include_owner=True),
+        )
+        for wake in wakes:
+            try:
+                wake()
+            except Exception:
+                logger.exception("waking Presencia with what waited failed")
+        with self._lock:
+            processes = self._asleep_exits.pop(session_id, None)
+        if processes is not None:
+            self._wake_after_exit(session_id, processes)
 
     def _presence_call(self, turn: Any, tool: str, args: dict[str, Any], ctx: Any) -> Any:
         """Presencia's own tools: her hands on the chats and her autonomy."""
@@ -613,10 +770,10 @@ class TurnManager:
             logger.exception("checklist rollover failed")
             return
         if cleared is not None:
-            # Cleared (the last turn finished it) or active again (#66b).
-            reason = "rollover" if cleared.state == "cleared" else "resumed"
+            # Cleared: the last turn finished it. A list left open stays as it
+            # is until this turn updates it (2026-12 review).
             self._activity_cb(turn)(
-                "checklist.updated", {"reason": reason, "checklist": cleared.as_dict()}
+                "checklist.updated", {"reason": "rollover", "checklist": cleared.as_dict()}
             )
         if turn.seed_checklist:
             # Implementing a plan: its steps are the turn's list (plan 0.4.0 #55).
@@ -1026,7 +1183,11 @@ class TurnManager:
         read_only: bool = False,
         activate_tools: tuple[str, ...] = (),
         via: dict | None = None,
+        start_effects: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        """`start_effects` (`mode`, `skill`): what a command brings, applied
+        once this turn owns the conversation, so never to a turn already
+        running, and not at all when this one cannot start."""
         if self._closing:
             # A turn that ends while the Engine closes must not start another on
             # services that are closing: its thread would outlive close().
@@ -1048,6 +1209,7 @@ class TurnManager:
                 f"Session {record.id} is closed; resume it before starting turns.",
                 details={"session_id": record.id},
             )
+        self._refuse_while_asleep(record.id, channel, memory_origin, origin)
         if record.agent_id and not compaction_only:
             self._check_agent(record)
             if reasoning_effort is None:
@@ -1105,6 +1267,20 @@ class TurnManager:
             self._turns[turn_id] = turn
             turn.mode = record.mode
             turn.reasoning_effort = reasoning_effort
+        try:
+            # Presencia turned off between the check above and this registration:
+            # refused now, before anything of the turn is seen. From here on,
+            # turning her off finds this turn and stops it before its first
+            # model call (`presence_stopped`).
+            self._refuse_while_asleep(record.id, channel, memory_origin, origin)
+            if start_effects:
+                record = self._apply_start_effects(record, start_effects)
+                turn.mode = record.mode
+        except Exception:
+            with self._lock:
+                self._turns.pop(turn_id, None)
+            turn.done.set()
+            raise
         self._activity_cb(turn)(
             "turn.started",
             {
@@ -1130,6 +1306,26 @@ class TurnManager:
             thread.start()
         return {"status": "started", "turn_id": turn_id, "session_id": record.id}
 
+    def _apply_start_effects(self, record: Any, effects: dict[str, Any]) -> Any:
+        """The skill a command pins and the mode it switches to, as its turn
+        starts. A skill that cannot be pinned any more refuses the turn."""
+        from rinari.skills.manifest import SkillError
+
+        skill = effects.get("skill")
+        if skill:
+            project = Path(record.project_root_snapshot) if record.project_root_snapshot else None
+            try:
+                self._services.skills.activate(skill, record.id, project)
+            except SkillError as exc:
+                raise EngineProtocolError(errors.INVALID_PARAMS, exc.message) from exc
+        mode = effects.get("mode")
+        if mode and mode != record.mode:
+            record = self._services.sessions.set_mode(record.id, mode)
+            self.emit_external(
+                event("session.mode.changed", {"session_id": record.id, "mode": record.mode})
+            )
+        return self._services.sessions.show(record.id)
+
     def start_operation(
         self,
         operation_id: str,
@@ -1148,6 +1344,7 @@ class TurnManager:
         origin: dict[str, Any] | None = None,
         via: dict | None = None,
         when_busy: str = "refuse",
+        start_effects: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """`when_busy` "queue": when another turn runs in the conversation (a
         conversation several chats share, such as Presencia's), the operation
@@ -1158,6 +1355,8 @@ class TurnManager:
                 errors.INVALID_PARAMS,
                 "Invalid memory origin",
             )
+        # Before anything is claimed or queued: the client hears why at once.
+        self._refuse_while_asleep(session_id, channel, memory_origin, origin)
         with self._lock:
             turn_id = self._services.ctx.ids.new("turn")
             if when_busy == "queue" and self._busy(session_id):
@@ -1178,6 +1377,7 @@ class TurnManager:
                         via=via,
                         command=command,
                         allow_unconfirmed_vision=allow_unconfirmed_vision,
+                        start_effects=start_effects,
                     ),
                     session_id,
                     attachment_metadata or attachments,
@@ -1211,6 +1411,7 @@ class TurnManager:
                         command=command,
                         origin=origin,
                         via=via,
+                        start_effects=start_effects,
                     )
                 except Exception:
                     # Dispatch may have reached a worker: never label this retryable.
@@ -1502,6 +1703,9 @@ class TurnManager:
             turn.session.context.pending_origin = dict(origin) if origin else None
             if not turn.compaction_only or turn.continue_after:
                 turn.session.context.collect_steering = lambda: self._drain_steering(turn)
+                turn.session.context.restore_steering = lambda messages: self._restore_steering(
+                    turn, messages
+                )
             if turn.compaction_only:
                 from rinari.cli.agent_runtime import compact_session
                 from rinari.runtime.agent import TurnResult
@@ -1631,6 +1835,7 @@ class TurnManager:
             turn.done.set()
             if turn.session is not None:
                 turn.session.context.collect_steering = None
+                turn.session.context.restore_steering = None
                 # Browser belongs to the desktop session, not this individual turn.
                 turn.session.context.tool_ctx = replace(turn.session.context.tool_ctx, browser=None)
                 turn.session.end()
@@ -1774,6 +1979,12 @@ class TurnManager:
                     reasoning_effort=reasoning_effort,
                     origin_kind=_origin_kind(turn.origin),
                     session_grants=self.grants.for_session(record.id),
+                    # A permission or mode change reaches this turn at its next call.
+                    live_profile=lambda fresh: (
+                        PermissionProfile.READ_ONLY
+                        if turn.read_only
+                        else profile_for_session(fresh)
+                    ),
                     **({"remote_target": turn.remote_target} if turn.remote_target else {}),
                     **(
                         {
@@ -1834,6 +2045,7 @@ class TurnManager:
                 session.next_turn_external_source = str(
                     (turn.origin or {}).get("external_source") or ""
                 )
+                session.next_turn_attended = _attended(turn.origin)
                 if abandoned.is_set():
                     session.end()
                     return
@@ -2172,6 +2384,12 @@ class TurnManager:
 
     def _drain_steering(self, turn: _ActiveTurn) -> list[ChatMessage]:
         with self._lock:
+            session = turn.session
+            if turn.cancel_requested.is_set() or (session is not None and session.token.cancelled):
+                # A cut turn reads nothing more: what waits stays pending, and
+                # its end hands the owner's words back and leaves a report
+                # unread for the next wake.
+                return []
             taken, turn.steering = turn.steering, []
         # The turn's own thread drains them: a voice note sent meanwhile is heard here.
         return [
@@ -2180,6 +2398,11 @@ class TurnManager:
             else item
             for item in taken
         ]
+
+    def _restore_steering(self, turn: _ActiveTurn, messages: list[ChatMessage]) -> None:
+        """Messages taken but not read yet go back first in line."""
+        with self._lock:
+            turn.steering = list(messages) + turn.steering
 
     def _heard(self, session_id: str, message: str) -> str:
         """`message` with each voice note's mark replaced by what it says."""
@@ -2447,6 +2670,7 @@ class TurnManager:
         if service is None:
             return
         from rinari.goals.service import TurnOutcome
+        from rinari.runtime.agent import APPROVAL_STOP
 
         try:
             origin = turn.origin or {}
@@ -2457,30 +2681,37 @@ class TurnManager:
                 tokens = int(getattr(usage, "input_tokens", 0) or 0) + int(
                     getattr(usage, "output_tokens", 0) or 0
                 )
-                checklist = None
+                checklist = signature = None
                 checklist_service = self._checklist_service()
                 if checklist_service is not None:
                     with contextlib.suppress(Exception):
                         current = checklist_service.get(turn.session_id)
-                        checklist = current.revision if current is not None else None
+                        if current is not None:
+                            checklist, signature = current.revision, current.signature()
                 outcome = TurnOutcome(
                     terminal=terminal,
                     error_code=turn.goal_error[0],
                     error_message=turn.goal_error[1],
                     recoverable=bool(getattr(result, "recoverable", False)),
+                    stop_reason=str(getattr(result, "stop_reason", None) or ""),
                     gate=getattr(result, "completion", None),
                     tokens=tokens,
                     seconds=max(0.0, time.time() - turn.started_at),
                     files_changed=turn.files_changed,
                     checklist_revision=checklist,
+                    checklist_signature=signature,
                 )
                 goal, go_on = service.after_turn(turn.session_id, outcome)
                 self.emit_goal(goal, turn.session_id)
             else:
                 goal = service.pursuing(turn.session_id)
-                if goal is not None and terminal == "cancelled":
-                    # The owner pressed Stop: nothing starts behind their back.
-                    self.emit_goal(service.pause(turn.session_id, "stopped"), turn.session_id)
+                paused = {"cancelled": "stopped"}.get(terminal)
+                if getattr(turn.goal_result, "stop_reason", None) == APPROVAL_STOP:
+                    paused = APPROVAL_STOP
+                if goal is not None and paused:
+                    # The owner pressed Stop, or did not answer an approval:
+                    # nothing starts behind their back.
+                    self.emit_goal(service.pause(turn.session_id, paused), turn.session_id)
                     return
                 go_on = goal is not None
             if go_on:
@@ -2601,17 +2832,20 @@ class TurnManager:
                     return
             except Exception:
                 logger.exception("queue hold check failed")
-        with self._lock:
-            if any(
-                not turn.done.is_set() and turn.session_id == session_id
-                for turn in self._turns.values()
-            ):
+        asked_again: set[int] = set()
+        while True:
+            with self._lock:
+                if any(
+                    not turn.done.is_set() and turn.session_id == session_id
+                    for turn in self._turns.values()
+                ):
+                    return
+                pending = self._queue.get(session_id)
+                item = pending.popleft() if pending else None
+                if pending is not None and not pending:
+                    self._queue.pop(session_id, None)
+            if item is None:
                 return
-            pending = self._queue.get(session_id)
-            item = pending.popleft() if pending else None
-            if pending is not None and not pending:
-                self._queue.pop(session_id, None)
-        if item is not None:
             self._emit(
                 event(
                     "session.queue.updated",
@@ -2621,6 +2855,8 @@ class TurnManager:
             if item.operation_id:
                 self._start_queued_operation(session_id, item)
                 return
+            if not self._admitted(session_id, item):
+                continue  # it must not run any more: the next one goes instead
             try:
                 self.start_turn(
                     session_id,
@@ -2631,10 +2867,36 @@ class TurnManager:
                     attachments=item.attachments,
                     attachment_metadata=item.attachment_metadata,
                 )
-            except EngineProtocolError:
+            except EngineProtocolError as exc:
+                if exc.code == errors.PRESENCE_OFF:
+                    # Automation for Presencia, turned off between its admission
+                    # and its start. Asked again, a scheduled run is settled as
+                    # its admission settles it (blocked, never left queued); one
+                    # she was turned on again for meanwhile goes first once more.
+                    # Anything else is dropped.
+                    if (
+                        (item.origin or {}).get("kind") == "schedule"
+                        and id(item) not in asked_again
+                        and self._admitted(session_id, item)
+                    ):
+                        asked_again.add(id(item))
+                        with self._lock:
+                            self._queue.setdefault(session_id, collections.deque()).appendleft(item)
+                    continue
                 with self._lock:
                     self._queue.setdefault(session_id, collections.deque()).appendleft(item)
             return
+
+    def _admitted(self, session_id: str, item: _QueuedPrompt) -> bool:
+        """Asked of each queued entry as it comes to start (`queue_admit`)."""
+        admit = self.queue_admit
+        if admit is None:
+            return True
+        try:
+            return bool(admit(session_id, item.origin or {"kind": "user"}))
+        except Exception:
+            logger.exception("queue admission check failed")
+            return True
 
     # -- operations that wait for the conversation's turn --------------------
 
@@ -2693,6 +2955,7 @@ class TurnManager:
                 command=item.command,
                 origin=item.origin,
                 via=item.via,
+                start_effects=item.start_effects,
             )
         except EngineProtocolError as exc:
             if exc.code == errors.TURN_RUNNING:
@@ -2816,6 +3079,16 @@ class TurnManager:
                 update = turn.token_usage.finish()
                 if update is not None:
                     _on_activity("usage.updated", {**update, "_checkpoint": True})
+                lapsed = getattr(_turn_state(turn), "lapsed", None)
+                if lapsed:
+                    # The approvals nobody answered in time, without the ones that
+                    # were answered later (empty: all of them). A credential in a
+                    # command is hidden before the cut, which could break its shape.
+                    payload["unanswered"] = [
+                        redact_value(told)[:UNANSWERED_CHARS]
+                        for told in list(lapsed.values())
+                        if told
+                    ]
                 with self._lock:
                     pending_visual = [
                         dict(item)
@@ -3208,6 +3481,8 @@ class TurnManager:
             choices=request.choices,
             rule_id=request.rule_id,
             reusable=request.reusable,
+            recheck=getattr(request, "recheck", None),
+            binding=(session_binding(request) if request.binding_mode != "exact" else None),
         )
         with self._lock:
             self._approvals[approval_id] = pending
@@ -3234,6 +3509,9 @@ class TurnManager:
             ),
             # `exact`: a session grant binds to this target only.
             "binding_mode": request.binding_mode,
+            # grant_binding_v1: what «allow for this conversation» covers when
+            # narrower than the rule (`effect|app`, or a folder).
+            **({"grant_target": redact_value(pending.binding)} if pending.binding else {}),
             # Every window can say how long it waits and when it lapsed.
             "requested_at": now_iso(self._services.ctx.clock),
             "expires_at": _iso_after(self._services.ctx.clock, APPROVAL_TIMEOUT_S),
@@ -3265,25 +3543,29 @@ class TurnManager:
                     raise CancelledError("Approval abandoned: turn was cancelled.")
                 if time.time() >= deadline:
                     expired = True
+                    # approval_pause_v1: the turn stops there, to go on when
+                    # the owner continues.
+                    paused = bool(request.pauses is not None and request.pauses())
+                    lapsed = {
+                        "approval_id": approval_id,
+                        "reason": "timeout",
+                        **({"paused": True} if paused else {}),
+                    }
                     if turn is not None:
-                        self._activity_cb(turn)(
-                            "approval.expired",
-                            {"approval_id": approval_id, "reason": "timeout"},
-                        )
+                        self._activity_cb(turn)("approval.expired", lapsed)
                     else:
                         self._emit(
                             event(
                                 "approval.expired",
                                 {
-                                    "approval_id": approval_id,
+                                    **lapsed,
                                     "session_id": request.session_id,
                                     "turn_id": turn_id,
-                                    "reason": "timeout",
                                 },
                             )
                         )
                     # M-11: nobody answered; the runtime tells the model so, not «denied».
-                    return "expired"
+                    return "paused" if paused else "expired"
         except CancelledError:
             expired = True
             if turn is not None:
@@ -3316,24 +3598,65 @@ class TurnManager:
                     self._closed_approvals.pop(next(iter(self._closed_approvals)))
         if pending.decision is None:
             return "n"
+        resolved: dict[str, Any] = {"approval_id": approval_id, "decision": pending.decision}
+        if pending.withdrawn is not None:
+            # permission_live_v1: the owner's new permissions refuse it.
+            resolved["reason"] = "permission_changed"
         if turn is not None:
-            self._activity_cb(turn)(
-                "approval.resolved",
-                {"approval_id": approval_id, "decision": pending.decision},
-            )
+            self._activity_cb(turn)("approval.resolved", resolved)
         else:
             self._emit(
                 event(
                     "approval.resolved",
-                    {
-                        "approval_id": approval_id,
-                        "session_id": request.session_id,
-                        "turn_id": turn_id,
-                        "decision": pending.decision,
-                    },
+                    {**resolved, "session_id": request.session_id, "turn_id": turn_id},
                 )
             )
         return _DECISION_TO_ANSWER[pending.decision]
+
+    def pending_grant(
+        self, session_id: str, capability: str, target: str | None, approval_id: str | None = None
+    ) -> tuple[str, str | None] | None:
+        """`(rule_id, binding)` of the approval waiting in `session_id` that a
+        card's «allow for this task» answers, or None when there is none."""
+        with self._lock:
+            for item in self._approvals.values():
+                if item.session_id != session_id or item.capability != capability:
+                    continue
+                if approval_id is not None and item.approval_id != approval_id:
+                    continue
+                if approval_id is None and target is not None and item.target != target:
+                    continue
+                return item.rule_id, item.binding
+        return None
+
+    def withdraw_unfit_approvals(self, session_id: str) -> list[str]:
+        """After the session's permissions (or mode) changed: deny each approval
+        still waiting that they now refuse (permission_live_v1). One they would
+        allow, or still ask for, keeps waiting for the owner."""
+        with self._lock:
+            waiting = [
+                item
+                for item in self._approvals.values()
+                if item.session_id == session_id
+                and item.recheck is not None
+                and not item.decided.is_set()
+            ]
+        withdrawn: list[str] = []
+        for item in waiting:
+            try:
+                refused = item.recheck()
+            except Exception:  # judged again when the owner answers
+                continue
+            if not refused:
+                continue
+            with self._lock:
+                if item.decided.is_set():
+                    continue
+                item.withdrawn = refused
+                item.decision = "deny"
+                item.decided.set()
+            withdrawn.append(item.approval_id)
+        return withdrawn
 
     def resolve_approval(self, approval_id: str, decision: str) -> dict[str, Any]:
         if decision not in DECISIONS:

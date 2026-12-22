@@ -6,6 +6,7 @@ and gate math stay in the pure modules (`planner.py`, `gate.py`).
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from rinari.application.context import AppContext
@@ -48,12 +49,15 @@ class VerificationService:
         detail: str = "",
         artifact_ref: str | None = None,
         session_ref: str | None = None,
+        meta: dict | None = None,
     ) -> dict:
         project_root = str(self._root(path))
+        from rinari.verify.records import meta_line
         from rinari.verify.revision import PREFIX, revision
 
         marker = revision(Path(project_root)) or "unknown"
-        detail = f"{PREFIX}{marker}\n{detail}"
+        header = f"{PREFIX}{marker}\n" + (f"{meta_line(meta)}\n" if meta is not None else "")
+        detail = f"{header}{detail}"
         return record_validation(
             self._ctx.validation_repo,
             project_root=project_root,
@@ -152,6 +156,7 @@ class VerificationService:
         task_ids: list[str] | None = None,
         require_evidence: bool = True,
         record_ids: set[str] | None = None,
+        left: list[str] | None = None,
     ) -> GateDecision:
         project_root = str(self._root(path))
         tasks = None
@@ -175,28 +180,24 @@ class VerificationService:
         from rinari.verify.revision import PREFIX, revision
 
         current = revision(Path(project_root))
-        recorded = records
-        records = [
-            r
-            for r in records
+
+        def fresh(record: dict) -> bool:
             # The first line is the marker; a record without detail is
             # stored as the bare marker (no trailing newline) and counts too.
-            if current and str(r.get("detail", "")).split("\n", 1)[0] == f"{PREFIX}{current}"
-        ]
-        if record_ids is not None:
-            records = [record for record in records if record.get("id") in record_ids]
-            if not records and any(r.get("id") in record_ids for r in recorded):
-                # Checks ran this turn, but the workspace changed after them.
-                from rinari.verify.gate import OUTCOME_IMPLEMENTED_UNVERIFIED
+            marker = str(record.get("detail", "")).split("\n", 1)[0]
+            return bool(current) and marker == f"{PREFIX}{current}"
 
-                return GateDecision(
-                    outcome=OUTCOME_IMPLEMENTED_UNVERIFIED,
-                    reasons=[
-                        "stale evidence: the workspace changed after the checks recorded "
-                        "this turn; run them again"
-                    ],
-                    evidence=[],
-                )
+        if record_ids is not None:
+            # The checks of this turn. One the workspace changed after still
+            # says that it ran (a failure stands until the same check passes
+            # again) but proves nothing about the work as it is now.
+            records = [
+                {**record, "stale": not fresh(record)}
+                for record in records
+                if record.get("id") in record_ids
+            ]
+        else:
+            records = [record for record in records if fresh(record)]
         return evaluate_gate(
             records=records,
             required_kinds=tuple(required_kinds),
@@ -204,4 +205,6 @@ class VerificationService:
             blocked_reason=blocked_reason,
             tasks=tasks,
             require_evidence=require_evidence,
+            left=tuple(left or ()),
+            exists=os.path.exists,
         )

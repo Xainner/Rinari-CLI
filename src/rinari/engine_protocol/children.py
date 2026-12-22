@@ -160,7 +160,8 @@ class ChildSessions:
             worktree, same_folder_reason = self._worktree_for(root, isolation, title, working)
             if worktree is not None:
                 record = sessions.show(record.id)
-                record.current_cwd = str(worktree["path"])
+                record.current_cwd = str(worktree["cwd"])
+                record.git_branch = worktree["branch"]
                 repo.update(record)
             if record.project_root_snapshot == parent.project_root_snapshot:
                 # What her mother edited in that project is not the owner's
@@ -221,12 +222,7 @@ class ChildSessions:
         """
         if root is None or isolation == "same":
             return None, None
-        from rinari.agents.worktree_manager import (
-            TIMED_OUT,
-            WORKTREE_PARENT,
-            WorktreeError,
-            WorktreeManager,
-        )
+        from rinari.agents.worktree_manager import TIMED_OUT, WorktreeError, WorktreeManager
 
         code, inside = _git(root, "rev-parse", "--is-inside-work-tree")
         if code != 0 or inside != "true":
@@ -252,9 +248,16 @@ class ChildSessions:
                 raise ConflictError(exc.message) from exc
             logger.warning("child worktree unavailable: %s", exc.message)
             return None, "git_timeout" if exc.code == "GIT_TIMEOUT" else "worktree_failed"
-        self._exclude(root, f"{WORKTREE_PARENT}/")
         _code, base = _git(info.path, "rev-parse", "HEAD")
-        return {"path": info.path, "branch": info.branch, "base": base or None}, None
+        # A project that is a subfolder of its repository: the same one there.
+        code, prefix = _git(root, "rev-parse", "--show-prefix")
+        cwd = info.path / prefix if code == 0 else info.path
+        return {
+            "path": info.path,
+            "cwd": cwd if cwd.is_dir() else info.path,
+            "branch": info.branch,
+            "base": base or None,
+        }, None
 
     def _project_prefers_same(self, root: Path) -> bool:
         with contextlib.suppress(Exception):
@@ -277,28 +280,6 @@ class ChildSessions:
             )
         )
 
-    @staticmethod
-    def _exclude(root: Path, pattern: str) -> None:
-        """Worktrees live inside the project: git must not list them as new files."""
-        code, git_dir = _git(root, "rev-parse", "--git-common-dir")
-        if code != 0 or not git_dir:
-            return
-        path = Path(git_dir)
-        if not path.is_absolute():
-            path = root / path
-        exclude = path / "info" / "exclude"
-        with contextlib.suppress(OSError):
-            current = exclude.read_text(encoding="utf-8") if exclude.exists() else ""
-            if pattern not in current.splitlines():
-                exclude.parent.mkdir(parents=True, exist_ok=True)
-                exclude.write_text(
-                    current
-                    + ("" if current.endswith("\n") or not current else "\n")
-                    + pattern
-                    + "\n",
-                    encoding="utf-8",
-                )
-
     def _inherit_grants(
         self, parent_id: str, child_id: str, root: Path | None, worktree: dict | None
     ) -> None:
@@ -315,7 +296,7 @@ class ChildSessions:
                 # A folder of the mother is the same folder in the worktree.
                 with contextlib.suppress(ValueError, OSError):
                     relative = Path(target).resolve().relative_to(root.resolve())
-                    target = str(Path(worktree["path"]) / relative)
+                    target = str(Path(worktree["cwd"]) / relative)
             db.execute(
                 "INSERT INTO session_approval_grants "
                 "(session_id, capability, rule_id, target, project_id, granted_at) "
@@ -345,7 +326,7 @@ class ChildSessions:
         if worktree is not None:
             parts += [
                 "",
-                f"You work in your own git worktree at {worktree['path']} on branch "
+                f"You work in your own git worktree at {worktree['cwd']} on branch "
                 f"{worktree['branch']}, made from the last commit: uncommitted changes of the "
                 "main folder are not here. Work and run commands only inside it. Do not merge "
                 "the branch: the user decides that.",
@@ -578,6 +559,8 @@ class ChildSessions:
     def _report(self, turn: Any) -> tuple[str, bool] | None:
         """The child's report to its mother; returns the mother's id and whether
         the owner wrote the turn."""
+        from rinari.runtime.agent import APPROVAL_STOP
+
         store = self.store
         child = store.get(turn.session_id)
         if child is None:
@@ -587,10 +570,14 @@ class ChildSessions:
         # only once the child stays quiet (_wake_when_quiet).
         by_owner = origin.get("source") not in REPORTING_SOURCES
         terminal = (turn.terminal_event or "turn.completed").removeprefix("turn.")
-        state = {"completed": "completed", "failed": "failed", "cancelled": "cancelled"}.get(
+        result = getattr(turn, "goal_result", None)
+        # One that stopped (a loop, a limit) did not finish; one paused on an
+        # approval nobody answered waits for the owner.
+        state = {"failed": "failed", "cancelled": "cancelled", "stopped": "cancelled"}.get(
             terminal, "completed"
         )
-        result = getattr(turn, "goal_result", None)
+        if getattr(result, "stop_reason", None) == APPROVAL_STOP:
+            state = "waiting"
         text = str(getattr(result, "content", "") or "").strip()
         report = {
             "summary": " ".join(text.split())[:SUMMARY_CHARS],
@@ -611,6 +598,8 @@ class ChildSessions:
 
     def wake(self, parent_session_id: str, *, include_owner: bool = False) -> dict[str, Any] | None:
         """A free mother goes on once with the reports of children Rinari opened (A-8)."""
+        if self._turns.presence_asleep(parent_session_id):
+            return None  # Presencia turned off: they wait for her (`presence_resumed`)
         store = self.store
         pending = [
             c
@@ -811,9 +800,10 @@ class ChildSessions:
     ) -> None:
         with contextlib.suppress(Exception):
             manager.remove(info, force=force)
-        # The conversation stays; it works in the project again.
+        # The conversation stays; it works in the project again. Only that
+        # folder: the record was read before the worktree was removed.
         record.current_cwd = str(root)
-        self._services.ctx.session_repo.update(record)
+        self._services.ctx.session_repo.update_fields(record.id, current_cwd=str(root))
         updated = self.store.resolve(child.child_session_id, resolution)
         if updated is not None:
             self._emit(updated, record.title)

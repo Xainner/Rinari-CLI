@@ -3,7 +3,9 @@ from __future__ import annotations
 import json
 from collections.abc import Sequence
 from dataclasses import replace
+from typing import Any
 
+from rinari.shared.git_names import unquoted
 from rinari.storage.db import Database
 from rinari.storage.records import (
     SessionEventRecord,
@@ -11,6 +13,27 @@ from rinari.storage.records import (
     SessionRecord,
     WorktreeBaselineRecord,
 )
+
+#: What `update_fields` may write, and how: the columns a turn, a compaction
+#: or a skill changes while the owner may change others (title, mode,
+#: permissions, model, folders) from another request.
+_FIELDS: dict[str, tuple[str, Any]] = {
+    "state": ("state", None),
+    "updated_at": ("updated_at", None),
+    "last_active_at": ("last_active_at", None),
+    "git_branch": ("git_branch", None),
+    "current_cwd": ("current_cwd", None),
+    "provider_id": ("provider_id", None),
+    "model_id": ("model_id", None),
+    "compact_state": (
+        "compact_state_json",
+        lambda value: json.dumps(value, sort_keys=True) if value else None,
+    ),
+    "active_skills": (
+        "active_skills_json",
+        lambda value: json.dumps([list(pair) for pair in value]) if value else None,
+    ),
+}
 
 
 class SessionRepository:
@@ -102,6 +125,25 @@ class SessionRepository:
                 rec.soul_id,
                 rec.id,
             ),
+        )
+
+    def update_fields(self, session_id: str, **fields: Any) -> None:
+        """Writes only the named columns. `update` writes every column from a
+        record that may be older than the row: a turn that saved the copy it
+        started with undid the permissions, mode, title, model or folder the
+        owner set while it ran."""
+        unknown = sorted(set(fields) - set(_FIELDS))
+        if unknown:
+            raise ValueError(f"update_fields cannot write {', '.join(unknown)}")
+        if not fields:
+            return
+        columns, values = [], []
+        for name, value in fields.items():
+            column, encode = _FIELDS[name]
+            columns.append(f"{column} = ?")
+            values.append(encode(value) if encode is not None else value)
+        self._db.execute(
+            f"UPDATE sessions SET {', '.join(columns)} WHERE id = ?", (*values, session_id)
         )
 
     def set_pinned_at(self, session_id: str, pinned_at: str | None) -> None:
@@ -434,10 +476,11 @@ class SessionEventRepository:
         return int(getattr(cursor, "rowcount", 0) or 0)
 
     def latest(self, session_id: str, types: Sequence[str]) -> SessionEventRecord | None:
-        """The most recent event of these types, if any."""
+        """The most recent event of these types, if any; a subagent's do not count."""
         marks = ", ".join("?" for _ in types)
         row = self._db.query_one(
             f"SELECT * FROM session_events WHERE session_id = ? AND type IN ({marks}) "
+            "AND json_extract(payload_json, '$.agent_session') IS NULL "
             "ORDER BY seq DESC LIMIT 1",
             [session_id, *types],
         )
@@ -551,6 +594,17 @@ class SessionMessageRepository:
         rows = self._db.query(sql, params)
         return [_message_to_record(r) for r in reversed(rows)]
 
+    def last_sent_before(self, session_id: str, seq: int) -> SessionMessageRecord | None:
+        """The latest message someone sent before `seq` (not a harness note): what
+        opened the turn of a row that has no turn id (an imported one)."""
+        row = self._db.query_one(
+            "SELECT * FROM session_messages WHERE session_id = ? AND seq < ? AND role = 'user' "
+            "AND COALESCE(json_extract(origin_json, '$.kind'), '') != 'harness' "
+            "ORDER BY seq DESC LIMIT 1",
+            (session_id, seq),
+        )
+        return _message_to_record(row) if row else None
+
     def list_for_turns(
         self, session_id: str, turn_ids: Sequence[str]
     ) -> list[SessionMessageRecord]:
@@ -626,7 +680,8 @@ class WorktreeBaselineRepository:
         return [
             WorktreeBaselineRecord(
                 session_id=row["session_id"],
-                path=row["path"],
+                # Kept as git escaped it until 0.4.6.
+                path=unquoted(row["path"]),
                 git_status=row["git_status"],
                 blob_sha=row["blob_sha"],
                 created_at=row["created_at"],

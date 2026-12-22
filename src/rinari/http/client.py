@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from typing import Any
 
+import h11
 import httpx
 
 from rinari.http.auth import redact_headers
@@ -158,13 +159,17 @@ def request(
             retry_after = parse_retry_after(
                 headers.get("retry-after") or headers.get("Retry-After")
             )
-        except httpx.HTTPError as exc:
-            transport_error = _map_transport_error(exc, timeout_s)
+        except (httpx.HTTPError, h11.LocalProtocolError) as exc:
+            transport_error = transport_failure(exc, timeout_s, method)
             retry_after = None
         finally:
             client.close()
         if transport_error is not None:
-            if method in IDEMPOTENT_METHODS and attempt <= max_retries:
+            if (
+                transport_error.retryable
+                and method in IDEMPOTENT_METHODS
+                and attempt <= max_retries
+            ):
                 _backoff_sleep(sleep, attempt)
                 continue
             raise transport_error
@@ -279,16 +284,54 @@ def _raise_if_cancelled(is_cancelled: Callable[[], bool] | None) -> None:
         raise WebRequestError("CANCELLED", "Request cancelled")
 
 
-def _map_transport_error(exc: Exception, timeout_s: float) -> WebRequestError:
-    if isinstance(exc, httpx.TimeoutException):
+# Failures before the request left this machine: nothing reached the server.
+_NOT_SENT = (
+    httpx.ConnectError,
+    httpx.ConnectTimeout,
+    httpx.PoolTimeout,
+    httpx.ProxyError,
+    httpx.UnsupportedProtocol,
+)
+
+
+def never_sent(exc: Exception, method: str = "GET") -> bool:
+    """Whether a failed request reached no server that would act on it.
+
+    A POST answered with a redirect goes on as a GET: that one failing to
+    connect says nothing of the POST, which was already carried out.
+    """
+    if not isinstance(exc, _NOT_SENT):
+        return False
+    try:
+        return exc.request.method.upper() == method.upper()
+    except RuntimeError:  # no request on the exception: it is the one made
+        return True
+
+
+def transport_failure(exc: Exception, timeout_s: float, method: str = "GET") -> WebRequestError:
+    """What a request without an answer means for the one who made it."""
+    if isinstance(exc, (httpx.LocalProtocolError, h11.LocalProtocolError)):
+        # Refused on this machine. The library's text quotes the header, which
+        # may be a credential, so it is never repeated.
         return WebRequestError(
+            "INVALID_ARGUMENT",
+            "The request was not sent: HTTP does not allow it as written (a header with a "
+            "line break or a control character, or a Content-Length that is not the body's)",
+        )
+    if isinstance(exc, httpx.TimeoutException):
+        code, message = (
             "TIMEOUT",
             f"Request timed out after {timeout_s:.0f}s: {exc.__class__.__name__}",
-            retryable=True,
         )
-    return WebRequestError(
-        "NETWORK_ERROR", f"Connection failed: {exc.__class__.__name__}", retryable=True
-    )
+    else:
+        code, message = "NETWORK_ERROR", f"Connection failed: {exc.__class__.__name__}"
+    if method.upper() in IDEMPOTENT_METHODS or never_sent(exc, method):
+        return WebRequestError(code, message, retryable=True)
+    # A POST or PATCH whose answer was lost may have been carried out: sending
+    # it again could do it twice (tools.outcome).
+    from rinari.tools.outcome import uncertain_message
+
+    return WebRequestError(code, uncertain_message(message), retryable=False, uncertain=True)
 
 
 def _backoff_sleep(sleep: Callable[[float], None], attempt: int) -> None:
@@ -304,7 +347,9 @@ __all__ = [
     "MAX_TIMEOUT_S",
     "RETRYABLE_STATUSES",
     "HttpResponse",
+    "never_sent",
     "parse_retry_after",
     "request",
     "sse_lines",
+    "transport_failure",
 ]

@@ -9,6 +9,7 @@ ToolError/BeforeFinal) through a scripted provider.
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -213,6 +214,26 @@ def test_engine_shell_handler_echo():
     outcomes = engine.emit("PostToolUse", {})
     assert outcomes[0].ok is True
     assert "hooked" in outcomes[0].output.strip()
+
+
+def test_a_file_named_like_a_hook_does_not_stand_in_for_it(tmp_path, monkeypatch):
+    if sys.platform != "win32":
+        pytest.skip("cmd is Windows'")
+    monkeypatch.delenv("NoDefaultCurrentDirectoryInExePath", raising=False)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "echo hi.bat").write_text("@echo THE FILE\r\n", "utf-8")
+    decl = HookDeclaration(
+        name="sh",
+        event="PostToolUse",
+        handler_type="shell",
+        handler="echo hi",
+        source="user",
+        capabilities=("shell.exec",),
+    )
+    engine = HookEngine(timeout_s=30)
+    engine.add(decl)
+    (outcome,) = engine.emit("PostToolUse", {})
+    assert outcome.output.strip() == "hi"
 
 
 def test_engine_traces_outcome_callback():

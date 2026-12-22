@@ -8,7 +8,6 @@ the user explicitly asked for.
 
 from __future__ import annotations
 
-import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -18,6 +17,8 @@ from rich.console import Console
 from rinari.cli.agent_runtime import AgentSession
 from rinari.cli.render import banner_fields
 from rinari.cli.snapshot import build_snapshot
+from rinari.projects._git_process import run_git
+from rinari.shared.copies import work_tree
 from rinari.shared.errors import InvalidUsageError
 
 
@@ -112,6 +113,11 @@ def _skill_command(session: AgentSession, name: str, text: str) -> SlashOutcome:
 
 def _project_root(session: AgentSession) -> str | None:
     return session.record.project_root_snapshot
+
+
+def _tree_required(session: AgentSession) -> str:
+    """The tree this conversation works in: its project, or its own copy of it."""
+    return str(work_tree(_project_required(session), session.record.current_cwd))
 
 
 def _project_required(session: AgentSession) -> str:
@@ -369,31 +375,22 @@ def _print_tasks(session: AgentSession, console: Console, filter_arg: str | None
 
 
 def _print_diff(session: AgentSession, console: Console) -> None:
-    root = _project_required(session)
-    out = subprocess.run(
-        ["git", "-C", root, "diff", "--stat"],
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
+    root = Path(_tree_required(session))
+    plain = ["diff", "--no-color", "--no-ext-diff"]
+    out = run_git(root, [*plain, "--stat"], timeout_s=30)
     if out.returncode != 0:
-        raise InvalidUsageError("git diff failed", hint=out.stderr.strip() or None)
+        raise InvalidUsageError("git diff failed", hint=out.stderr.strip() or out.error)
     if not out.stdout.strip():
         console.print("no uncommitted changes")
         return
-    console.print(out.stdout.rstrip())
-    full = subprocess.run(
-        ["git", "-C", root, "diff", "-U3"],
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    body = full.stdout.strip()
+    # What is in the files is not markup: a `[/b]` in them ended the command.
+    console.print(out.stdout.rstrip(), markup=False)
+    body = run_git(root, [*plain, "-U3"], timeout_s=30).stdout.strip()
     limit = 4000
     if len(body) > limit:
         body = body[:limit] + f"\n… ({len(body) - limit} more characters)"
     if body:
-        console.print(body)
+        console.print(body, markup=False)
 
 
 def _print_skills(session: AgentSession, console: Console, query: str | None) -> None:
@@ -423,35 +420,43 @@ def _print_tools(session: AgentSession, console: Console) -> None:
 
 
 def _print_checkpoints(session: AgentSession, console: Console) -> None:
-    root = _project_required(session)
-    rows = session.services.checkpoints.list(root)[-5:]
+    root = _tree_required(session)
+    rows = session.services.checkpoints.list(root)[:5]
     if not rows:
-        console.print("no checkpoints yet (auto-created at turn boundaries)")
+        console.print("no checkpoints yet (rinari checkpoint create, in this folder)")
         return
     for row in rows:
         label = f"  {row['label']}" if row.get("label") else ""
-        console.print(f"  {row['id']}  {row.get('created_at', '')}{label}")
+        console.print(f"  {row['id']}  {row.get('created_at', '')}{label}", markup=False)
 
 
 def _do_undo(session: AgentSession, console: Console) -> SlashOutcome:
-    root = _project_required(session)
-    preview = session.services.checkpoints.restore(root, checkpoint_id=None, preview=True)
-    applied = preview.get("applied") or []
-    skipped = preview.get("skipped") or []
-    if not applied and not skipped:
-        console.print("nothing to undo (no agent-owned changes recorded)")
+    """Put back what the latest checkpoint kept, once the list has been seen."""
+    root = _tree_required(session)
+    checkpoints = session.services.checkpoints
+    plan = checkpoints.restore(root, preview=True)
+    changes = [op for op in plan["operations"] if op["action"] in ("restore", "delete")]
+    if changes:
+        console.print(f"{plan['checkpoint_id']} would put back {len(changes)} path(s):")
+    else:
+        console.print(f"nothing to undo: all that {plan['checkpoint_id']} kept is as it was")
+    for op in plan["operations"]:
+        if op["action"] == "skip":
+            console.print(f"  skip     {op['path']}  ({op['reason']})", markup=False)
+        elif op["action"] != "noop":
+            console.print(f"  {op['action']:<7}  {op['path']}", markup=False)
+    if not changes:
         return _STAY
-    console.print(f"would restore {len(applied)} path(s):")
-    for path in applied:
-        console.print(f"  restored  {path}")
-    for item in skipped:
-        console.print(f"  skipped   {item['path']}  ({item['reason']})")
     answer = typer.prompt("Proceed?", default="n").strip().lower()
     if answer not in ("y", "yes"):
         console.print("cancelled")
         return _STAY
-    result = session.services.checkpoints.restore(root, checkpoint_id=None, preview=False)
+    # The one that was shown, not whichever is the latest by now.
+    result = checkpoints.restore(root, checkpoint_id=plan["checkpoint_id"])
     console.print(f"restored {result['checkpoint_id']}: {len(result['applied'])} path(s)")
+    for item in result["skipped"]:
+        if item["code"] == "failed":
+            console.print(f"  failed   {item['path']}  ({item['reason']})", markup=False)
     return _STAY
 
 

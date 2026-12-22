@@ -22,7 +22,7 @@ from rinari.policy.network import NetworkGuard, NetworkPolicy
 from rinari.policy.sandbox import FilesystemSandbox, ProcessLimits
 from rinari.runtime.cancellation import CancellationToken
 from rinari.shared.clock import FakeClock
-from rinari.tools.definition import ToolContext
+from rinari.tools.definition import ToolContext, ToolErrorCode
 from rinari.tools.native.http import http_tools
 from rinari.tools.registry import ToolRegistry
 from rinari.tools.runtime import ToolRuntime
@@ -292,6 +292,134 @@ def test_request_timeout_maps_to_timeout_code() -> None:
     with pytest.raises(WebRequestError) as excinfo:
         request("https://ex.com/api", client_factory=_factory(boom), timeout_s=1.0)
     assert excinfo.value.code == "TIMEOUT"
+
+
+@pytest.mark.parametrize("method", ["POST", "PATCH"])
+@pytest.mark.parametrize(
+    "lost",
+    [httpx.ReadTimeout("no answer"), httpx.ReadError("reset"), httpx.RemoteProtocolError("cut")],
+    ids=["read-timeout", "read-error", "remote-protocol"],
+)
+def test_a_post_whose_answer_was_lost_is_not_retryable(method, lost) -> None:
+    from rinari.tools.outcome import MAY_HAVE_HAPPENED
+
+    def boom(req: httpx.Request) -> httpx.Response:
+        raise lost
+
+    with pytest.raises(WebRequestError) as excinfo:
+        request("https://ex.com/api", method=method, content="x", client_factory=_factory(boom))
+    assert excinfo.value.retryable is False
+    assert excinfo.value.uncertain is True
+    assert MAY_HAVE_HAPPENED in excinfo.value.message
+
+
+def test_a_post_that_never_connected_stays_retryable() -> None:
+    def boom(req: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("refused")
+
+    with pytest.raises(WebRequestError) as excinfo:
+        request("https://ex.com/api", method="POST", content="x", client_factory=_factory(boom))
+    assert excinfo.value.retryable is True
+    assert excinfo.value.uncertain is False
+
+
+def _redirects_then_cannot_connect(status: int, seen: list[str]):
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(f"{req.method} {req.url.path}")
+        if req.url.path == "/orders":
+            return httpx.Response(status, headers={"location": "https://ex.com/after"})
+        raise httpx.ConnectError("refused")
+
+    return handler
+
+
+@pytest.mark.parametrize("status", [301, 302, 303])
+def test_a_post_carried_out_before_its_redirect_is_not_retryable(status) -> None:
+    """The POST was answered: only the page it sends to could not be reached."""
+    seen: list[str] = []
+    with pytest.raises(WebRequestError) as excinfo:
+        request(
+            "https://ex.com/orders",
+            method="POST",
+            content="x",
+            client_factory=_factory(_redirects_then_cannot_connect(status, seen)),
+        )
+    assert seen == ["POST /orders", "GET /after"]
+    assert excinfo.value.retryable is False
+    assert excinfo.value.uncertain is True
+
+
+def test_a_post_sent_on_to_an_address_that_never_answers_stays_retryable() -> None:
+    """A 307 is still the same POST: nobody took it."""
+    seen: list[str] = []
+    with pytest.raises(WebRequestError) as excinfo:
+        request(
+            "https://ex.com/orders",
+            method="POST",
+            content="x",
+            client_factory=_factory(_redirects_then_cannot_connect(307, seen)),
+        )
+    assert seen == ["POST /orders", "POST /after"]
+    assert excinfo.value.retryable is True
+    assert excinfo.value.uncertain is False
+
+
+@pytest.mark.parametrize("library", ["httpx", "h11"])
+def test_a_request_http_does_not_allow_is_not_repeated_nor_quoted(library) -> None:
+    import h11
+
+    refused = {
+        "httpx": httpx.LocalProtocolError("Illegal header value b'Bearer sekrit\\n'"),
+        "h11": h11.LocalProtocolError("Too little data for declared Content-Length: sekrit"),
+    }[library]
+    seen: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(req.method)
+        raise refused
+
+    for method in ("GET", "POST"):
+        seen.clear()
+        with pytest.raises(WebRequestError) as excinfo:
+            request(
+                "https://ex.com/api",
+                method=method,
+                max_retries=3,
+                client_factory=_factory(handler),
+                sleep=lambda _s: None,
+            )
+        assert seen == [method]  # as it is written it never works
+        assert excinfo.value.code == "INVALID_ARGUMENT"
+        assert excinfo.value.retryable is False and excinfo.value.uncertain is False
+        assert "was not sent" in excinfo.value.message
+        assert "sekrit" not in excinfo.value.message
+
+
+def test_a_get_timeout_stays_retryable() -> None:
+    def boom(req: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("slow")
+
+    with pytest.raises(WebRequestError) as excinfo:
+        request("https://ex.com/api", client_factory=_factory(boom), timeout_s=1.0)
+    assert excinfo.value.retryable is True
+    assert excinfo.value.uncertain is False
+
+
+def test_http_request_tool_says_a_lost_post_may_have_happened(tmp_path) -> None:
+    from rinari.tools.outcome import MAY_HAVE_HAPPENED
+
+    def boom(req: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("no answer")
+
+    ctx = _ctx(tmp_path, web=_factory(boom))
+    result = _tool("http.request").handler(
+        {"url": "https://ex.com/api/orders", "method": "POST", "body": "{}"}, ctx
+    )
+    assert result.ok is False
+    assert result.error.code is ToolErrorCode.TIMEOUT
+    assert result.error.retryable is False
+    assert MAY_HAVE_HAPPENED in result.error.message
+    assert result.data == {"outcome": "unknown"}
 
 
 def test_request_invalid_method_rejected() -> None:
@@ -669,3 +797,28 @@ def test_http_request_binary_body_goes_to_an_artifact_not_text(tmp_path) -> None
     assert "body" not in result.data
     assert result.data["binary"] is True
     assert result.data["artifact"]["bytes"] > 0
+
+
+def test_a_rejected_request_says_so_and_still_says_the_call_worked(tmp_path) -> None:
+    """A 4xx came back as `ok: true` and a «success» card (2026-12 review): both
+    facts stay, and the summary shows the rejection."""
+    import json
+
+    from rinari.runtime.agent import _tool_activity_presentation
+
+    routes = {
+        "https://ex.com/api/missing": httpx.Response(404, text='{"error": "nope"}'),
+        "https://ex.com/api/here": httpx.Response(200, text='{"ok": 1}'),
+    }
+    ctx = _ctx(tmp_path, web=_factory(_handler_by_url(routes)))
+    rejected = _tool("http.request").handler({"url": "https://ex.com/api/missing"}, ctx)
+    accepted = _tool("http.request").handler({"url": "https://ex.com/api/here"}, ctx)
+
+    envelope = json.loads(rejected.to_model_text("http.request"))
+    assert envelope["ok"] is True and envelope["outcome"] == "rejected"
+    assert envelope["data"]["status"] == 404
+    presentation = _tool_activity_presentation("http.request", {}, rejected)
+    assert presentation["status"] == "failed" and presentation["data"]["status"] == 404
+
+    assert "outcome" not in json.loads(accepted.to_model_text("http.request"))
+    assert _tool_activity_presentation("http.request", {}, accepted)["status"] == "success"

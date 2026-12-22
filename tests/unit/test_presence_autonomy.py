@@ -188,6 +188,75 @@ def test_events_are_kept_once_and_never_her_own(server) -> None:
     assert items[0]["status"] == "filed"
 
 
+def _run_ended(server, name: str, status: str, **said) -> None:
+    payload = {"task_id": name, "run_id": f"run-{name}-{status}", "name": name, "status": status}
+    _emit(server, "schedule.run.completed", {**payload, "session_id": None, **said})
+
+
+def test_a_run_that_did_not_get_done_is_not_kept_as_a_finished_one(server) -> None:
+    """The event is the same however it ended, and its answer may say «done»."""
+    _presence(server)
+    started = _record_starts(server)
+    _order(server, text="Avísame si falla una tarea", categories=["schedule"])
+    judged: list[str] = []
+
+    class _Judge:
+        model_id = "aux"
+
+        def invoke(self, request):
+            judged.append(request.messages[-1].content.split("Events:\n")[1])
+            return SimpleNamespace(content="NO" if "it finished" in judged[-1] else "YES")
+
+    server._turns.autonomy.auxiliary = lambda: _Judge()
+    done = "Todo listo, el resumen quedó hecho."
+    _run_ended(server, "Resumen", "completed", summary=done)
+    _run_ended(server, "Copia", "failed", summary="Copiando fotos...", reason="exit code 3")
+    unanswered = "nobody answered in time: fs.write: C:/nota.txt"
+    _run_ended(server, "Nota", "blocked", summary=done, reason=unanswered)
+    _run_ended(server, "Vieja", "cancelled")
+    _run_ended(server, "Tarde", "skipped", reason="missed")
+    server._turns.autonomy.tick()
+    assert judged == [
+        f"- a scheduled task, and it finished: «Resumen» {done}",
+        "- a scheduled task, and it failed: «Copia» exit code 3",
+        f"- a scheduled task, and it could not get done: «Nota» {unanswered}",
+        "- a scheduled task, and it was cancelled: «Vieja»",
+        "- a scheduled task, and it did not run: «Tarde» missed",
+    ]
+    [woke] = started
+    assert "- schedule.run.completed (it failed) «Copia» — exit code 3" in woke["message"]
+    assert "(it could not get done) «Nota» — nobody answered in time" in woke["message"]
+    assert "Resumen" not in woke["message"] and done not in woke["message"]
+    kept = {item["title"]: (item["outcome"], item["detail"]) for item in _inbox(server)}
+    assert kept["Resumen"] == ("completed", done) and kept["Copia"] == ("failed", "exit code 3")
+    assert kept["Vieja"] == ("cancelled", "")
+
+
+def test_only_the_same_thing_again_is_one_row(server) -> None:
+    """Two tasks, or two servers, have no chat to tell them apart; and a run that
+    failed is not the one that went well a moment before."""
+    _presence(server)
+    for name, status in (("A", "completed"), ("B", "failed"), ("A", "completed"), ("A", "failed")):
+        _run_ended(server, name, status)
+    for name in ("alpha", "beta"):
+        _emit(server, "mcp.status.changed", {"server_name": name, "status": "error"})
+    # A rule or a watched folder with nothing to do this time is no news.
+    _run_ended(server, "C", "skipped", reason="nothing new", quiet=True)
+    server._turns.autonomy.tick()
+    items = _inbox(server)
+    assert sorted(
+        (i["title"], i.get("outcome"), i["repeats"])
+        for i in items
+        if i["event"] != "mcp.status.changed"
+    ) == [
+        ("A", "completed", 2),
+        ("A", "failed", 1),
+        ("B", "failed", 1),
+    ]
+    assert {i["title"] for i in items if i["event"] == "mcp.status.changed"} == {"alpha", "beta"}
+    assert all("outcome" not in i for i in items if i["event"] == "mcp.status.changed")
+
+
 def test_a_chat_she_watches_reports_itself(server, services) -> None:
     presence_id = _presence(server)
     chat = _chat(server)

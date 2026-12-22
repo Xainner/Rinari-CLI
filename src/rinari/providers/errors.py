@@ -44,21 +44,25 @@ class ProviderErrorCode(StrEnum):
 # else keeps HTTP semantics.
 _QUOTA_CODES = frozenset(
     {
-        "insufficient_quota",
-        "billing_hard_limit_reached",
-        "billing_not_active",
-        "insufficient_balance",
-        "insufficient_credits",
-        "credit_balance_too_low",
         "quota_exceeded",
-        "usage_limit_reached",
-        "spend_limit_reached",
-        "payment_required",
+        "budget_exceeded",
+        "usage_not_included",
+        "allocationquota.freetieronly",
     }
 )
 _RATE_CODES = frozenset(
     {"rate_limit_exceeded", "rate_limit_error", "rate_limited", "too_many_requests"}
 )
+# A name that speaks of money or of a plan's use, read word by word, so
+# «CreditsError», «billing_not_active» and «enforced_spend_limit_reached» are
+# understood without a list per provider. «quota» alone is not enough: some
+# call a limit per minute that way.
+_MONEY_WORDS = frozenset(
+    {"arrearage", "billing", "credit", "credits", "payment", "spend", "spending"}
+)
+_PLAN_WORDS = frozenset({"budget", "monthly", "usage"})
+_FUNDS_WORDS = frozenset({"balance", "funds", "quota"})
+_NAME_WORDS = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+")
 _CONTEXT_CODES = frozenset(
     {
         "context_length_exceeded",
@@ -92,40 +96,123 @@ def _says_context_overflow(text: str | None) -> bool:
     return any(phrase in lowered for phrase in _CONTEXT_PHRASES)
 
 
+def _names_context(*fields: str | None) -> bool:
+    return any(str(field).lower() in _CONTEXT_CODES for field in fields if field)
+
+
+# A rejected key that some answer as a plain 400 (Google, xAI).
+_BAD_KEY_PHRASES = ("api key not valid", "incorrect api key", "invalid api key")
+
+
+def _says_bad_key(text: str | None) -> bool:
+    lowered = (text or "").lower()
+    return any(phrase in lowered for phrase in _BAD_KEY_PHRASES)
+
+
 # What providers without a quota code put in the message of a request refused
 # because the account has no credit left. Anthropic answers it as a 400
 # invalid_request_error («Your credit balance is too low to access the
-# Anthropic API»), which read as «the model or endpoint is not compatible».
-# Read only on a 400 or a 403, never on a 429: there a rate limit may mention
-# credits too.
+# Anthropic API»), which read as «the model or endpoint is not compatible»,
+# and others as a 401 or a 403, which read as a bad key. Read only on those,
+# never on a 429: there a rate limit may mention credits too.
+_NO_CREDIT_STATUSES = frozenset({400, 401, 403})
 _NO_CREDIT_PHRASES = (
     "credit balance is too low",
     "insufficient credit",
     "insufficient balance",
     "insufficient funds",
     "out of credits",
+    "have any credits",
     "exceeded your current quota",
+    "api usage limits",
 )
+# The ones that cannot be a limit per minute, whatever the status.
+_SPENT_PHRASES = ("used all available credits", "monthly spending limit")
 
 
-def _says_no_credit(text: str | None) -> bool:
+def _says_no_credit(text: str | None, status: int | None) -> bool:
     lowered = (text or "").lower()
-    return any(phrase in lowered for phrase in _NO_CREDIT_PHRASES)
+    if any(phrase in lowered for phrase in _SPENT_PHRASES):
+        return True
+    # Without a status (an error inside a stream) the words are all there is.
+    return (status is None or status in _NO_CREDIT_STATUSES) and any(
+        phrase in lowered for phrase in _NO_CREDIT_PHRASES
+    )
 
 
-_OVERLOAD_CODES = frozenset(
-    {"server_error", "overloaded_error", "api_error", "service_unavailable", "timeout"}
+# The HTTP status an error's own name stands for. An error that arrives inside
+# a stream has none: the response had already started with a 200.
+_STATUS_OF_NAME = {
+    "authentication_error": 401,
+    "invalid_api_key": 401,
+    "unauthenticated": 401,
+    "unauthorized": 401,
+    "permission_error": 403,
+    "permission_denied": 403,
+    "forbidden": 403,
+    "not_found_error": 404,
+    "not_found": 404,
+    "model_not_found": 404,
+    "request_too_large": 413,
+    "resource_exhausted": 429,
+    "server_error": 500,
+    "api_error": 500,
+    "internal": 500,
+    "internal_error": 500,
+    "internal_server_error": 500,
+    "service_unavailable": 503,
+    "unavailable": 503,
+    "slow_down": 503,
+    "timeout": 504,
+    "timeout_error": 504,
+    "deadline_exceeded": 504,
+    "overloaded_error": 529,
+    "server_is_overloaded": 503,
+    "bad_request": 400,
+    "badrequesterror": 400,
+    "failed_precondition": 400,
+}
+# Any other name that says the request itself was refused: «invalid_prompt»,
+# «INVALID_ARGUMENT», «unsupported_parameter», «content_policy_violation».
+# «invalid_response» is the other way round: the server behind it failed.
+_REFUSAL_NAME = re.compile(
+    r"^(invalid|unsupported)_(?!.*(response|upstream|stream))|policy|content_filter"
 )
+
+
+def _names_a_quota(name: str) -> bool:
+    said = {word.lower() for word in _NAME_WORDS.findall(name)}
+    return (
+        name.lower() in _QUOTA_CODES
+        or bool(said & _MONEY_WORDS)
+        or ("limit" in said and bool(said & _PLAN_WORDS))
+        or ("insufficient" in said and bool(said & _FUNDS_WORDS))
+    )
 
 
 def _limit_kind(*fields: str | None) -> str | None:
     """`quota`, `rate` or None, from the provider's structured error fields."""
-    values = {str(f).lower() for f in fields if f}
-    if values & _QUOTA_CODES:
+    names = [str(f) for f in fields if f]
+    if any(_names_a_quota(name) for name in names):
         return "quota"
-    if values & _RATE_CODES:
+    if any(name.lower() in _RATE_CODES or name.startswith("Throttling") for name in names):
         return "rate"
     return None
+
+
+def _status_said(source: dict[str, Any], *names: str | None) -> int | None:
+    """The HTTP status an error inside a stream stands for, or None."""
+    for key in ("code", "status", "status_code", "http_status"):
+        value = source.get(key)
+        if isinstance(value, str) and value.isdigit():
+            value = int(value)
+        if isinstance(value, int) and not isinstance(value, bool) and 400 <= value <= 599:
+            return value
+    lowered = [name.lower() for name in names if name]
+    for name in lowered:
+        if name in _STATUS_OF_NAME:
+            return _STATUS_OF_NAME[name]
+    return 400 if any(_REFUSAL_NAME.search(name) for name in lowered) else None
 
 
 class ProviderError(ProviderModelError):
@@ -214,6 +301,9 @@ def _error_payload(response: httpx.Response) -> dict[str, Any] | None:
         payload = response.json()
     except Exception:
         return None
+    if isinstance(payload, list) and payload:
+        # Google's streaming endpoints wrap the envelope in a list.
+        payload = payload[0]
     return payload if isinstance(payload, dict) else None
 
 
@@ -229,13 +319,21 @@ def affordable_output_tokens(message: str | None) -> int | None:
     return int(digits) if digits else None
 
 
-def _note_reset(error: ProviderError, response: httpx.Response, payload: Any) -> None:
+def _note_reset(error: ProviderError, headers: Any, payload: Any) -> None:
     """When the limit resets, if the provider said so (plan 0.4.0 #24)."""
     from rinari.providers.resets import resets_at
 
-    moment = resets_at(payload=payload, headers=response.headers)
+    moment = resets_at(payload=payload, headers=headers)
     if moment is not None:
         error.details["resets_at"] = moment
+
+
+_KEY_LIKE = re.compile(r"[A-Za-z0-9_\-]{6}[A-Za-z0-9_\-*]{18,}")
+
+
+def mask_keys(text: str) -> str:
+    """The text with anything that looks like a key or a token cut short."""
+    return _KEY_LIKE.sub(lambda match: match.group(0)[:6] + "…", text)
 
 
 def _safe_error_fields(payload: dict[str, Any] | None) -> tuple[str, str | None, str | None]:
@@ -253,6 +351,9 @@ def _safe_error_fields(payload: dict[str, Any] | None) -> tuple[str, str | None,
     raw_type = source.get("type") or source.get("status")
     error_type = str(raw_type)[:100] if isinstance(raw_type, str) else None
     raw_code = source.get("code")
+    if raw_code is None and isinstance(source.get("details"), dict):
+        # Anthropic's spend cap is a rate_limit_error whose code is here.
+        raw_code = source["details"].get("error_code")
     error_code = (
         str(raw_code)[:100]
         if isinstance(raw_code, (str, int)) and not isinstance(raw_code, bool)
@@ -299,23 +400,44 @@ def _classify_http_error(
     provider: str | None = None,
     model: str | None = None,
 ) -> ProviderError:
-    status = response.status_code
     payload = _error_payload(response)
-    error_message, provider_error_type, provider_error_code = _safe_error_fields(payload)
+    return _classify(
+        response.status_code,
+        f"Provider returned HTTP {response.status_code} for {url}",
+        _safe_error_fields(payload),
+        payload=payload,
+        headers=response.headers,
+        retry_after=_retry_after(response),
+        request_id=_request_id(response, payload),
+        provider=provider,
+        model=model,
+    )
+
+
+def _classify(
+    status: int,
+    lead: str,
+    fields: tuple[str, str | None, str | None],
+    *,
+    payload: Any = None,
+    headers: Any = None,
+    retry_after: float | None = None,
+    **common: Any,
+) -> ProviderError:
+    """The category of a failure, from its status and what the provider said.
+
+    `lead` opens the message and the provider's own words follow it. The same
+    rules read an HTTP error and one that arrived inside a stream.
+    """
+    error_message, provider_error_type, provider_error_code = fields
+    refused_key = status in (401, 403) or (status == 400 and _says_bad_key(error_message))
+    if refused_key:
+        # Whatever the reason turns out to be: it may quote the key.
+        error_message = mask_keys(error_message)
     detail = f": {error_message}" if error_message else ""
-    message = f"Provider returned HTTP {status} for {url}{detail}"
-    request_id = _request_id(response, payload)
-    common: dict[str, Any] = {
-        "request_id": request_id,
-        "provider": provider,
-        "model": model,
-    }
+    message = f"{lead}{detail}"
     limit = _limit_kind(provider_error_code, provider_error_type)
-    if (
-        limit == "quota"
-        or status == 402
-        or (status in (400, 403) and _says_no_credit(error_message))
-    ):
+    if limit == "quota" or status == 402 or _says_no_credit(error_message, status):
         result = ProviderError(
             message,
             code=ProviderErrorCode.QUOTA_EXHAUSTED,
@@ -324,23 +446,23 @@ def _classify_http_error(
             **common,
         )
         result.details["limit_kind"] = "quota"
-        _note_reset(result, response, payload)
+        _note_reset(result, headers or {}, payload)
         affordable = affordable_output_tokens(error_message)
         if affordable is not None:
             # OpenRouter: «can only afford N» when the balance covers fewer
             # output tokens than requested (plan 0.4.0 #3).
             result.details["affordable_output_tokens"] = affordable
         return result
-    if status in (401, 403):
+    if refused_key and limit != "rate":
         return ProviderError(
             message,
             code=ProviderErrorCode.AUTH,
             retryable=False,
             hint=(
-                "Check the provider credential: `rinari providers auth <alias>`."
-                if status == 401
-                else "The provider refused this request: check the credential and that "
+                "The provider refused this request: check the credential and that "
                 "it may use this model."
+                if status == 403
+                else "Check the provider credential: `rinari providers auth <alias>`."
             ),
             **common,
         )
@@ -355,10 +477,8 @@ def _classify_http_error(
     # 400, bad image encoding, quota or authentication failure does not.
     if status in (400, 422):
         code = (provider_error_code or "").lower()
-        if (
-            code in _CONTEXT_CODES
-            or (provider_error_type or "").lower() in _CONTEXT_CODES
-            or _says_context_overflow(error_message)
+        if _names_context(provider_error_code, provider_error_type) or _says_context_overflow(
+            error_message
         ):
             return ProviderError(message, code=ProviderErrorCode.CONTEXT_OVERFLOW, **common)
         text = detail.lower()
@@ -397,15 +517,15 @@ def _classify_http_error(
             message,
             code=ProviderErrorCode.RATE_LIMIT,
             retryable=True,
-            retry_after=_retry_after(response),
+            retry_after=retry_after,
             **common,
         )
         # Without a code the provider did not say whether it is a rate or a
         # quota: the UI says so instead of guessing.
         result.details["limit_kind"] = limit or "unknown"
-        _note_reset(result, response, payload)
+        _note_reset(result, headers or {}, payload)
         return result
-    if status >= 500 or status in (408, 409, 425, 502, 503, 504):
+    if status >= 500 or status in (409, 425):
         return ProviderError(message, code=ProviderErrorCode.SERVER_ERROR, retryable=True, **common)
     return ProviderError(message, code=ProviderErrorCode.SERVER_ERROR, **common)
 
@@ -413,42 +533,53 @@ def _classify_http_error(
 def classify_stream_error(raw: Any, *, model: str | None = None) -> ProviderError:
     """An error the provider sent inside an SSE stream, on the same taxonomy.
 
-    The provider's message becomes the error's message (it used to stay
-    nested under a generic "stream failure"), and its code/type pick the
-    category like an HTTP error would. `details.provider_error` keeps the
-    original object for diagnostics.
+    The response had already started with a 200, so the error's own code, type
+    or number says which status it stands for: a refused request, a rejected
+    key or a missing model is final, as when it comes before the stream. Taken
+    for a cut stream it was asked again three times and then given, with the
+    whole conversation, to the fallback provider. What says none of that stays
+    a cut stream. `details.provider_error` keeps the original object.
     """
     if isinstance(raw, dict):
-        fields = raw
+        source = raw
     elif isinstance(raw, str):
-        fields = {"message": raw}
+        source = {"message": raw}
     else:
-        fields = {}
-    message, error_type, error_code = _safe_error_fields({"error": fields} if fields else None)
+        source = {}
+    fields = _safe_error_fields({"error": source} if source else None)
+    message, error_type, error_code = fields
     limit = _limit_kind(error_code, error_type)
-    values = {str(v).lower() for v in (error_code, error_type) if v}
-    if limit == "quota":
-        code, retryable = ProviderErrorCode.QUOTA_EXHAUSTED, False
-    elif limit == "rate":
-        code, retryable = ProviderErrorCode.RATE_LIMIT, True
-    elif values & _CONTEXT_CODES or _says_context_overflow(message):
-        code, retryable = ProviderErrorCode.CONTEXT_OVERFLOW, False
-    elif values & _OVERLOAD_CODES:
-        code, retryable = ProviderErrorCode.SERVER_ERROR, True
+    said = _status_said(source, error_code, error_type)
+    status = said
+    if said != 429 and (_names_context(error_code, error_type) or _says_context_overflow(message)):
+        status = 400
+    elif said is None and (limit == "quota" or _says_no_credit(message, None)):
+        status = 402
+    elif said is None and limit == "rate":
+        status = 429
+    if status is None:
+        lead = "Provider reported a stream failure"
+        result = ProviderError(
+            f"{lead}: {message}" if message else "Provider reported stream failure",
+            code=ProviderErrorCode.STREAM_INTERRUPTED,
+            retryable=False,
+            model=model,
+        )
     else:
-        code, retryable = ProviderErrorCode.STREAM_INTERRUPTED, False
-    if message:
-        text = f"Provider reported a stream failure: {message}"
-    else:
-        text = "Provider reported stream failure"
-    result = ProviderError(text, code=code, retryable=retryable, model=model)
+        result = _classify(
+            status,
+            "Provider reported a stream failure" if message else "Provider reported stream failure",
+            fields,
+            payload={"error": source},
+            model=model,
+        )
+        if said is not None and said < 500:
+            result.details["http_status"] = said
     result.details["provider_error"] = raw
     if error_type:
         result.details["provider_error_type"] = error_type
     if error_code:
         result.details["provider_response_code"] = error_code
-    if limit:
-        result.details["limit_kind"] = limit
     return result
 
 

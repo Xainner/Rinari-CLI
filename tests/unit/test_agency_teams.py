@@ -272,6 +272,19 @@ def test_a_message_wakes_at_most_five_agents(server, turns) -> None:
     assert _events(server, "agency.chain.stopped")[-1]["reason"] == "too_many_mentions"
 
 
+def test_what_presence_keeps_of_a_stopped_chain_names_its_team(server, turns) -> None:
+    """Its title was the team's id."""
+    _ok(_call(server, "presence.set", {"enabled": True}))
+    team = _team(server, "Muchos", [_agent(server, f"Ag{i}") for i in range(7)])
+    text = " ".join(f"@Ag{i}" for i in range(7))
+    _ok(_call(server, "agency.office.post", {"team_id": team["id"], "text": text}))
+    assert _events(server, "agency.chain.stopped")[-1]["name"] == "Muchos"
+    server._turns.autonomy.tick()
+    kept = _ok(_call(server, "presence.inbox.list", {}))["items"]
+    [item] = [item for item in kept if item["event"] == "agency.chain.stopped"]
+    assert (item["title"], item["detail"]) == ("Muchos", "too_many_mentions")
+
+
 def test_a_busy_post_takes_its_mentions_one_at_a_time(server, turns) -> None:
     writer = _agent(server, "Writer")
     team = _team(server, "Canal", [writer])
@@ -1011,6 +1024,30 @@ def test_presencia_leaves_a_chief_an_errand_signed_rinari_and_reviews_it(server,
     assert turns[-1]["origin"]["kind"] == "agency_delivery"
     reviewed = tools["errand.review"].handler({"errand_id": errand["id"], "accepted": True}, None)
     assert reviewed.ok and reviewed.data["status"] == "reviewed"
+
+
+def test_a_delivery_waits_while_presencia_is_off_and_reaches_her_when_on(server, turns) -> None:
+    """Off is off (owner, 0.4.6): her delivered errand starts no turn of hers; it
+    is kept and told to her once she is on again."""
+    from rinari.agency.tools import TeamToolHost, presence_tools
+
+    writer = _agent(server, "Writer")
+    team = _team(server, "Canal infantil", [writer])
+    me = _ok(_call(server, "presence.set", {"enabled": True}))["presence"]["session"]["id"]
+    tools = {t.name: t for t in presence_tools(TeamToolHost(server._services, me))}
+    made = tools["errand.create"].handler({"title": "Un guion", "to_team": "Canal infantil"}, None)
+    assert made.ok, made.error
+    _ok(_call(server, "presence.set", {"enabled": False}))
+    _finish(server, _post(team, writer), "Guion listo")
+    server._teams.tick()
+    server._teams.tick()
+    assert [t for t in turns if t["session_id"] == me] == []
+    assert server._teams._direct.get(me) == [
+        {"team_id": team["id"], "errand_id": made.data["errand_id"]}
+    ]
+    _ok(_call(server, "presence.set", {"enabled": True}))
+    assert turns[-1]["session_id"] == me
+    assert "[Errand delivered]" in turns[-1]["message"] and "Guion listo" in turns[-1]["message"]
 
 
 def test_presencia_never_reviews_the_owners_errands(server, turns) -> None:

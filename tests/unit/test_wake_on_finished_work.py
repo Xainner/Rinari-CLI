@@ -260,3 +260,72 @@ def test_a_watch_finds_its_connector_however_the_model_spells_it() -> None:
         service.cancel("ses_n", watch["watch_id"])
     with pytest.raises(WatchError):
         service.add("ses_n", server="Other_Lab", tool="get_job", until={"text": "done"})
+
+
+# -- a text found is not a job done (2026-12 review) ---------------------------------
+
+
+@pytest.mark.parametrize("answer", ["not completed", "0 completed out of 5", "completed"])
+def test_a_text_found_wakes_without_saying_the_job_is_done(answer) -> None:
+    """Every one of these contains «completed»: the watch says the text appeared
+    and lets the model read the answer, it never calls the job done."""
+    service, _client, _clock, woken = _service([_text(answer)])
+    service.add("s", server="lab", tool="get_job", until={"text": "completed"})
+    (watch,) = service._watches.values()
+    service.tick(watch)
+    (_session, message, origin, _display) = woken[0]
+    # The source a client knows, and what is new in its own field (a client
+    # that did not know `job_condition_met` showed the text as the owner's).
+    assert origin["source"] == "job_done" and origin["outcome"] == "condition_met"
+    assert "is done" not in message and "does not say the job finished" in message
+    assert answer in message
+
+
+def test_a_terminal_failed_state_is_a_job_failure_and_a_done_state_is_done() -> None:
+    until = {"path": "status", "in": ["completed"], "failed": ["failed", "error"]}
+    service, _client, _clock, woken = _service([_text('{"status": "failed", "why": "quota"}')])
+    service.add("s", server="lab", tool="get_job", until=until)
+    service.tick(next(iter(service._watches.values())))
+    (_session, message, origin, _display) = woken[0]
+    assert origin["source"] == "job_failed" and origin["outcome"] == "reported_failure"
+    assert "reports that it failed (status = 'failed')" in message
+
+    service, _client, _clock, woken = _service([_text('{"status": "completed"}')])
+    service.add("s", server="lab", tool="get_job", until=until)
+    service.tick(next(iter(service._watches.values())))
+    assert woken[0][2]["source"] == "job_done" and "outcome" not in woken[0][2]
+    assert "reached a state you named as done (status = 'completed')" in woken[0][1]
+
+
+def test_a_status_tool_that_keeps_failing_is_neither_the_job_nor_a_timeout() -> None:
+    # Failing until the watch runs out of time: a timeout, said as one.
+    service, _client, clock, woken = _service([RuntimeError("down")])
+    service.add(
+        "s", server="lab", tool="get_job", until={"path": "status", "in": ["ok"]}, max_minutes=1
+    )
+    (watch,) = service._watches.values()
+    service.tick(watch)
+    clock.now += 61
+    service.tick(watch)
+    assert [w[2]["source"] for w in woken] == ["job_timeout"]
+    assert "outcome" not in woken[0][2]
+    # Failing five times in a row: the status tool, never the job.
+    service, _client, clock, woken = _service([RuntimeError("down")])
+    service.add("s", server="lab", tool="get_job", until={"path": "status", "in": ["ok"]})
+    (watch,) = service._watches.values()
+    for _ in range(5):
+        service.tick(watch)
+        clock.now += 30
+    assert woken[0][2]["source"] == "job_failed" and "outcome" not in woken[0][2]
+    assert "says nothing about the job itself" in woken[0][1]
+
+
+def test_the_job_watch_description_prefers_a_field_and_did_not_grow() -> None:
+    import json
+
+    from rinari.tools.native.job_watch import DESCRIPTION, INPUT_SCHEMA
+
+    assert DESCRIPTION.index("path:") < DESCRIPTION.index("text:")
+    assert "failed:" in DESCRIPTION and "does not mean done" in DESCRIPTION
+    # 1020 before the field values a job fails with were added.
+    assert len(DESCRIPTION) + len(json.dumps(INPUT_SCHEMA)) <= 1020

@@ -14,7 +14,7 @@ import re
 import time
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import httpx
@@ -45,10 +45,38 @@ def _decode_data_url(value: str) -> ImageOutput | None:
     return ImageOutput(base64.b64decode(match.group(2)), match.group(1).lower())
 
 
+#: What a service made is fetched up to this many times: the work is done, and
+#: paid for.
+FETCH_ATTEMPTS = 3
+FETCH_PAUSE_S = 1.0
+
+
+def _fetch(client: httpx.Client, url: str, label: str) -> httpx.Response:
+    """What the service made, from where it left it. A download that fails is
+    repeated here: asking for the image again would pay for it twice."""
+    problem = ""
+    for attempt in range(FETCH_ATTEMPTS):
+        if attempt:
+            time.sleep(FETCH_PAUSE_S * attempt)
+        try:
+            response = client.get(url)
+        except httpx.HTTPError as exc:
+            problem = type(exc).__name__
+            continue
+        if response.status_code < 400:
+            return response
+        problem = f"HTTP {response.status_code}"
+        if response.status_code < 500 and response.status_code != 429:
+            break
+    raise ImageConnectorError(
+        "NETWORK_ERROR",
+        f"{label} made the image, but it could not be downloaded ({problem}). Get it from {url} "
+        "instead of asking for it again",
+    )
+
+
 def _download(client: httpx.Client, url: str, label: str) -> ImageOutput:
-    response = client.get(url)
-    if response.status_code >= 400:
-        raise _http_error(response, label)
+    response = _fetch(client, url, label)
     mime = (response.headers.get("content-type") or "image/png").split(";")[0].strip().lower()
     if not mime.startswith("image/"):
         raise ImageConnectorError("PROVIDER_ERROR", f"{label} returned {mime}, not an image")
@@ -123,16 +151,19 @@ class FalImagesConnector(ImageConnector):
             entries = body.get("images") or (
                 [body["image"]] if isinstance(body.get("image"), dict) else []
             )
-            images = []
+            images: list[ImageOutput] = []
+            lost: list[str] = []
             for entry in entries:
                 url = entry.get("url") if isinstance(entry, dict) else None
                 if not url:
                     continue
-                inline = _decode_data_url(url)
-                images.append(inline or _download(client, url, self.label))
-        if not images:
+                try:
+                    images.append(_decode_data_url(url) or _download(client, url, self.label))
+                except ImageConnectorError as exc:
+                    lost.append(str(exc))
+        if not images and not lost:
             raise ImageConnectorError("PROVIDER_ERROR", f"{self.label} returned no image")
-        return ImageBatch(tuple(images), self.estimate(job).usd, model)
+        return ImageBatch(tuple(images), self.estimate(job).usd, model, "; ".join(lost))
 
     def check(self) -> dict[str, Any]:
         if not self.api_key:
@@ -181,9 +212,9 @@ class GoogleImagesConnector(ImageConnector):
             "contents": [{"parts": parts}],
             "generationConfig": {"responseModalities": ["IMAGE"]},
         }
-        outputs: list[ImageOutput] = []
         with self._client(300) as client:
-            for _ in range(max(1, min(job.count, 4))):
+
+            def one() -> list[ImageOutput]:
                 response = client.post(
                     f"{self.endpoint}/models/{self._model()}:generateContent",
                     headers={"x-goog-api-key": self.api_key},
@@ -191,17 +222,22 @@ class GoogleImagesConnector(ImageConnector):
                 )
                 if response.status_code >= 400:
                     raise _http_error(response, self.label)
+                made = []
                 for candidate in response.json().get("candidates", []):
                     for part in (candidate.get("content") or {}).get("parts", []):
                         blob = part.get("inline_data") or part.get("inlineData")
                         if isinstance(blob, dict) and blob.get("data"):
                             mime = blob.get("mime_type") or blob.get("mimeType") or "image/png"
-                            outputs.append(ImageOutput(base64.b64decode(blob["data"]), mime))
+                            made.append(ImageOutput(base64.b64decode(blob["data"]), mime))
+                return made
+
+            outputs, missing = self._each(job, one)
         if not outputs:
             raise ImageConnectorError(
                 "PROVIDER_ERROR", f"{self.label} returned no image (it may have refused the prompt)"
             )
-        return ImageBatch(tuple(outputs), self.estimate(job).usd, self._model())
+        came = replace(job, count=len(outputs)) if missing else job
+        return ImageBatch(tuple(outputs), self.estimate(came).usd, self._model(), missing)
 
     def check(self) -> dict[str, Any]:
         with self._client(30) as client:
@@ -249,11 +285,11 @@ class OpenRouterImagesConnector(ImageConnector):
             "modalities": ["image", "text"],
             "usage": {"include": True},
         }
-        outputs: list[ImageOutput] = []
-        cost = 0.0
-        priced = False
+        costs: list[float] = []
+        lost: list[str] = []
         with self._client(300) as client:
-            for _ in range(max(1, min(job.count, 4))):
+
+            def one() -> list[ImageOutput]:
                 response = client.post(
                     f"{self.endpoint}/chat/completions",
                     headers={"Authorization": f"Bearer {self.api_key}"},
@@ -264,21 +300,32 @@ class OpenRouterImagesConnector(ImageConnector):
                 body = response.json()
                 usage = body.get("usage") or {}
                 if isinstance(usage.get("cost"), (int, float)):
-                    cost += float(usage["cost"])
-                    priced = True
+                    costs.append(float(usage["cost"]))
+                made = []
                 for choice in body.get("choices", []):
                     for image in (choice.get("message") or {}).get("images") or []:
                         url = ((image or {}).get("image_url") or {}).get("url") or ""
                         inline = _decode_data_url(url)
                         if inline is not None:
-                            outputs.append(inline)
+                            made.append(inline)
                         elif url.startswith("http"):
-                            outputs.append(_download(client, url, self.label))
-        if not outputs:
+                            try:
+                                made.append(_download(client, url, self.label))
+                            except ImageConnectorError as exc:
+                                lost.append(str(exc))
+                return made
+
+            outputs, missing = self._each(job, one)
+        if not outputs and not lost:
             raise ImageConnectorError(
                 "PROVIDER_ERROR", f"{self.label}: {self._model()} returned no image"
             )
-        return ImageBatch(tuple(outputs), round(cost, 6) if priced else None, self._model())
+        return ImageBatch(
+            tuple(outputs),
+            round(sum(costs), 6) if costs else None,
+            self._model(),
+            "; ".join(part for part in (missing, *lost) if part),
+        )
 
     def check(self) -> dict[str, Any]:
         with self._client(30) as client:
@@ -291,6 +338,9 @@ class OpenRouterImagesConnector(ImageConnector):
 
 
 # -- ComfyUI (local) --------------------------------------------------------------
+
+#: Looks in a row without an answer before a working server is given up for closed.
+MAX_UNANSWERED_LOOKS = 15
 
 
 @dataclass
@@ -317,7 +367,6 @@ class ComfyUIConnector(ImageConnector):
             raise ImageConnectorError(
                 "UNSUPPORTED", f"{self.label} has no workflow to {job.operation}"
             )
-        outputs: list[ImageOutput] = []
         with self._client(900) as client:
             uploaded = ""
             if job.images:
@@ -335,60 +384,79 @@ class ComfyUIConnector(ImageConnector):
                 .replace("{{prompt}}", json.dumps(effective_prompt(job))[1:-1])
                 .replace("{{image}}", json.dumps(uploaded)[1:-1])
             )
-            for _ in range(max(1, min(job.count, 4))):
-                response = client.post(
-                    f"{self.endpoint}/prompt", json={"prompt": graph, "client_id": "rinari"}
-                )
-                if response.status_code >= 400:
-                    raise _http_error(response, self.label)
-                prompt_id = response.json().get("prompt_id")
-                if not prompt_id:
-                    raise ImageConnectorError(
-                        "PROVIDER_ERROR", f"{self.label} did not queue the workflow"
-                    )
-                deadline = time.monotonic() + 900
-                history: dict[str, Any] = {}
-                while time.monotonic() < deadline:
-                    response = client.get(f"{self.endpoint}/history/{prompt_id}")
-                    if response.status_code < 400:
-                        history = response.json().get(prompt_id) or {}
-                        if history.get("outputs"):
-                            break
-                        status = (history.get("status") or {}).get("status_str")
-                        if status == "error":
-                            raise ImageConnectorError(
-                                "PROVIDER_ERROR", f"{self.label}: the workflow failed"
-                            )
-                    self.sleep(self.poll_interval_s)
-                else:
-                    raise ImageConnectorError(
-                        "TIMEOUT", f"{self.label} did not finish in 15 minutes", retryable=True
-                    )
-                for node in (history.get("outputs") or {}).values():
-                    for image in node.get("images") or []:
-                        if image.get("type") not in (None, "output"):
-                            continue
-                        response = client.get(
-                            f"{self.endpoint}/view",
-                            params={
-                                "filename": image.get("filename"),
-                                "subfolder": image.get("subfolder", ""),
-                                "type": image.get("type", "output"),
-                            },
-                        )
-                        if response.status_code >= 400:
-                            raise _http_error(response, self.label)
-                        outputs.append(
-                            ImageOutput(
-                                response.content,
-                                (response.headers.get("content-type") or "image/png").split(";")[0],
-                            )
-                        )
+            outputs, missing = self._each(job, lambda: self._one(client, graph))
         if not outputs:
             raise ImageConnectorError(
                 "PROVIDER_ERROR", f"{self.label}: the workflow saved no image"
             )
-        return ImageBatch(tuple(outputs), 0.0, "comfyui")
+        return ImageBatch(tuple(outputs), 0.0, "comfyui", missing)
+
+    def _one(self, client: httpx.Client, graph: dict[str, Any]) -> list[ImageOutput]:
+        response = client.post(
+            f"{self.endpoint}/prompt", json={"prompt": graph, "client_id": "rinari"}
+        )
+        if response.status_code >= 400:
+            raise _http_error(response, self.label, free=True)
+        prompt_id = response.json().get("prompt_id")
+        if not prompt_id:
+            raise ImageConnectorError("PROVIDER_ERROR", f"{self.label} did not queue the workflow")
+        outputs = []
+        for node in (self._finished(client, prompt_id).get("outputs") or {}).values():
+            for image in node.get("images") or []:
+                if image.get("type") not in (None, "output"):
+                    continue
+                url = httpx.URL(
+                    f"{self.endpoint}/view",
+                    params={
+                        "filename": image.get("filename"),
+                        "subfolder": image.get("subfolder", ""),
+                        "type": image.get("type", "output"),
+                    },
+                )
+                response = _fetch(client, str(url), self.label)
+                outputs.append(
+                    ImageOutput(
+                        response.content,
+                        (response.headers.get("content-type") or "image/png").split(";")[0],
+                    )
+                )
+        return outputs
+
+    def _finished(self, client: httpx.Client, prompt_id: str) -> dict[str, Any]:
+        """The history of a queued workflow once it ends. The work goes on there
+        without us: a look that failed is only looked again."""
+        deadline = time.monotonic() + 900
+        unanswered = 0
+        while time.monotonic() < deadline:
+            try:
+                response = client.get(f"{self.endpoint}/history/{prompt_id}")
+            except httpx.HTTPError as exc:
+                unanswered += 1
+                if unanswered >= MAX_UNANSWERED_LOOKS:
+                    raise ImageConnectorError(
+                        "NETWORK_ERROR",
+                        f"{self.label} stopped answering while it made the image "
+                        f"({type(exc).__name__}): it may have closed",
+                        retryable=True,
+                    ) from exc
+                self.sleep(self.poll_interval_s)
+                continue
+            unanswered = 0
+            if response.status_code < 400:
+                history = response.json().get(prompt_id) or {}
+                if history.get("outputs"):
+                    return history
+                if (history.get("status") or {}).get("status_str") == "error":
+                    raise ImageConnectorError(
+                        "PROVIDER_ERROR", f"{self.label}: the workflow failed"
+                    )
+            self.sleep(self.poll_interval_s)
+        raise ImageConnectorError(
+            "TIMEOUT",
+            f"{self.label} did not finish in 15 minutes. The work is still queued or running "
+            "there: asking again would add another one behind it",
+            uncertain=True,
+        )
 
     def check(self) -> dict[str, Any]:
         with self._client(10) as client:
@@ -437,7 +505,11 @@ class McpImagesConnector(ImageConnector):
         except ImageConnectorError:
             raise
         except Exception as exc:
-            raise ImageConnectorError("DEPENDENCY_ERROR", f"{self.label}: {exc}") from exc
+            raise ImageConnectorError(
+                "DEPENDENCY_ERROR",
+                f"{self.label}: {exc}",
+                uncertain=bool(getattr(exc, "uncertain", False)),
+            ) from exc
         if result.get("isError"):
             text = " ".join(
                 str(block.get("text") or "")
@@ -486,8 +558,12 @@ class McpImagesConnector(ImageConnector):
                     except ImageConnectorError:
                         continue
         if not outputs:
+            # It may have made one and left it where Rinari cannot get it: with
+            # its links the image is not asked for (and paid) again.
+            at = f". It answered with: {' '.join(dict.fromkeys(links[:4]))}" if links else ""
             raise ImageConnectorError(
-                "PROVIDER_ERROR", f"{self.label}: {spec['tool']} returned no image Rinari can read"
+                "PROVIDER_ERROR",
+                f"{self.label}: {spec['tool']} returned no image Rinari can read{at}",
             )
         return ImageBatch(tuple(outputs), None, spec["tool"])
 

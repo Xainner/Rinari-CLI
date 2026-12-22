@@ -219,6 +219,35 @@ def test_a_due_reminder_completes_and_notifies(server) -> None:
     assert server._schedule.tick(_due(server, task["id"]) - 3600) == []
 
 
+def test_a_run_that_stopped_on_its_own_failed_and_says_why(server, monkeypatch, tmp_path) -> None:
+    """Nobody cancelled it (0.4.6): the owner hears that it is not done. It spent
+    a whole turn, so the same change of a watched folder does not run it again."""
+    silent = ModelResponse(content="", stop_reason=StopReason.END_TURN)
+    fake = FakeModel([silent] * 4)
+    monkeypatch.setattr(agent_runtime, "_caller_for", lambda services, rec: fake)
+    folder = tmp_path / "entrada"
+    folder.mkdir()
+    task = _ok(_call(server, "schedule.create", {"task": _task(watch={"path": str(folder)})}))[
+        "task"
+    ]
+
+    def run() -> dict:
+        [run_id] = server._schedule.tick(_due(server, task["id"]))
+        _events(server, {"schedule.run.completed"}, lambda seen: seen)
+        return server._services.ctx.schedule_repo.run(run_id)
+
+    assert run()["status"] == "skipped"  # it watches the folder from now
+    (folder / "a.txt").write_text("uno", encoding="utf-8")
+    [run_id] = server._schedule.tick(_due(server, task["id"]))
+    [done] = _events(server, {"schedule.run.completed"}, lambda seen: seen)
+    assert done["payload"]["status"] == "failed"
+    assert done["payload"]["reason"] == "empty_response" and not done["payload"].get("quiet")
+    kept = server._services.ctx.schedule_repo.run(run_id)
+    assert kept["status"] == "failed" and kept["reason"] == "empty_response"
+    calls = len(fake.requests)
+    assert run()["status"] == "skipped" and len(fake.requests) == calls
+
+
 def test_an_agent_run_is_a_turn_in_its_own_session(server, monkeypatch) -> None:
     fake = FakeModel([ModelResponse(content="Todo en orden.", stop_reason=StopReason.END_TURN)])
     monkeypatch.setattr(agent_runtime, "_caller_for", lambda services, rec: fake)
@@ -287,7 +316,12 @@ def test_a_run_that_needs_the_owner_says_so_and_grants_join_the_task(server, mon
                 {"session_id": session_id, "capability": "shell.exec", "target": "backup.ps1"},
             )
         )["task"]
-        assert {"capability": "shell.exec", "target": "backup.ps1"} in updated["grants"]
+        # It keeps the rule of the card it answered (grant_binding_v1).
+        assert {
+            "capability": "shell.exec",
+            "target": "backup.ps1",
+            "rule_id": "default",
+        } in updated["grants"]
         _ok(
             _call(
                 server,
@@ -300,6 +334,74 @@ def test_a_run_that_needs_the_owner_says_so_and_grants_join_the_task(server, mon
         gate.set()
     _events(server, {"schedule.run.completed"}, lambda seen: seen)
     assert server._services.ctx.schedule_repo.run(run_id)["status"] == "completed"
+
+
+def test_allow_for_this_task_keeps_what_the_card_binds_to(server, monkeypatch) -> None:
+    """A desktop action allowed for the task covers its effect in its app, as
+    «for this chat» would, and keeps its rule (grant_binding_v1)."""
+    gate = threading.Event()
+    fake = FakeModel([ModelResponse(content="hecho", stop_reason=StopReason.END_TURN)], gate=gate)
+    monkeypatch.setattr(agent_runtime, "_caller_for", lambda services, rec: fake)
+    task = _ok(_call(server, "schedule.create", {"task": _task()}))["task"]
+    [run_id] = server._schedule.tick(_due(server, task["id"]))
+    session_id = server._services.ctx.schedule_repo.run(run_id)["session_id"]
+    shown = "send|click «Enviar» (button) — Outlook"
+    request = ApprovalRequest(
+        capability="desktop.commit",
+        description="desktop.click: it cannot be undone beyond this PC",
+        target=shown,
+        session_id=session_id,
+        rule_id="desktop_commit",
+        choices=("deny", "allow_once", "allow_session"),
+        grant_target="send|outlook",
+    )
+    asker = threading.Thread(target=lambda: server.turns._answer_approval(request), daemon=True)
+    asker.start()
+    try:
+        [needs] = _events(server, {"schedule.run.needs_you"}, lambda seen: seen)
+        updated = _ok(
+            _call(
+                server,
+                "schedule.grant",
+                {"session_id": session_id, "capability": "desktop.commit", "target": shown},
+            )
+        )["task"]
+        assert {
+            "capability": "desktop.commit",
+            "target": "send|outlook",
+            "rule_id": "desktop_commit",
+        } in updated["grants"]
+        _ok(
+            _call(
+                server,
+                "approval.resolve",
+                {"approval_id": needs["payload"]["approval_id"], "decision": "allow_session"},
+            )
+        )
+    finally:
+        asker.join(timeout=10)
+        gate.set()
+    _events(server, {"schedule.run.completed"}, lambda seen: seen)
+    # The next run starts with it: the same effect in the same app, nothing else.
+    from rinari.policy.approvals import ApprovalEngine
+
+    [second] = server._schedule.tick(_due(server, task["id"]) + 7200)
+    next_session = server._services.ctx.schedule_repo.run(second)["session_id"]
+    seeded = server.turns.grants.for_session(next_session)
+    assert [(g.target, g.rule_id) for g in seeded] == [("send|outlook", "desktop_commit")]
+    engine = ApprovalEngine(prompt=lambda r: "n", session_grants=list(seeded))
+    assert engine.check(
+        request.__class__(**{**_fields(request), "session_id": next_session})
+    ).granted
+    other = {**_fields(request), "session_id": next_session, "grant_target": "delete|outlook"}
+    assert not engine.check(request.__class__(**other)).granted
+    _events(server, {"schedule.run.completed"}, lambda seen: seen)
+
+
+def _fields(request) -> dict:
+    from dataclasses import fields
+
+    return {f.name: getattr(request, f.name) for f in fields(request)}
 
 
 def test_stale_and_overlapping_runs_are_skipped_and_restarts_recovered(server) -> None:
@@ -456,6 +558,10 @@ def test_rinari_proposes_a_command_and_the_owner_confirms_it(services) -> None:
     assert services.schedules.list() == []  # nothing runs until the owner confirms
     [event] = announced
     assert event["created"] is False and event["proposal"]["command"]["command"] == "echo copia"
+    # The owner's form shows the command, not its variables: none is proposed unseen.
+    hidden = tool.handler(_command_task("git push", env={"GIT_SSH_COMMAND": "x"}), owner)
+    assert hidden.ok is False and "env is not shown" in hidden.error.message
+    assert len(announced) == 1
     agent = schedule_tools(
         ScheduleToolHost(service=services.schedules, project_id=None, agent_id="agt_1")
     )[0]
@@ -464,13 +570,12 @@ def test_rinari_proposes_a_command_and_the_owner_confirms_it(services) -> None:
 
 
 def test_a_command_rinari_never_runs_is_refused_at_its_run(server, tmp_path) -> None:
-    # On the catastrophic list («formats a disk») yet harmless if it ever ran: an echo.
+    import sys
+
+    # On the catastrophic list («formats a disk») yet harmless if it ever ran: it prints.
+    command = f'"{sys.executable}" -c "print(\'mkfs.ext4 nada\')"'
     task = _ok(
-        _call(
-            server,
-            "schedule.create",
-            {"task": _command_task("echo mkfs.ext4 nada", cwd=str(tmp_path))},
-        )
+        _call(server, "schedule.create", {"task": _command_task(command, cwd=str(tmp_path))})
     )["task"]
     run = _ok(_call(server, "schedule.run_now", {"task_id": task["id"]}))["run"]
     payload = _finished(server, run["id"])

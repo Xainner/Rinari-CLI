@@ -861,6 +861,60 @@ Slice 5a adds `session.mode.set` (`ref`, `mode` plan/build/review):
 PLAN/REVIEW turns run under a READ_ONLY policy profile, BUILD under
 WORKSPACE; legacy modes keep workspace behavior. Emits
 `session.mode.changed`; the mode switch keeps session, tasks and context.
+With `permission_live_v1`, `session.permission.set` and `session.mode.set`
+reach a turn that is running: each tool call is judged, and runs, with the
+permissions the session has at that moment, lower or higher. An approval still
+waiting that the new permissions refuse is withdrawn with
+`approval.resolved {approval_id, decision: "deny", reason: "permission_changed"}`
+(`reason` is new and only present then), and the model reads that the
+permissions changed. One they would allow, or still ask for, keeps waiting.
+An approved call is judged again with the permissions as they are when the
+answer comes: if they changed after it was judged (even before its card was
+shown) and now refuse it, it does not run and the model reads the same text.
+With `grant_binding_v1`, «allow for this conversation» binds where the rule
+is: an irreversible action on this PC (`desktop.commit`, rule
+`desktop_commit`) to its effect and app, a write outside the project
+(`fs.write`, rule `write_outside_root`) to its folder, a command that writes
+outside (`shell_external_mutation`) to every folder it writes to, and one that
+runs in a folder outside (`shell_cwd_outside`) to that folder. A different
+action, app or folder asks again.
+
+- The app is that of the window that gets the input: the one looked at for a
+  control by `ref`, the `window` named (an id or any piece of its title is its
+  app), else the one in front. If another app is in front when the approved
+  call runs, nothing is done and the call fails with `reason: focus`; made
+  again, it asks for that app. When no app can be known, the grant covers
+  exactly what the card showed.
+- A file whose folder is the home folder, one that holds it or a drive root is
+  bound to that file, never to the folder. A later call is covered only when
+  every folder it writes to (or runs in) is inside one the grant names. A
+  command with a target that cannot be read (a variable or anything the shell
+  expands), that writes into the home folder itself, or that also deletes a
+  folder and everything in it, is bound to exactly that command in that
+  folder. A delete outside the project asks every time.
+- The card says what it binds to in `grant_target`: `send|outlook`, or the
+  folders, one per line; an exact one has `binding_mode: "exact"` and no
+  `grant_target`. A desktop action's card carries its `target` as
+  `effect|what — app` (`send|click «Enviar» (button) — Outlook`), risk `high`,
+  choices `deny`, `allow_once`, `allow_session`.
+- A session grant kept from before (no target) is bound, without asking, to
+  the first call it covers. One for an irreversible action on this PC (also
+  a task's, with no rule) covers only a send: a delete, a purchase or a
+  publication asks. A grant kept «always» from before that names no folder,
+  or one as wide as the home folder, asks once again.
+
+A conversation in a project works in one tree: the project's folder or, when it
+is a child with a copy of its own (a git worktree in the project's
+`.rinari-worktrees/`, made from its last commit), that copy. A session's
+`work_root` says which (`null` outside a project; `project_root` is always the
+project). Relative paths, commands, git, `workspace.dir.list`,
+`workspace.file.search`, `workspace.file.read`, `repo.status`, the checks and the
+completion gate of its turns are about that tree, and its subagents work there
+too. A subagent with `use_worktree` has a copy of its own, made from the last
+commit of the tree its mother works in. Opening the project in a terminal does
+not take a child out of its copy. Copies are never listed, searched or counted as
+part of the project.
+
 `workspace.file.resolve` (`session_id`, `path`, `turn_id`) authorizes a file
 exactly like `workspace.file.read` (session root, turn provenance, private
 paths) but never reads it as text: it returns `path`, `name`, `size`, `kind`
@@ -885,7 +939,9 @@ the pixels both reach the model (capability `reading_coverage_v1`). Every
 attachment, images included, is listed for the model with its artifact URI and
 sha256, so tools can reuse the original.
 `turn.stopped.details.stop` names a loop stop (`loop`: the detector kind,
-`subject`: what repeated), so clients word it in their language.
+`subject`: what repeated), or the approval a turn paused on (`approval`:
+`{tool, capability, description}`, with `reason: "approval_expired"`), so
+clients word it in their language.
 A stream that ends without its terminal event fails with
 `STREAM_INTERRUPTED` and `close` (`eof` or `done_marker`), `transport`,
 `endpoint` (no query or credentials), `http_status`, `request_id`,
@@ -905,7 +961,14 @@ before writing does not count. The event is persisted with the turn, so
 Slice 6a adds project workspace reads: `task.tree/get`,
 `verification.latest/plan`, `checkpoint.list/show/restore`,
 `project.changes` (porcelain files + branch/head/dirty, `available:false`
-outside a repo), `project.diff` (unified, truncated, binary-safe).
+outside a repo; every path as it is on disk, accents included), `project.diff`
+(unified, truncated, binary-safe). `checkpoint.show` says of each file whose it
+is, whether it was there and how many bytes were kept (`bytes: null`: none), and
+never its content. `checkpoint.restore {path, checkpoint_id?, preview?,
+allow_mixed?}` answers a preview with `operations: [{path, action, code, reason,
+ownership}]` (`action`: `restore`, `delete`, `noop` or `skip`; `code`: `agent`,
+`same`, `user`, `mixed`, `not_kept` or `failed`) and a restore with `applied` and
+`skipped` (the same rows).
 Slice 7a adds agent routing: `agent.list` (definitions + assignments),
 `agent.config.get/set` (model/fallback/enabled/effort per agent, `clear`
 to reset; aliases must resolve and support tool calls; effort is low,
@@ -958,9 +1021,21 @@ there, and outside the project only plain inspection (`ls`, `cat`,
 full-access asks for none of that. Every profile
 asks for the hard list (force push, deleting outside the project; never granted
 for good) and for system secrets (`~/.ssh`, GPG/cloud keys, OS and browser
-credential stores; project `.env` files are ordinary work). Once a turn has read
-external content (an internet page or API, an MCP result), sending data out
-asks even in full-access (`rule_id = external_content_send`). Approvals offer
+credential stores; project `.env` files are ordinary work).
+A line is judged by each command it runs, read as the shell that gets it does
+(cmd, PowerShell, a POSIX shell, or none for `argv`): after `&&` or `|`, on a
+second line, in `$(...)` or in `bash -c "..."`. What it only carries (a commit
+message, a search, a document written with `<<EOF`) is text, so naming a
+command there is not running it, not even one that is refused in every mode.
+The variables a call sets (`env`) are part of it: the card shows them before the
+command, an answer for one command holds only with the same ones, and in
+read-only a command that only reads is asked with any but those of language,
+colour or time zone (`GIT_EXTERNAL_DIFF` makes `git diff` run a program). On
+Windows such a command takes no program from the project's folder.
+Once a turn has read
+external content (an internet page or API, an MCP result), itself or a subagent
+of it, sending data out asks (`rule_id = external_content_send`); in full-access
+only with `permissions.ask_new_destinations` on. Approvals offer
 `allow_project`: "always" for this project, or for every loose chat, kept in
 `policies/project_grants.json`, bound to the rule that asked (a host, a folder
 or the rule itself) and listed/revoked with `permission.grants.list` /
@@ -981,7 +1056,11 @@ history after the current step (a tool round, or an answer, which then stops
 being final) and the model continues with it. The model reads a short note
 that the owner sent it mid-task; the chat shows only the owner's text
 (`origin.steer_id`). Event `steer.applied {steer_id, content}` marks where it
-was read. With no turn running it is an ordinary message (`delivery:
+was read, emitted only as the next model call takes it: a turn cut before
+then (Stop, Presencia turned off, even at the instant its answer lands)
+never applies it, and a report steered in (a child's, an errand's, a
+watched chat's) stays unread for the next wake (0.4.6). With no turn
+running it is an ordinary message (`delivery:
 "queued"`, started at once); one that arrives while the turn is finishing
 becomes the next turn; one left unread by a turn that was stopped or failed
 comes back in `steer.returned {messages, reason}` instead of starting work
@@ -1034,7 +1113,8 @@ unknown until an adapter determines it, never an invented false).
 Post-v1 runtime: `pty.start` (`command`, `cwd?`, `env?`, `cols?`,
 `rows?`, `session_id?` → user-initiated terminal over the shared PTY
 backend) + `pty.write/resize/read/list/terminate` with `pty.output` /
-single `pty.exit` events; cwd never the home root; dead-handle terminate is
+single `pty.exit` events; `cwd` defaults to the folder the session works in
+(its `work_root`) and is never the home root; dead-handle terminate is
 no-op success; restart reports no handles.
 Desktop terminal (`desktop_terminal_v1`): Windows spawns through ConPTY
 (pywinpty, a win32-only dependency), so `PTY_UNSUPPORTED` now means only a
@@ -1062,7 +1142,12 @@ seeded as session grants of that session: creating the task approves them.
 Anything else asks as usual: the run turns `needs_you`, and if the approval
 expires the run ends `blocked` with what it needed as its reason.
 `schedule.grant` adds a capability to a task by task id or by the run's
-session ("allow for this task"). The lazy `schedule.propose` tool creates
+session ("allow for this task"). With `grant_binding_v1`, given the run's
+`session_id` (and optionally the card's `approval_id`), it keeps what the
+waiting card would bind to: its `rule_id`, and `effect|app` or the folder as
+the target, so the task grant covers what the owner saw and no more. A task
+grant is `{capability, target?, rule_id?}`; one without `rule_id` covers the
+capability, as before. The lazy `schedule.propose` tool creates
 the task at once when the owner asked in their own turn (`origin_kind` user)
 and only proposes it otherwise (another pane, another task); either way it
 carries no grants, so a run asks for what it needs. The desktop receives it
@@ -1086,17 +1171,32 @@ running or messages waiting, the run is `queued` in the conversation's queue,
 whose entries carry their `origin` and `display_message`; it starts when the
 queue reaches it, a queue lost with the Engine is filled again on the next
 start (within the 12 h window), and `session.queue.clear` ends it `cancelled`
-(`cancelled_by_owner`). An archived conversation is used as it is and stays
-archived; a deleted one fails the run (`conversation_deleted`) and switches
-the task off. A conversation left out of memory still runs.
+(`cancelled_by_owner`). Cancelling, switching off or deleting the task, from
+any place (`schedule.update/delete`, the model's `schedule.update/cancel`,
+`rinari schedule disable/remove`, an Agency pause), ends its queued runs
+`cancelled` (`cancelled_by_owner`) in the database at once; the Engine takes
+them out of its queue, and before a queued run starts it checks that its row
+is still `queued` and its task still exists (not that it is switched on: a
+one-time task switches off as it fires). A run cancelled by another process
+is announced with `schedule.run.completed` (`quiet: true`) when the queue
+reaches it, and a restart does not bring it back. An archived conversation
+is used as it is and stays archived; a deleted one fails the run
+(`conversation_deleted`) and switches the task off. A conversation left out
+of memory still runs. In Presencia's conversation while she is turned off
+(`presence_off_v1`) the run does not start: it ends `blocked` with reason
+`presence_off`, announced like any other problem. A run whose turn stopped on
+its own (`turn.stopped`) ends `failed`, not `cancelled`, with the stop's
+`reason` (`loop`, `stagnation`, `emergency_limit`, `empty_response`), or
+`blocked` when an approval nobody answered came first; it takes the change of a
+watched folder, so the same change does not start it again.
 Rinari Agency audit (`agency_audit_v1`, 2026-10-21). A chain of work stops
 at 8 hops (D-31; 5 mentions per message, 20 deliveries per chain). Whatever
 stops it (`too_many_hops`, `too_many_mentions`, `too_many_deliveries`,
 `too_many_returns`, `no_chief`, `could_not_start`, `wait_expired`,
 `wait_cancelled`) leaves one office message per chain and reason
 (`system: true`, `author_kind: "system"`, `notice {kind: "stopped", reason,
-detail?, chain_id}`) and `agency.chain.stopped` carries `team_id`,
-`chain_id`, `reason`, `detail?` and its `message_id`. `agency.chain.dismiss
+detail?, chain_id}`) and `agency.chain.stopped` carries `team_id`, `name` (the
+team's), `chain_id`, `reason`, `detail?` and its `message_id`. `agency.chain.dismiss
 {team_id, message_id? | chain_id?}` → `{dismissed: [ids]}` marks it seen
 (`notice.dismissed_at`); it stays in the office. An agent leaving a team
 (also by archive) posts `notice {kind: "left", agent, chief}` (`chief` null:
@@ -1119,7 +1219,31 @@ the agents waiting for an approval plus those two. `agency.resume` →
 blocked go back as they were (in progress → pending) and the rules it paused
 (`paused_by: "agency_stop"`) are switched on again; errands a cut turn left
 during the stop, and rules the owner switched off, stay. While halted, the
-owner's own message in an agent's chat runs; nothing else wakes.
+owner's own message in an agent's chat runs; nothing else wakes. The owner
+acting in one team while its profile is halted (`agency.office.post`,
+`agency.errand.create`, `agency.errand.retry`, `agency.flow.start`, once the
+request is accepted: a refused one resumes nothing) puts that team alone
+back to work (0.4.6): what the stop blocked or paused of it goes back as
+with `agency.resume`, the other teams stay stopped and `agency.status`
+still says `stopped` until `agency.resume`. A new `agency.stop_all` stops
+it again. `agency.team.list` entries add `halted` (nothing of the team
+starts now: stopped alone, archived, or its profile halted and the owner did
+not go back to work in it).
+Flows (`agency_team_work_v1`): cancelling a run (`agency.flow.run.cancel`,
+deleting its flow, archiving its team) ends it `cancelled` first, then every
+errand of it and of its chain, in any team and a delivered one too, ends
+`cancelled`, the turns working in that chain are cut and what was queued for
+it is dropped. Reviewing an errand of a run that no longer runs is refused,
+and neither its errands nor a waiting review start. A cancelled errand
+settles its step like an accepted one: the run goes on, or ends `cancelled`
+when nothing of the step was accepted; a step nobody of the team can do any
+more ends it too. A run keeps the flow as it was when it started (0.4.6):
+editing the flow (`agency.flow.save`, or the chief's `flow.save` with the
+same name) changes no step, doer or approval of a run in progress, and the
+run's `flow`, `steps` and `step_name` stay those it started with; runs in
+progress when the Engine updates keep the flow they had then. A step saved
+with no `approval` is the chief's to approve (`chief`); a saved flow keeps
+the approvals it stored.
 `agency.agent.archive` → `{agent, left_teams, paused_rules}`: it leaves every
 team (as `agency.team.leave`: turn cut, errands to the chief, next member as
 chief), its rules are paused (`paused_by: "agent_archived"`) and its running
@@ -1138,7 +1262,8 @@ agent, team?}` (a teammate), by id or name, stored as `{kind: "office",
 team_id}` / `{kind: "agent", agent_id, team_id}`: a completed run's result
 (the final answer, the reminder or the connector's result) is posted in that
 office as the agent, mentioning only the teammate for `agent`; a failed
-delivery is the run's `reason` (`not delivered: …`). `schedule.propose`
+delivery is the run's `reason` (`not delivered: …`; of the mentions that woke
+nobody, the first ones and `+N` for the rest). `schedule.propose`
 takes `deliver_to` with names. An agent's direct chat has `office.say {team,
 text}` for the offices of its teams, and `teams.list` says which are `yours`.
 `agency.templates.list {language?}` → `{templates: [{id, language,
@@ -2113,6 +2238,9 @@ rinari models test opus
 ```
 
 Use the smallest meaningful request to validate access and expected capabilities.
+An empty reply (no text, no reasoning, no output tokens) fails the test (0.4.6):
+a model that answers nothing does not pass, nor does one whose only output is
+an empty message item. The Engine's `model.test` applies the same rule.
 
 ---
 
@@ -2766,11 +2894,12 @@ checkpoint remove
 Examples:
 
 ```bash
-rinari checkpoint create --name before-migration
+rinari checkpoint create --label before-migration
 rinari checkpoint restore chk_123 --dry-run
 ```
 
-Restore must preview affected scope.
+`--dry-run` (or `--preview`) says what a restore would do to each path and
+changes nothing. What is kept, and what is put back, is in section 36.
 
 ---
 
@@ -2785,12 +2914,17 @@ rinari undo restore --checkpoint ID [--allow-mixed]
 rinari undo remove ID
 ```
 
-A checkpoint snapshots the working tree dirty state at create time (content
-bytes per path, relative paths, 16MB cap per file). Each dirty path is
+A checkpoint is made only when asked for. It snapshots the working tree dirty
+state at create time: the content of each file git lists as changed, the ones of a
+new folder included. A file that was clean then is not in it, so what is done to it
+later is not undone (git has it). Files of 16 MB or more, past 256 MB in all, links and
+nested repositories are listed without their content, and over 5,000 changed
+files, or if git cannot list them, no checkpoint is made. Each dirty path is
 classified against the session's worktree baseline. It is captured once, at
 session start, a clean tree included, so what the agent edits in later turns
 never counts as the user's. A fork, and a child in the same project, go on
-from the baseline of the session they come from.
+from the baseline of the session they come from. In a child's own copy of the
+project all changes are the agent's: it starts from the last commit.
 
 ```text
 agent   dirty now, absent from baseline (the agent did it)
@@ -2800,7 +2934,12 @@ mixed   dirty before the session AND changed since (both owners)
 
 Restore semantics are deliberately conservative:
 
-- only `agent` paths are rewritten to their checkpoint content;
+- only `agent` paths are rewritten to their checkpoint content, and removed when
+  they were not there then (a file, never a folder);
+- a file is written whole or stays as it was, and nothing out of the project is
+  touched: a folder that is a link to another place by then is not gone through;
+- a path whose content was not kept is reported and left as it is, and so is one
+  that cannot be written: the rest goes on;
 - `user` paths are never touched;
 - `mixed` paths are reported and skipped unless `--allow-mixed` is passed
   (mixed ownership detection);
@@ -3420,6 +3559,8 @@ rinari export profile workspace
 
 Secrets are not exported by default.
 
+A session leaves without the turns that a forgotten memory came from.
+
 Secret references may optionally be exported, never secret values unless a separate explicitly privileged mechanism exists.
 
 ---
@@ -3534,6 +3675,9 @@ Inside the interactive agent:
 ```
 
 Slash commands are a UI over the same application services, not a separate command implementation.
+`/diff`, `/checkpoint` and `/undo` are about the folder the conversation works in:
+the project, or the child's own copy of it. `/undo` lists what the latest checkpoint
+would put back and asks before doing it.
 
 The list lives in one catalog (`rinari.commands`) shared with the desktop
 composer (`command.list`); `/help` prints it. Kinds:
@@ -3555,7 +3699,14 @@ composer (`command.list`); `/help` prints it. Kinds:
 
 The Engine expands `mode`, `turn` and `skill` commands itself
 (`session.turn.start` with `command: {name, text}`), so the terminal and the
-desktop behave the same.
+desktop behave the same. The mode a command switches to and the skill it pins
+apply when its own turn starts (`session.mode.changed` comes right before
+that turn's `turn.started`): one queued while another turn runs
+(`operation.start` with `when_busy: "queue"`) changes nothing in the turn that
+runs, and one refused with `TURN_RUNNING` changes nothing at all. A skill that
+cannot run here refuses the send. Implementing or adjusting a plan works the
+same way. `session.mode.set` and `session.permission.set` still reach a turn
+that is running (`permission_live_v1`).
 
 ---
 
@@ -5122,7 +5273,10 @@ card per turn (`checklist:{turn_id}`). The engine keeps it true:
 - turns a dead engine left behind settle as `interrupted` on restart
   (`reason` `engine_restart`);
 - the next turn clears a `completed` list (`reason` `rollover`) and hands an
-  `open` or `interrupted` one to the model in its task state, to reconcile;
+  `open` or `interrupted` one to the model in its task state, to reconcile; it
+  stays as it is (0.4.6: no longer made active again) until the model updates
+  it with `checklist.update`, which makes it that turn's list, so a turn about
+  something else neither takes it nor closes it;
 - compaction keeps the items in the compact state's task lists.
 
 `session.checklist.get {session_id}` → `{checklist|null}` (null once cleared).
@@ -5145,8 +5299,26 @@ it once, in its call.
 The call is refused (retryable `CONFLICT`, «Not finished: …») when its
 response also ran work other than bookkeeping (`ToolDefinition.bookkeeping`:
 checklist, notes, presented files, verification, goal, memory), when another
-call of the response failed, or once when the answer is written in another
-alphabet than the user's. With nothing `left`, an open checklist is closed.
+call of the response failed, when subagents brought back results the model has
+not read (it waits for running ones, as a plain answer does, and the results
+follow as a runtime note; 0.4.6), or once when the answer is written in another
+alphabet than the user's (the refusal lets the model send the same answer again
+when the user asked for that language, a translation for one; 0.4.6). A run
+past its deadline is stopped and named as such (`status: "timeout"`), once,
+with what it had done if it ends within two seconds, next to the reports of
+the others, and a report is marked read only once it is
+in the conversation. With no model call, cost or time left for another round,
+nothing is collected: the answer handed in (or the plain one) ends the turn,
+and the reports stay unread for the next turn, which hears of them. With
+nothing `left`, the steps still `pending` or
+`in_progress` on the turn's own list are marked `completed`; a `blocked` step
+keeps its status and reason (0.4.6), so that list ends `open`.
+
+`file.present` says `presented: N` only for items whose `file.presented` card
+went out (0.4.6). With no place to show one (a subagent, a terminal session)
+or a card that failed, the result has `presented: 0`, `not_shown` and a `note`
+that tells the model to name the files in its answer, and nothing counts as
+shown, so the turn's end can still show a made image.
 
 A plain answer that the checklist note makes go on is kept: the next text is
 added under it and the final event names the earlier text in `absorbed`
@@ -5206,6 +5378,129 @@ Events on the turn: `followup.suggested {suggestion}` and `followup.resolved
   No such answer or item → `NOT_FOUND`. Every note carries `origin`
   (`rinari` | `owner`) and `from_left` (`null` for Rinari's).
 
+## The turn's verdict (completion gate)
+
+A project turn that changed files ends with `verification.started {record_ids}`
+and `verification.completed {outcome, reasons, details, evidence, turn_kind}`
+(also kept as `CompletionGateEvaluated`; `verify.evaluate` returns the same
+decision). `outcome` is `DONE | IMPLEMENTED_UNVERIFIED | PARTIAL | BLOCKED |
+FAILED`, and since 0.4.6 it is decided like this (2026-12 review), first match
+wins:
+
+- `BLOCKED`: a step of the turn's checklist is `blocked`, or the model gave
+  `verify.evaluate` a `blocked_reason` this turn (`reasons`: `blocked: …`). A
+  subagent's blocker is its own: its `verify.evaluate` neither sets nor clears
+  the turn's, while what it writes, reads and runs counts for the turn, and so
+  does the outside content it met (the guard) and an image it made and could
+  not show;
+- `FAILED`: a check of this turn failed (any kind, not only the required one)
+  and no later pass of the same check resolved it: the same command in the
+  same folder or a broader run of it (below), or any later pass of the kind
+  for a failure recorded without a command. A `passed` whose output shows
+  failures also fails; «0 failed» does not;
+- `PARTIAL`: the answer's `left` names something (`left: what (why); …`);
+- `IMPLEMENTED_UNVERIFIED`: a check failed before the last change and was not
+  run again (`failed before the last change and not run again: …`);
+- `PARTIAL` when a check command did not finish in its time and others passed,
+  `IMPLEMENTED_UNVERIFIED` when none did (`did not finish in its time, so it
+  proves nothing until it or a broader run of it passes: …`). Such a run is
+  never `FAILED`, and a failure before it still stands;
+- `IMPLEMENTED_UNVERIFIED`: the checks are stale (`stale evidence: …`), the
+  only passes are ones the model declared with nothing behind them
+  (`declared, not observed: …`, below), or there is no evidence. A `skipped`
+  check is no evidence;
+- `PARTIAL` when a required kind is missing, `DONE` otherwise.
+
+A broader run of the same check is a later command of the same kind and
+program (its file name, `.exe` and case aside on Windows) such that every path
+of the failed command lies inside a path it names, or inside its folder when
+it names none (`python -m pytest`, `npm test`). Any word only the later command
+has must contain one of those paths: another one (a filter, one file), or an
+option with a value the failed one did not have (`-k fast`, `--maxfail=1`), may
+narrow the run, so it does not count; options without a value are ignored. `.`,
+`./...` and a trailing wildcard (`tests/*`, `pkg/...`) contain what is under
+their folder, a leading `cd folder &&` is the folder it runs in, and a pipe or a
+redirection (`2>&1 | tail -20`) is not part of the run. The same words in
+another folder (`npm test` in two packages) are another check. No runner is
+known: it reads the text, with Windows spellings (`\`, case, `\\?\`), and the
+disk says whether a bare word (`tests`) is a path. `pytest tests/test_app.py`
+failing and, after the fix, `pytest tests` passing is `DONE`. Command evidence
+keeps its folder in its record (`rinari-check: {"by": "command", "check", "cwd",
+"unfinished"?}`).
+A `shell.exec` check (`verifies`) stopped at its time says so and to run it
+again with more time or a narrower scope, with no «check its result before
+repeating it».
+
+A pass recorded with `verify.record` (`by: declared`), of any kind, counts
+only when the runtime saw something after the turn's last write that backs
+it: the command it names (or a broader run of it) ending well, with exit 0 and
+no failure in its output, or, for a kind no command proves (`manual`,
+`custom`…), a look at what the turn delivered (a file it wrote read back, a
+local page shown). A `test`, `lint`, `typecheck`, `build` or `schema` pass that
+names no command is only declared: reading a file back says nothing about a
+test. Until then its result says `counts_as: "declared"` and `why`.
+What `shell.exec` `verifies` and `rinari verify` record keeps counting as it
+does.
+
+A check is about the tree it ran in. One that ran in another copy of the project
+(a subagent's with `use_worktree`, a child's) says `counts_as: "copy"` and `why`:
+it passes or fails nothing of the project, and what is written or looked at there
+is not something the turn did in the project. Once that branch is merged, the
+check has to run there.
+
+A test is required only when the turn edited source code and the project has
+a test suite, the rule `verify.evaluate` applies with no `required_kinds`.
+
+`reasons` are English sentences, kept as they were. `details` (additive,
+0.4.6) says the same for a client to word in the owner's language: one
+`{code, items: [str]}` per reason, in the same order. `items` carry only names
+and commands (a check's command line, or its kind without one; a task title;
+the model's own words for what is left or blocked), never the Engine's
+sentences:
+
+| `code` | outcome | `items` |
+|---|---|---|
+| `blocked` | `BLOCKED` | the blocker as given |
+| `failed` | `FAILED` | the checks that failed (a `passed` whose output shows failures too) |
+| `unresolved` | `FAILED` | the failures the caller named (`verify.evaluate` `unresolved`) |
+| `left` | `PARTIAL` | what the answer's `left` names (`what (why)`, up to 6) |
+| `failed_before` | `IMPLEMENTED_UNVERIFIED` | checks that failed before the last change and were not run again |
+| `unfinished` | `PARTIAL` / `IMPLEMENTED_UNVERIFIED` | check commands that did not finish in their time |
+| `stale` | `IMPLEMENTED_UNVERIFIED` | passes from before the last change |
+| `declared` | `IMPLEMENTED_UNVERIFIED` | kinds of the passes only declared |
+| `no_evidence` | `IMPLEMENTED_UNVERIFIED` | none |
+| `missing` | `PARTIAL` | the required kinds with no pass |
+| `tasks` | `PARTIAL` | titles of the tasks whose done-when is unsatisfied |
+| `passed` | `DONE` | the kinds that passed |
+
+A client that does not know a code shows the reason as it is.
+
+## Woken by a watched connector job (`job.watch`)
+
+The model can leave a connector job watched (`job.watch {server, tool,
+arguments?, until, every_s?, max_minutes?, note?}`) and end its turn; the
+Engine polls the connector's read-only status tool and starts a new turn in
+the conversation with the last answer. `until` is `{path, in?, failed?}` (a
+field of the JSON answer and the values that mean done or failed; at least one
+list) or `{text}` (any of the strings appears). The woken turn's message has
+`origin {kind: automation, source, source_label, outcome?}`, where `source` is
+one a client already knows and `outcome` (additive, 0.4.6) says what is new:
+
+- `source: job_done`: the field reached a value listed in `in`;
+- `source: job_done, outcome: condition_met`: one of the `text` strings
+  appeared. Only that: «not completed» contains «completed», so this never
+  says the job finished (a text watch woke as `job_done` before, too);
+- `source: job_failed, outcome: reported_failure`: the field reached a value
+  listed in `failed`, so the job itself failed;
+- `source: job_timeout`: the watch ran out of time first (also when the status
+  tool was failing at that moment);
+- `source: job_failed` with no `outcome`: the status tool could not be called
+  five times in a row, which says nothing about the job.
+
+`outcome` is absent otherwise. A client that does not know a `source` shows the
+wake without a label, and one that does not know `outcome` reads the `source`
+as before.
+
 ## Presencia's hands (`presence_hands_v1`, plan 0.4.6 §9.2)
 
 Presencia (`presence_v1`) can work on the owner's chats. The tools exist only
@@ -5248,6 +5543,42 @@ reason?}`.
 - `presence.set` takes `enabled`, `chat_permissions`, `autonomy` (below), or
   any of them; none → `INVALID_PARAMS`.
 
+### Turned off is off (`presence_off_v1`, 0.4.6)
+
+With `presence.set {enabled: false}` nothing calls the model in her
+conversation except the owner's own typing (`session.turn.start` from the app
+or a window of the server, voice included).
+
+- A message from a channel bound to her conversation (`operation.start` with
+  a `channel`, or any `memory_origin` other than `interactive`, with
+  `when_busy` `queue` too) is refused with `PRESENCE_OFF` (`details:
+  {session_id}`), before anything is claimed or queued: the same
+  `operation_id` can be sent again once she is on. A channel operation that
+  was already waiting in her queue ends with `turn.failed` and that code.
+- A scheduled run there ends `blocked` (`presence_off`); a reminder still
+  notifies. «Ejecutar ahora» (`schedule.run_now`) is the owner's own action,
+  like typing: it runs (behind a turn that is running, as usual), and
+  turning her off while it works lets it finish.
+- A watched chat's report, an environment errand's report, a child's report,
+  an Agency errand's delivery, a process that ended with `notify=wake` and a
+  connector job's watch wait for her (kept as when she is busy). Autonomy
+  stays off as before.
+- Turning her off stops an automation turn in flight in her conversation
+  (`turn.cancelled`; an autonomous one is kept as `cancelled`, as with the
+  brake). The owner's own turn, typed or from a channel, finishes. One that
+  was starting at that moment never reaches the model: refused before it is
+  seen (what it was for waits for her, a scheduled run ends `blocked`), or
+  cut before its first model call.
+- Turning her on again (`enabled: true` after `false`) wakes her with what
+  waited, each thing as it would while she is on, and nothing twice: a
+  report (a watched chat's, an environment errand's, a child's) starts a
+  turn, and the other reports are steered into it; an ended process reaches
+  that turn through its process note (or starts one if nothing else
+  waited); an Agency delivery waits until she is free and starts a turn of
+  its own.
+- `autonomy.paused` is unchanged: paused, reports of the chats she watches
+  still wake her.
+
 ## Presencia's autonomy (`presence_autonomy_v1`, idea-presencia §5)
 
 Presencia acts on her own only because an event came in or because a
@@ -5258,7 +5589,10 @@ standing order of the owner's asks for it. Without an order she never acts.
   - `chat_finished`: `turn.completed`;
   - `chat_failed`: `turn.failed`;
   - `chat_waiting`: `approval.requested`, `question.requested`;
-  - `schedule`: `schedule.run.completed`, `schedule.run.needs_you`;
+  - `schedule`: `schedule.run.completed`, `schedule.run.needs_you`. The first
+    is the same event however the run ended, so the item carries it as
+    `outcome` (`completed | failed | blocked | cancelled | skipped`), and its
+    `detail` is why it ended so before what its answer says;
   - `channel`: `channel.requested`;
   - `repo`: `repo.pr.created`, `repo.pr.failed`, `repo.status.updated`;
   - `agency`: `agency.chain.stopped`;
@@ -5278,8 +5612,12 @@ standing order of the owner's asks for it. Without an order she never acts.
     her own message started (`chat.open`, `chat.send`): her work never wakes
     her.
 
-  The same event of the same conversation within a minute is one row
-  (`repeats`). Rows live 30 days.
+  A run of a rule or a watched folder with nothing to do that time (`skipped`,
+  `quiet`) is left out too.
+
+  The same event about the same thing (conversation, task, server) within a
+  minute is one row (`repeats`), and runs that ended differently are not the
+  same. Rows live 30 days.
 - **Attention without an order.** These interrupt the owner (`now`):
   `repo.pr.failed`, `schedule.run.needs_you` and `channel.requested`. A
   failed turn, a chat waiting, an Agency chain that stopped, a connector down
@@ -5411,8 +5749,11 @@ when it looks important). A group is answered only by a rule that names it.
   host). Only a rise in a page's unread count is news; a fall only lowers the
   mark. `baseline: true`, for when the host starts watching a page, sets the
   mark without news.
-- `presence.proposal.resolve {proposal_id, action: send|discard, text?}` →
-  `{proposal}`. `text` replaces her reply before it goes out.
+- `presence.proposal.resolve {proposal_id, action: send|discard|mark_sent,
+  text?}` → `{proposal}`. `text` replaces her reply before it goes out. On an
+  `unconfirmed` reply (`presence_reply_check_v1`): `mark_sent` (the owner saw
+  it went), `send` (again, now) or `discard`. Sending again what came back
+  accepts the conversation as it is now.
 
 **How it runs:**
 - **News.** News becomes a `message.received` event, kept as one row per
@@ -5423,8 +5764,50 @@ when it looks important). A group is answered only by a rule that names it.
   `presence.attention {kind: proposal}`, except in quiet hours.
 - **Sending.** An approved reply wakes her again to send exactly that text,
   through the page or the connector's own tools. She records what she sent.
+  It stays `approved` until her check says ready, and is `sending` from then
+  on: it may have gone. A turn of hers that ends with no check that said ready
+  sent nothing if all she did was look (open or read a page, her own notes):
+  she is woken once more, and after that it is back with the owner as
+  `pending` (reason `not_reached`). If she did anything else in it, it is
+  `unconfirmed`.
+- **Where it goes** (`presence_reply_check_v1`). A reply keeps where it was
+  proposed: the site (or the connector), its tab, and who it answers. Right
+  before she sends an approved one, `messages.check` with its `proposal_id`
+  looks at what is open now. Another person, site or connector sends it back
+  to `pending`, with `error` saying what changed and `presence.attention
+  {kind: proposal}`: one tap approves it again. The page reloaded, opened in a
+  new tab or on another computer is still that conversation. Another tab while
+  the one it was proposed in is open only sends her to that one: two tabs of
+  a site can be two accounts. Its tab at another address than the one it was
+  approved at (another conversation, where the site gives each its own
+  address) sends her to that address to check again, once; another address at
+  the next check of that reply sends it back to the owner
+  (`conversation_changed`). A trailing slash, an empty fragment or an address
+  below that one (the conversation opened from the list it was proposed at) is
+  not another. Approved again, the address it is at is where it goes.
+  `presenceReply.destination` (`url`, `origin`, `target_id`, `environment`,
+  `server`, `tool`; null once it is sent, discarded or failed) says where to
+  look.
+- **Not confirmed.** A send whose outcome is not known is `unconfirmed`, with
+  `error` saying why and `presence.attention {kind: proposal}`: one still
+  `sending` when any turn of hers ends (the desk's, or one the owner's own
+  message started), when the Engine restarts or when she moves, and one still
+  `approved` when the desk's turn for it did more than look. It is never
+  sent again on its own and never pruned; the owner decides with
+  `presence.proposal.resolve`.
+- **Why it waits again.** `presenceReply.reason` is a code to translate, null
+  when there is none: `conversation_changed` (it came back), `not_reached`
+  (her turns to send it ended before a check said ready), or for an
+  `unconfirmed` one `not_recorded` (her turn ended without recording it),
+  `turn_failed`, `turn_stopped`, `restarted` (the Engine closed meanwhile),
+  `moved` (she moved to another computer), `elsewhere` (she says she sent it
+  somewhere that did not look like the approved conversation, or like the one
+  her check said ready for) or
+  `after_return` (she says she sent it after it came back). `seen_who` is who
+  that other conversation was with, when it was someone else. A client that
+  does not know a code shows its own general text, never `error` alone.
 - **The brake.** Per person, she sends at most `max_in_row` replies of her own
-  in an hour.
+  in an hour. Names are compared without case or accents, as in the rules.
 
 **Her tools** (on demand, only in her conversation, loaded in the turns the
 desk starts):
@@ -5433,7 +5816,11 @@ desk starts):
   another computer: open there, read with `environment.use` (or not usable
   from here now). Her runtime facts name the enabled inboxes (`inboxes`), so
   asked to check one by its name she reads it there, not in a desktop app.
-- `messages.check`, `messages.propose` and `messages.sent`.
+- `messages.check`, `messages.propose` and `messages.sent`. `target_id` (her
+  tab) in `messages.propose` keeps where a reply goes, and `messages.check`
+  with `proposal_id` and `target_id` returns `ready` (send now) or `ready:
+  false`, with `changed` (it went back to the owner) or only `do` (look in the
+  tab, or open the address, it names and check again).
 
 ## Conversation by voice (`voice_conversation_v1`, idea-conversacion.md)
 
@@ -5860,7 +6247,9 @@ another PC. Conversations live in one; devices and chats are only windows.
 - **The diary** (plan 0.4.6 §11.1): `rinari.diary {day?, until?, query?}` (on
   demand) gives what happened on a day, or on a span of up to 31 days: each chat
   with what was asked, by whom and how it ended, and what Presencia did on her
-  own. `query` finds a word across the last 31 days. It is built from the
+  own. A turn that stopped on its own ends `unfinished`, or `paused` on an
+  approval nobody answered, with `why`; `stopped` is one somebody stopped.
+  `query` finds a word across the last 31 days. It is built from the
   recorded turns, with no model call. A past day is kept in `presence_diary`
   once read, and Presencia's first turn of a day keeps yesterday, so the entry
   outlives the chats it names.
@@ -5901,6 +6290,36 @@ another PC. Conversations live in one; devices and chats are only windows.
   `approval.list {session_id?}` returns the ones waiting now with the same
   card. The first answer wins: an `approval.resolve` that arrives after the
   approval closed returns the decision that was taken (`deny` when it expired).
+- **An approval nobody answered** (`approval_pause_v1`) is not a «no». A turn
+  the owner's conversation waits for (their message, a goal, a conversation
+  that goes on after a process it left running or a report it waited for)
+  pauses on it:
+  `approval.expired {approval_id, reason: "timeout", paused: true}`, then
+  `turn.stopped {reason: "approval_expired", recoverable: true}`. Nothing else
+  of that round runs, and the next message goes on from there: the model asks
+  again. A goal pauses with that reason (`session.goal.resume` goes on), also
+  when the turn that paused was the owner's own message, and a conversation
+  another one opened is in state `waiting`. With a message of the
+  owner still to read, the turn goes on and reads it. What runs with nobody
+  waiting (a scheduled run, a team's work, an errand of another environment,
+  Presencia on her own, a subagent) goes on without that step and says so: no
+  `paused` there. The end of that turn (`turn.completed`, `turn.failed`,
+  `turn.stopped`) carries `unanswered: ["<capability>: <target>", …]`: what
+  nobody answered and is still so (a command with its folder, when the call
+  names one). That includes what a subagent stopped at its own limit was asking
+  (its approval closes with `reason: "turn_cancelled"`), and not the same step
+  answered on another card, yes or no, what the owner's later permissions let
+  through, nor what a subagent another agent cancelled was asking, unless that
+  agent had been told that it waited for the owner (`agent.wait` and
+  `agent.status` say so in `note`): giving up on it then leaves its step without
+  an answer. The same command in another folder, a message to somebody else or
+  another control of a page (`browser.mutate: browser.click #pay`) is another
+  step.
+  With nothing left it is an empty list, and a turn where no approval lapsed has
+  no such field. A scheduled run with something in it ends `blocked`
+  with the reason `nobody answered in time: <what it wanted>` (several,
+  separated by `; `). A run whose turn fails says its error instead, and a
+  cancelled one says neither.
 - **Channels**: a binding may grant the chat's native tools
   (`channel_native_tools_v1`): `channel.info`, `channel.send` (buttons),
   `channel.edit`, `channel.react` and `channel.poll`, on demand: out of the
@@ -6247,3 +6666,14 @@ another PC. Conversations live in one; devices and chats are only windows.
 - **Connectors that hold the owner's own content** (`mcp_content_trust_v1`):
   `mcp.content_trust.set {name, own_content}`; such a server's results do not
   raise the guard of external content. MCP views carry `own_content`.
+
+## Personal memory: Undo and Forget (lote 0.4.6)
+
+- `memory.forget {id, expected_revision, undo?}`: `undo: true` (additive,
+  boolean, default false) is the «Deshacer» of the card that announced a save
+  (`memory.remembered`): it forgets the record and puts back the records that
+  save replaced. Without it, forgetting never brings anything back: the
+  memory panel, the model's `memory.forget`, `rinari memory forget` and
+  deleting an agent or a team forget the fact, and what it had replaced stays
+  retired. Anything but a boolean is `INVALID_PARAMS`. See
+  [harness.md §73.1](harness.md#731-learned-facts-memorypropose-learned_memory_v1).

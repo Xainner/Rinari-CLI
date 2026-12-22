@@ -17,6 +17,7 @@ from rinari.context.compact_state import (
     merge_evidence,
 )
 from rinari.context.continuity import contradictions, repair_request
+from rinari.context.keep import SKILL_SOURCE, missing_instructions
 from rinari.context.projection import (
     ContextPreparationError,
     latest_exchange,
@@ -28,6 +29,25 @@ from rinari.context.settings import window as resolve_window
 from rinari.context.tokens import estimate_message_tokens, estimate_tokens
 from rinari.models.types import ChatMessage, ModelRequest, StopReason
 from rinari.shared.errors import CancelledError
+
+
+def _keep_whole(service, ctx, message):
+    """Where a message cut to fit the window is kept whole: an artifact of
+    the conversation, which `artifact.read` reads. None when it cannot be."""
+    artifacts = getattr(service, "_artifacts", None)
+    if artifacts is None:
+        return None
+    text = message.content or ""
+    name = f"message-{hashlib.sha256(text.encode('utf-8')).hexdigest()[:16]}.txt"
+    record = artifacts.create_text(
+        ctx.session_id,
+        "context",
+        name,
+        text,
+        summary="A message of the conversation, whole: the request carries it cut",
+        provenance="compaction",
+    )
+    return record.uri()
 
 
 def history_revision(service, ctx):
@@ -111,6 +131,25 @@ def summary_text(message, settled: bool) -> str:
     )
 
 
+def _trial(ctx, **changes):
+    """A copy of the context for a request that may never be sent.
+
+    Building a request plans the settled boundary (context.settle) and saves
+    it with the session. The overhead measured on an empty history reset the
+    shared boundary and saved the reset: the summarizer then read raw results
+    the model had only seen settled, and after a failed compaction those
+    results came back in full. A trial gets its own copy of the boundary and
+    saves nothing; the replacement's copy is adopted once it is published.
+    """
+    from rinari.context.settle import SettleState
+
+    state = getattr(ctx, "settle_state", None)
+    if state is None and getattr(ctx, "session_state", None) is not None:
+        state = SettleState.from_json(ctx.session_state.get("settle"))
+    own = SettleState.from_json(state.to_json()) if state is not None else SettleState()
+    return dataclasses.replace(ctx, settle_state=own, session_state=None, **changes)
+
+
 def prepare(service, ctx, request, caller, rebuild, emit, cancel):
     """Persist a verified replacement before changing the running projection."""
     config = service._ctx.config.config
@@ -182,13 +221,17 @@ def prepare(service, ctx, request, caller, rebuild, emit, cancel):
         target = points["target_tokens"]
         if force and ctx.compaction_reason == "automatic":
             target = min(target, int(used * 0.60))
-        overhead = request_size(
-            rebuild(dataclasses.replace(ctx, history=[], compact_state_text=None))
-        )
+        overhead = request_size(rebuild(_trial(ctx, history=[], compact_state_text=None)))
         # Reserve part of the target for the cumulative summary, then verify the
         # fully assembled replacement; never silently clip a generated summary.
-        cut, tail = select_tail(history, target - overhead - target // 4)
-        if not cut and ctx.compaction_reason == "manual":
+        cut, tail = select_tail(
+            history, target - overhead - target // 4, lambda m: _keep_whole(service, ctx, m)
+        )
+        # An instruction too large for the window goes cut to its beginning
+        # and end (select_tail): that alone can be the reduction.
+        originals = {m.message_id: m for m in history}
+        shortened = any(originals.get(m.message_id) is not m for m in tail)
+        if not cut and not shortened and ctx.compaction_reason == "manual":
             # The owner asked to compact: everything before the latest
             # exchange is summarized even when it would still fit. Only an
             # empty history, or one that is just that exchange, is a no-op,
@@ -202,7 +245,7 @@ def prepare(service, ctx, request, caller, rebuild, emit, cancel):
                     history_tokens=sum(estimate_message_tokens(m) for m in history),
                 )
                 return request
-        if not cut:
+        if not cut and not shortened:
             raise ContextPreparationError(
                 "Compaction cannot reduce this request without discarding required context."
             )
@@ -245,9 +288,10 @@ def prepare(service, ctx, request, caller, rebuild, emit, cancel):
         boundary = state.peek(shown) if state is not None else 0
         position = {m.message_id: index for index, m in enumerate(shown)}
         for message in removed:
-            if (message.origin or {}).get("source") == "turn-state":
+            if (message.origin or {}).get("source") in ("turn-state", SKILL_SOURCE):
                 # The state the harness kept is redone after compaction; old
-                # copies would come back as facts (mode, folder, servers).
+                # copies would come back as facts (mode, folder, servers). So
+                # is an active skill's procedure (AgentLoop._keep_skills).
                 continue
             index = position.get(message.message_id, len(shown))
             chunks.append(
@@ -371,6 +415,7 @@ def prepare(service, ctx, request, caller, rebuild, emit, cancel):
             service.build_evidence(
                 ctx.session_id,
                 None if detached else record.project_root_snapshot,
+                None if detached else record.current_cwd,
             ),
         ).to_dict()
         reasons = contradictions(summary, CompactState.from_dict(state))
@@ -408,8 +453,14 @@ def prepare(service, ctx, request, caller, rebuild, emit, cancel):
             revision=int(previous.get("revision", 0)) + 1,
             history_revision=source_revision,
         )
-        projected = dataclasses.replace(ctx, history=tail, compact_state_text=render(state))
+        projected = _trial(ctx, history=tail, compact_state_text=render(state))
         replacement = rebuild(projected)
+        if missing_instructions(tail, replacement.messages):
+            # Checked on the request itself (keep.py): the instruction the
+            # tail protects must reach it, whatever shaped it on the way.
+            raise ContextPreparationError(
+                "Compaction would leave the latest instruction out of the request."
+            )
         after = request_size(replacement)
         if ctx.compaction_reason == "manual" and after >= used:
             # A short history can summarize into as much text as it had:
@@ -444,6 +495,12 @@ def prepare(service, ctx, request, caller, rebuild, emit, cancel):
                 service._ctx.session_repo.update(dataclasses.replace(fresh, compact_state=state))
         ctx.history.clear()
         ctx.history.extend(tail)
+        # The boundary the published request was built with, saved now that
+        # it is the conversation's (a trial saves nothing).
+        with contextlib.suppress(AttributeError):
+            ctx.settle_state = projected.settle_state
+            if ctx.session_state is not None:
+                ctx.session_state.put("settle", ctx.settle_state.to_json())
         ctx.compact_state_text = render(state)
         ctx.compacted = True
         ctx.dropped_total = 0

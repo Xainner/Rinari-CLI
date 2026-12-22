@@ -114,17 +114,15 @@ def _finish(arguments: dict, ctx: ToolContext) -> ToolResult:
 
 
 def _close_checklist(ctx: ToolContext) -> bool:
-    """Nothing is left: the steps still open on the list are done."""
+    """Nothing is left: the steps still pending or in progress on this turn's
+    list are done. A blocked step keeps its reason (the answer does not lift a
+    blocker), and a list an earlier turn left is not touched. True when the
+    list ends completed."""
     service = getattr(ctx, "checklist", None)
     if service is None:
         return False
     try:
-        current = service.get(ctx.session_id)
-        if current is None or current.state != "active":
-            return False
-        if all(item["status"] == "completed" for item in current.items):
-            return False
-        checklist = service.complete_all(ctx.session_id)
+        checklist = service.finish_open(ctx.session_id)
     except Exception:  # closing the list is a courtesy, never a failed answer
         return False
     if checklist is None:
@@ -132,7 +130,7 @@ def _close_checklist(ctx: ToolContext) -> bool:
     from rinari.tools.native.checklist import _announce
 
     _announce(ctx, checklist)
-    return True
+    return checklist.state == "completed"
 
 
 def finish_tools() -> list[ToolDefinition]:

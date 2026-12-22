@@ -650,6 +650,61 @@ def _ParentCtx(root: Path, clock):
     )
 
 
+def test_a_subagent_neither_sets_nor_clears_its_parents_blocker(tmp_path):
+    """A child's verify.evaluate set or withdrew the parent turn's blocker: a
+    verifier that previewed the gate without one turned BLOCKED into DONE
+    (2026-12 review). A child's writes are still the turn's writes."""
+    from dataclasses import replace
+
+    from rinari.agents.definition import BUILTIN_AGENTS
+    from rinari.agents.runtime import SubagentRuntimeConfig, make_subagent_runner
+    from rinari.policy.engine import PolicyEngine
+    from rinari.tools.definition import TurnState, work_path
+    from rinari.tools.native.verify import verify_evaluate
+    from rinari.tools.runtime import _note_work
+    from rinari.verify.gate import GateDecision
+
+    class Validation:
+        def has_test_suite(self, root):
+            return False
+
+        def evaluate(self, root, **kwargs):
+            return GateDecision(outcome="DONE")
+
+    state = TurnState()
+    parent = replace(_ParentCtx(tmp_path, FakeClock()), turn_state=state, validation=Validation())
+    runner = make_subagent_runner(
+        SubagentRuntimeConfig(None, None, CancellationToken(), PolicyEngine(), None, parent)
+    )
+    spec = SubagentRunSpec(
+        agent_id="agt_001",
+        definition=BUILTIN_AGENTS["verifier"],
+        objective="verify",
+        project_root=tmp_path,
+        session_id="parent",
+    )
+    child = runner._build_tool_ctx(spec)
+    try:
+        verify_evaluate({"blocked_reason": "the payment key is missing"}, parent)
+        verify_evaluate({}, child)  # the verifier previews the gate
+        assert state.blocked == "the payment key is missing"
+        verify_evaluate({"blocked_reason": "the child cannot reach the server"}, child)
+        assert state.blocked == "the payment key is missing"
+        assert child.turn_state.blocked == "the child cannot reach the server"
+        verify_evaluate({}, parent)  # the parent withdraws its own
+        assert state.blocked is None and child.turn_state.blocked is not None
+        # What a child writes is the turn's; the page its browser loads is its own.
+        _note_work("fs.write", {"path": "app.js", "content": "x"}, child)
+        assert work_path("app.js", child.cwd) in state.written
+        _note_work("browser.open", {"url": "http://localhost:5173/"}, child)
+        assert child.turn_state.page and state.page is None
+        assert child.turn_state.looked_since_last_write(work_path(str(tmp_path), None))
+        # A child of the child sees the same turn.
+        assert child.turn_state.for_agent().written is state.written
+    finally:
+        child.browser.close()
+
+
 class _NoopAssembler:
     def build(self, context):
         from rinari.prompts.assembler import PromptBundle
@@ -1695,3 +1750,52 @@ def test_a_subagent_works_with_the_parents_environment_instructions_and_compacti
     assert "User-visible progress" not in system
     assert "Your report goes to the agent that delegated this task" in system
     assert prepared == ["parent-agt_env"]
+
+
+def test_a_subagent_hears_which_tools_its_guidelines_name_that_it_lacks(tmp_path):
+    """The constitution told every subagent to keep follow-ups with
+    followup.suggest, which no subagent gets (2026-12 review)."""
+    from dataclasses import replace
+    from pathlib import Path as _Path
+
+    from rinari.agents.runtime import SubagentRuntimeConfig, make_subagent_runner
+    from rinari.cli.agent_runtime import subagent_constitution
+    from rinari.policy.engine import PolicyEngine
+
+    constitution = subagent_constitution(
+        _Path(__file__)
+        .resolve()
+        .parents[2]
+        .joinpath("src/rinari/assets/constitution.md")
+        .read_text(encoding="utf-8")
+    )
+    assert "`followup.suggest`" in constitution and "`memory.propose`" in constitution
+    config = SubagentRuntimeConfig(
+        None,
+        None,
+        CancellationToken(),
+        PolicyEngine(),
+        None,
+        _ParentCtx(tmp_path, FakeClock()),
+        constitution=constitution,
+    )
+    runner = make_subagent_runner(config)
+    spec = SubagentRunSpec(
+        agent_id="a",
+        definition=AgentDefinition("custom", "", ""),
+        objective="inspect",
+        project_root=tmp_path,
+        session_id="parent",
+    )
+
+    def policy(run_spec):
+        registry = runner._build_registry(run_spec)
+        return runner._assembler_base(run_spec, run_spec.definition, tmp_path, registry)
+
+    wide = policy(spec).runtime_policy
+    assert "(followup.suggest)" in wide and "put what they would keep in your report" in wide
+    narrow = replace(spec, definition=replace(spec.definition, tool_allowlist=("fs.read",)))
+    named = policy(narrow).runtime_policy
+    for name in ("followup.suggest", "memory.propose", "capability.search"):
+        assert name in named
+    assert "fs.read," not in named and "turn.finish" not in named

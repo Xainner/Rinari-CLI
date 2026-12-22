@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from rinari.projects._git_process import run_git
+from rinari.shared.git_names import status_entries
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,7 +61,7 @@ def git_files(root: Path) -> TreeStatus:
     head = head_result.stdout.strip()
     status_result = run_git(
         root,
-        ["status", "--porcelain=v1", "--branch"],
+        ["status", "--porcelain=v1", "-z", "--branch"],
         timeout_s=max(0.01, deadline - time.monotonic()),
     )
     if status_result.timed_out:
@@ -89,28 +90,20 @@ def git_files(root: Path) -> TreeStatus:
             available=False,
             error=_error("GIT_UNAVAILABLE", "Git HEAD is unavailable.", retryable=True),
         )
-    lines = porcelain.splitlines()
-    header = lines[0][3:] if lines and lines[0].startswith("## ") else ""
+    header = porcelain.split("\0", 1)[0]
+    header = header[3:] if header.startswith("## ") else ""
     detached = header.startswith("HEAD (no branch)") or header.startswith("HEAD (detached")
     branch = None if detached else header.split("...", 1)[0].split(" ", 1)[0] or None
     ahead_match = re.search(r"ahead (\d+)", header)
     behind_match = re.search(r"behind (\d+)", header)
-    files: list[dict[str, Any]] = []
-    for line in lines[1:] if lines and lines[0].startswith("## ") else lines:
-        if len(line) < 4:
-            continue
-        staged, unstaged, rest = line[0], line[1], line[3:]
-        # Renames print as "R  old -> new"; the working path is after the arrow.
-        path = rest.split(" -> ")[-1].strip().strip('"')
-        if not path:
-            continue
-        files.append(
-            {
-                "path": path,
-                "staged": staged if staged != " " else None,
-                "unstaged": unstaged if unstaged != " " else None,
-            }
-        )
+    files: list[dict[str, Any]] = [
+        {
+            "path": path,
+            "staged": code[0] if code[0] != " " else None,
+            "unstaged": code[1] if code[1] != " " else None,
+        }
+        for code, path in status_entries(porcelain)
+    ]
     files.sort(key=lambda item: item["path"])
     return TreeStatus(
         available=True,

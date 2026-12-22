@@ -16,6 +16,7 @@ import json
 import os
 import queue
 import subprocess
+import sys
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -141,12 +142,17 @@ class LspClient:
     def start(self) -> None:
         if self.started:
             return
+        # A server that npm installed is a `.cmd` on Windows.
+        from rinari.tools.native.shell import resolve_argv
+
+        env = dict(os.environ)
         self._proc = subprocess.Popen(
-            list(self.spec.command),
+            resolve_argv(list(self.spec.command), env),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             cwd=str(self.root),
+            env=env,
         )
         assert self._proc.stdout is not None
         self._reader = _Reader(self, self._proc.stdout)
@@ -190,7 +196,12 @@ class LspClient:
         except LspError:
             pass
         try:
-            self._proc.terminate()
+            if sys.platform == "win32":
+                from rinari.tools.native.shell import _kill_tree
+
+                _kill_tree(self._proc)  # a `.cmd` runs the server as its child
+            else:
+                self._proc.terminate()
             try:
                 self._proc.wait(timeout=SHUTDOWN_TIMEOUT)
             except subprocess.TimeoutExpired:

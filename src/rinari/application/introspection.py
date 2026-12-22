@@ -3,7 +3,8 @@
 Model tools cannot read the engine home, so questions such as "what happened in
 session X" had no direct path: the model had to improvise shell and SQL over
 several calls. These views answer in one call each, with bounded, redacted,
-presentation-safe data built from what the engine already persists.
+presentation-safe data built from what the engine already persists. What the
+owner had forgotten in a conversation is not in them (memory/forgotten.py).
 
 Turns are rebuilt from both event layers: the desktop activity events
 (`turn.*`, `model.*`, `tool.*`, `usage.updated`) carry a turn id; the harness
@@ -20,6 +21,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
+from rinari.memory.forgotten import readable, starts_turn
+from rinari.runtime.agent import APPROVAL_STOP, OWN_STOPS
 from rinari.shared.redaction import redact_text
 
 PREVIEW = 240
@@ -60,6 +63,7 @@ OTHER_EVENTS = (
     "governor.stop",
     "approval.requested",
     "approval.resolved",
+    "approval.expired",
     "question.requested",
     "LoopDetected",
     "turn.changes.completed",
@@ -131,10 +135,17 @@ class _Turn:
     ended_at: str | None = None
     end_kind: str | None = None
     end_error: str | None = None
+    #: Why it stopped on its own (`turn.stopped`), and the sentence it said of it.
+    stop_reason: str | None = None
+    stop_said: str | None = None
     wall_time_s: float | None = None
     compactions: list[dict] = field(default_factory=list)
     approvals_requested: int = 0
-    approvals_resolved: int = 0
+    approvals_closed: int = 0
+    #: What nobody allowed in time, as the end of the turn says it. Before 0.4.6 it
+    #: said nothing: then, whether an approval lapsed.
+    unanswered: list[str] | None = None
+    approval_lapsed: bool = False
     loop_detected: bool = False
     changes: dict | None = None
     events: list[Any] = field(default_factory=list)
@@ -321,8 +332,12 @@ class Introspection:
     def _sessions_with_text(self, needle: str) -> set[str]:
         escaped = needle.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         rows = self._ctx.db.query(
-            "SELECT DISTINCT session_id FROM session_messages "
-            "WHERE lower(content) LIKE ? ESCAPE '\\' LIMIT 500",
+            "SELECT DISTINCT m.session_id FROM session_messages m "
+            "WHERE lower(m.content) LIKE ? ESCAPE '\\' AND NOT EXISTS ("
+            "SELECT 1 FROM memory_source_suppressions f JOIN session_messages o "
+            "ON o.session_id = f.session_id AND o.id = f.message_id "
+            "WHERE f.session_id = m.session_id AND (o.id = m.id OR o.turn_id = m.turn_id)"
+            ") LIMIT 500",
             [f"%{escaped}%"],
         )
         return {row["session_id"] for row in rows}
@@ -334,6 +349,8 @@ class Introspection:
         rows = self._ctx.db.query(
             f"SELECT session_id, type, COUNT(*) AS n FROM session_events "
             f"WHERE session_id IN ({marks}) AND type IN ('turn.started', 'AgentTurnStarted') "
+            # A subagent's work is part of the turn that sent it.
+            f"AND json_extract(payload_json, '$.agent_session') IS NULL "
             f"GROUP BY session_id, type",
             session_ids,
         )
@@ -430,11 +447,22 @@ class Introspection:
 
     def _turns(self, session_id: str) -> list[_Turn]:
         events = self._ctx.event_repo.list(session_id, types=TURN_EVENTS)
+        messages = None
+        forgotten = self._ctx.memory_repo.suppressed_message_ids(session_id)
+        if forgotten:
+            view = readable(self._ctx.message_repo.list(session_id), events, forgotten)
+            messages, events = view.messages, view.events
         turns: list[_Turn] = []
         by_id: dict[str, _Turn] = {}
         current: _Turn | None = None
         for event in events:
             payload = event.payload if isinstance(event.payload, dict) else {}
+            if payload.get("agent_session"):
+                # A subagent writes in the conversation that sent it: it shows among
+                # the turn's events, and is neither another turn nor this one's end.
+                if current is not None:
+                    current.events.append(event)
+                continue
             turn_id = event.turn_id or payload.get("turn_id")
             if event.type == "turn.started":
                 current = _Turn(
@@ -465,25 +493,31 @@ class Introspection:
                 continue
             target.events.append(event)
             _apply(target, event.type, payload, event.created_at)
-        self._answers_from_messages(session_id, turns)
+        self._answers_from_messages(session_id, turns, messages)
         return turns
 
-    def _answers_from_messages(self, session_id: str, turns: list[_Turn]) -> None:
+    def _answers_from_messages(
+        self, session_id: str, turns: list[_Turn], messages: list[Any] | None = None
+    ) -> None:
         """The answer of turns whose events carry no content (the terminal never emits it).
 
-        Desktop messages name their turn; terminal ones are grouped from each
-        user message and paired with the terminal turns from the latest back.
+        Desktop messages name a turn the events know; the terminal's are grouped
+        from each message someone sent (not the harness's notes) and paired with
+        the terminal turns from the latest back.
         """
         if all(turn.answer for turn in turns):
             return
+        known = {turn.id for turn in turns}
         by_turn: dict[str, str] = {}
         groups: list[dict[str, str | None]] = []
-        for message in self._ctx.message_repo.list(session_id):
+        if messages is None:
+            messages = self._ctx.message_repo.list(session_id)
+        for message in messages:
             text = (message.content or "").strip()
-            if message.turn_id:
+            if message.turn_id in known:
                 if message.role == "assistant" and text:
                     by_turn[message.turn_id] = message.content
-            elif message.role == "user":
+            elif starts_turn(message):
                 groups.append({"answer": None})
             elif message.role == "assistant" and text and groups:
                 groups[-1]["answer"] = message.content
@@ -524,6 +558,10 @@ class Introspection:
         errors = [e for e in (turn.end_error, *turn.model_errors) if e]
         if errors:
             view["errors"] = list(dict.fromkeys(errors))[:5]
+        if turn.ended == "stopped":
+            view["stopped"] = _compact(
+                {"reason": turn.stop_reason, "why": _clip(turn.stop_said, ANSWER_PREVIEW)}
+            )
         anomalies = _anomalies(turn, outcome, failed_tools)
         if anomalies:
             view["anomalies"] = anomalies
@@ -532,6 +570,8 @@ class Introspection:
 
 def _apply(turn: _Turn, kind: str, payload: dict, created_at: str) -> None:
     at = payload.get("occurred_at") or created_at
+    if isinstance(payload.get("unanswered"), list):
+        turn.unanswered = payload["unanswered"]
     if kind == "model.started":
         turn.model_calls += 1
         if payload.get("model"):
@@ -600,6 +640,8 @@ def _apply(turn: _Turn, kind: str, payload: dict, created_at: str) -> None:
                 turn.wall_time_s = float(budget["wall_time_s"])
         if turn.ended is None:
             turn.ended, turn.ended_at = "completed", at
+            if payload.get("kind") in OWN_STOPS:
+                turn.ended, turn.stop_reason = "stopped", _stop_reason(payload)
     elif kind == "turn.completed":
         turn.ended, turn.ended_at, turn.end_kind = "completed", at, payload.get("kind")
         if payload.get("content") and not turn.answer:
@@ -611,7 +653,11 @@ def _apply(turn: _Turn, kind: str, payload: dict, created_at: str) -> None:
         # The terminal persists why its turn failed; older rows only a reason.
         turn.ended, turn.ended_at = "failed", at
         turn.end_error = _error_text(payload.get("message") or payload.get("code"))
-    elif kind in ("turn.cancelled", "turn.stopped", "TurnInterrupted"):
+    elif kind == "turn.stopped":
+        turn.ended, turn.ended_at, turn.stop_reason = "stopped", at, _stop_reason(payload)
+        details = payload.get("details")
+        turn.stop_said = details.get("content") if isinstance(details, dict) else None
+    elif kind in ("turn.cancelled", "TurnInterrupted"):
         turn.ended, turn.ended_at = "cancelled", at
     elif kind == "governor.compact":
         if payload.get("status") in ("completed", "failed", "skipped", "cancelled"):
@@ -624,8 +670,10 @@ def _apply(turn: _Turn, kind: str, payload: dict, created_at: str) -> None:
             )
     elif kind == "approval.requested":
         turn.approvals_requested += 1
-    elif kind == "approval.resolved":
-        turn.approvals_resolved += 1
+    elif kind in ("approval.resolved", "approval.expired"):
+        turn.approvals_closed += 1
+        if kind == "approval.expired" and payload.get("reason") != "turn_cancelled":
+            turn.approval_lapsed = True
     elif kind == "LoopDetected":
         turn.loop_detected = True
     elif kind == "turn.changes.completed":
@@ -638,7 +686,20 @@ def _apply(turn: _Turn, kind: str, payload: dict, created_at: str) -> None:
         }
 
 
+def _stop_reason(payload: dict) -> str | None:
+    """Why a turn stopped on its own, whichever layer says it (`turn.stopped`'s names)."""
+    reason = payload.get("reason") or payload.get("kind")
+    return "emergency_limit" if reason == "budget" else reason
+
+
+def _stopped_as(reason: str | None) -> str:
+    """`paused`: it waits for the owner, on an approval nobody answered in time."""
+    return "paused" if reason == APPROVAL_STOP else "stopped"
+
+
 def _outcome(turn: _Turn, *, last: bool) -> str:
+    if turn.ended == "stopped":
+        return _stopped_as(turn.stop_reason)
     if turn.ended == "failed" or (turn.model_errors and not turn.answer and not turn.tools):
         return "failed"
     if turn.ended == "cancelled":
@@ -665,8 +726,11 @@ def _anomalies(turn: _Turn, outcome: str, failed_tools: int) -> list[str]:
         found.append("The turn has no end event: the engine stopped or crashed mid-turn.")
     if failed_tools:
         found.append(f"{failed_tools} tool call(s) failed.")
-    if turn.approvals_requested > turn.approvals_resolved:
+    if turn.approvals_requested > turn.approvals_closed:
         found.append("An approval was requested and never resolved.")
+    lapsed = turn.approval_lapsed if turn.unanswered is None else turn.unanswered
+    if lapsed and outcome != "paused":
+        found.append("Nobody answered an approval in time: that step was not done.")
     if turn.loop_detected:
         found.append("The loop detector intervened.")
     if any(c.get("status") == "failed" for c in turn.compactions):
@@ -679,7 +743,11 @@ def _end_status(kind: str, payload: dict) -> str:
         return "failed"
     if kind == "TurnInterrupted" and (payload.get("code") or payload.get("message")):
         return "failed"
-    if kind in ("turn.cancelled", "turn.stopped", "TurnInterrupted"):
+    if kind == "turn.stopped" or (
+        kind == "AgentTurnCompleted" and payload.get("kind") in OWN_STOPS
+    ):
+        return _stopped_as(_stop_reason(payload))
+    if kind in ("turn.cancelled", "TurnInterrupted"):
         return "cancelled"
     if kind == "turn.completed" and payload.get("kind") == "truncated":
         # G-1: cut by the model's output limit, not a finished answer.

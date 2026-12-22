@@ -554,13 +554,13 @@ class _ResponsesStreamAccumulator:
         if event_type == "error":
             from rinari.providers.errors import classify_stream_error
 
-            error = classify_stream_error(
-                {k: event.get(k) for k in ("message", "code", "type") if event.get(k)}
-            )
+            said = event["error"] if isinstance(event.get("error"), dict) else event
+            fields = {k: said.get(k) for k in ("message", "code", "type") if said.get(k)}
+            error = classify_stream_error({**fields, "status": event.get("status")})
             error.details.update(
                 {
                     "kind": "RESPONSE_FAILED",
-                    "provider_error": event.get("message"),
+                    "provider_error": said.get("message"),
                     "partial_text": "".join(self._text_parts),
                     "response_id": self.response_id,
                     "partial": bool(self._text_parts),

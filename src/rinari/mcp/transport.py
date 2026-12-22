@@ -27,6 +27,7 @@ import json
 import os
 import queue
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -53,6 +54,7 @@ class TransportError(Exception):
         *,
         http_status: int | None = None,
         hint: str | None = None,
+        sent: bool | None = None,
     ) -> None:
         super().__init__(message)
         # TRANSPORT_START | TRANSPORT_CLOSED | TRANSPORT_TIMEOUT | TRANSPORT_IO
@@ -64,6 +66,10 @@ class TransportError(Exception):
         self.message = message
         self.http_status = http_status
         self.hint = hint
+        # False: the request never left (nothing reached the server). None:
+        # not known, so a timeout or a cut connection may follow a request the
+        # server already carried out.
+        self.sent = sent
 
 
 def is_cancelled(cancellation: Any) -> bool:
@@ -125,9 +131,12 @@ class StdioTransport(McpTransport):
         env = dict(os.environ)
         if self._env:
             env.update(self._env)
+        # `npx`, as most servers are started, is a `.cmd` on Windows.
+        from rinari.tools.native.shell import resolve_argv
+
         try:
             self._process = subprocess.Popen(
-                self._command,
+                resolve_argv(self._command, env),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -202,11 +211,11 @@ class StdioTransport(McpTransport):
         try:
             expected = json.loads(payload).get("id")
         except (ValueError, AttributeError) as exc:
-            raise TransportError("TRANSPORT_IO", "invalid outgoing frame") from exc
+            raise TransportError("TRANSPORT_IO", "invalid outgoing frame", sent=False) from exc
         box: queue.Queue = queue.Queue()
         with self._pending_lock:
             if self._eof:
-                raise TransportError("TRANSPORT_IO", "server closed the connection")
+                raise TransportError("TRANSPORT_IO", "server closed the connection", sent=False)
             self._pending[expected] = box
         try:
             with self._lock:
@@ -284,7 +293,12 @@ class StdioTransport(McpTransport):
         try:
             process.wait(timeout=3)
         except subprocess.TimeoutExpired:
-            process.kill()
+            if sys.platform == "win32":
+                from rinari.tools.native.shell import _kill_tree
+
+                _kill_tree(process)  # `npx` runs the server as its child
+            else:
+                process.kill()
         self._process = None
 
 

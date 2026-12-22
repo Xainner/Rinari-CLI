@@ -29,6 +29,41 @@ MAX_SUMMARY_LEN = 500
 MAX_DETAIL_LEN = 8000
 VALIDATION_ID_PREFIX = "val"
 
+#: The second line of a record's detail, written by the service under the
+#: workspace revision: what the runtime knows of the check (2026-12 review).
+#: `by` is command (a run declared with shell.exec `verifies`) or declared
+#: (verify.record); `check` identifies a command run (its normalized text and
+#: cwd, hashed), so only a later pass of the same run resolves its failure;
+#: `observed` says whether a manual check came after the turn looked at what
+#: it delivered.
+META_PREFIX = "rinari-check: "
+
+
+def meta_line(meta: dict) -> str:
+    import json
+
+    return f"{META_PREFIX}{json.dumps(meta, sort_keys=True)}"
+
+
+def record_meta(record: dict) -> dict:
+    """The metadata line the service wrote, or {} (older records, other writers).
+
+    Only the line right under the revision marker counts: what a model wrote
+    in its own detail starts below it and is never read as metadata.
+    """
+    import json
+
+    from rinari.verify.revision import PREFIX
+
+    lines = str(record.get("detail") or "").split("\n", 2)
+    if len(lines) < 2 or not lines[0].startswith(PREFIX) or not lines[1].startswith(META_PREFIX):
+        return {}
+    try:
+        value = json.loads(lines[1][len(META_PREFIX) :])
+    except ValueError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
 
 def _clean_text(value: Any, limit: int) -> str:
     text = str(value or "").strip()

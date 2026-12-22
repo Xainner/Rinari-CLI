@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from rinari.engine_protocol.errors import INVALID_PARAMS, EngineProtocolError
+from rinari.shared.copies import COPIES_DIR, work_tree
 
 ALWAYS_SKIPPED = frozenset(
     {
@@ -25,7 +26,7 @@ ALWAYS_SKIPPED = frozenset(
         ".mypy_cache",
         ".pytest_cache",
         ".ruff_cache",
-        ".rinari-worktrees",
+        COPIES_DIR,
         ".DS_Store",
         "Thumbs.db",
     }
@@ -39,7 +40,8 @@ def register_workspace_tree(dispatcher: Any, services: Any) -> None:
 
 def _root_of(services: Any, session_id: str) -> Path:
     record = services.sessions.show(session_id)
-    return Path(record.project_root_snapshot or record.current_cwd).resolve()
+    root = work_tree(record.project_root_snapshot, record.current_cwd)
+    return (root or Path(record.current_cwd)).resolve()
 
 
 def _git(root: Path, *args: str, stdin: bytes | None = None) -> bytes | None:

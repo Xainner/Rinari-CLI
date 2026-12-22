@@ -3,7 +3,7 @@
 Each recipe names the calls in order. Stop when the data answers the question; report what you saw, quoting ids.
 
 ## "It ended the turn without answering"
-1. `rinari.session` (the id, or `current`): find the turn with outcome `empty` or `tools_only`.
+1. `rinari.session` (the id, or `current`): find the turn. Outcome `stopped` or `paused`: `stopped.why` says it; quote it and end there. Otherwise look for `empty` or `tools_only`.
 2. `rinari.turn` on it. If `anomalies` says output tokens were billed with no text and no tool call, the provider answered but the response was not parsed: name the provider and model, and say it is an Engine adapter problem (not the user's prompt). If a tool failed or an approval never resolved, say which.
 
 ## "The provider shows 0 models" / a model is missing

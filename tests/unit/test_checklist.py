@@ -127,12 +127,17 @@ def test_an_unfinished_list_is_handed_to_the_next_turn(service, session_id):
         ],
     )
     service.settle(session_id, "t1", "cancelled")
-    # Kept, not cleared, and active again for the new turn (#66b).
-    resumed = service.begin_turn(session_id, "t2")
-    assert resumed is not None and resumed.state == "active" and resumed.turn_id == "t2"
+    # Kept as it was, not cleared and not taken by the new turn (2026-12
+    # review): it is handed to the model to reconcile.
+    assert service.begin_turn(session_id, "t2") is None
+    kept = service.get(session_id)
+    assert kept.state == "interrupted" and kept.turn_id == "t1"
     text = service.render_for_prompt(session_id)
     assert "(interrupted)" in text and "[x] a: Escribir el parser" in text
     assert "(blocked: falta el CSV)" in text
+    # Updating it makes it this turn's list.
+    resumed, _ = service.replace(session_id, [dict(item) for item in kept.items])
+    assert resumed.state == "active" and resumed.turn_id == "t2"
 
 
 def test_empty_items_clear_and_the_user_can_clear(service, session_id):
@@ -526,6 +531,59 @@ def test_finishing_with_nothing_left_closes_the_list(server, tmp_path, monkeypat
         if e["event"] == "model.content.completed" and e["payload"].get("output_kind") == "final"
     ]
     assert [f["content"] for f in finals] == ["Listo: los tres pasos."]
+
+
+def test_finishing_with_nothing_left_keeps_a_blocked_step_and_its_reason(
+    server, tmp_path, monkeypatch
+):
+    """turn.finish without `left` marked every step done and erased the blocked
+    reason (2026-12 review): only pending and in-progress steps are closed."""
+    session_id = _call(server, "session.create", {"cwd": str(tmp_path), "chat": True})["result"][
+        "session"
+    ]["id"]
+    items = [
+        *_items("completed", "in_progress", "pending"),
+        {"id": "s4", "content": "Paso 4", "status": "blocked", "blocked_reason": "falta la clave"},
+    ]
+    model = _Model([_update(items), _finish("Hice lo que pude.")])
+    monkeypatch.setattr(agent_runtime, "_caller_for", lambda services, rec: model)
+    seen = _turn(server, session_id, "haz cuatro cosas")
+    assert model.calls == 2
+    last = _checklist_events(seen)[-1]["checklist"]
+    assert [item["status"] for item in last["items"]] == [
+        "completed",
+        "completed",
+        "completed",
+        "blocked",
+    ]
+    assert last["items"][3]["blocked_reason"] == "falta la clave"
+    # A blocked step is something left: the list ends open, never completed.
+    assert last["state"] == "open"
+
+
+def test_an_unrelated_turn_neither_takes_nor_closes_an_earlier_list(server, tmp_path, monkeypatch):
+    """The next turn made a list left open active again, and its turn.finish then
+    marked every step of it done (2026-12 review)."""
+    session_id = _call(server, "session.create", {"cwd": str(tmp_path), "chat": True})["result"][
+        "session"
+    ]["id"]
+    model = _Model([_update(_items("completed", "pending")), _done(), _done("falta el paso 2")])
+    monkeypatch.setattr(agent_runtime, "_caller_for", lambda services, rec: model)
+    _turn(server, session_id, "haz dos cosas")
+    assert (
+        _call(server, "session.checklist.get", {"session_id": session_id})["result"]["checklist"][
+            "state"
+        ]
+        == "open"
+    )
+
+    other = _Model([_finish("Son las tres de la tarde.")])
+    monkeypatch.setattr(agent_runtime, "_caller_for", lambda services, rec: other)
+    seen = _turn(server, session_id, "¿qué hora es?")
+    assert _checklist_events(seen) == []  # not resumed, not closed, not settled
+    got = _call(server, "session.checklist.get", {"session_id": session_id})["result"]
+    assert got["checklist"]["state"] == "open"
+    assert [item["status"] for item in got["checklist"]["items"]] == ["completed", "pending"]
 
 
 def test_finishing_with_something_left_keeps_the_list_honest(server, tmp_path, monkeypatch):

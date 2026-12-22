@@ -312,7 +312,9 @@ class TeamWork:
                 agents = [agents]
             if not isinstance(agents, list) or not agents:
                 raise AgencyError(f"Step {index} needs who does it (agents).")
-            approval = step.get("approval") or "auto"
+            # Left out, the chief approves the step, as both of the app's editors
+            # propose (0.4.6). Saved flows keep the approval they stored.
+            approval = step.get("approval") or "chief"
             if approval not in FLOW_APPROVALS:
                 raise AgencyError(f"Step {index}: approval is one of {', '.join(FLOW_APPROVALS)}.")
             steps.append(
@@ -404,6 +406,13 @@ class TeamWork:
             run_id,
             {
                 "flow_id": flow["id"],
+                # The flow as it is now: editing it later changes no step, doer or
+                # approval of this run (0.4.6).
+                "definition": {
+                    "name": flow["name"],
+                    "description": flow.get("description") or "",
+                    "steps": flow["steps"],
+                },
                 "team_id": team["id"],
                 "status": "running",
                 "step": 0,
@@ -421,8 +430,17 @@ class TeamWork:
             {"kind": "flow", "state": "started", "flow": flow["name"], "run_id": run_id},
             run["chain_id"],
         )
-        self._launch(team, flow, run)
+        self._launch(team, self._run_flow(run) or flow, run)
         return self._repo.flow_run(run_id) or run
+
+    def _run_flow(self, run: dict[str, Any]) -> dict[str, Any] | None:
+        """The flow as the run started it: its steps, who does them and who approves
+        them never follow a later edit of the flow, by the owner or by the chief. A
+        run from before 0083 that had finished reads the flow as it is."""
+        definition = run.get("definition")
+        if isinstance(definition, dict) and isinstance(definition.get("steps"), list):
+            return {**definition, "id": run["flow_id"]}
+        return self._repo.flow(run["flow_id"])
 
     def _outputs(self, flow: dict[str, Any], run: dict[str, Any]) -> str:
         """What the run's steps delivered so far, one block per delivery."""
@@ -439,9 +457,11 @@ class TeamWork:
         # run's context reaches the model when it starts (errand_context).
         body = step.get("instructions") or ""
         chief = self._board._active_chief(team)
+        made = 0
         for agent_id in step["agents"]:
             if self._repo.post(team["id"], agent_id) is None:
                 continue  # it left the team: the step goes on with the others
+            made += 1
             self._services.teams.create_errand(
                 team["id"],
                 {
@@ -455,6 +475,11 @@ class TeamWork:
                 chain_id=run["chain_id"],
                 hop=0,
             )
+        if not made:
+            # Nobody of the step is in the team any more: the run cannot go on,
+            # and it is not left running.
+            self._end(run)
+            return
         self._board.tick()
 
     def errand_context(self, errand: dict[str, Any]) -> str:
@@ -462,7 +487,7 @@ class TeamWork:
         started with and what the earlier steps delivered. Empty for any other."""
         run_id = errand.get("production_run_id")
         run = self._repo.flow_run(run_id) if run_id else None
-        flow = self._repo.flow(run["flow_id"]) if run else None
+        flow = self._run_flow(run) if run else None
         step = errand.get("flow_step")
         if run is None or flow is None or step is None or step >= len(flow["steps"]):
             return ""
@@ -504,7 +529,7 @@ class TeamWork:
         run = self._repo.flow_run(run_id) if run_id else None
         if run is None or run["status"] != "running":
             return None
-        flow = self._repo.flow(run["flow_id"])
+        flow = self._run_flow(run)
         step = errand.get("flow_step")
         if flow is None or step is None or step >= len(flow["steps"]):
             return None
@@ -519,11 +544,17 @@ class TeamWork:
 
     def on_reviewed(self, errand: dict[str, Any]) -> None:
         """An accepted errand of a flow step: when the whole step is, the next one starts."""
+        self.step_settled(errand)
+
+    def step_settled(self, errand: dict[str, Any]) -> None:
+        """An errand of a flow step was accepted or cancelled. When none of the step
+        is left open, the next step starts; when all of it was cancelled, the run
+        has nothing to hand on and ends cancelled (never left running)."""
         run_id = errand.get("production_run_id")
         run = self._repo.flow_run(run_id) if run_id else None
         if run is None or run["status"] != "running" or errand.get("flow_step") != run["step"]:
             return
-        flow = self._repo.flow(run["flow_id"])
+        flow = self._run_flow(run)
         team = self._repo.get(run["team_id"])
         if flow is None or team is None:
             return
@@ -533,6 +564,9 @@ class TeamWork:
             if item.get("production_run_id") == run["id"] and item.get("flow_step") == run["step"]
         ]
         if any(item["status"] not in ("reviewed", "cancelled") for item in step_errands):
+            return
+        if not any(item["status"] == "reviewed" for item in step_errands):
+            self._end(run)
             return
         outputs = list(run.get("outputs") or []) + [
             {
@@ -607,26 +641,29 @@ class TeamWork:
             author_kind="system",
         )
 
+    def run_active(self, errand: dict[str, Any]) -> bool:
+        """False for an errand of a flow run that no longer runs: nothing starts for it."""
+        return not self._services.teams.run_stopped(errand)
+
     def cancel_run(self, run_id: Any) -> dict[str, Any]:
+        """Stop a run: it ends cancelled first, so a review, a dispatch or a delivery
+        that comes meanwhile finds it stopped; then all of its work stops."""
         run = self._repo.flow_run(run_id) if isinstance(run_id, str) else None
         if run is None:
             raise LookupError(f"Unknown flow run: {run_id}")
         if run["status"] != "running":
             return run
-        for item in self._repo.errands(run["team_id"]):
-            if item.get("production_run_id") == run["id"] and item["status"] in (
-                "pending",
-                "in_progress",
-                "returned",
-                "blocked",
-                "delivered",
-            ):
-                self._board.errand_cancel({"errand_id": item["id"]})
+        return self._end(run)
+
+    def _end(self, run: dict[str, Any]) -> dict[str, Any]:
         now = self._clock.now()
         run = self._repo.save_flow_run(
             run["id"], {**run, "status": "cancelled", "updated_at": now, "finished_at": now}
         )
-        self._board._changed(run["team_id"], "flow")
+        try:
+            self._board.stop_run_work(run)
+        finally:
+            self._board._changed(run["team_id"], "flow")
         return run
 
     def _flow_view(self, flow: dict[str, Any]) -> dict[str, Any]:
@@ -639,9 +676,9 @@ class TeamWork:
         }
 
     def _run_view(self, run: dict[str, Any]) -> dict[str, Any]:
-        flow = self._repo.flow(run["flow_id"])
+        flow = self._run_flow(run)
         return {
-            **run,
+            **{key: value for key, value in run.items() if key != "definition"},
             "flow": flow["name"] if flow else None,
             "steps": len(flow["steps"]) if flow else 0,
             "step_name": (
@@ -685,9 +722,10 @@ class TeamWork:
 
     def flow_start(self, params: dict[str, Any]) -> dict[str, Any]:
         team = self._team(params.get("team_id"))
-        self._board._owner_acts(team)
+        # Started first: a flow that cannot start resumes nothing.
         run = self._guard(lambda: self.start(team, params.get("flow_id"), params.get("input")))
-        return {"run": self._run_view(run)}
+        self._board._owner_acts(team)
+        return {"run": self._run_view(self._repo.flow_run(run["id"]) or run)}
 
     def flow_run_cancel(self, params: dict[str, Any]) -> dict[str, Any]:
         return {"run": self._run_view(self._guard(lambda: self.cancel_run(params.get("run_id"))))}

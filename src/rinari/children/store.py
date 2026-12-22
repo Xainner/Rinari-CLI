@@ -211,8 +211,11 @@ class ChildStore:
                 if full
                 else " ".join(str(report.get("summary") or "").split())[:SUMMARY_CHARS]
             )
+            # Nobody cancelled one that stopped by itself (a loop, a limit).
+            alone = child.state == "cancelled" and report.get("terminal") == "stopped"
+            ended = "stopped on its own, unfinished" if alone else child.state
             lines.append(
-                f"- «{title}» ({child.child_session_id}): {child.state}{where}"
+                f"- «{title}» ({child.child_session_id}): {ended}{where}"
                 + (f" · files: {shown}" if shown else "")
                 + (f"\n  report: {summary}" if summary else "")
             )

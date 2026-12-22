@@ -122,6 +122,7 @@ def _classified(tool: ToolDefinition, permissions: Mapping[str, Any]) -> ToolDef
         side_effects=side_effects,
         idempotent=facts.read_only,
         classify=lambda _i, c=capability, s=server, f=facts: ClassifiedAction(c, s, mcp=f),
+        handler=_make_handler(server, str(manifest["raw_name"]), read_only=facts.read_only),
     )
 
 
@@ -139,11 +140,14 @@ _ERROR_CODES = {
 }
 
 
-def tool_error(exc: Exception) -> ToolErrorInfo:
+def tool_error(exc: Exception, *, read_only: bool = True) -> ToolErrorInfo:
     """A failed MCP call as a tool error; the server's hint goes in `details`.
 
     `reauth_required` (C1: renewing the sign-in failed) is said plainly, so
-    the model tells the owner to reconnect instead of trying another way.
+    the model tells the owner to reconnect instead of trying another way. A
+    tool that is not read-only whose request reached the server unanswered
+    may have done its work: never retryable, and the message says to check
+    first (tools.outcome).
     """
     from rinari.mcp.client import McpError
 
@@ -155,15 +159,21 @@ def tool_error(exc: Exception) -> ToolErrorInfo:
             f"{exc.message} The owner has to reconnect this MCP server in Settings.",
             details={"hint": exc.hint},
         )
-    return ToolErrorInfo(
-        _ERROR_CODES.get(exc.code, ToolErrorCode.UNKNOWN),
-        exc.message,
-        retryable=exc.retryable,
-        details={"hint": exc.hint} if exc.hint else None,
-    )
+    details = {"hint": exc.hint} if exc.hint else None
+    code = _ERROR_CODES.get(exc.code, ToolErrorCode.UNKNOWN)
+    if _may_have_happened(exc, read_only):
+        from rinari.tools.outcome import uncertain_message
+
+        message = exc.message if exc.code == "MCP_CANCELLED" else uncertain_message(exc.message)
+        return ToolErrorInfo(code, message, retryable=False, details=details)
+    return ToolErrorInfo(code, exc.message, retryable=exc.retryable, details=details)
 
 
-def _make_handler(server: str, raw_tool: str):
+def _may_have_happened(exc: Exception, read_only: bool) -> bool:
+    return not read_only and bool(getattr(exc, "uncertain", False))
+
+
+def _make_handler(server: str, raw_tool: str, *, read_only: bool = False):
     def handler(arguments: dict, ctx) -> object:
         service = getattr(ctx, "mcp", None)
         if service is None:
@@ -172,6 +182,7 @@ def _make_handler(server: str, raw_tool: str):
                 error=ToolErrorInfo(ToolErrorCode.DEPENDENCY_ERROR, "MCP runtime is not available"),
                 origin="mcp",
             )
+        kept = _Keeper(ctx, server)
         try:
             payload = service.invoke(
                 server,
@@ -179,12 +190,97 @@ def _make_handler(server: str, raw_tool: str):
                 arguments or {},
                 project=ctx.project_root,
                 cancellation=getattr(ctx, "cancellation", None),
+                keep=kept,
             )
         except Exception as exc:  # McpError + transport errors
-            return ToolResult(ok=False, error=tool_error(exc), origin="mcp")
-        return ToolResult(ok=True, data=payload, origin="mcp")
+            data = None
+            if _may_have_happened(exc, read_only):
+                from rinari.tools.outcome import uncertain_data
+
+                data = uncertain_data()
+            return ToolResult(
+                ok=False, data=data, error=tool_error(exc, read_only=read_only), origin="mcp"
+            )
+        return ToolResult(
+            ok=True,
+            data=payload,
+            origin="mcp",
+            artifacts=tuple(kept.artifacts),
+            images=tuple(kept.images),
+        )
 
     return handler
+
+
+#: The images of one result the model looks at in the same step, as it does a
+#: browser capture; the rest are kept as artifacts it can read or present.
+MAX_IMAGES_TO_MODEL = 4
+
+
+class _Keeper:
+    """Keeps what a connector's result carries as bytes (an image, audio, a
+    file) as an artifact of the conversation (2026-12 review): only text was
+    kept before. Images also go to the model, which looks at them as it does
+    a browser capture (a model without vision gets them retired with a note)."""
+
+    def __init__(self, ctx, server: str) -> None:
+        self._ctx = ctx
+        self._server = re.sub(r"[^A-Za-z0-9_-]", "_", server)[:40] or "mcp"
+        self.artifacts: list = []
+        self.images: list = []
+
+    def __call__(self, data: bytes, mime: str, label: str) -> str | tuple[str, str]:
+        import hashlib
+        import mimetypes
+        import tempfile
+        from pathlib import Path
+
+        from rinari.tools.definition import ArtifactRef
+
+        digest = hashlib.sha256(data).hexdigest()
+        extension = mimetypes.guess_extension(mime.split(";", 1)[0].strip()) if mime else None
+        name = f"{self._server}-{label}{extension or '.bin'}"
+        store = getattr(self._ctx, "artifact_store", None)
+        if store is None:
+            folder = Path(self._ctx.artifact_root) / "mcp"
+            folder.mkdir(parents=True, exist_ok=True)
+            path = folder / f"{digest[:16]}-{name}"
+            path.write_bytes(data)
+            uri = f"file://{path}"
+        else:
+            from rinari.artifacts.transfer import import_file
+
+            with tempfile.TemporaryDirectory(prefix="rinari-mcp-") as scratch:
+                draft = Path(scratch) / name
+                draft.write_bytes(data)
+                record = import_file(
+                    store,
+                    self._ctx.session_id,
+                    draft,
+                    expected_hash=digest,
+                    cancellation=getattr(self._ctx, "cancellation", None),
+                    provenance=f"mcp:{self._server}",
+                )
+            path = store._storage_path(record.storage_path)
+            uri = record.uri()
+        kind = "image" if label.startswith("image") else "file"
+        self.artifacts.append(ArtifactRef(uri, path.name, kind))
+        if kind == "image" and mime.startswith("image/"):
+            from rinari.models.images import ImageReference, unsendable
+
+            image = ImageReference(uri, path, digest, mime)
+            # The check fs.read_image makes: an image no request can carry
+            # stays a file, or every later call of the conversation fails.
+            why = unsendable(image)
+            if why is not None:
+                return uri, f"kept as a file, not shown to you: {why}"
+            if len(self.images) >= MAX_IMAGES_TO_MODEL:
+                return uri, (
+                    f"kept as a file, not shown to you: past {MAX_IMAGES_TO_MODEL} images "
+                    "in one result; read it with fs.read_image"
+                )
+            self.images.append(image)
+        return uri
 
 
 __all__ = ["facts_of", "mcp_tool_definitions", "tool_error", "tool_name", "with_permissions"]
