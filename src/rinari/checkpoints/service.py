@@ -48,19 +48,20 @@ class CheckpointService:
             if session is None:
                 raise InvalidUsageError(f"Session not found: {session_id}")
             return session.id
-        best = None
-        for session in self._ctx.session_repo.list(kind="PROJECT", limit=50):
-            tree = work_tree(session.project_root_snapshot, session.current_cwd)
+        seen = set()
+        for session in self._ctx.session_repo.list(kind="PROJECT"):
+            place = (session.project_root_snapshot, session.current_cwd)
+            if place in seen:
+                continue
+            seen.add(place)
+            tree = work_tree(*place)
             if tree is not None and tree.resolve() == root:
-                best = session
-                break
-        if best is None:
-            raise InvalidUsageError(
-                "No project session found for this directory",
-                hint="Pass --session <id>, or create the checkpoint from inside the "
-                "session's repository.",
-            )
-        return best.id
+                return session.id
+        raise InvalidUsageError(
+            "No project session found for this directory",
+            hint="Pass --session <id>, or create the checkpoint from inside the "
+            "session's repository.",
+        )
 
     def create(self, path: str | Path, *, label: str = "", session_id: str | None = None) -> dict:
         root = self._root(path)

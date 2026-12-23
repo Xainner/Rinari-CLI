@@ -577,6 +577,9 @@ def test_one_is_found_by_its_folder_or_the_start_of_its_id_among_many(
     _crowd(app_ctx, chat, created_cwd=str(home / "elsewhere"))
 
     assert services.sessions.latest_for_root(root).id == of_project.id
+    [recent] = services.projects.list_recent()
+    assert recent["active_session_id"] == of_project.id
+    assert recent["last_opened_at"] == of_project.last_active_at
     assert services.sessions.find_promotable_chat_session(plain).id == chat.id
     assert services.sessions.show(of_project.id[:-1]).id == of_project.id
     with pytest.raises(InvalidUsageError, match="Ambiguous"):

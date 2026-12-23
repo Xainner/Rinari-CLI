@@ -161,6 +161,15 @@ class SessionRepository:
         saves an older copy of the record cannot undo a pin made meanwhile."""
         self._db.execute("UPDATE sessions SET pinned_at = ? WHERE id = ?", (pinned_at, session_id))
 
+    def roots(self) -> list[tuple[str, str, str, str]]:
+        """The project folder of every conversation that has one, the latest first: the
+        folder, when it was last active, its id and its state."""
+        rows = self._db.query(
+            "SELECT project_root_snapshot, last_active_at, id, state FROM sessions "
+            "WHERE project_root_snapshot != '' ORDER BY last_active_at DESC, id DESC"
+        )
+        return [tuple(row) for row in rows]
+
     def list(
         self,
         kind: str | None = None,

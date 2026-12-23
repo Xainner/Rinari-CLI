@@ -3195,7 +3195,7 @@ class EngineServer:
                 "Param 'session_policy' must be keep, archive, or delete.",
             )
         project = self._services.projects.get(project_id)
-        sessions = self._services.sessions.list(project_id=project.id, limit=500)
+        sessions = self._services.sessions.list(project_id=project.id, limit=100_000)
         if policy != "keep":
             active = self._with_a_turn(sessions)
             if active:
