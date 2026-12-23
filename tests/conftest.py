@@ -20,7 +20,6 @@ def isolate_opened_copies(monkeypatch, tmp_path):
 def instant_model_retries(monkeypatch):
     """A transient model failure is retried without the real wait."""
     monkeypatch.setattr("rinari.runtime.agent.MODEL_RETRY_DELAYS_S", (0.0, 0.0))
-    monkeypatch.setattr("rinari.runtime.agent.MAX_RETRY_AFTER_S", 0.0)
 
 
 @pytest.fixture(autouse=True)

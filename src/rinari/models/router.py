@@ -12,6 +12,7 @@ import contextlib
 import math
 import os
 import re
+import time
 from collections.abc import Callable
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
@@ -28,10 +29,17 @@ from rinari.providers.adapters.http import (
     sanitize_tool_name,
 )
 from rinari.providers.catalog import OPENCODE_RESPONSES_MODELS
-from rinari.providers.errors import failure_kind, invoke_with_retry
+from rinari.providers.errors import (
+    ProviderError,
+    ProviderErrorCode,
+    failure_kind,
+    invoke_with_retry,
+)
 from rinari.providers.metadata import effective_metadata
 from rinari.providers.opencode_routes import call_on_route
+from rinari.providers.patience import HOLDS, Allowance
 from rinari.providers.registry import adapter_for
+from rinari.shared.clock import iso_utc
 from rinari.shared.errors import InvalidUsageError, NetworkError, ProviderModelError
 
 if TYPE_CHECKING:
@@ -318,6 +326,13 @@ def within_affordable_tokens(request: ModelRequest, call, *, output_started=lamb
                 {"model": request.model, "max_tokens": reduced, "affordable": affordable},
             )
         return call(replace(request, max_tokens=reduced))
+
+
+def _say_when(failure: ProviderError, now: float) -> None:
+    """When the provider may be asked again, for whoever shows the failure."""
+    at = iso_utc(math.ceil(now + (failure.retry_after or 0.0)))
+    failure.details["retry_at"] = at
+    failure.hint = failure.hint or f"The provider asked not to be asked again before {at}."
 
 
 def scheduled(method):
@@ -637,6 +652,7 @@ class ModelRouter:
             messages=(ChatMessage.user("Reply with OK."),),
             max_tokens=32,
             session_id=request.session_id,
+            allowance=request.allowance,
         )
         for candidate in LEARNABLE_TRANSPORTS:
             if candidate == current:
@@ -648,10 +664,17 @@ class ModelRouter:
                     lambda secret, adapter=adapter, wire=wire, candidate=candidate: call_on_route(
                         provider.endpoint,
                         candidate,
-                        lambda endpoint: adapter.invoke(probe, secret, endpoint, transport=wire),
+                        lambda endpoint: self._asking(
+                            provider,
+                            probe,
+                            lambda: adapter.invoke(probe, secret, endpoint, transport=wire),
+                        ),
                     ),
                 )
-            except Exception:
+            except Exception as exc:
+                if getattr(exc, "error_code", None) is ProviderErrorCode.RATE_LIMIT:
+                    # The others would get the same answer.
+                    return None
                 continue
             ctx = getattr(self._models, "_ctx", None)
             if ctx is not None:
@@ -670,6 +693,42 @@ class ModelRouter:
                     )
             return candidate
         return None
+
+    def _asking(self, provider, request, call: Callable[[], ModelResponse]) -> ModelResponse:
+        """`call()`, one real request: the only place where they are counted, and
+        where a wait that the provider asked for is kept and respected.
+
+        It is kept for the model and not for the whole account: most providers
+        limit each model apart, and the fallback may be another one of the same
+        account. One that shares the limit finds out with its own first call.
+        """
+        ctx = getattr(self._providers, "_ctx", None)
+        now = ctx.clock.now() if ctx is not None else time.time()
+        catalog = getattr(self._models, "catalog", None)
+        key = (
+            str(getattr(ctx, "home", "")),
+            provider.id,
+            # Another key, address or sign-in is another account.
+            catalog.generation(provider.id) if catalog is not None else None,
+            request.model,
+        )
+        held = HOLDS.refusal(key, request.model)
+        if held is not None:
+            _say_when(held, now)
+            raise held
+        allowance = request.allowance
+        if not allowance.take():
+            raise allowance.failure
+        allowance.failure = None
+        try:
+            return call()
+        except (ProviderModelError, NetworkError) as exc:
+            allowance.failure = exc
+            if getattr(exc, "retry_after", None):
+                if exc.retryable:
+                    HOLDS.learn(key, exc)
+                _say_when(exc, now)
+            raise
 
     def _authenticated_call(self, provider, call, *, output_started=lambda: False):
         from rinari.providers.errors import ProviderError, ProviderErrorCode
@@ -730,6 +789,9 @@ class ModelRouter:
         try:
             response = call()
         except (ProviderModelError, NetworkError) as exc:
+            if exc.details.get("held"):
+                # It was not asked: nothing was learned of it.
+                raise
             catalog.note_check(
                 model.id,
                 generation,
@@ -751,6 +813,7 @@ class ModelRouter:
     ) -> ModelResponse:
         model = self._resolve_model(provider, model_id)
         request = self.generation_request(provider, model, request)
+        request = replace(request, allowance=request.allowance or Allowance())
         request = self._validate_reasoning(provider, model, request)
         from rinari.models.visual_context import prepare_visual_payload
 
@@ -814,7 +877,12 @@ class ModelRouter:
             limits.setdefault("first_byte", read)
             limits.setdefault("idle", read)
         limits = validate_stream_timeouts({**limits, **(request.stream_timeouts or {})})
-        request = replace(request, stream_timeouts=limits, stream_read_timeout_s=limits["idle"])
+        request = replace(
+            request,
+            stream_timeouts=limits,
+            stream_read_timeout_s=limits["idle"],
+            allowance=request.allowance or Allowance(),
+        )
         request = self._validate_reasoning(provider, model, request)
         from rinari.models.visual_context import prepare_visual_payload
 
@@ -853,13 +921,17 @@ class ModelRouter:
                     lambda secret: call_on_route(
                         provider.endpoint,
                         chosen,
-                        lambda endpoint: stream_adapter.invoke_stream(
+                        lambda endpoint: self._asking(
+                            provider,
                             current,
-                            secret,
-                            endpoint,
-                            deliver,
-                            transport=wire,
-                            tool_aliases=real_by_alias,
+                            lambda: stream_adapter.invoke_stream(
+                                current,
+                                secret,
+                                endpoint,
+                                deliver,
+                                transport=wire,
+                                tool_aliases=real_by_alias,
+                            ),
                         ),
                     ),
                     output_started=lambda: emitted,
@@ -906,15 +978,20 @@ class ModelRouter:
                 lambda: call_on_route(
                     provider.endpoint,
                     route,
-                    lambda endpoint: adapter.invoke(
+                    lambda endpoint: self._asking(
+                        provider,
                         request,
-                        secret,
-                        endpoint,
-                        transport=transport,
-                        tool_aliases=tool_aliases,
+                        lambda: adapter.invoke(
+                            request,
+                            secret,
+                            endpoint,
+                            transport=transport,
+                            tool_aliases=tool_aliases,
+                        ),
                     ),
                 ),
                 attempts=1 if any(message.images for message in request.messages) else 3,
+                allowance=request.allowance,
             ),
         )
         return self._scope_response(response, provider, request.model)

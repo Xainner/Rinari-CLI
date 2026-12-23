@@ -245,3 +245,6 @@ class ModelRequest:
     # Runtime-only: told each piece of the model's reasoning text while it
     # streams, so a long silent think shows signs of life (audit 2026-11, C4).
     reasoning_observer: Any = field(default=None, compare=False, repr=False)
+    # Runtime only: what this answer may still spend in asking again
+    # (rinari.providers.patience).
+    allowance: Any = field(default=None, compare=False, repr=False)

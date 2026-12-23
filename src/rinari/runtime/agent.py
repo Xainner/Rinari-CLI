@@ -121,7 +121,9 @@ DEFAULT_MAX_TOOL_CALLS = 5000
 # on its answer yet, so the retry repeats only the call itself. One delay per
 # retry, growing up to a cap (about a minute and a half in all) and spread a
 # little so that many clients do not retry in step; a timeout gets a single
-# retry, since a slow server tends to stay slow.
+# retry, since a slow server tends to stay slow. A wait that the provider asks
+# for is never cut: a longer one counts as the several it takes the place of,
+# and one that does not fit in those left ends the call, or hands it over.
 MODEL_RETRY_DELAYS_S: tuple[float, ...] = (2.0, 4.0, 8.0, 16.0, 30.0, 30.0)
 MAX_RETRY_AFTER_S = 60.0
 RETRY_JITTER = 0.2
@@ -698,6 +700,7 @@ class AgentLoop:
                     FinishStream(self._emit_activity, model_call_id),
                 ),
                 reasoning_observer=ReasoningProgress(self._emit_activity, model_call_id),
+                allowance=_allowance(budget),
             )
 
             def early_allowed(name: str, network: bool) -> bool:
@@ -713,13 +716,13 @@ class AgentLoop:
                 request = replace(request, tool_call_ready=early.offer)
 
             accepted_output = False
+            written: list[str] = []
 
-            def restart_output() -> None:
+            def restart_output(written: list = written) -> None:
                 # A retried call streams its answer from the start again.
                 nonlocal accepted_output
                 accepted_output = False
-
-            written: list[str] = []
+                written.clear()
 
             def call_model(
                 current: ModelRequest, call_id: str = model_call_id, written: list = written
@@ -1990,8 +1993,11 @@ class AgentLoop:
 
         Each retry is a model call for the budget. `model.retrying` tells
         clients to drop the text the failed attempt streamed: the retry
-        streams its answer from the beginning under the same call id.
+        streams its answer from the beginning under the same call id. All of it
+        draws from the allowance of the answer, and so do the roads that ask
+        again below (rinari.providers.patience).
         """
+        allowance = request.allowance
         retries = 0
         while True:
             while ctx.read_again is not None and ctx.read_again():
@@ -2013,28 +2019,37 @@ class AgentLoop:
                     # Out of quota: no point waiting, the fallback goes now (#80).
                     retries = 0
                     restart_output()
+                    allowance.hand_over()
                     request = replace(request, model=ctx.model_ref)
                     continue
                 reason = _transient_failure(exc)
                 if reason is not None and not _streams(self._provider) and _router_retried(exc):
                     # A non-streaming call was already retried by the router.
                     reason = None
-                delays = MODEL_RETRY_DELAYS_S[:1] if reason == "TIMEOUT" else MODEL_RETRY_DELAYS_S
-                if reason is None or retries >= len(delays) or not _reserve_retry(budget):
+                once = reason == "TIMEOUT"
+                delay = _wait_asked(exc) or _spread(
+                    MODEL_RETRY_DELAYS_S[min(retries, len(MODEL_RETRY_DELAYS_S) - 1)]
+                )
+                # A call that was not made, for a wait another one was told, is no
+                # model call of the budget.
+                held = bool((getattr(exc, "details", None) or {}).get("held"))
+                if (
+                    reason is None
+                    or (once and retries)
+                    or not allowance.fits(delay)
+                    or not (held or _reserve_retry(budget))
+                ):
                     if fallback_reason is not None and self._switch_to_fallback(
                         ctx, fallback_reason, str(exc), model_call_id
                     ):
                         retries = 0
                         restart_output()
+                        allowance.hand_over()
                         request = replace(request, model=ctx.model_ref)
                         continue
                     raise
-                retry_after = getattr(exc, "retry_after", None)
-                delay = (
-                    min(float(retry_after), MAX_RETRY_AFTER_S)
-                    if isinstance(retry_after, (int, float)) and retry_after > 0
-                    else _spread(delays[retries])
-                )
+                allowance.spend(delay)
+                delay += getattr(exc, "spread_s", 0.0)
                 retries += 1
                 restart_output()
                 self._emit_activity(
@@ -2042,13 +2057,13 @@ class AgentLoop:
                     {
                         "model_call_id": model_call_id,
                         "attempt": retries + 1,
-                        "max_attempts": len(delays) + 1,
-                        "delay_s": delay,
+                        "max_attempts": retries + 1 + (0 if once else allowance.waits),
+                        "delay_s": round(delay, 2),
                         "reason": reason,
                         "message": str(exc)[:300],
                     },
                 )
-                _cancellable_wait(delay, cancel)
+                _cancellable_wait(delay, cancel, ctx.step_interrupt)
 
     def _switch_to_fallback(
         self, ctx: AgentContext, reason: str, message: str, model_call_id: str | None = None
@@ -2664,6 +2679,23 @@ def _spread(delay: float) -> float:
     return round(delay * random.uniform(1 - RETRY_JITTER, 1 + RETRY_JITTER), 2)
 
 
+def _allowance(budget: BudgetMeter | None) -> Any:
+    """What one answer may spend in asking again, inside the time of its turn."""
+    from rinari.providers.patience import Allowance
+
+    return Allowance(
+        len(MODEL_RETRY_DELAYS_S) + 1,
+        MAX_RETRY_AFTER_S,
+        budget.time_left_s if budget is not None else None,
+    )
+
+
+def _wait_asked(exc: BaseException) -> float | None:
+    """The seconds that the provider asked to wait, if it did."""
+    seconds = getattr(exc, "retry_after", None)
+    return float(seconds) if isinstance(seconds, (int, float)) and seconds > 0 else None
+
+
 def _transient_failure(exc: BaseException) -> str | None:
     """The kind of a failure worth one more model call, or None."""
     from rinari.providers.errors import ProviderError, ProviderErrorCode
@@ -2766,10 +2798,14 @@ class StepInterrupted(Exception):
     """The owner sent a message «now» (#31): end this answer, keep the turn."""
 
 
-def _cancellable_wait(seconds: float, cancel: CancellationToken) -> None:
+def _cancellable_wait(
+    seconds: float, cancel: CancellationToken, interrupt: threading.Event | None = None
+) -> None:
     deadline = time.monotonic() + seconds
     while True:
         cancel.throw_if_cancelled("Model call cancelled")
+        if interrupt is not None and interrupt.is_set():
+            raise StepInterrupted()
         left = deadline - time.monotonic()
         if left <= 0:
             return

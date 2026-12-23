@@ -2497,13 +2497,32 @@ including heartbeat traffic. The total bound also limits streams that send only
 heartbeats. The agent loop makes a failed model call again after a short wait
 when the failure is transient: a 5xx or overload, a rate limit, a cut or
 malformed stream or a lost connection (six retries, waiting 2, 4, 8, 16, 30 and
-30 s, each moved up or down 20 %, or the provider's `Retry-After` up to 60 s),
-or a timeout (one retry). Clients get `model.retrying` (`attempt`,
-`max_attempts`, `delay_s`, `reason`) and drop the text the failed attempt
-streamed. Tools are never
+30 s, each moved up or down 20 %), or a timeout (one retry). Clients get
+`model.retrying` (`attempt`, `max_attempts`, `delay_s`, `reason`) and drop the
+text the failed attempt streamed. Tools are never
 replayed: the call is retried before any tool runs on its answer. Each retry
 counts as a model call. These settings do not change non-streaming call
-deadlines; non-streaming calls keep the router's own retries.
+deadlines; non-streaming calls keep the router's own retries (three attempts
+that wait up to a minute in all).
+
+When the provider says how long to wait (`Retry-After`, whatever the status that
+brings it), that wait is taken whole and nothing is asked before. A long one
+counts as several of the six, one per minute. One that does not fit in those
+left, or in the time left of the turn, is not started: the turn goes on with the
+fallback model, when there is one and the failure is one it covers, or it ends
+at once. `details.retry_at` of the error says from when the provider may be
+asked again (UTC).
+
+What one call was told holds for the others of the same Engine that use that
+model with that account. They do not ask before the time either (`details.held`:
+this call was not made, and it is no model call of the budget), and then go one
+after another, half a second apart. Another model, or the same one with another
+account, key or address, is not held.
+
+All that asks again for one answer draws from one allowance, so that it does not
+multiply: the retries, a renewed sign-in, a request without what the provider
+refused, the search for the protocol of a model. The fallback model goes on with
+what is left of it, or with three attempts.
 
 ---
 

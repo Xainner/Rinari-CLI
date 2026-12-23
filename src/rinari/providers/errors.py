@@ -9,6 +9,7 @@ reduce tools / ask auth / stop.
 
 from __future__ import annotations
 
+import math
 import re
 import time
 from collections.abc import Callable
@@ -324,6 +325,8 @@ class ProviderError(ProviderModelError):
         self.error_code = code
         self._retryable = retryable
         self.retry_after = retry_after
+        #: How long after that wait this call goes, so that not all go at once.
+        self.spread_s = 0.0
         self.request_id = request_id
         self.provider = provider
         self.model = model
@@ -342,15 +345,22 @@ def _retry_after(response: httpx.Response) -> float | None:
         return max(0.0, float(raw))
     except (TypeError, ValueError):
         pass
+    when = _http_date(raw)
+    if when is None:
+        return None
+    # Its date is on its own clock: one that runs behind here would ask too soon.
+    now = _http_date(response.headers.get("date")) or time.time()
+    return max(0.0, round(when - now, 3))
+
+
+def _http_date(raw: str | None) -> float | None:
     from email.utils import parsedate_to_datetime
 
     try:
-        when = parsedate_to_datetime(raw)
+        when = parsedate_to_datetime(raw) if raw else None
     except (TypeError, ValueError, IndexError):
         return None
-    if when is None:
-        return None
-    return max(0.0, round(when.timestamp() - time.time(), 3))
+    return when.timestamp() if when is not None else None
 
 
 def _request_id(response: httpx.Response, payload: Any = None) -> str | None:
@@ -496,13 +506,21 @@ def _classify_http_error(
 
 
 def _classify(
-    status: int, lead: str, fields: tuple[str, str | None, str | None], **more: Any
+    status: int,
+    lead: str,
+    fields: tuple[str, str | None, str | None],
+    *,
+    retry_after: float | None = None,
+    **more: Any,
 ) -> ProviderError:
     """The category of a failure and, when a model was asked for, which of three
     things the provider refused: the `request`, for what it says, the `route`,
     which is not there, or the `model`, which it does not have. Each has its own
     way out, and only the provider's own words settle the last one."""
     error = _categorize(status, lead, fields, **more)
+    if retry_after is not None:
+        # Whatever the status: a server that fails can say when to come back too.
+        error.retry_after = error.details["retry_after_s"] = retry_after
     if not more.get("model"):
         return error
     if error.details.get("model_missing"):
@@ -536,7 +554,6 @@ def _categorize(
     *,
     payload: Any = None,
     headers: Any = None,
-    retry_after: float | None = None,
     **common: Any,
 ) -> ProviderError:
     """The category of a failure, from its status and what the provider said.
@@ -635,7 +652,6 @@ def _categorize(
             message,
             code=ProviderErrorCode.RATE_LIMIT,
             retryable=True,
-            retry_after=retry_after,
             **common,
         )
         # Without a code the provider did not say whether it is a rate or a
@@ -742,20 +758,27 @@ def invoke_with_retry(
     base_delay_s: float = 1.0,
     max_delay_s: float = 30.0,
     sleep: Callable[[float], None] = time.sleep,
+    allowance: Any = None,
 ) -> T:
-    """Run a model call, retrying transient provider failures with backoff."""
+    """Run a model call, retrying transient provider failures with backoff.
+
+    A wait that the provider asks for is respected whole, and counts as the
+    several it takes the place of: one that does not fit ends the call instead
+    of asking too soon. `allowance` is that of the whole answer.
+    """
     delay = base_delay_s
-    last: ProviderError | None = None
-    for attempt in range(1, max(1, attempts) + 1):
+    waits = max(1, attempts) - 1
+    while True:
         try:
             return fn()
         except ProviderError as exc:
-            last = exc
-            retryable = exc.retryable and exc.error_code in RETRYABLE_MODEL_CODES
-            if not retryable or attempt >= max(1, attempts):
+            if not exc.retryable or exc.error_code not in RETRYABLE_MODEL_CODES:
                 raise
             wait = exc.retry_after if exc.retry_after is not None else delay
-            sleep(min(wait, max_delay_s))
+            waits -= max(1, math.ceil(wait / max_delay_s))
+            if waits < 0 or not (allowance is None or allowance.fits(wait)):
+                raise
+            if allowance is not None:
+                allowance.spend(wait)
+            sleep(wait + exc.spread_s)
             delay = min(delay * 2.0, max_delay_s)
-    assert last is not None  # pragma: no cover - loop always runs once
-    raise last

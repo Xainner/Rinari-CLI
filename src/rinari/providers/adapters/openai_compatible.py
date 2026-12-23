@@ -41,6 +41,7 @@ from rinari.providers.adapters.http import (
     stream_timeout_error,
 )
 from rinari.providers.adapters.listing import openai_listing
+from rinari.providers.patience import may_ask_again
 from rinari.shared.errors import InvalidUsageError, NetworkError, ProviderModelError
 from rinari.tools.schema import wire_input_schema
 
@@ -191,7 +192,7 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         try:
             return self._chat_once(request, secret, url, tool_aliases, fold_system=fold)
         except ProviderModelError as exc:
-            if fold or not _may_refuse_system(exc, request, key):
+            if fold or not _may_refuse_system(exc, request, key) or not may_ask_again(request, exc):
                 raise
             if _passing_error(exc):
                 # A 500 is also what a busy server says: one plain try first,
@@ -199,7 +200,9 @@ class OpenAICompatibleAdapter(ProviderAdapter):
                 try:
                     return self._chat_once(request, secret, url, tool_aliases, fold_system=False)
                 except ProviderModelError as again:
-                    if not _may_refuse_system(again, request, key):
+                    if not (
+                        _may_refuse_system(again, request, key) and may_ask_again(request, again)
+                    ):
                         raise
                     exc = again
             try:
@@ -300,6 +303,8 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         except ProviderModelError as exc:
             if fold or sent or not _may_refuse_system(exc, request, key):
                 raise
+            if not may_ask_again(request, exc):
+                raise
             if _passing_error(exc):
                 # A 500 is also what a busy server says: one plain try first,
                 # and only the same refusal again means the template.
@@ -309,6 +314,8 @@ class OpenAICompatibleAdapter(ProviderAdapter):
                     )
                 except ProviderModelError as again:
                     if sent or not _may_refuse_system(again, request, key):
+                        raise
+                    if not may_ask_again(request, again):
                         raise
                     exc = again
             try:
@@ -636,6 +643,8 @@ def _dropping_refused(url: str, request: ModelRequest, attempt):
                         "provider.field.dropped",
                         {"model": request.model, "field": name, "reason": str(exc)[:300]},
                     )
+            if not may_ask_again(request, exc):
+                raise
     return attempt()
 
 

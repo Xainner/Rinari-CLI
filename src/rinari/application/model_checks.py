@@ -326,6 +326,7 @@ class ModelTest:
             isinstance(exc, (ProviderModelError, NetworkError))
             and details.get("credential") is None
             and not self._off
+            and not details.get("held")
         )
         if self._off:
             checks = _checks("provider_off")
@@ -334,6 +335,8 @@ class ModelTest:
             checks = _checks("not_signed_in", signed_in=Check(NO, "no_credential"))
         elif isinstance(exc, AuthenticationRequiredError):
             checks = _checks("not_signed_in", signed_in=Check(NO, kind))
+        elif details.get("held"):
+            checks = _checks("asked_to_wait")
         elif not sent:
             checks = _checks("stopped_here")
         elif kind == ProviderErrorCode.AUTH:

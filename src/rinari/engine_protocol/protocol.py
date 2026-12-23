@@ -648,7 +648,9 @@ CAPABILITIES: dict[str, bool] = {
     # What a call to a model that failed says, in the details of its error. `refused`:
     # what its provider refused, the `request` (for what it says), the `route` (nothing
     # answers at that address; provider_error_code is MODEL_NOT_FOUND there too) or the
-    # `model` (it does not have it, by its own words: model_missing).
+    # `model` (it does not have it, by its own words: model_missing). `retry_at`: from
+    # when it may be asked again, as it said (UTC). `held`: it was not asked, because
+    # another call of this Engine had been told to wait.
     "model_failures_v1": True,
 }
 
