@@ -22,6 +22,7 @@ from rinari.providers.errors import (
     ProviderError,
     ProviderErrorCode,
     classify_http_error,
+    classify_stream_error,
     invoke_with_retry,
 )
 from rinari.runtime import agent
@@ -432,3 +433,17 @@ def test_what_went_out_counts_the_requests_that_were_corrected(env, services, li
     (failed,) = _told(activity, "model.failed")
     # The same attempt, once more with the instructions in another place.
     assert (failed["attempt"], failed["requests"]) == (1, 2)
+
+
+def test_the_event_of_a_failure_leaves_out_the_error_of_the_provider_whole(env) -> None:
+    """It may quote what it was sent."""
+    said = {"type": "invalid_request_error", "message": "bad value", "input": "my own words"}
+    model = loops.FlakyStreamModel(
+        scripted=[], streaming=True, failures=[classify_stream_error(said, model="mx-a")]
+    )
+    loop, activity = loops._activity_loop(env, model)
+    with pytest.raises(ProviderError):
+        loop.turn(env["ctx"], "hello", on_delta=lambda _t: None)
+    (failed,) = _told(activity, "model.failed")
+    assert failed["error"]["details"]["provider_error_type"] == "invalid_request_error"
+    assert "bad value" in failed["error"]["message"] and "my own words" not in json.dumps(failed)

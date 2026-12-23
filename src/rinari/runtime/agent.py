@@ -793,7 +793,11 @@ class AgentLoop:
                 }
                 details = getattr(exc, "details", None)
                 if isinstance(details, dict):
-                    error["details"] = dict(details)
+                    # Not the error of the provider whole: it may quote what it was
+                    # sent. Its words are in the message, cut and without keys.
+                    error["details"] = {
+                        name: value for name, value in details.items() if name != "provider_error"
+                    }
                 self._emit_activity(
                     "model.failed",
                     {
