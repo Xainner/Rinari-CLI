@@ -853,6 +853,10 @@ class ToolDefinition:
     # value: anything ambiguous is left for validation to reject.
     normalize: Callable[[dict], tuple[dict, list[str]]] | None = None
     always_loaded: bool = True
+    # For a tool that needs one of several optional arguments: each way of
+    # calling it, as the names it takes ("items[].path" for one inside a list).
+    # The input schema cannot say it (some providers refuse a top-level anyOf).
+    ways: tuple[tuple[str, ...], ...] = ()
     # Keeping the record of the work, not doing it: the checklist, a note, a
     # file shown, a check recorded, memory. Such calls may go with
     # `turn.finish` in one response, and text written after the last real

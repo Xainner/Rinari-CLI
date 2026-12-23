@@ -654,6 +654,7 @@ def document_tools() -> list[ToolDefinition]:
         ),
         ToolDefinition(
             name="documents.create",
+            ways=(("spec",), ("spec_uri",), ("template",)),
             description=(
                 "Build a new document from a spec (pptx DeckSpec, xlsx WorkbookSpec, docx/pdf "
                 "ReportSpec; see documents.templates) or a Word template + context. Returns a "

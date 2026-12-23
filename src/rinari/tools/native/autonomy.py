@@ -71,10 +71,12 @@ def _tool(
     host: Any,
     *,
     acts: bool,
+    ways: tuple[tuple[str, ...], ...] = (),
 ) -> ToolDefinition:
     capability = "agent.delegate" if acts else "state.read"
     return ToolDefinition(
         name=name,
+        ways=ways,
         description=description,
         input_schema={
             "type": "object",

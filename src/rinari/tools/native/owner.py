@@ -57,6 +57,7 @@ def owner_tools() -> list[ToolDefinition]:
     return [
         ToolDefinition(
             name=OWNER_TOOL,
+            ways=(("text",), ("files",)),
             description=DESCRIPTION,
             input_schema=SCHEMA,
             output_schema={"type": "object"},

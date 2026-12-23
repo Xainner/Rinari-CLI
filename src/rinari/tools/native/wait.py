@@ -384,6 +384,7 @@ def wait_tools() -> list[ToolDefinition]:
     return [
         ToolDefinition(
             name="wait.for",
+            ways=(("port",), ("url",), ("output", "handle"), ("file",)),
             # Trimmed in the tool review 2026-12 (B5): the result says what it
             # returns, and an owner_wrote end explains itself there.
             description=(

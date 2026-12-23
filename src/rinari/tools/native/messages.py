@@ -159,6 +159,7 @@ def message_tools(host: Any) -> list[ToolDefinition]:
             [],
             host,
             acts=True,
+            ways=(("proposal_id",), ("inbox_id", "who", "text")),
         ),
     ]
 

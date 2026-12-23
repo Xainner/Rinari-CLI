@@ -233,9 +233,53 @@ def _example(schema: dict[str, Any]) -> dict[str, Any]:
     return _fields(_form(schema, schema), schema, 0)
 
 
+_IN_LIST = "[]."
+
+
+def _arguments_of(tool: ToolDefinition) -> dict[str, Any]:
+    """The example arguments of `tool`: the required ones and its first way."""
+    schema = tool.input_schema or {}
+    example = _example(schema)
+    properties = _properties(_form(schema, schema))
+    for name in tool.ways[0] if tool.ways else ():
+        parent, inside, child = name.partition(_IN_LIST)
+        if not inside:
+            example[name] = _value(properties.get(name), schema, name)
+            continue
+        items = _form(properties.get(parent), schema).get("items")
+        field = _properties(_form(items, schema)).get(child)
+        example[parent] = [{child: _value(field, schema, child)}]
+    return example
+
+
+def _named(way: tuple[str, ...]) -> str:
+    return " + ".join(way)
+
+
+def _complete(way: tuple[str, ...], arguments: dict) -> bool:
+    for name in way:
+        parent, inside, child = name.partition(_IN_LIST)
+        if inside:
+            rows = arguments.get(parent)
+            rows = rows if isinstance(rows, list) else []
+            found = any(isinstance(row, dict) and row.get(child) for row in rows)
+        else:
+            found = arguments.get(name) not in (None, "", [], False)
+        if not found:
+            return False
+    return True
+
+
+def ways_missed(tool: ToolDefinition, arguments: dict) -> str | None:
+    """What to add to the refusal of a call that completes none of the tool's ways."""
+    if not tool.ways or any(_complete(way, arguments) for way in tool.ways):
+        return None
+    return "Ways to call it: " + "; ".join(_named(way) for way in tool.ways) + "."
+
+
 def exact_call(tool: ToolDefinition) -> dict[str, Any]:
     """The `tool.call` arguments that run `tool`, ready to fill."""
-    return {"name": tool.name, "arguments": _example(tool.input_schema or {})}
+    return {"name": tool.name, "arguments": _arguments_of(tool)}
 
 
 def how_to_call(tool: ToolDefinition) -> dict[str, Any]:
@@ -245,6 +289,7 @@ def how_to_call(tool: ToolDefinition) -> dict[str, Any]:
         "description": tool.description,
         "parameters": tool.input_schema,
         "call": {"tool": DOOR_TOOL, "arguments": exact_call(tool)},
+        **({"other_ways": [_named(way) for way in tool.ways[1:]]} if len(tool.ways) > 1 else {}),
     }
 
 
@@ -252,9 +297,12 @@ def door_text(tools: list[ToolDefinition]) -> str:
     """The same block for the same tools, every time: it lives in the history."""
     blocks = []
     for tool in tools:
-        example = json.dumps(_example(tool.input_schema or {}), ensure_ascii=False)
+        example = json.dumps(_arguments_of(tool), ensure_ascii=False)
         schema = json.dumps(tool.input_schema or {}, ensure_ascii=False, sort_keys=True)
         fill = " (fill each <...>)" if '"<' in example else ""
+        others = "; ".join(_named(way) for way in tool.ways[1:])
+        if others:
+            example += f" (or instead: {others})"
         # In words, not as call syntax a model could copy into its text (C1, C2).
         blocks.append(
             f"- {tool.name}: {tool.description}\n  parameters: {schema}\n"

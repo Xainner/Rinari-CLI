@@ -428,6 +428,26 @@ APPROVAL_PAUSED_TEXT = (
 )
 
 
+def _naming_ways(tool: ToolDefinition, arguments: dict, result: ToolResult) -> ToolResult:
+    """A refused call that brought none of the tool's ways is told which there are.
+
+    Only words are added to a call the handler already refused.
+    """
+    error = result.error
+    if result.ok or error is None or error.code not in _ABOUT_ARGUMENTS:
+        return result
+    from rinari.tools.door import ways_missed
+
+    ways = ways_missed(tool, arguments)
+    if ways is None:
+        return result
+    message = f"{error.message.rstrip('.')}. {ways}"
+    return dataclasses.replace(result, error=dataclasses.replace(error, message=message))
+
+
+_ABOUT_ARGUMENTS = (ToolErrorCode.INVALID_ARGUMENT, ToolErrorCode.NOT_FOUND)
+
+
 class ToolRuntime:
     def __init__(
         self,
@@ -743,7 +763,7 @@ class ToolRuntime:
             # Reject what no approval could make valid before asking for one.
             rejected = tool.precheck(arguments, ctx)
             if rejected is not None and not rejected.ok:
-                error = rejected.error
+                error = _naming_ways(tool, arguments, rejected).error
                 return self._error(
                     ctx,
                     error.code if error is not None else ToolErrorCode.UNKNOWN,
@@ -980,6 +1000,7 @@ class ToolRuntime:
         if result.ok and ctx.turn_state is not None:
             with contextlib.suppress(Exception):  # a courtesy to the gate, never a failed call
                 _note_work(tool_name, arguments, ctx, result)
+        result = _naming_ways(tool, arguments, result)
         return self._postprocess(result, ctx, tool_call_id, tool)
 
     def _check_output_schema(

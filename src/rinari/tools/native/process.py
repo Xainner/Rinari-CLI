@@ -1029,6 +1029,7 @@ def process_tools() -> list[ToolDefinition]:
         ),
         ToolDefinition(
             name="process.logs",
+            ways=(("handle",), ("name",)),
             always_loaded=False,
             description=("Last lines of a process (handle or name); grep keeps matching lines."),
             input_schema={
@@ -1050,6 +1051,7 @@ def process_tools() -> list[ToolDefinition]:
         ),
         ToolDefinition(
             name="process.stop",
+            ways=(("handle",), ("name",), ("port",)),
             description=("Stop a process and its children, by handle, name or port."),
             input_schema={
                 "type": "object",

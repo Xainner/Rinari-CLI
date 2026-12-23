@@ -106,6 +106,7 @@ def job_watch_tools(host: JobWatchHost) -> list[ToolDefinition]:
     return [
         ToolDefinition(
             name="job.watch",
+            ways=(("server", "tool", "until"), ("cancel",)),
             description=DESCRIPTION,
             input_schema=INPUT_SCHEMA,
             capabilities=("state.mutate",),

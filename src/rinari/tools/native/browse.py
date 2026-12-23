@@ -1116,6 +1116,7 @@ def browse_tools() -> list[ToolDefinition]:
         ),
         ToolDefinition(
             name="browser.click",
+            ways=(("selector",), ("x", "y")),
             description=(
                 "Click an element (link, button). Prefer selector = an element_id from "
                 "browser.snapshot (or a CSS selector); use x/y coordinates only when "
@@ -1242,6 +1243,7 @@ def browse_tools() -> list[ToolDefinition]:
         ),
         ToolDefinition(
             name="browser.drag",
+            ways=(("from_selector",), ("from_x", "from_y")),
             description=(
                 "Drag from a selector's center (or from_x/from_y) to to_x/to_y with "
                 "interpolated mouse moves."
