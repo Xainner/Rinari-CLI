@@ -24,7 +24,7 @@ from rinari.application.provider_service import ProviderService
 from rinari.application.reconcile import Finding, ResumeReconciler, trust_warning
 from rinari.policy.engine import PermissionProfile, named_profile, normalize_profile
 from rinari.policy.session_grants import hand_on_copies
-from rinari.presence import is_presence
+from rinari.presence import LINEAGE_PRESENCE, is_presence
 from rinari.projects.detector import ProjectDetection, detect_project
 from rinari.sessions.turn_lock import (
     CANCEL_WHERE_IT_RUNS,
@@ -318,22 +318,20 @@ class SessionService:
             match = next(
                 (
                     s
-                    for s in self._ctx.session_repo.list(kind=SESSION_KIND_PROJECT, limit=100)
-                    if s.project_root_snapshot == root_str
-                    and s.state == SESSION_STATE_ACTIVE
+                    for s in self._newest(kind=SESSION_KIND_PROJECT, project_root=root_str)
                     # Who opens this folder does not mean a copy a child works in.
-                    and own_copy(root_str, s.current_cwd) is None
+                    if own_copy(root_str, s.current_cwd) is None
                 ),
                 None,
             )
         else:
+            # An agent's chat and Presencia's are not one of the owner's.
             match = next(
-                (
-                    s
-                    for s in self._ctx.session_repo.list(
-                        kind=SESSION_KIND_CHAT, limit=100, rinari_profile_id=active_profile
-                    )
-                    if s.state == SESSION_STATE_ACTIVE
+                self._newest(
+                    kind=SESSION_KIND_CHAT,
+                    rinari_profile_id=active_profile,
+                    exclude_agents=True,
+                    exclude_lineage=LINEAGE_PRESENCE,
                 ),
                 None,
             )
@@ -803,9 +801,7 @@ class SessionService:
     def find_promotable_chat_session(self, candidate_root: Path) -> SessionRecord | None:
         """Most recent active CHAT session whose cwd lives under candidate_root."""
         root = Path(candidate_root).expanduser().resolve()
-        for session in self._ctx.session_repo.list(kind=SESSION_KIND_CHAT, limit=100):
-            if session.state != SESSION_STATE_ACTIVE:
-                continue
+        for session in self._newest(kind=SESSION_KIND_CHAT):
             cwd = Path(session.created_cwd)
             if cwd == root or root in cwd.parents:
                 return session
@@ -1193,10 +1189,19 @@ class SessionService:
     def latest_for_root(self, root: str | Path) -> SessionRecord | None:
         """Latest active session bound to a project root (or None)."""
         canonical = str(Path(root).expanduser().resolve())
-        for session in self._ctx.session_repo.list(limit=500):
-            if session.project_root_snapshot == canonical and session.state == SESSION_STATE_ACTIVE:
-                return session
-        return None
+        return next(self._newest(project_root=canonical), None)
+
+    def _newest(self, **wanted: Any) -> Iterator[SessionRecord]:
+        """The active conversations that are so, the latest first: all of them, however
+        old, read as they are asked for."""
+        page: list[SessionRecord] = []
+        while page := self._ctx.session_repo.list(
+            state=SESSION_STATE_ACTIVE,
+            limit=50,
+            before=(page[-1].last_active_at, page[-1].id) if page else None,
+            **wanted,
+        ):
+            yield from page
 
     def touch(self, ref: str) -> SessionRecord:
         """Refresh activity timestamps (e.g. the root was opened again)."""
@@ -1276,7 +1281,7 @@ class SessionService:
         record = self._ctx.session_repo.get(ref)
         if record is not None:
             return record
-        prefixes = [s for s in self._ctx.session_repo.list(limit=500) if s.id.startswith(ref)]
+        prefixes = self._ctx.session_repo.list(limit=6, id_prefix=ref)
         if len(prefixes) == 1:
             return prefixes[0]
         if len(prefixes) > 1:

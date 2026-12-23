@@ -175,6 +175,8 @@ class SessionRepository:
         before: tuple[str, str] | None = None,
         exclude_states: Sequence[str] = (),
         query: str | None = None,
+        project_root: str | None = None,
+        id_prefix: str | None = None,
     ) -> list[SessionRecord]:
         """Newest activity first. `before` = (last_active_at, id) of the last row of
         the previous page; `changed_since` keeps what changed after that moment;
@@ -208,6 +210,12 @@ class SessionRepository:
         if state is not None:
             sql += " AND state = ?"
             params.append(state)
+        if project_root is not None:
+            sql += " AND project_root_snapshot = ?"
+            params.append(project_root)
+        if id_prefix is not None:
+            sql += " AND substr(id, 1, ?) = ?"
+            params.extend((len(id_prefix), id_prefix))
         if exclude_states:
             sql += f" AND state NOT IN ({', '.join('?' for _ in exclude_states)})"
             params.extend(exclude_states)
