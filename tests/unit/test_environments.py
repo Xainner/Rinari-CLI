@@ -483,6 +483,9 @@ def test_pending_approvals_are_listed_wait_an_hour_and_the_first_answer_wins(ser
         "status": "resolved",
         "approval_id": requested["approval_id"],
         "decision": "allow_once",
+        # approval_late_v1: and that its own was not the one that counted.
+        "applied": False,
+        "reason": "answered",
     }
     assert _ok(server, "approval.list", {})["approvals"] == []
 
