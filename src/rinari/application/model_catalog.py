@@ -128,6 +128,13 @@ def was_offered(model: ModelRecord) -> bool:
     return model.availability == "available"
 
 
+def _turned(model: ModelRecord, kind: str, error: str | None, gone: bool) -> bool:
+    """Whether a call changes a model for whoever chooses one."""
+    if kind == "test" and (model.check_at is None or model.check_error != error):
+        return True
+    return answers(model) if gone else error is None and not answers(model)
+
+
 class _Flight:
     """A query on its way, and what those who wait for it asked for."""
 
@@ -183,18 +190,47 @@ class ModelCatalog:
         for the first time (or since it left the list), or that a test went
         another way than the last. A failing call is kept and not told, or every
         busy minute of a provider would reload the lists of every window."""
+
+        def keep(model: ModelRecord) -> bool:
+            at = now_iso(self._ctx.clock)
+            self._ctx.model_repo.note_check(model.id, kind=kind, at=at, error=error, gone=gone)
+            return _turned(model, kind, error, gone)
+
+        self._note(model_id, generation, keep)
+
+    def note_test(
+        self,
+        model_id: str,
+        generation: int,
+        found: dict[str, Any],
+        *,
+        called: bool,
+        error: str | None = None,
+        gone: bool = False,
+    ) -> None:
+        """Keep what a test found of each thing, on the same terms. With `called`
+        the model itself was asked, and it is its last call too. The same found
+        again is only a new date."""
+
+        def keep(model: ModelRecord) -> bool:
+            repo = self._ctx.model_repo
+            repo.save_test(model.id, found)
+            told = {**(model.last_test or {}), "at": None} != {**found, "at": None}
+            if called:
+                repo.note_check(model.id, kind="test", at=found["at"], error=error, gone=gone)
+                told |= _turned(model, "test", error, gone)
+            return told
+
+        self._note(model_id, generation, keep)
+
+    def _note(self, model_id: str, generation: int, keep: Callable[[ModelRecord], bool]) -> None:
         ctx = self._ctx
         with contextlib.suppress(Exception):
             with ctx.db.transaction():
                 model = ctx.model_repo.get(model_id)
                 if model is None or self.generation(model.provider_id) != generation:
                     return
-                ctx.model_repo.note_check(
-                    model.id, kind=kind, at=now_iso(ctx.clock), error=error, gone=gone
-                )
-                tested = kind == "test" and (model.check_at is None or model.check_error != error)
-                cancels = gone and answers(model)
-                if not (tested or cancels) and (error is not None or answers(model)):
+                if not keep(model):
                     return
                 provider = ctx.provider_repo.get(model.provider_id)
                 ctx.catalog_repo.changed()

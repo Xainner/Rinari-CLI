@@ -188,9 +188,7 @@ def uses(
     often behind, and describes a model that only makes embeddings the same
     way."""
     facts = effective_metadata(provider, model) if facts is None else facts
-    # What the provider's own list says goes before the public catalog.
-    listed = (model.settings or {}).get("discovered_capabilities") or {}
-    outputs = listed.get("output_modalities") or _outputs(facts)
+    makes = outputs(provider, model, facts)
     tools = _flag(facts.get("tool_calls"))
     if model.answered_at is not None:
         # Every call and every test asks for text.
@@ -198,7 +196,7 @@ def uses(
     elif not _has_route(provider, model, facts):
         writes = False
     else:
-        writes = None if outputs is None else "text" in outputs
+        writes = None if makes is None else "text" in makes
     talks = False if writes is False else True if tools or model.answered_at else None
     works = False if writes is False else tools
     return {
@@ -207,7 +205,7 @@ def uses(
         FALLBACK: works,
         AUXILIARY: talks,
         VISION: _flag(facts.get("vision") if sees is None else sees),
-        IMAGE: None if outputs is None else "image" in outputs,
+        IMAGE: None if makes is None else "image" in makes,
     }
 
 
@@ -215,7 +213,16 @@ def _flag(value: Any) -> bool | None:
     return value if isinstance(value, bool) else None
 
 
-def _outputs(facts: dict[str, Any]) -> list[Any] | None:
+def outputs(
+    provider: ProviderRecord, model: ModelRecord, facts: dict[str, Any] | None = None
+) -> list[Any] | None:
+    """What a model makes: text, image, audio... None: nothing says.
+
+    What the provider's own list says goes before the public catalog."""
+    listed = ((model.settings or {}).get("discovered_capabilities") or {}).get("output_modalities")
+    if listed:
+        return listed
+    facts = effective_metadata(provider, model) if facts is None else facts
     said = facts.get("advertised_modalities")
     kinds = said.get("output") if isinstance(said, dict) else None
     return kinds if isinstance(kinds, list) and kinds else None

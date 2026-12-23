@@ -6268,6 +6268,7 @@ class EngineServer:
             "ok": result.ok,
             "detail": result.detail,
             "model": self._model_view(result.model),
+            "test": result.found,
         }
 
     # -- snapshot --------------------------------------------------------

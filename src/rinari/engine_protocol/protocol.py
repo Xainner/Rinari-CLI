@@ -639,6 +639,12 @@ CAPABILITIES: dict[str, bool] = {
     # session.resume_view.get: what a conversation goes on with after an interruption or a
     # long pause with work left, as codes and data; null when nothing was left.
     "session_resume_view_v1": True,
+    # model.test says what it found of each thing in `test` (checks: reached, signed_in,
+    # listed, answered, tools; each yes, no, unknown or not_tried, with its reason), and
+    # a model's view keeps the last one in `last_test`, with its date. A model whose
+    # answers are works (pictures, sound, video, embeddings) is never asked for one:
+    # `ok` is false there, with answered not_tried, and that is no failure.
+    "model_test_checks_v1": True,
 }
 
 

@@ -739,8 +739,9 @@ def test_what_a_model_serves_for_is_said_only_when_something_says_it(
     assert serves("mx-old") == {**dict.fromkeys(works, False), "vision": False, "image": False}
 
     # A real answer settles that it writes, whatever a catalog says.
+    assert services.models.test("mx-plain").ok
+    catalog._ask(services, _saved(services)["mx-paint"])
     for name in ("mx-plain", "mx-paint"):
-        assert services.models.test(name).ok
         assert serves(name)["chat"] is True
     # What the owner declared of its vision outranks what others say.
     services.models.set_vision("mx-both", True)

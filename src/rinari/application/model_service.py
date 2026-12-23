@@ -70,10 +70,15 @@ class RefreshResult:
 
 @dataclass(frozen=True, slots=True)
 class ModelTestResult:
+    #: The model answered. One whose answers are charged as a work is not asked.
     ok: bool
     detail: str
     model: ModelRecord
     provider: ProviderRecord
+    #: What was found of each thing, and when (`model_checks`).
+    found: dict[str, Any] = field(default_factory=dict)
+    #: Something is wrong with it, not just left untried.
+    failed: bool = False
 
 
 class ModelService:
@@ -509,50 +514,31 @@ class ModelService:
         return results
 
     def test(self, ref: str, provider_ref: str | None = None) -> ModelTestResult:
-        """A real minimal call by the model's protocol (plan 0.4.0 #94): «works ·
-        google protocol · 0.7 s», or why not. Being in the provider's list said
-        nothing about whether the model could be used."""
-        import time
-
-        from rinari.models.router import ModelRouter, _resolve_transport
-        from rinari.models.types import ChatMessage, ModelRequest, answered
+        """Whether a model works, by what it is for (`model_checks`): «works ·
+        google protocol · 0.7 s · calls tools», or why not. Being in the
+        provider's list said nothing about whether the model could be used
+        (plan 0.4.0 #94)."""
+        from rinari.application.model_checks import ModelTest
 
         record = self.resolve(ref, provider_ref)
-        provider = self._providers.get(record.provider_id)
-        router = ModelRouter(self._providers, self, http_client=self._client, check="test")
-        started = time.monotonic()
-        try:
-            response = router.invoke(
-                provider,
+        generation = self.catalog.generation(record.provider_id)
+        test = ModelTest(self, self._providers, self._client, record, self._ctx.ids.new("test"))
+        found = test.run()
+        kept = found.kept(self._now())
+        if found.asked:
+            self.catalog.note_test(
                 record.id,
-                ModelRequest(
-                    model=record.provider_model_id,
-                    messages=(ChatMessage.user("Reply with OK."),),
-                    max_tokens=32,
-                ),
+                generation,
+                kept,
+                called=found.called,
+                error=found.error,
+                gone=found.gone,
             )
-        except Exception as exc:
-            return ModelTestResult(
-                ok=False,
-                detail=str(getattr(exc, "message", exc))[:300],
-                model=self._ctx.model_repo.get(record.id) or record,
-                provider=provider,
-            )
-        if not answered(response):
-            # A reply with no text, no tokens and no reasoning is no proof the
-            # model works: an endpoint can return an empty 200.
-            return ModelTestResult(
-                ok=False,
-                detail="the model returned an empty reply (no text, no reasoning, no tokens)",
-                model=self._ctx.model_repo.get(record.id) or record,
-                provider=provider,
-            )
-        seconds = time.monotonic() - started
-        current = self.resolve(record.id)
-        protocol = _resolve_transport(provider, current)
         return ModelTestResult(
-            ok=True,
-            detail=f"works · {protocol} protocol · {seconds:.1f} s",
-            model=current,
-            provider=provider,
+            ok=found.ok,
+            detail=found.detail,
+            model=self._ctx.model_repo.get(record.id) or record,
+            provider=self._providers.get(record.provider_id),
+            found=kept,
+            failed=found.failed,
         )

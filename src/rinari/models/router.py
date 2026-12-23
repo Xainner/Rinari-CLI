@@ -353,12 +353,13 @@ class ModelRouter:
         models: ModelService,
         http_client: httpx.Client | None = None,
         *,
-        check: str = "call",
+        check: str | None = "call",
     ) -> None:
         self._providers = providers
         self._models = models
         self._client = http_client
-        #: How a call made here is kept with its model: `call` or `test`.
+        #: How a call made here is kept with its model. None: whoever asks for it
+        #: keeps what came of it, as a test does.
         self._check = check
 
     def adapter(self, provider: ProviderRecord):
@@ -722,6 +723,8 @@ class ModelRouter:
         """`call()`, and how it went kept with its model: that it answered says
         more of it than being in a list. Only what came back from the provider
         counts, by its kind and never its text."""
+        if self._check is None:
+            return call()
         catalog = self._models.catalog
         generation = catalog.generation(model.provider_id)
         try:

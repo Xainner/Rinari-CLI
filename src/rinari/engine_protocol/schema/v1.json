@@ -76,6 +76,8 @@
     "providerIdentity",
     "modelSelection",
     "modelCheck",
+    "modelTest",
+    "modelTestCheck",
     "modelChanges",
     "modelChangeCounts",
     "modelListUpdate",
@@ -5517,6 +5519,89 @@
             "null"
           ],
           "description": "The kind of the failure, never its text: a provider_error_code, NETWORK, EMPTY_RESPONSE or ERROR."
+        }
+      }
+    },
+    "modelTest": {
+      "type": "object",
+      "description": "What a test of a model found of each thing (model_test_checks_v1): `test` in the result of model.test, and `last_test` in its view, null when there was none since its provider was set up. It is what was seen, apart from what the provider announces.",
+      "required": [
+        "at",
+        "ok",
+        "purpose",
+        "checks"
+      ],
+      "properties": {
+        "at": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean",
+          "description": "The model answered. A model that makes anything but text is never asked for it, since that is charged: `ok` is false and `answered` is not_tried."
+        },
+        "purpose": {
+          "type": "string",
+          "description": "What the model makes, as far as anything says it. Only one that makes text is asked for something.",
+          "enum": [
+            "text",
+            "image",
+            "audio",
+            "video",
+            "embedding",
+            "other"
+          ]
+        },
+        "checks": {
+          "type": "object",
+          "description": "reached: its provider answered. signed_in: it took the credential. listed: its list names the model. answered: the model replied. tools: it called the tool it was offered.",
+          "required": [
+            "reached",
+            "signed_in",
+            "listed",
+            "answered",
+            "tools"
+          ],
+          "properties": {
+            "reached": {
+              "$ref": "#/$defs/modelTestCheck"
+            },
+            "signed_in": {
+              "$ref": "#/$defs/modelTestCheck"
+            },
+            "listed": {
+              "$ref": "#/$defs/modelTestCheck"
+            },
+            "answered": {
+              "$ref": "#/$defs/modelTestCheck"
+            },
+            "tools": {
+              "$ref": "#/$defs/modelTestCheck"
+            }
+          }
+        }
+      }
+    },
+    "modelTestCheck": {
+      "type": "object",
+      "description": "What came of one thing that a test looks at (model_test_checks_v1).",
+      "required": [
+        "result",
+        "reason"
+      ],
+      "properties": {
+        "result": {
+          "type": "string",
+          "enum": [
+            "yes",
+            "no",
+            "unknown",
+            "not_tried"
+          ],
+          "description": "unknown: it was asked, and nothing that came back settles it."
+        },
+        "reason": {
+          "type": "string",
+          "description": "Why. yes: responded, accepted, listed, replied, called. no: no_credential, unlisted, refused (it answers without the tool), empty (nothing came back with the tool), not_called, garbled (a call that cannot be read). unknown: not_told, public_list (anybody gets the list), partial_list, cut (it ran out of room). not_tried: not_needed, would_be_charged, documented_names (the provider gives no list), provider_off, stopped_here (nothing was sent), not_reached, not_signed_in, no_answer. Or the kind of the failure, as in modelCheck: a provider_error_code, NETWORK, EMPTY_RESPONSE, NO_LIST or ERROR."
         }
       }
     },

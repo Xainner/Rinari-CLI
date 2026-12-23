@@ -451,7 +451,7 @@ def models_test(
     ref: str = typer.Argument(...),
     provider: str = typer.Option(None, "--provider", help="Disambiguate across providers."),
 ) -> None:
-    """Validate access and catalog presence for a model."""
+    """Test a model: whether it answers, and whether it calls tools."""
     with services(ctx) as s:
         result = s.models.test(ref, provider)
         data = {
@@ -459,8 +459,9 @@ def models_test(
             "provider": result.provider.alias,
             "ok": result.ok,
             "detail": result.detail,
+            "test": result.found,
         }
-        if not result.ok:
+        if result.failed:
             err = ProviderModelError(result.detail)
             if is_json(ctx):
                 fail(ctx, "models.test", err)
@@ -469,7 +470,9 @@ def models_test(
         if is_json(ctx):
             emit_json(success_envelope("models.test", data))
             return
-        typer.echo(f"OK {result.model.alias} on {result.provider.alias}: {result.detail}")
+        # Neither: what it makes is charged, so it was not asked for any.
+        word = "OK" if result.ok else "NOT ASKED"
+        typer.echo(f"{word} {result.model.alias} on {result.provider.alias}: {result.detail}")
 
 
 @app.command("remove")

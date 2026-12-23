@@ -819,7 +819,8 @@ old they are (the rule itself is in section 18, «Which models can be chosen»):
   uses}`, `origin` (`discovered`, `manual`, `estimated`, or null for one saved
   before 0.4.6), `listed_at`, `unlisted_at`, `last_check` `{kind: "test" |
   "call", at, ok, error}` (the last one that reached the provider, null when
-  there was none) and `last_success_at`. A picker offers a model when
+  there was none), `last_test` (what the last test found of each thing, null when
+  there was none: see `models test`) and `last_success_at`. A picker offers a model when
   `selectable` is true and `selection.uses.<use>` is not false (null: nothing
   says, so a guess is the client's). `availability` stays for older clients and
   only says what the list said. `model.capabilities` carries `selectable` and
@@ -2540,12 +2541,35 @@ created/updated timestamps
 rinari models test opus
 ```
 
-Use the smallest meaningful request to validate access and expected capabilities.
-An empty reply (no text, no reasoning, no output tokens) fails the test (0.4.6):
-a model that answers nothing does not pass, nor does one whose only output is
-an empty message item. The Engine's `model.test` applies the same rule.
-The result is kept with the model, apart from what the provider's list says: one
-that answers can be chosen even when it is no longer listed.
+A model is tested by what it is for (0.4.6), from what its provider and the
+public catalog say that it makes:
+
+- One that writes gets one short request with one trivial tool on offer, so the
+  same call tells whether it answers and whether it calls tools. If that request
+  is refused, or nothing comes back, it is asked once more without the tool: when
+  that one works, the test passes and says that the model takes no tools.
+- One that makes pictures, sound, video or embeddings is never asked for one,
+  since each is charged. Its provider's list is read instead, and the test says
+  what that settles: that the provider answers, that it accepts the sign-in (only
+  when it refuses the same list without one) and that it lists the model. The
+  terminal says `NOT ASKED` and ends with 0, unless something of that failed.
+
+An empty reply (no text, no reasoning, no output tokens) fails the test: a model
+that answers nothing does not pass, nor does one whose only output is an empty
+message item. Only the model named is tested: never a whole list, and never when
+Rinari starts.
+
+The result is kept with the model and its date, apart from what the provider's
+list says: one that answers can be chosen even when it is no longer listed.
+Another key, account or address of the provider forgets it.
+
+With `--json`, `data.test` tells each thing apart, and so does the Engine
+(`model.test` answers it in `test`, and a model's view keeps the last one in
+`last_test`; `model_test_checks_v1`): `{at, ok, purpose, checks}`, where `checks`
+has `reached`, `signed_in`, `listed`, `answered` and `tools`, each one
+`{result, reason}`. `result` is `yes`, `no`, `not_tried`, or `unknown` when it
+was asked and nothing that came back settles it. `ok` still says one thing, that
+the model answered, so it is false for a model that was not asked.
 
 ---
 

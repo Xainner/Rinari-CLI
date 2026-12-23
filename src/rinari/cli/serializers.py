@@ -77,6 +77,7 @@ def model_dict(
         "listed_at": model.listed_at,
         "unlisted_at": model.unlisted_at,
         "last_check": _last_check(model),
+        "last_test": model.last_test,
         "last_success_at": model.answered_at,
         "settings": model.settings,
         "active": active,
