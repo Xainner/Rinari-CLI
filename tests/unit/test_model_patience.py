@@ -136,6 +136,26 @@ def test_a_moment_is_counted_on_the_clock_of_who_gave_it() -> None:
     assert error.retry_after == 90.0
 
 
+def test_a_wait_told_to_a_corrected_request_is_not_lost(services, lists, waits) -> None:
+    """The refusal it was corrected for would end the call at once."""
+    refused = httpx.Response(400, json={"error": {"message": "no"}})
+    lists.says = Answers(refused, _wait(20), _said("OK"))
+    assert _ask(services).content == "OK"
+    assert waits == [20.0] and len(lists.calls) == 3
+    # A server that was busy settled nothing of the correction.
+    assert openai_compatible._SYSTEM_FOLD == {}
+
+
+def test_a_search_for_the_protocol_that_is_told_to_wait_says_so(services, lists, waits) -> None:
+    refused = {"error": {"message": "mx-a does not support this protocol"}}
+    lists.says = Answers(httpx.Response(404, json=refused), _wait(20))
+    with pytest.raises(ProviderError) as failed:
+        _ask(services)
+    assert failed.value.retry_after == 20 and failed.value.details["retry_at"]
+    # The other protocols are not asked for before that.
+    assert len(lists.calls) == 2
+
+
 def test_a_wait_that_does_not_fit_ends_the_call_and_says_when(services, lists, waits) -> None:
     lists.says = _wait(600, 429)
     with pytest.raises(ProviderError) as failed:
@@ -143,6 +163,17 @@ def test_a_wait_that_does_not_fit_ends_the_call_and_says_when(services, lists, w
     assert waits == [] and len(lists.calls) == 1
     at = iso_utc(services.ctx.clock.now() + 600)
     assert failed.value.details["retry_at"] == at and at in failed.value.hint
+
+
+def test_a_wait_counts_from_the_answer_that_brought_it(services, lists, waits) -> None:
+    def slow(_asked) -> httpx.Response:
+        waits.go_by(30)
+        return _wait(600, 429)
+
+    lists.says = slow
+    with pytest.raises(ProviderError) as failed:
+        _ask(services)
+    assert failed.value.details["retry_at"] == iso_utc(services.ctx.clock.now() + 600)
 
 
 def test_a_turn_waits_as_long_as_it_is_asked_to(env, services, lists, waits) -> None:

@@ -328,13 +328,6 @@ def within_affordable_tokens(request: ModelRequest, call, *, output_started=lamb
         return call(replace(request, max_tokens=reduced))
 
 
-def _say_when(failure: ProviderError, now: float) -> None:
-    """When the provider may be asked again, for whoever shows the failure."""
-    at = iso_utc(math.ceil(now + (failure.retry_after or 0.0)))
-    failure.details["retry_at"] = at
-    failure.hint = failure.hint or f"The provider asked not to be asked again before {at}."
-
-
 def scheduled(method):
     from functools import wraps
 
@@ -598,8 +591,6 @@ class ModelRouter:
             # new ones: off means no `claude` process is started.
             enabled = getattr(self._providers, "external_runtimes_enabled", None)
             if enabled is not None and not enabled():
-                from rinari.providers.errors import ProviderError, ProviderErrorCode
-
                 raise ProviderError(
                     "Claude Subscription is turned off.",
                     code=ProviderErrorCode.AUTH,
@@ -673,9 +664,9 @@ class ModelRouter:
                     ),
                 )
             except Exception as exc:
-                if getattr(exc, "error_code", None) is ProviderErrorCode.RATE_LIMIT:
-                    # The others would get the same answer.
-                    return None
+                if getattr(exc, "retry_after", None):
+                    # It asked for a wait: the search goes on after it.
+                    raise
                 continue
             ctx = getattr(self._models, "_ctx", None)
             if ctx is not None:
@@ -705,11 +696,9 @@ class ModelRouter:
         limit each model apart, and the fallback may be another one of the same
         account. One that shares the limit finds out with its own first call.
         """
-        ctx = getattr(self._providers, "_ctx", None)
-        now = ctx.clock.now() if ctx is not None else time.time()
         catalog = getattr(self._models, "catalog", None)
         key = (
-            str(getattr(ctx, "home", "")),
+            str(getattr(getattr(self._providers, "_ctx", None), "home", "")),
             provider.id,
             # Another key, address or sign-in is another account.
             catalog.generation(provider.id) if catalog is not None else None,
@@ -717,7 +706,7 @@ class ModelRouter:
         )
         held = HOLDS.refusal(key, request.model)
         if held is not None:
-            _say_when(held, now)
+            self._say_when(held)
             raise held
         allowance = request.allowance
         if not allowance.take():
@@ -731,11 +720,18 @@ class ModelRouter:
             if getattr(exc, "retry_after", None):
                 if exc.retryable:
                     HOLDS.learn(key, exc)
-                _say_when(exc, now)
+                self._say_when(exc)
             raise
 
+    def _say_when(self, failure: ProviderError) -> None:
+        """When the provider may be asked again, for whoever shows the failure."""
+        ctx = getattr(self._providers, "_ctx", None)
+        now = ctx.clock.now() if ctx is not None else time.time()
+        at = iso_utc(math.ceil(now + (failure.retry_after or 0.0)))
+        failure.details["retry_at"] = at
+        failure.hint = failure.hint or f"The provider asked not to be asked again before {at}."
+
     def _authenticated_call(self, provider, call, *, output_started=lambda: False):
-        from rinari.providers.errors import ProviderError, ProviderErrorCode
         from rinari.shared.errors import NetworkError, ProviderModelError
 
         secret = self._providers.secret_for_call(provider)

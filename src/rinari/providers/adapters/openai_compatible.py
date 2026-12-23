@@ -207,7 +207,9 @@ class OpenAICompatibleAdapter(ProviderAdapter):
                     exc = again
             try:
                 response = self._chat_once(request, secret, url, tool_aliases, fold_system=True)
-            except ProviderModelError:
+            except ProviderModelError as folded:
+                if _busy(folded):
+                    raise
                 _SYSTEM_FOLD[key] = False
                 raise exc from None
             _SYSTEM_FOLD[key] = True
@@ -322,7 +324,9 @@ class OpenAICompatibleAdapter(ProviderAdapter):
                 response = self._chat_stream(
                     request, secret, url, on_delta, tool_aliases, fold_system=True
                 )
-            except ProviderModelError:
+            except ProviderModelError as folded:
+                if _busy(folded):
+                    raise
                 _SYSTEM_FOLD[key] = False
                 raise exc from None
             _SYSTEM_FOLD[key] = True
@@ -673,6 +677,14 @@ def _may_refuse_system(error: ProviderModelError, request: ModelRequest, key) ->
     from rinari.models.router import rejects_reasoning_control
 
     return not (request.reasoning_effort and rejects_reasoning_control(error))
+
+
+def _busy(error: ProviderModelError) -> bool:
+    """Whether the folded request failed for something else: that failure is the
+    one to tell, with the wait it may bring, and nothing is settled of the fold."""
+    if getattr(error, "retry_after", None):
+        return True
+    return bool(getattr(error, "retryable", False)) and not _passing_error(error)
 
 
 def _passing_error(error: ProviderModelError) -> bool:
