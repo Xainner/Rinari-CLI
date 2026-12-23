@@ -1690,8 +1690,11 @@ server is off or waits for a sign-in comes back from `capability.search` with
 `available: false`, its `reason` and what only the owner can do in `requires`
 (`permission`, `reconnect`, `turn_on`), and without its call;
 `capability.activate` gives it in `unavailable`, and the turn note's index
-names it apart from the tools that can be called. The call itself is judged
-when it runs, as before.
+names it apart from the tools that can be called. The search says the same of
+Rinari's own tools that the conversation's mode refuses (a read-only one, a turn
+another agent's message started) and of a skill that is off, lacks what it
+declares or requires such a tool; its `guidance` tells to use only what runs. The
+call itself is judged when it runs, as before.
 - `mcp.tools.list {name, scope?}` → `{server {name, scope, status, catalog,
   default, tools[]}}` from the server's last `tools/list` (nothing connects). Each
   tool: `{name, tool, title, description, listed, annotations {server, owner,

@@ -2122,8 +2122,15 @@ remote operation keeps `ssh.inspect` core, since it is its only tool.
   - The best match is what the guidance names first, tool or skill. A service the
     owner chose goes before both when it matches two words of the query that say
     something and nothing else names a word it lacks (review 2026-12, A5).
+  - What cannot run here never leads: it lacks its service, the owner blocked it,
+    its connector is off, the conversation's mode refuses it, or it is a skill that
+    is off, lacks what it declares or requires one of those. It stays in the rows
+    with its `reason`. When it answers better than anything that runs, the guidance
+    says what stops it, and names the closest that runs unless only the owner can
+    change it.
   - The answer is as long as the request needs. Nothing but exact names, or a best
-    match that nothing rivals (the next one scores under 0.6 of it): one full card
+    match that answers most of the request and that nothing rivals (the next one
+    scores under 0.6 of it): one full card
     (schema and exact `tool.call`), and one line with the names of what matches
     less. Otherwise short rows (name, first sentence, `in_list`, and what a call
     would meet only when there is something to say), with full cards for up to

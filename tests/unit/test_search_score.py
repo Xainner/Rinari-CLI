@@ -168,3 +168,42 @@ def test_a_request_in_another_language_is_told_to_search_in_english(services) ->
     data = listed.handler({"query": "zzz kipalor"}, ctx).data
     assert data["skills"] == [] and "search again in English" in data["note"]
     assert "note" not in listed.handler({}, ctx).data
+
+
+def test_a_skill_that_is_off_is_found_and_not_suggested(services, monkeypatch) -> None:
+    monkeypatch.setattr("rinari.tools.availability.shutil.which", lambda name, **_: name)
+    required = {n for row in services.skills.searchable() for n in row["required_tools"]}
+    registry = _registry(*(_tool(name) for name in sorted(required)))
+
+    def search(query: str) -> dict:
+        return _search(registry, query, services.skills.searchable())
+
+    query = "review the changes for bugs"
+    assert "activate 'code-review'" in search(query)["guidance"]
+    services.skills.set_enabled("code-review", False)
+    data = search(query)
+    row = next(row for row in data["skills"] if row["name"] == "code-review")
+    assert row["available"] is False and "how_to_use" not in row
+    assert "turn it on in Settings → Skills" in row["reason"]
+    assert "'code-review', cannot be used here" in data["guidance"]
+    assert "activate 'code-review'" not in data["guidance"]
+    # Nothing else lists it: neither the prompt nor `skills.list`.
+    assert "code-review" not in {row["name"] for row in services.skills.summaries()}
+    assert "code-review" not in {row["name"] for row in services.skills.search(query)}
+
+
+def test_a_skill_this_machine_cannot_run_is_not_suggested() -> None:
+    skills = [
+        {
+            "name": "sound",
+            "description": "Edit a sound file.",
+            "available": False,
+            "missing": [{"kind": "bin", "name": "soundtool"}],
+        },
+        {"name": "words", "description": "Edit a text file.", "available": True},
+    ]
+    data = _search(ToolRegistry(), "edit a sound file", skills)
+    stopped = next(row for row in data["skills"] if row["name"] == "sound")
+    assert "soundtool is not on this environment's PATH" in stopped["reason"]
+    assert "the skill 'sound', cannot be used here" in data["guidance"]
+    assert "activate 'sound'" not in data["guidance"]

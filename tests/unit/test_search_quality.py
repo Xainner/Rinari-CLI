@@ -761,15 +761,21 @@ def suggested(data: dict) -> str | None:
                 places[name] = min(places.get(name, found.start()), found.start())
     if places:
         return min(places, key=places.get)
-    if "cannot be called here" in said or "needs its MCP server" in said:
+    if re.search(r"cannot be (called|used)|needs its MCP server", said):
         return None
     return next(iter(_shown(data)), None)
 
 
 def _among_three(data: dict, right: set[str]) -> bool:
-    first = [row["name"] for row in data["results"]][:3]
-    first += [f"skill:{row['name']}" for row in data["skills"]][:3]
-    return bool(right & {suggested(data), *first})
+    """Among the first three tools or skills it shows, the ones it only names too."""
+    named = re.search(r"Also match, less: ([^:]*)\. More", data["guidance"])
+    named = named[1].split(", ") if named else []
+    tools = [row["name"] for row in data["results"]]
+    skills = [f"skill:{row['name']}" for row in data["skills"]]
+    known = {name.removeprefix("skill:") for name in right if name.startswith("skill:")}
+    tools += [name for name in named if name not in known]
+    skills += [f"skill:{name}" for name in named if name in known]
+    return bool(right & {suggested(data), *tools[:3], *skills[:3]})
 
 
 def _calls_to_act(data: dict, right: set[str]) -> int:
@@ -824,12 +830,12 @@ HALVES = {"tune": TASKS[::2], "held": TASKS[1::2]}
 # something that cannot run suggested, the mean bytes of an answer, and how many
 # more calls it takes on average before the right one can be used.
 REACHED = {
-    ("tune", "en"): (0.91, 0.97, 1, 1_100, 0.03),
-    ("tune", "es"): (0.40, 0.54, 1, 2_000, 0.75),
-    ("tune", "de"): (0.34, 0.46, 1, 1_750, 0.95),
-    ("held", "en"): (0.80, 0.94, 2, 1_550, 0.09),
-    ("held", "es"): (0.46, 0.60, 3, 2_250, 0.66),
-    ("held", "de"): (0.31, 0.51, 2, 1_750, 0.95),
+    ("tune", "en"): (0.94, 1.00, 0, 1_050, 0.03),
+    ("tune", "es"): (0.43, 0.54, 0, 1_950, 0.75),
+    ("tune", "de"): (0.34, 0.46, 0, 1_700, 0.95),
+    ("held", "en"): (0.83, 0.91, 0, 1_600, 0.12),
+    ("held", "es"): (0.49, 0.60, 0, 2_150, 0.63),
+    ("held", "de"): (0.37, 0.51, 0, 1_700, 0.95),
 }
 # The same for the exact name of a tool, over every registered one.
 EXACT_BYTES = 950
@@ -911,11 +917,9 @@ def test_an_ambiguous_request_brings_short_rows_and_a_card_for_the_nearest(world
     assert len(many["results"]) > len(cards) >= 1 and len(cards) <= 3
     assert "gives it when you search its exact name" in many["guidance"]
     short = [row for row in many["results"] if "how_to_call" not in row]
-    # What a call would meet is said when it says something.
-    for row in short:
-        extra = {"available", "reason", "requires"} if "asked before" in str(row) else set()
-        assert set(row) == {"name", "description", "in_list"} | extra, row
-    assert max(len(json.dumps(row).encode()) for row in short if len(row) == 3) < 260
+    # What a call would meet is said when it may not run, and in the full card.
+    assert all(set(row) == {"name", "description", "in_list"} for row in short), short
+    assert max(len(json.dumps(row).encode()) for row in short) < 260
 
 
 def test_the_cards_of_an_answer_have_a_size(world) -> None:
@@ -935,3 +939,60 @@ def test_the_cards_of_an_answer_have_a_size(world) -> None:
     )
     data = world.search("quark")
     assert len(data["results"]) == 3 and _with_card(data) == ["zeta.quark_one"]
+
+
+# ---------------------------------------------------------------------------
+# What cannot run here is found, with what stops it, and never suggested.
+# ---------------------------------------------------------------------------
+
+
+def _row(data: dict, name: str) -> dict:
+    rows = [*data["results"], *({**r, "name": f"skill:{r['name']}"} for r in data["skills"])]
+    return next(row for row in rows if row["name"] == name)
+
+
+@pytest.mark.parametrize(("query", "answer"), STOPPED)
+def test_what_cannot_run_is_found_and_never_suggested(world, query, answer) -> None:
+    data, name = world.search(query), full_name(answer)
+    row = _row(data, name)
+    assert row["available"] is False and row["reason"]
+    assert "how_to_call" not in row and "how_to_use" not in row
+    # The guidance names it with what stops it, and something else, if anything,
+    # as what to use.
+    assert "cannot be" in data["guidance"] and row["reason"] in data["guidance"]
+    assert suggested(data) not in cannot_run(world)
+
+
+def test_what_the_owner_blocked_is_for_the_owner_not_for_another_tool(world) -> None:
+    data = world.search("delete a customer")
+    assert suggested(data) is None and not _with_card(data)
+    assert "only they can allow it there" in data["guidance"]
+
+
+def test_a_read_only_conversation_is_offered_only_what_reads(world) -> None:
+    """The tools were judged by what they need, not by the conversation's mode:
+    «write a file» said fs.write, and the skill that edits code said activate me."""
+    asked = {"write a file": "fs.write", "refactor a module": "skill:refactor"}
+    for query, name in asked.items():
+        assert suggested(world.search(query)) == name
+    world.ctx = replace(world.ctx, profile=PermissionProfile.READ_ONLY)
+    for query, name in asked.items():
+        data = world.search(query)
+        assert suggested(data) != name
+        assert _row(data, name)["available"] is False
+        assert "The owner can change the permissions" in _row(data, name)["reason"]
+    assert suggested(world.search("read a file")) == "fs.read"
+    # A connector says it as before, and activating says the same as searching.
+    assert suggested(world.search("create an invoice for a customer")) is None
+    activate = world.registry.get("capability.activate").handler
+    refused = activate({"names": ["browser.open"]}, world.ctx)
+    assert not refused.ok and "read-only" in refused.error.message
+
+
+def test_a_turn_another_agent_started_is_offered_only_what_reads(world) -> None:
+    assert suggested(world.search("agent.spawn")) == "agent.spawn"
+    world.ctx = replace(world.ctx, origin_kind="peer")
+    data = world.search("agent.spawn")
+    assert suggested(data) is None
+    assert "another agent's message" in _row(data, "agent.spawn")["reason"]
+    assert suggested(world.search("fs.read")) == "fs.read"

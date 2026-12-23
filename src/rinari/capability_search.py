@@ -107,8 +107,9 @@ def brief(text: str, limit: int = BRIEF_CHARS) -> str:
 # Marks, inside search_capabilities' rows, the chosen service that fits the query.
 _PREFERRED = "_owner_choice"
 # How well a row matches, before what is preferred among tools: what compares with
-# a skill's.
+# a skill's. And how much of the query it answers.
 _MATCH = "_match"
+_SHARE = "_share"
 
 # How a query writes a name: a word with a separator or an inner capital.
 _WRITTEN = re.compile(r"[^\s,;+`'\"()\[\]{}<>]+")
@@ -235,15 +236,20 @@ def _find(
             "side_effects": tool.side_effects,
             "score": round(max(score, 0.001), 3),
             _MATCH: match.score,
+            _SHARE: ranking.share(match.found),
         }
         server = (tool.manifest or {}).get("server")
         if server and row["source"] == SOURCE_MCP:
             row["server"] = str(server)
         if preferred:
-            row[_PREFERRED] = True
+            row[_PREFERRED] = str(tool.manifest["configured_service"])
         rows.append(row)
     found = [
-        {**procedures[match.key], _MATCH: match.score}
+        {
+            **procedures[match.key],
+            _MATCH: match.score,
+            _SHARE: ranking.share(match.found),
+        }
         for match in ranking.matches
         if match.key in procedures
     ]
@@ -260,7 +266,7 @@ def search_capabilities(
     extra = extra_sources() if extra_sources is not None else ()
     rows = _find(registry, query, extra=extra).tools[: max(1, limit)]
     for row in rows:
-        row.pop(_MATCH)
+        del row[_MATCH], row[_SHARE]
     return rows
 
 
@@ -280,9 +286,11 @@ def _fits_the_query(match: Match, ranking: Ranking, declared: set[str]) -> bool:
 # A match is worth a line when it answers this much of what the best one does...
 _NEAR = 0.15
 # ...and is a real alternative to it when it answers this much. Under it, what is
-# next lacks a word that says something, or has it only in its text: the request
-# is unequivocal, and one full card is all it takes to act.
+# next lacks a word that says something, or has it only in its text. With no
+# alternative to a best match that answers most of the request, the request is
+# unequivocal: one full card is all it takes to act.
 _RIVAL = 0.6
+_MOST = 0.5
 # Skills an answer shows, at most, and names it gives of what matches less.
 _SKILLS_IN_SEARCH = 3
 _OTHERS_NAMED = 3
@@ -301,61 +309,150 @@ def _outside_list(ctx, registry: ToolRegistry, name: str) -> bool:
     return not exposure.in_list(name, registry)
 
 
-class _Cards:
-    """The rows of an answer, each as short as it can be read, and the full ones."""
+# What only the owner can change: with it in the way, the thing to do is to tell
+# them, not to look for the closest thing that runs.
+_OWNERS = frozenset({"permission", "reconnect", "turn_on"})
+
+
+class _Here:
+    """Whether what a search finds can run in this conversation now, and what stops
+    it: a service it lacks, the owner's Block, its connector, its mode."""
 
     def __init__(self, ctx, registry: ToolRegistry) -> None:
+        from rinari.mcp.reach import Reach
         from rinari.tools.availability import Availability
 
         self._ctx = ctx
         self._registry = registry
         self._look = Availability(ctx)
+        self._reach = Reach(ctx)
         self._states: dict[str, tuple[dict, bool]] = {}
 
     def state(self, name: str) -> tuple[dict, bool]:
-        """Whether a match can run now, what would solve it when it cannot, and
-        whether that says anything: most of them just run."""
+        """`{available, reason, requires}` of a tool, and whether it says anything:
+        most of them just run."""
         if name not in self._states:
             from rinari.tools.availability import availability
 
             tool = self._registry.get(name)
             met = self._look.met(tool) if tool is not None else None
             state = met or availability(name, self._ctx)
+            if tool is not None and met is None and state["available"] is not False:
+                refused = None if _own_server(tool) else self._reach.forbids(tool)
+                if refused is not None:
+                    met = {
+                        "available": False,
+                        "reason": refused.reason,
+                        "requires": ["permission"],
+                    }
+                    state = met
             self._states[name] = state, met is not None or state["available"] is False
         return self._states[name]
 
     def runs(self, name: str) -> bool:
         return self.state(name)[0]["available"] is not False
 
-    def row(self, item: dict, *, full: bool = False) -> dict:
-        """What it is and whether it is in the list. What a call would meet is said
-        when there is something to say; the full card says it always."""
-        name = item["name"]
-        state, says = self.state(name)
-        row = {
-            "name": name,
-            "description": brief(item["description"]),
-            "in_list": not self.outside(name),
-        }
-        if full or says:
-            row |= {key: state[key] for key in ("available", "reason", "requires")}
-        if full and "server" in item:
-            row["server"] = item["server"]
-        return row
+    def stops(self, skill: dict) -> tuple[str, bool] | None:
+        """Why a skill cannot be followed here, and whether only the owner can change
+        it, or None: it is off, this machine lacks what it declares, or a tool it
+        requires cannot run."""
+        if skill.get("off"):
+            return str(skill["off"]), True
+        if skill.get("available") is False:
+            from rinari.skills.requirements import describe_missing
+
+            missing = describe_missing(list(skill.get("missing") or ()))
+            return (
+                f"It cannot run in this environment: {missing or 'it lacks what it needs'}.",
+                False,
+            )
+        for name in skill.get("required_tools") or ():
+            if self._registry.get(name) is None:
+                from rinari.tools.availability import absent_reason
+
+                reason, owners = absent_reason(name, self._ctx, self._registry), False
+            else:
+                state = self.state(name)[0]
+                reason = state["reason"] if state["available"] is False else None
+                owners = bool(_OWNERS & set(state["requires"]))
+            if reason:
+                return f"It needs {name}: {reason}", owners
+        return None
+
+    def barred(self, item: dict, skill: bool) -> tuple[str, bool]:
+        """What is said of the best match when it cannot run here, and whether only
+        the owner can change it.
+
+        It stays findable, so the model tells the owner what stops it instead of
+        looking for another way around."""
+        if skill:
+            reason, owners = self.stops(item) or ("", False)
+            said = f"The best match, the skill {item['name']!r}, cannot be used here. {reason}"
+            return said, owners
+        state = self.state(item["name"])[0]
+        if "reconnect" in state["requires"]:
+            return (
+                f"The best match, {item['name']}, cannot be called until its MCP server is "
+                "reconnected: tell the owner to reconnect it in Settings → Connectors instead "
+                "of trying another way."
+            ), True
+        return (
+            f"The best match, {item['name']}, cannot be called here. {state['reason']}",
+            bool(_OWNERS & set(state["requires"])),
+        )
 
     def outside(self, name: str) -> bool:
         return self._registry.get(name) is not None and _outside_list(
             self._ctx, self._registry, name
         )
 
-    def add_call(self, row: dict) -> None:
-        """Its schema and its exact call, which the model has read from now on."""
+    def add_call(self, row: dict) -> int:
+        """Its schema and its exact call, which the model has read from now on, and
+        how long they are."""
+        from json import dumps
+
         from rinari.mcp.versions import shown
         from rinari.tools.door import how_to_call
 
         tool = self._registry.get(row["name"])
         row["how_to_call"] = how_to_call(tool)
         shown(self._ctx, tool)
+        return len(dumps(row["how_to_call"], ensure_ascii=False))
+
+
+def _own_server(tool: ToolDefinition) -> bool:
+    """Whether a connector serves it: `mcp.reach` judges those."""
+    return (tool.manifest or {}).get("source") == SOURCE_MCP
+
+
+def _tool_row(item: dict, here: _Here, *, full: bool = False) -> dict:
+    """What it is and whether it is in the list. A short row says what a call would
+    meet only when it may not run; the full card says it always."""
+    name = item["name"]
+    state = here.state(name)[0]
+    row = {
+        "name": name,
+        "description": brief(item["description"]),
+        "in_list": not here.outside(name),
+    }
+    if full or state["available"] is False or (state["available"] is None and here.state(name)[1]):
+        row |= {key: state[key] for key in ("available", "reason", "requires")}
+    if full and "server" in item:
+        row["server"] = item["server"]
+    return row
+
+
+def _skill_row(skill: dict, here: _Here) -> dict:
+    name = str(skill.get("name") or "")
+    row = {
+        "name": name,
+        "description": brief(str(skill.get("description") or "")),
+        "active": bool(skill.get("active")),
+    }
+    stopped = here.stops(skill)
+    if stopped is not None:
+        return row | {"available": False, "reason": stopped[0]}
+    return row | {"how_to_use": f"skills.activate with name={name!r}"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -364,95 +461,149 @@ class _Answer:
 
     tools: list[dict]
     skills: list[dict]
+    #: What to use first, always something that runs here, and whether it is a skill.
+    lead: dict | None
+    by_skill: bool = False
+    #: What answers better and cannot run here, as it is said, with what stops it.
+    barred: str = ""
     #: Names that match less, when one match is all it takes.
-    others: list[str]
+    others: tuple[str, ...] = ()
 
 
-def _answer(found: _Found, cards: _Cards, limit: int) -> _Answer:
+def _answer(found: _Found, here: _Here, limit: int) -> _Answer:
     """One full card for a request that asks for one thing, short ones for the rest.
 
-    Unequivocal is a query made only of names, or one whose best match nothing
-    rivals. Before, every search came with three schemas and ten long rows: an
-    exact name cost 5,600 characters."""
-    from json import dumps
+    Unequivocal is a query made only of names, or one whose best match answers most
+    of it and has no rival. Before, every search came with three schemas and ten
+    long rows: an exact name cost 5,600 characters.
 
+    What cannot run here is shown with what stops it, and never leads."""
     if found.only_named:
         named = [item for item in found.tools if item["name"] in found.only_named][:limit]
-        rows = [cards.row(item, full=True) for item in named]
+        rows = [_tool_row(item, here, full=True) for item in named]
         for row in rows:
-            if cards.outside(row["name"]) and cards.runs(row["name"]):
-                cards.add_call(row)
-        return _Answer(rows, [], [])
+            if row["available"] is not False and not row["in_list"]:
+                here.add_call(row)
+        lead = next((item for item in named if here.runs(item["name"])), None)
+        return _Answer(rows, [], lead, barred="" if lead else here.barred(named[0], False)[0])
     everything = limit > _PAGE
-    able = [item for item in found.tools[: max(limit, _PAGE) * 2] if cards.runs(item["name"])]
-    best = max((item[_MATCH] for item in [*able[:1], *found.skills[:1]]), default=0.0)
-    if not best:  # nothing that can run: what matches, and what stops it
-        best = max((item[_MATCH] for item in found.tools[:1]), default=0.0)
-    rivals = [item for item in [*able, *found.skills] if item[_MATCH] >= best * _RIVAL]
-    alone = len(rivals) == 1 and not everything and not in_english(found.ranking)
+    tools = found.tools[: max(limit, _PAGE) * 2]
+    skills = found.skills[:_PAGE]
+    runs = [item for item in tools if here.runs(item["name"])]
+    usable = [item for item in skills if here.stops(item) is None]
+    lead, by_skill = (runs[0] if runs else None), False
+    # A skill leads only when it answers better than every tool that runs: a word
+    # in common made one go first in half of the searches. And never before the
+    # service the owner chose.
+    typed = max((item[_MATCH] for item in runs), default=0.0)
+    if usable and usable[0][_MATCH] > typed and not (lead and lead.get(_PREFERRED)):
+        lead, by_skill = usable[0], True
+    best = lead[_MATCH] if lead else 0.0
+    barred, owners = "", False
+    better = [(item, False) for item in tools if item not in runs]
+    better += [(item, True) for item in skills if item not in usable]
+    top, skill = max(better, key=lambda pair: pair[0][_MATCH], default=({_MATCH: 0.0}, False))
+    if best < top[_MATCH] * _RIVAL:
+        # Nothing that runs answers nearly as well. When only the owner can change
+        # it, that is what to tell them, not the closest thing that runs.
+        barred, owners = here.barred(top, skill)
+        if owners or best < top[_MATCH] * _NEAR:
+            lead, best = None, top[_MATCH]
+    rivals = [item for item in [*runs, *usable] if item[_MATCH] >= best * _RIVAL]
+    alone = len(rivals) == 1 and not everything and lead is not None and lead[_SHARE] >= _MOST
     floor = 0.0 if everything else best * (_RIVAL if alone else _NEAR)
-    tools = [item for item in found.tools if item[_MATCH] >= floor][:limit]
-    skills = [item for item in found.skills if item[_MATCH] >= floor][:_SKILLS_IN_SEARCH]
-    less = [
-        item
-        for item in sorted([*able, *found.skills], key=lambda item: -item[_MATCH])
-        if best * _NEAR <= item[_MATCH] < floor
-    ]
+
+    def shown(item: dict, able: list[dict]) -> bool:
+        # What cannot run is worth its line only when it is as good as what leads.
+        return item[_MATCH] >= (floor if everything or item in able else best * _RIVAL)
+
+    listed = [item for item in tools if shown(item, runs)][:limit]
+    if lead is not None and not by_skill and lead not in listed:
+        listed = [*listed[: limit - 1], lead]
     rows = []
     room, given = _CARDS_CHARS, 0
-    for item in tools:
-        rival = item[_MATCH] >= best * _RIVAL and cards.runs(item["name"])
-        full = rival and given < _CARDS_IN_SEARCH and (room > 0 or not given)
-        row = cards.row(item, full=full)
-        if full and cards.outside(item["name"]):
-            cards.add_call(row)
-            room -= len(dumps(row["how_to_call"], ensure_ascii=False))
+    for item in listed:
+        # With something better that cannot run, only the closest that does.
+        most = 1 if barred else _CARDS_IN_SEARCH
+        full = lead is not None and item in rivals and given < most
+        full = full and (room > 0 or not given)
+        row = _tool_row(item, here, full=full)
+        if full and not row["in_list"]:
+            room -= here.add_call(row)
             given += 1
         rows.append(row)
+    less = sorted(
+        (item for item in [*runs, *usable] if best * _NEAR <= item[_MATCH] < floor),
+        key=lambda item: -item[_MATCH],
+    )
     return _Answer(
         rows,
-        [_skill_row(item) for item in skills],
-        [item["name"] for item in less[:_OTHERS_NAMED]],
+        [_skill_row(item, here) for item in skills if shown(item, usable)][:_SKILLS_IN_SEARCH],
+        lead,
+        by_skill,
+        barred,
+        tuple(item["name"] for item in less[:_OTHERS_NAMED]),
     )
 
 
-def _unavailable_best(results: list[dict]) -> str | None:
-    """What to do when the best match is a connector's tool that cannot run now.
+def _next_step(row: dict, match: str) -> str:
+    """Which tool to use first, and how."""
+    said = f"{match}: {row['name']}"
+    if row["in_list"]:
+        return f"{said}, in your list: call it directly."
+    return f"{said}. Run it through tool.call as its how_to_call shows."
 
-    It stays findable, so the model tells the owner what stops it instead of
-    looking for another way around."""
-    best = results[0] if results else {}
-    if not best.get("name", "").startswith("mcp.") or best.get("available") is not False:
-        return None
-    if "reconnect" in best.get("requires", ()):
-        return (
-            f"The best match, {best['name']}, needs its MCP server reconnected: tell the owner "
-            "to reconnect it in Settings → Connectors instead of trying another way."
+
+def _guidance(found: _Found, answer: _Answer) -> str:
+    """What to do next. It names to use only what runs here; what answers better
+    and cannot run comes with what stops it, so the owner hears it."""
+    # Most of the query in no name or description: nothing here covers it, and the
+    # first of what shares a word is only the closest.
+    foreign = in_english(found.ranking)
+    lead, said = answer.lead, [foreign, answer.barred]
+    if lead is None:
+        if not answer.barred:
+            said = [
+                f"No registered capability matched. {IN_ENGLISH}",
+                "Else check the integration configuration; do not repeat the same search.",
+            ]
+    elif answer.by_skill:
+        skill = repr(lead["name"])
+        said.append(
+            f"Closest match: the skill {skill}, activated with skills.activate."
+            if foreign
+            else f"A skill covers this: activate {skill} with skills.activate and follow its "
+            "procedure before improvising with tools."
         )
-    return f"The best match, {best['name']}, cannot be called here. {best['reason']}"
-
-
-def _next_step(results: list[dict], match: str) -> str:
-    """Which tool to use and how: the first one, and where the rest have their call."""
-    first = results[0]
-    said = f"{match} match: {first['name']}"
-    if first["in_list"]:
-        said += ", in your list: call it directly."
+    elif lead.get(_PREFERRED) and not found.only_named:
+        # The chosen service is named only when it fits the query (A5): one stray
+        # word used to make every search say «use the image service».
+        said.append(
+            f"The owner chose a service for this: use {lead['name']} ({lead[_PREFERRED]}). "
+            "Use a skill or an MCP server for it only if the owner names one."
+        )
     else:
-        said += ". Run it through tool.call as its how_to_call shows."
-    if any(not row["in_list"] and "how_to_call" not in row for row in results[1:]):
-        said += " One without a how_to_call gives it when you search its exact name."
-    return said
-
-
-def _skill_row(row: dict) -> dict:
-    name = str(row.get("name") or "")
-    return {
-        "name": name,
-        "description": brief(str(row.get("description") or "")),
-        "active": bool(row.get("active")),
-        "how_to_use": f"skills.activate with name={name!r}",
-    }
+        row = next(row for row in answer.tools if row["name"] == lead["name"])
+        said.append(
+            _next_step(
+                row,
+                "Closest that runs here"
+                if answer.barred
+                else "Closest match"
+                if foreign
+                else "Best match",
+            )
+        )
+    if lead is not None and any(
+        not row["in_list"] and "how_to_call" not in row and row.get("available") is not False
+        for row in answer.tools
+    ):
+        said.append("One without a how_to_call gives it when you search its exact name.")
+    if answer.others:
+        said.append(f"Also match, less: {', '.join(answer.others)}. More with limit {_PAGE * 2}.")
+    if found.only_named:
+        said.append("Say what you need in words to see others.")
+    return " ".join(filter(None, said))
 
 
 def capability_search_tool(registry: ToolRegistry, skills=None) -> ToolDefinition:
@@ -483,45 +634,7 @@ def capability_search_tool(registry: ToolRegistry, skills=None) -> ToolDefinitio
             with contextlib.suppress(Exception):
                 listed = list(skills())
         found = _find(registry, query, skills=listed)
-        answer = _answer(found, _Cards(ctx, registry), limit)
-        results, skill_matches = answer.tools, answer.skills
-        # The chosen service is named only when it fits the query (A5): one
-        # stray word used to make every search say «use the image service».
-        configured = next((item for item in found.tools if item.get(_PREFERRED)), None)
-        best_tool = max((item[_MATCH] for item in found.tools), default=0.0)
-        best_skill = max((item[_MATCH] for item in found.skills), default=0.0)
-        # Most of the query in no name or description: nothing here covers it, and
-        # the first of what shares a word is only the closest.
-        foreign = in_english(found.ranking)
-        if configured is not None and not found.only_named:
-            service = registry.get(configured["name"]).manifest["configured_service"]
-            guidance = (
-                f"The owner chose a service for this: use {configured['name']} ({service}). "
-                "Use a skill or an MCP server for it only if the owner names one."
-            )
-        elif skill_matches and best_skill > best_tool:
-            # Only when it answers better than the tools: a word in common made a
-            # skill go first in half of the searches.
-            skill = repr(skill_matches[0]["name"])
-            guidance = (
-                f"Closest match: the skill {skill}, activated with skills.activate."
-                if foreign
-                else f"A skill covers this: activate {skill} with skills.activate and follow "
-                "its procedure before improvising with tools."
-            )
-        elif (stopped := _unavailable_best(results)) is not None:
-            guidance = stopped
-        elif results:
-            guidance = _next_step(results, "Closest" if foreign else "Best")
-            if found.only_named:
-                guidance += " Say what you need in words to see others."
-        else:
-            guidance = "Else check the integration configuration; do not repeat the same search."
-            foreign = f"No registered capability matched. {IN_ENGLISH}"
-        if answer.others:
-            guidance += (
-                f" Also match, less: {', '.join(answer.others)}. More with limit {_PAGE * 2}."
-            )
+        answer = _answer(found, _Here(ctx, registry), limit)
         from rinari.mcp.reach import turned_off
 
         said = [word for word in words(query) if word not in found.ranking.common]
@@ -529,14 +642,14 @@ def capability_search_tool(registry: ToolRegistry, skills=None) -> ToolDefinitio
         def asked_for(name: str) -> bool:
             return any(alike(word, part) for word in said for part in words(name))
 
-        guidance = " ".join(filter(None, [foreign, guidance, *turned_off(registry, asked_for)]))
+        guidance = " ".join([_guidance(found, answer), *turned_off(registry, asked_for)])
         return ToolResult(
             ok=True,
             data={
                 "query": query,
-                "skills": skill_matches,
-                "results": results,
-                "matched": bool(results or skill_matches),
+                "skills": answer.skills,
+                "results": answer.tools,
+                "matched": bool(answer.tools or answer.skills),
                 **(
                     {"diagnostics": list(registry.diagnostics)[:_DIAGNOSTICS_IN_SEARCH]}
                     if registry.diagnostics
@@ -616,7 +729,7 @@ def capability_activation_tools(registry: ToolRegistry) -> list[ToolDefinition]:
                 error=ToolErrorInfo(ToolErrorCode.INVALID_ARGUMENT, "names is required"),
                 origin="capability",
             )
-        from rinari.tools.availability import Availability, absent_reason
+        from rinari.tools.availability import absent_reason
 
         keep_current(registry, ctx)
         tools = {n: registry.get(n) for n in names}
@@ -630,14 +743,13 @@ def capability_activation_tools(registry: ToolRegistry) -> list[ToolDefinition]:
                 unavailable[name] = reason
         unknown = [n for n in missing if n not in unavailable]
         # One it has and no call would run now says it as the search does.
-        look = Availability(ctx)
+        here = _Here(ctx, registry)
         known = []
         for name, tool in tools.items():
             if tool is None:
                 continue
-            found = look.of(tool)
-            if found["available"] is False:
-                unavailable[name] = found["reason"]
+            if not here.runs(name):
+                unavailable[name] = here.state(name)[0]["reason"]
             else:
                 known.append(name)
         not_here = "; ".join(f"{name}: {reason}" for name, reason in unavailable.items())
@@ -666,7 +778,7 @@ def capability_activation_tools(registry: ToolRegistry) -> list[ToolDefinition]:
             # What its call meets first (the owner is asked, its server connects).
             {
                 **how_to_call(tools[n]),
-                **({"note": met["reason"]} if (met := look.met(tools[n])) else {}),
+                **({"note": here.state(n)[0]["reason"]} if here.state(n)[1] else {}),
             }
             for n in known
             if n not in in_list

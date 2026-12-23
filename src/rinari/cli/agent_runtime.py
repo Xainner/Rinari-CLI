@@ -2352,7 +2352,7 @@ def _build_tools(
         from rinari.capability_search import capability_activation_tools, capability_search_tool
 
         def _skills_for_search():
-            return services.skills.summaries(root, session=services.sessions.show(record.id))
+            return services.skills.searchable(root, session=services.sessions.show(record.id))
 
         registry.register(capability_search_tool(registry, skills=_skills_for_search))
         registry.register_all(capability_activation_tools(registry))
