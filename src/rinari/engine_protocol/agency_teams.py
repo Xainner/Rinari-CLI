@@ -47,7 +47,7 @@ from rinari.engine_protocol.errors import (
     EngineProtocolError,
 )
 from rinari.engine_protocol.messages import event
-from rinari.policy.engine import normalize_profile
+from rinari.policy.engine import PermissionProfile, normalize_profile
 from rinari.shared.errors import NotFoundError
 
 if TYPE_CHECKING:
@@ -408,7 +408,10 @@ class AgencyTeams:
         chief = team.get("chief_agent_id")
         post = self._repo.post(team["id"], chief) if chief else None
         agent = self._services.ctx.agency_repo.get(chief) if chief else None
-        if post is None or agent is None or agent["permission_profile"] != "read-only":
+        if post is None or agent is None:
+            return
+        # By what the stored name means: a former one (`safe`) only reads too.
+        if normalize_profile(agent["permission_profile"]) is not PermissionProfile.READ_ONLY:
             return
         self._server._session_permission_set(
             {"ref": post["session_id"], "permission_profile": "workspace"}
