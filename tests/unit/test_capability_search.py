@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from dataclasses import replace
 
+import pytest
+
 from rinari.capability_search import (
     SOURCE_BROWSER,
     SOURCE_MCP,
@@ -199,6 +201,19 @@ def test_activation_offers_no_call_of_a_tool_that_cannot_run_here(tmp_path):
     data = activate({"names": ["browser.open", "fs.read"]}, ctx).data
     assert data["in_list"] == ["fs.read"] and data["outside_list"] == []
     assert data["unavailable"] == {"browser.open": "This session has no browser service."}
+
+
+@pytest.mark.parametrize("system", ["nt", "posix"])
+def test_without_a_pseudo_terminal_it_says_what_to_use(tmp_path, monkeypatch, system) -> None:
+    """A subagent has none on any system, and only on Windows was it told what to use:
+    elsewhere it took one more search."""
+    from types import SimpleNamespace
+
+    from rinari.tools.availability import availability
+
+    monkeypatch.setattr("rinari.tools.availability.os", SimpleNamespace(name=system))
+    found = availability("pty.start", _ctx(tmp_path))
+    assert found["available"] is False and "use process.start" in found["reason"]
 
 
 def test_a_search_answers_one_line_per_match_and_the_schema_only_for_the_best() -> None:
