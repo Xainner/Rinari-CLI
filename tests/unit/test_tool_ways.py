@@ -102,4 +102,3 @@ def test_the_two_ends_of_a_drag_are_chosen_apart():
 def test_switching_a_task_off_is_a_change():
     update = EVERY.get("schedule.update")
     assert ways_missed(update, {"task": "a", "enabled": False}) is None
-
