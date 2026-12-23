@@ -173,7 +173,9 @@ def _run_session(
 
         if is_json(ctx):
             if prompt:
-                session = agent_runtime.build_agent_session(s, started.session, interactive=False)
+                session = agent_runtime.build_agent_session(
+                    s, started.session, interactive=False, with_history=False
+                )
                 session.pending_attachments.extend(attachments)
                 try:
                     data["turn"] = _turn_dict(

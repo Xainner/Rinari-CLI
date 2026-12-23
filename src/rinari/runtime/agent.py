@@ -249,6 +249,10 @@ class AgentContext:
     # unknown. A forgotten or replaced record leaves the notes that carried
     # it (context.keep.retire_memory).
     live_memory: Callable[[], frozenset[str] | None] | None = None
+    # Reads the conversation again when something of it was forgotten since it
+    # was read, in this window or another, and says whether it did. Asked
+    # before each model call: none carries what was forgotten before it.
+    read_again: Callable[[], bool] | None = None
     # The skills in force as (name, version, procedure), read for each
     # request; None when unknown. One whose procedure the request lacks is
     # sent again (context.keep.keep_skills).
@@ -670,21 +674,7 @@ class AgentLoop:
                     )
                 budget.reserve_model_call(model_only=True)
             self._take_steering(ctx)
-            request = self._build_request(ctx)
-            request = replace(request, usage_observer=self._emit_activity)
-            usage_call_id = request.usage_call_id
-            if self._prepare_context is not None:
-                request = self._prepare_context(
-                    ctx,
-                    request,
-                    self._provider,
-                    lambda state, tools=request.tools: self._build_request(state, tools),
-                    self._emit_activity,
-                    cancel,
-                )
-            request = replace(
-                request, usage_observer=self._emit_activity, usage_call_id=usage_call_id
-            )
+            request = self._next_request(ctx, cancel)
             before_model_payload: dict = {
                 "model": ctx.model_ref,
                 "messages": len(request.messages),
@@ -781,19 +771,10 @@ class AgentLoop:
                         raise
                     ctx.force_compaction = True
                     try:
-                        request = self._prepare_context(
-                            ctx,
-                            request,
-                            self._provider,
-                            lambda state, tools=request.tools: self._build_request(state, tools),
-                            self._emit_activity,
-                            cancel,
-                        )
+                        smaller = self._next_request(ctx, cancel, request.tools)
                     finally:
                         ctx.force_compaction = False
-                    request = replace(
-                        request, usage_observer=self._emit_activity, usage_call_id=usage_call_id
-                    )
+                    request = replace(request, messages=smaller.messages, tools=smaller.tools)
                     if budget is not None:
                         budget.reserve_model_call(model_only=True)
                     response = call_model(request)
@@ -1703,6 +1684,27 @@ class AgentLoop:
                 },
             )
 
+    def _next_request(
+        self, ctx: AgentContext, cancel: CancellationToken, wire_tools=None
+    ) -> ModelRequest:
+        """What the conversation asks now, compacted when it does not fit."""
+        if ctx.read_again is not None:
+            ctx.read_again()
+        request = replace(self._build_request(ctx, wire_tools), usage_observer=self._emit_activity)
+        if self._prepare_context is None:
+            return request
+        prepared = self._prepare_context(
+            ctx,
+            request,
+            self._provider,
+            lambda state: self._build_request(state, request.tools),
+            self._emit_activity,
+            cancel,
+        )
+        return replace(
+            prepared, usage_observer=self._emit_activity, usage_call_id=request.usage_call_id
+        )
+
     def _build_request(self, ctx: AgentContext, wire_tools=None) -> ModelRequest:
         self._retire_memory(ctx)
         # What the model is shown of the conversation; the same list every
@@ -1992,6 +1994,10 @@ class AgentLoop:
         """
         retries = 0
         while True:
+            while ctx.read_again is not None and ctx.read_again():
+                # Forgotten since the request was made (a compaction, a wait to try again).
+                now = self._next_request(ctx, cancel)
+                request = replace(request, messages=now.messages, tools=now.tools)
             try:
                 return self._invoke(ctx, request, self._guarded_delta(ctx, visible_delta), cancel)
             except Exception as exc:

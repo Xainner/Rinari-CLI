@@ -1277,10 +1277,7 @@ class MemoryService:
         )
         if not has_candidate and self.repo.sources_for_message(session_id, message_id):
             return None
-        source_message = next(
-            (row for row in self._ctx.message_repo.list(session_id) if row.id == message_id),
-            None,
-        )
+        source_message = self._ctx.message_repo.get(session_id, message_id)
         if (
             source_message is None
             or source_message.role != "user"
@@ -1949,21 +1946,22 @@ class MemoryService:
             "episodic_removed": episodic,
         }
 
-    def redact_history(self, records: list) -> tuple[list, int]:
+    def redact_history(self, records: list, running: str | None = None) -> tuple[list, int]:
+        """`running`: the turn that reads it, which keeps its own (`visible_messages`)."""
         suppressed = self.repo.suppressed_message_ids(records[0].session_id) if records else set()
         if not suppressed:
             return records, 0
-        kept = visible_messages(records, suppressed)
+        kept = visible_messages(records, suppressed, running)
         return kept, len(records) - len(kept)
 
-    def shown_rows(self, session_id: str) -> dict[int, bool] | None:
+    def shown_rows(self, session_id: str, running: str | None = None) -> dict[int, bool] | None:
         """Whether each row of a conversation (its `seq`) is left by `redact_history`,
         without reading what they say. None when nothing of it was forgotten."""
         forgotten = self.repo.suppressed_message_ids(session_id)
         if not forgotten:
             return None
         rows = self._ctx.message_repo.outline(session_id)
-        kept = {row.seq for row in visible_messages(rows, forgotten)}
+        kept = {row.seq for row in visible_messages(rows, forgotten, running)}
         return {row.seq: row.seq in kept for row in rows}
 
     def without_forgotten(

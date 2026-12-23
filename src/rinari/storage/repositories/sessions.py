@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import replace
 from typing import Any, NamedTuple
 
@@ -479,6 +479,56 @@ class SessionEventRepository:
             params.append(limit)
         return [_event_to_record(r) for r in self._db.query(sql, params)]
 
+    def count(self, session_id: str, kind: str) -> int:
+        """How many events of that type it has."""
+        row = self._db.query_one(
+            "SELECT COUNT(*) AS n FROM session_events WHERE session_id = ? AND type = ?",
+            (session_id, kind),
+        )
+        return int(row["n"]) if row else 0
+
+    def stored(self, session_id: str, turn_id: str, types: Sequence[str]) -> list[Any]:
+        """The rows, as they are, of the events of those types that name the turn."""
+        marks = ", ".join("?" for _ in types)
+        return self._db.query(
+            "SELECT type, payload_json FROM session_events "
+            f"WHERE session_id = ? AND turn_id = ? AND type IN ({marks}) ORDER BY seq",
+            (session_id, turn_id, *types),
+        )
+
+    def stored_during(
+        self, session_id: str, turn_ids: Iterable[str], types: Sequence[str]
+    ) -> list[Any]:
+        """The same, of all that was stored from the start of each of the turns to the start
+        of the next one, whichever turn it names: an old Engine left out most of the names."""
+        spans = []
+        for turn_id in turn_ids:
+            for start in self._db.query(
+                "SELECT seq FROM session_events "
+                "WHERE session_id = ? AND turn_id = ? AND type = 'turn.started'",
+                (session_id, turn_id),
+            ):
+                after = self._db.query_one(
+                    "SELECT seq FROM session_events "
+                    "WHERE session_id = ? AND seq > ? AND type = 'turn.started' "
+                    "ORDER BY seq LIMIT 1",
+                    (session_id, start["seq"]),
+                )
+                spans.append((start["seq"], after["seq"] if after else self._END))
+        marks = ", ".join("?" for _ in types)
+        rows: list[Any] = []
+        for first, end in sorted(spans):
+            rows += self._db.query(
+                "SELECT type, payload_json FROM session_events "
+                f"WHERE session_id = ? AND seq >= ? AND seq < ? AND type IN ({marks}) "
+                "ORDER BY seq",
+                (session_id, first, end, *types),
+            )
+        return rows
+
+    #: After any `seq`: the largest integer that SQLite holds.
+    _END = 2**63 - 1
+
     def turn_order(self, session_id: str) -> list[str]:
         """Turn ids in the order they started, without reading their events."""
         rows = self._db.query(
@@ -624,6 +674,29 @@ class SessionMessageRepository:
         )
         return int(row["n"]) if row else 0
 
+    def any(self, session_id: str) -> bool:
+        """Whether it has a message."""
+        return bool(
+            self._db.query_one(
+                "SELECT 1 FROM session_messages WHERE session_id = ? LIMIT 1", (session_id,)
+            )
+        )
+
+    def get(self, session_id: str, message_id: str) -> SessionMessageRecord | None:
+        row = self._db.query_one(
+            "SELECT * FROM session_messages WHERE id = ? AND session_id = ?",
+            (message_id, session_id),
+        )
+        return _message_to_record(row) if row is not None else None
+
+    def first_of(self, session_id: str, role: str) -> SessionMessageRecord | None:
+        row = self._db.query_one(
+            "SELECT * FROM session_messages WHERE session_id = ? AND role = ? "
+            "ORDER BY seq ASC LIMIT 1",
+            (session_id, role),
+        )
+        return _message_to_record(row) if row is not None else None
+
     def page(
         self, session_id: str, limit: int, before_seq: int | None = None
     ) -> list[SessionMessageRecord]:
@@ -650,6 +723,57 @@ class SessionMessageRepository:
             (session_id, *seqs),
         )
         return [_message_to_record(r) for r in rows]
+
+    def after(self, session_id: str, seq: int) -> list[SessionMessageRecord]:
+        """The messages that come after that one."""
+        rows = self._db.query(
+            "SELECT * FROM session_messages WHERE session_id = ? AND seq > ? ORDER BY seq ASC",
+            (session_id, seq),
+        )
+        return [_message_to_record(r) for r in rows]
+
+    def places(self, session_id: str) -> list[tuple[int, str, str]]:
+        """`seq`, id and role of every message: what SQLite gives without reading the text."""
+        return self._db.query(
+            "SELECT seq, id, role FROM session_messages WHERE session_id = ? ORDER BY seq ASC",
+            (session_id,),
+        )
+
+    def asked(self, session_id: str, turn_id: str) -> list[str]:
+        """The ids of the calls that a turn asked for, each as many times as it did."""
+        rows = self._db.query(
+            "SELECT tool_calls_json FROM session_messages "
+            "WHERE session_id = ? AND turn_id = ? AND tool_calls_json IS NOT NULL",
+            (session_id, turn_id),
+        )
+        return [call.get("id") for row in rows for call in json.loads(row["tool_calls_json"])]
+
+    def pictured(self, session_id: str, role: str, after: int, before: int) -> list[int]:
+        """The `seq` of the messages of that role with pictures between those two."""
+        rows = self._db.query(
+            "SELECT seq FROM session_messages WHERE session_id = ? AND seq > ? AND seq < ? "
+            "AND role = ? AND images_json IS NOT NULL",
+            (session_id, after, before, role),
+        )
+        return [row["seq"] for row in rows]
+
+    def silent_turns(self, session_id: str) -> list[str]:
+        """The turns of which no answer of the model was kept."""
+        rows = self._db.query(
+            "SELECT turn_id FROM session_messages WHERE session_id = ? AND turn_id IS NOT NULL "
+            "GROUP BY turn_id HAVING SUM(role = 'assistant') = 0",
+            (session_id,),
+        )
+        return [row["turn_id"] for row in rows]
+
+    def without_turn(self, session_id: str) -> bool:
+        """Whether some message of it does not say its turn."""
+        return bool(
+            self._db.query_one(
+                "SELECT 1 FROM session_messages WHERE session_id = ? AND turn_id IS NULL LIMIT 1",
+                (session_id,),
+            )
+        )
 
     def outline(self, session_id: str) -> list[MessageOutline]:
         """Every message, but only who sent it and in which turn."""

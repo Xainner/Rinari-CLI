@@ -1726,9 +1726,13 @@ def build_agent_session(
     direct_host=None,
     direct_refusal: str = "",
     live_profile: Callable[[SessionRecord], PermissionProfile] | None = None,
+    with_history: bool = True,
 ) -> AgentSession:
     """`live_profile`: the profile a fresh read of the session gives; with it,
-    a permission (or mode) change reaches the turn at its next tool call."""
+    a permission (or mode) change reaches the turn at its next tool call.
+
+    `with_history`: False for a host that only runs turns, or compacts: each one
+    reads the conversation itself, inside its lock (`run_turn`)."""
 
     def preparing(stage: str) -> None:
         if activity_sink is not None:
@@ -1944,7 +1948,7 @@ def build_agent_session(
         connected_index=lambda: connected_index(
             tools.registry, services.mcp, catalog=catalog_lookup(services.mcp)
         ),
-        history=_restore_history(services, record),
+        history=_restore_history(services, record) if with_history else [],
         collect_subagent_results=orchestrator.collect_for_final,
         collect_agent_notices=orchestrator.completion_notices,
         checklist_reminder=None,
@@ -2437,10 +2441,9 @@ def _turn_index(services: ServiceContainer, session_id: str) -> int:
     from rinari.runtime.agent import EVENT_TURN_STARTED
 
     try:
-        events = services.ctx.event_repo.list(session_id)
+        return services.ctx.event_repo.count(session_id, EVENT_TURN_STARTED)
     except Exception:
         return 0
-    return sum(1 for e in events if e.type == EVENT_TURN_STARTED)
 
 
 def project_grant_store(services: ServiceContainer):
@@ -2777,11 +2780,31 @@ def _stored_form(msg: ChatMessage) -> tuple[str | None, list[dict] | None, dict 
     return content, tool_calls or None, continuation
 
 
-def _restore_history(services: ServiceContainer, record: SessionRecord) -> list[ChatMessage]:
-    from rinari.models.images import references
+def _restore_history(
+    services: ServiceContainer, record: SessionRecord, running: str | None = None
+) -> list[ChatMessage]:
+    """The conversation as the store has it now, without what its summary covers.
 
-    records = services.ctx.message_repo.list(record.id)
-    records, _redacted = services.memory.redact_history(records)
+    `running`: the turn that reads it again (`MemoryService.redact_history`)."""
+    from rinari.models.images import references
+    from rinari.runtime.durable_history import (
+        StoredResults,
+        complete_tool_pairs,
+        left_by_the_summary,
+        lost_turns,
+    )
+
+    lost = lost_turns(services.ctx, record.id)
+    records = None if lost else left_by_the_summary(services, record, running)
+    if records is None:
+        stored = services.ctx.message_repo.list(record.id)
+        records, redacted = services.memory.redact_history(stored, running)
+        if redacted and lost:
+            # The events of a turn repeat what was forgotten of it.
+            left = {rec.id for rec in records}
+            for rec in stored:
+                if rec.id not in left:
+                    lost.pop(rec.turn_id, None)
     result = []
     for rec in reversed(records):
         message = _record_to_message(rec)
@@ -2805,19 +2828,12 @@ def _restore_history(services: ServiceContainer, record: SessionRecord) -> list[
                 )
         result.append(message)
     restored = list(reversed(result))
-    from rinari.runtime.durable_history import recover_legacy_turns
-
-    activity_events = services.ctx.db.query(
-        "SELECT type,payload_json FROM session_events WHERE session_id=? ORDER BY seq",
-        (record.id,),
-    )
-    legacy = recover_legacy_turns(records, activity_events)
-    if legacy:
+    if lost:
         expanded = []
         for index, (rec, msg) in enumerate(zip(records, restored, strict=True)):
             expanded.append(msg)
             if index + 1 == len(records) or records[index + 1].turn_id != rec.turn_id:
-                expanded.extend(legacy.get(rec.turn_id, ()))
+                expanded.extend(lost.get(rec.turn_id, ()))
         restored = expanded
     if record.compact_state:
         from rinari.models.types import ModelRequest
@@ -2829,10 +2845,9 @@ def _restore_history(services: ServiceContainer, record: SessionRecord) -> list[
             ).messages
         )
     from rinari.context.projection import project
-    from rinari.runtime.durable_history import complete_tool_pairs, completed_observations
 
     return complete_tool_pairs(
-        project(restored, record.compact_state), completed_observations(records, activity_events)
+        project(restored, record.compact_state), StoredResults(services.ctx, record.id, records)
     )
 
 
@@ -3202,7 +3217,16 @@ def _validation_ids(session: AgentSession) -> set[str]:
         return set()
 
 
-def _turn_requested_mutation(session: AgentSession, turn_index: int) -> bool:
+def _requested_by(session: AgentSession, turn_index: int, since: int) -> list[dict]:
+    """The tool calls of this turn, whose events come after `since`: only those are
+    read, and an earlier call with the same id does not stand for one of them."""
+    events = session.services.ctx.event_repo.list(
+        session.record.id, after_seq=since, types=tool_events.REQUESTED
+    )
+    return [call for call in tool_events.requests(events) if call["turn_index"] == turn_index]
+
+
+def _turn_requested_mutation(session: AgentSession, turn_index: int, since: int) -> bool:
     """Whether this turn attempted a side-effecting tool.
 
     Read-only questions should not inherit a previous turn's completion badge.
@@ -3211,12 +3235,10 @@ def _turn_requested_mutation(session: AgentSession, turn_index: int) -> bool:
     from rinari.tools.definition import SIDE_EFFECT_NONE
 
     try:
-        events = session.services.ctx.event_repo.list(session.record.id)
+        calls = _requested_by(session, turn_index, since)
     except Exception:
         return False
-    for payload in tool_events.requests(events):
-        if payload.get("turn_index") != turn_index:
-            continue
+    for payload in calls:
         name = str(payload.get("tool") or "")
         if name.split(".", 1)[0] in _BOOKKEEPING_NAMESPACES:
             continue
@@ -3276,7 +3298,7 @@ _CODE_SUFFIXES = frozenset(
 )
 
 
-def _required_evidence(session: AgentSession, turn_index: int) -> tuple[str, ...]:
+def _required_evidence(session: AgentSession, turn_index: int, since: int) -> tuple[str, ...]:
     """Tests are required when the turn edited source code; otherwise any check.
 
     The gate always asked for a test: a turn that edited a video script, a
@@ -3284,12 +3306,10 @@ def _required_evidence(session: AgentSession, turn_index: int) -> tuple[str, ...
     well it was checked.
     """
     try:
-        events = session.services.ctx.event_repo.list(session.record.id)
+        calls = _requested_by(session, turn_index, since)
     except Exception:
         return ("test",)
-    for payload in tool_events.requests(events):
-        if payload.get("turn_index") != turn_index:
-            continue
+    for payload in calls:
         if payload.get("tool") not in ("fs.write", "fs.patch"):
             continue
         arguments = payload.get("arguments") or {}
@@ -3496,6 +3516,8 @@ def _run_turn_unlocked(
     # revoked owner turn or its assistant/tool continuation.  Preserve the
     # suffix retained by a prior compaction; the durable compact state remains
     # the authority for the discarded prefix.
+    # What is forgotten from here on is seen before each model call (`read_again`).
+    forgotten = services.ctx.memory_repo.suppressed_message_ids(session.record.id)
     latest_record = records_get(services, session.record.id)
     previous_compact_state = session.record.compact_state
     session.record = latest_record
@@ -3615,6 +3637,7 @@ def _run_turn_unlocked(
     loop = LoopDetector() if runtime.safeguards.loop_detection else LoopDetector(repeats=1_000_000)
     governor = TurnGovernor(max_recovery_attempts=3)
     turn_index = _turn_index(services, session.record.id)
+    events_before = services.ctx.event_repo.last_seq(session.record.id)
     validation_before = _validation_ids(session)
 
     def generate_title(first_message: str) -> str:
@@ -3661,7 +3684,7 @@ def _run_turn_unlocked(
     title_source = session.context.pending_display_content or message
     session_id_for_title = session.record.id
     # Read now: by the time the thread runs, the turn has stored this message.
-    had_messages = bool(services.ctx.message_repo.list(session_id_for_title))
+    had_messages = services.ctx.message_repo.any(session_id_for_title)
     scheduled = (session.context.pending_origin or {}).get("kind") == "schedule"
 
     def name_in_background() -> None:
@@ -3707,6 +3730,21 @@ def _run_turn_unlocked(
 
     durable_history = DurableHistory(session.context.history, save_message)
     session.context.history = durable_history
+
+    def read_again() -> bool:
+        nonlocal forgotten, before, dropped_before
+        now = services.ctx.memory_repo.suppressed_message_ids(session.record.id)
+        if now == forgotten:
+            return False
+        forgotten = now
+        fresh = records_get(services, session.record.id)
+        session.record = replace(session.record, compact_state=fresh.compact_state)
+        _sync_live_compact_state(session, None)
+        dropped_before = session.context.dropped_total
+        before = durable_history.read_again(_restore_history(services, session.record, turn_id))
+        return True
+
+    session.context.read_again = read_again
     # A session context can survive several turns; never carry a previous
     # owner's source into an automation turn or a later message.
     session.context.tool_ctx = replace(session.context.tool_ctx, memory_source=None)
@@ -3788,6 +3826,7 @@ def _run_turn_unlocked(
     finally:
         session.context.tool_ctx = replace(session.context.tool_ctx, memory_source=None)
         # Never retain a callback bound to this turn across reloads/continuations.
+        session.context.read_again = None
         session.context.history = list(session.context.history)
     new_msgs = _without_pre_persisted_owner_message(
         _new_history(session.context, before, dropped_before), owner_source_record
@@ -3806,9 +3845,9 @@ def _run_turn_unlocked(
         # and has nothing to verify.
         should_finalize = tracker.has_changes()
     else:
-        should_finalize = _turn_requested_mutation(session, turn_index) or _claims_completion(
-            result.content
-        )
+        should_finalize = _turn_requested_mutation(
+            session, turn_index, events_before
+        ) or _claims_completion(result.content)
     finalizable_kind = result.kind in ("answer", "truncated", "budget", "loop")
     if finalizable_kind and not read_only and should_finalize:
         validation_after = _validation_ids(session)
@@ -3816,7 +3855,7 @@ def _run_turn_unlocked(
             session,
             result,
             validation_after - validation_before,
-            _required_evidence(session, turn_index),
+            _required_evidence(session, turn_index, events_before),
         )
     if session.context.compacted:
         session.context.compacted = False

@@ -17,11 +17,10 @@ import pytest
 from rinari.application.context import build_app_context
 from rinari.application.provider_service import AddProviderInput
 from rinari.application.services import build_services
-from rinari.cli.agent_runtime import _persist_event
 from rinari.engine_protocol.elsewhere import repo_key
 from rinari.engine_protocol.server import EngineServer
 from rinari.shared.clock import FakeClock
-from rinari.storage.records import SessionMessageRecord
+from rinari.storage.records import SessionEventRecord, SessionMessageRecord
 
 _ids = itertools.count()
 
@@ -255,8 +254,17 @@ def test_a_result_that_a_crash_left_in_the_events_travels(engines):
         turn_id="turn_a",
     )
     pc_ctx.message_repo.append_many(sid, [asked])
-    done = {"turn_id": "turn_a", "tool_call_id": "c1", "observation": "what it read"}
-    _persist_event(pc_services, sid, "tool.completed", done)
+    pc_ctx.event_repo.insert(
+        SessionEventRecord(
+            id=pc_ctx.ids.new("evt"),
+            session_id=sid,
+            seq=pc_ctx.event_repo.next_seq(sid),
+            type="tool.completed",
+            payload={"turn_id": "turn_a", "tool_call_id": "c1", "observation": "what it read"},
+            created_at="2026-12-01T00:00:04Z",
+            turn_id="turn_a",
+        )
+    )
     package = _ok(pc, "session.export", {"session_id": sid})["package"]
     new = _ok(server, "session.import", {"path": package["path"]})["session"]
 

@@ -1996,6 +1996,7 @@ class TurnManager:
                     self._services,
                     record,
                     interactive=False,
+                    with_history=False,
                     user_home=self._user_home,
                     profile=(
                         PermissionProfile.READ_ONLY

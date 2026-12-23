@@ -924,9 +924,8 @@ class SessionService:
         turn has already stored this message.
         """
         record = self._resolve(ref)
-        renames = [
-            e for e in self._ctx.event_repo.list(record.id) if e.type == EVENT_SESSION_RENAMED
-        ]
+        events = self._ctx.event_repo
+        renames = events.list(record.id, types=(EVENT_SESSION_RENAMED,))
         if not renames:
             # A CHAT promoted to PROJECT keeps its `chat in …` default: both
             # kinds' defaults are still "untouched".
@@ -942,34 +941,20 @@ class SessionService:
             if record.title not in defaults:
                 return record
             earlier = (
-                had_messages
-                if had_messages is not None
-                else bool(self._ctx.message_repo.list(record.id))
+                had_messages if had_messages is not None else self._ctx.message_repo.any(record.id)
             )
-            if earlier:
-                # Earlier messages had no topic ("Hola"): name it from this one.
-                deferred = sum(
-                    1
-                    for e in self._ctx.event_repo.list(record.id)
-                    if e.type == EVENT_SESSION_TITLE_DEFERRED
-                )
-                if not deferred:
-                    return record
+            # Earlier messages had no topic ("Hola"): name it from this one.
+            if earlier and not events.count(record.id, EVENT_SESSION_TITLE_DEFERRED):
+                return record
             source_text = message
         else:
             last = renames[-1].payload or {}
             if last.get("source") != TITLE_SOURCE_FALLBACK or record.title != last.get("title"):
                 return record
-            failures = sum(
-                1
-                for e in self._ctx.event_repo.list(record.id)
-                if e.type == EVENT_SESSION_TITLE_FAILED
-            )
+            failures = events.count(record.id, EVENT_SESSION_TITLE_FAILED)
             if failures >= TITLE_ATTEMPTS or title_factory is None:
                 return record
-            first = next(
-                (m for m in self._ctx.message_repo.list(record.id) if m.role == "user"), None
-            )
+            first = self._ctx.message_repo.first_of(record.id, "user")
             source_text = (first.display_content or first.content or "") if first else message
             # A first message without a topic ("Holi") retried forever from
             # itself (#61e): the retry also reads the latest request.
@@ -988,11 +973,7 @@ class SessionService:
                     generated.strip().strip('"').strip() if isinstance(generated, str) else ""
                 )
                 if generated.upper().rstrip(".") == TITLE_NO_TOPIC and not renames:
-                    deferrals = sum(
-                        1
-                        for e in self._ctx.event_repo.list(record.id)
-                        if e.type == EVENT_SESSION_TITLE_DEFERRED
-                    )
+                    deferrals = events.count(record.id, EVENT_SESSION_TITLE_DEFERRED)
                     if deferrals < TITLE_ATTEMPTS:
                         # A greeting is not a topic: "Hola" made a poor title
                         # for most sessions. Keep the default until one comes.
@@ -1013,10 +994,8 @@ class SessionService:
                     "Session title generation failed (%s)%s", failure, _title_failure_detail(exc)
                 )
         latest = self._resolve(ref)
-        current = [
-            e for e in self._ctx.event_repo.list(record.id) if e.type == EVENT_SESSION_RENAMED
-        ]
-        if latest.title != record.title or len(current) != len(renames):
+        current = events.count(record.id, EVENT_SESSION_RENAMED)
+        if latest.title != record.title or current != len(renames):
             return latest
         if failure is not None:
             with self._ctx.db.transaction():
