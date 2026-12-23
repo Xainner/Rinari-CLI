@@ -342,6 +342,30 @@ def test_a_server_no_longer_retried_says_so_and_what_tries_it_again(services, mo
     assert connection()["retries_stopped"] is False and connection()["attempts"] == 0
 
 
+def test_a_project_server_without_its_folder_is_not_tried_again(services, monkeypatch) -> None:
+    """Only the owner can say whose it is: trying again changes nothing."""
+    from rinari.mcp import service as service_module
+
+    monkeypatch.setattr(service_module, "RETRY_BASE_S", 0.005)
+    attempts: list[str] = []
+    opening = services.mcp._open
+
+    def counted(name, *args, **kwargs):
+        attempts.append(name)
+        return opening(name, *args, **kwargs)
+
+    monkeypatch.setattr(services.mcp, "_open", counted)
+    services.mcp.add("orphan", ["fake"], scope="project")  # as older versions saved it
+    services.mcp._transport_for = FakeServer().transport
+    services.mcp.start_background()
+    services.mcp.reconnect("orphan")
+    assert wait_for(lambda: attempts == ["orphan"])
+    time.sleep(0.2)
+    assert attempts == ["orphan"]
+    view = services.mcp.status(services.mcp.show("orphan", "project"))["connection"]
+    assert view["code"] == "MCP_PROJECT_UNKNOWN" and view["retry_in_s"] is None
+
+
 def test_two_sessions_share_one_connection_and_tools_list(services) -> None:
     server = FakeServer()
     services.mcp.add("tracker", ["fake"])

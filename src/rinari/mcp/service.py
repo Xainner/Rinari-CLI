@@ -157,6 +157,7 @@ _OWNER_ACTION_HINTS = frozenset(
         "not_an_mcp_endpoint",
         "legacy_sse_unsupported",
         "initialize_rejected",
+        UNBOUND_HINT,
     }
 )
 #: Growing wait between attempts at a failed server: 2, 4, 8… up to 5 min.

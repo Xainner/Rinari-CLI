@@ -5892,6 +5892,9 @@
             "secret_missing",
             "server_disabled",
             "project_not_trusted",
+            "project_unknown",
+            "reauth_required",
+            "protocol_version_unsupported",
             null
           ]
         },

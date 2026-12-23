@@ -1485,8 +1485,10 @@ name), `MCP_UNREACHABLE`, `MCP_TLS`, `MCP_TIMEOUT`, `MCP_PROTOCOL`,
 `server_not_registered`, `not_an_mcp_endpoint`, `initialize_rejected`,
 `server_error`, `request_rejected`, `legacy_sse_unsupported`,
 `session_expired`, `check_command_installed`, `server_exited`,
-`secret_missing`, `server_disabled`, `project_not_trusted`. Messages carry no
-header values, tokens or query strings.
+`secret_missing`, `server_disabled`, `project_not_trusted`, `project_unknown` (a
+project's server saved without its folder, `MCP_PROJECT_UNKNOWN`: nothing uses it
+until it is added again from there). Messages carry no header values, tokens or
+query strings.
 Background connections (`mcp_background_connect_v1`, connectors plan C2):
 the Engine connects every enabled global server when it starts, in parallel,
 each on its own thread; a project server connects when a session of a
