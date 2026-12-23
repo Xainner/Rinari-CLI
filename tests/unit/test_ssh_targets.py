@@ -447,7 +447,15 @@ def test_what_ended_is_read_from_the_clients_own_words(setup, monkeypatch, stdou
         ("ssh: connect to host inner port 22: Connection refused", True, "script"),
         ("ssh: connect to host inner port 22: Connection refused", False, "never"),
         ("Received disconnect from 192.0.2.1 port 22:2: Timeout", True, "unknown"),
-        ("Received disconnect from 192.0.2.1 port 22:2: Too many failures", False, "never"),
+        # Nothing says when: it may have begun, and its mark not have arrived.
+        ("Received disconnect from 192.0.2.1 port 22:2: Timeout", False, "unknown"),
+        ("Connection reset by 192.0.2.1 port 22", False, "unknown"),
+        (
+            "Received disconnect from 192.0.2.1 port 22:2: Too many authentication failures\r\n"
+            "Disconnected from 192.0.2.1 port 22",
+            False,
+            "never",
+        ),
     ],
 )
 def test_a_silent_script_that_began_is_told_from_one_that_did_not(

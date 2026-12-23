@@ -84,6 +84,11 @@ _SSH_CLOSED = re.compile(
     r"Connection (closed|reset) by .+ port \d+",
     re.IGNORECASE,
 )
+# What says that it was before, in the same output.
+_SSH_BEFORE_LOGIN = re.compile(
+    _SSH_NEVER_STARTED.pattern + "|Received disconnect from .+: Too many authentication failures",
+    re.IGNORECASE,
+)
 _SSH_BROKEN = re.compile(
     r"client_loop: |Timeout, server |Connection to .+ closed by remote host\.|"
     r"Read from remote host |packet_write_wait: ",
@@ -108,11 +113,13 @@ def ssh_ending(stderr_text: str, *, session_seen: bool) -> tuple[ToolErrorCode, 
         ToolErrorCode.NETWORK_ERROR,
         "SSH connection failed; inspect stderr and destination connectivity",
     )
-    for line in reversed(stderr_text.splitlines()):
+    lines = stderr_text.splitlines()
+    for line in reversed(lines):
         if _SSH_BROKEN.match(line) or _SSH_EITHER.match(line):
             return (*failed, False)
         if _SSH_CLOSED.match(line):
-            return (*failed, not session_seen)
+            # It may have begun a moment before, and what says so not have arrived.
+            return (*failed, not session_seen and any(map(_SSH_BEFORE_LOGIN.match, lines)))
         if _SSH_REFUSED_KEY.match(line):
             found = (
                 ToolErrorCode.AUTH_REQUIRED,
