@@ -261,7 +261,7 @@ def _arguments_of(tool: ToolDefinition) -> dict[str, Any]:
     schema = tool.input_schema or {}
     example = _example(schema)
     properties = _properties(_form(schema, schema))
-    for name in tool.ways[0] if tool.ways else ():
+    for name in [n for group in (tool.ways, tool.and_ways) if group for n in group[0]]:
         parent, inside, child = name.partition(_IN_LIST)
         if not inside:
             example[name] = _value(properties.get(name), schema, name)
@@ -285,18 +285,24 @@ def _complete(way: tuple[str, ...], arguments: dict) -> bool:
             found = any(isinstance(row, dict) and row.get(child) for row in rows)
         else:
             value = arguments.get(name)
-            # A coordinate of 0 came; an empty text did not.
-            found = value is not None and value is not False and value not in ("", [])
+            # A coordinate of 0 and `enabled: false` came; an empty text did not.
+            found = value is not None and value not in ("", [])
         if not found:
             return False
     return True
 
 
+def _other_ways(tool: ToolDefinition) -> list[str]:
+    return [_named(way) for group in (tool.ways, tool.and_ways) for way in group[1:]]
+
+
 def ways_missed(tool: ToolDefinition, arguments: dict) -> str | None:
     """What to add to the refusal of a call that completes none of the tool's ways."""
-    if not tool.ways or any(_complete(way, arguments) for way in tool.ways):
+    groups = [group for group in (tool.ways, tool.and_ways) if group]
+    if all(any(_complete(way, arguments) for way in group) for group in groups):
         return None
-    return "Ways to call it: " + "; ".join(_named(way) for way in tool.ways) + "."
+    listed = ["; ".join(_named(way) for way in group) for group in groups]
+    return "Ways to call it: " + ", and with any of: ".join(listed) + "."
 
 
 def exact_call(tool: ToolDefinition) -> dict[str, Any]:
@@ -325,7 +331,7 @@ def how_to_call(tool: ToolDefinition) -> dict[str, Any]:
         "description": tool.description,
         "parameters": tool.input_schema,
         **({} if example is None else {"call": call}),
-        **({"other_ways": [_named(way) for way in tool.ways[1:]]} if len(tool.ways) > 1 else {}),
+        **({"other_ways": others} if (others := _other_ways(tool)) else {}),
     }
 
 
@@ -337,7 +343,7 @@ def door_text(tools: list[ToolDefinition]) -> str:
         example = "" if arguments is None else json.dumps(arguments, ensure_ascii=False)
         schema = json.dumps(tool.input_schema or {}, ensure_ascii=False, sort_keys=True)
         fill = " (fill each <...>)" if '"<' in example else ""
-        others = "; ".join(_named(way) for way in tool.ways[1:])
+        others = "; ".join(_other_ways(tool))
         if others:
             example += f" (or instead: {others})"
         # In words, not as call syntax a model could copy into its text (C1, C2).

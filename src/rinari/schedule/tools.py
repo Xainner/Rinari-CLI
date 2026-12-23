@@ -298,6 +298,7 @@ def schedule_tools(host: ScheduleToolHost):
     return [
         ToolDefinition(
             name="schedule.propose",
+            ways=(("prompt",), ("tool",), ("command",)),
             description=(
                 "Schedule a task when the owner asks for something to happen later or "
                 "repeatedly (a reminder, or a prompt Rinari runs at that time). It is created "
@@ -393,6 +394,14 @@ def schedule_tools(host: ScheduleToolHost):
         ),
         ToolDefinition(
             name="schedule.update",
+            ways=(
+                ("schedule",),
+                ("prompt",),
+                ("name",),
+                ("enabled",),
+                ("notify",),
+                ("use_last_result",),
+            ),
             description=(
                 "Change one of your scheduled tasks (task: its id or name): its schedule (same "
                 "shapes as schedule.propose), prompt, name or use_last_result, or switch it off "

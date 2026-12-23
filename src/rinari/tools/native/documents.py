@@ -858,6 +858,7 @@ def document_tools() -> list[ToolDefinition]:
         ),
         ToolDefinition(
             name="pdf.redact",
+            ways=(("terms",), ("regions",)),
             description=(
                 "Really remove text from a PDF: terms (found in the text layer) and/or regions "
                 "{page, box [x0,y0,x1,y1] pt from top-left}. Affected pages become images; the "

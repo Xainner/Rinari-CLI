@@ -857,6 +857,9 @@ class ToolDefinition:
     # calling it, as the names it takes ("items[].path" for one inside a list).
     # The input schema cannot say it (some providers refuse a top-level anyOf).
     ways: tuple[tuple[str, ...], ...] = ()
+    # A second choice, made whatever the first was (where a drag ends, apart
+    # from where it starts): a call takes one of `ways` and one of these.
+    and_ways: tuple[tuple[str, ...], ...] = ()
     # Keeping the record of the work, not doing it: the checklist, a note, a
     # file shown, a check recorded, memory. Such calls may go with
     # `turn.finish` in one response, and text written after the last real
