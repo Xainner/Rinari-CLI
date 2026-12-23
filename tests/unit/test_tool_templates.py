@@ -302,7 +302,7 @@ def test_a_card_whose_example_cannot_be_built_goes_out_without_it(monkeypatch) -
 
     monkeypatch.setattr(door, "_arguments_of", broken)
     tool = ToolDefinition(name="a.b", description="", input_schema=_object(["q"], q=_TEXT))
-    assert "call" not in how_to_call(tool)
+    assert how_to_call(tool)["call"] == {"tool": "tool.call", "arguments": {"name": "a.b"}}
     assert door_text([tool]).endswith("run it with tool.call: name a.b")
 
 
@@ -311,7 +311,7 @@ def test_an_example_that_multiplies_into_megabytes_is_left_out() -> None:
     node = _object(keys, **{key: {"$ref": "#/$defs/n"} for key in keys})
     schema = _object(["f"], f={"$ref": "#/$defs/n"}) | {"$defs": {"n": node}}
     tool = ToolDefinition(name="a.b", description="", input_schema=schema)
-    assert "call" not in how_to_call(tool)
+    assert "arguments" not in how_to_call(tool)["call"]["arguments"]
     assert len(door_text([tool])) < 4_000
 
 

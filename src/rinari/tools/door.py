@@ -334,12 +334,12 @@ def _example_of(tool: ToolDefinition) -> dict[str, Any] | None:
 def how_to_call(tool: ToolDefinition) -> dict[str, Any]:
     """Schema and exact call of one tool outside the list: deterministic, no ids."""
     example = _example_of(tool)
-    call = {"tool": DOOR_TOOL, "arguments": {"name": tool.name, "arguments": example}}
+    filled = {} if example is None else {"arguments": example}
     return {
         "name": tool.name,
         "description": tool.description,
         "parameters": tool.input_schema,
-        **({} if example is None else {"call": call}),
+        "call": {"tool": DOOR_TOOL, "arguments": {"name": tool.name, **filled}},
         **({"other_ways": others} if (others := _other_ways(tool)) else {}),
     }
 
