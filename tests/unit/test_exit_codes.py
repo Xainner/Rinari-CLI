@@ -94,6 +94,27 @@ def test_a_task_that_does_not_end_in_an_answer(work, monkeypatch, command, kind,
     assert (exits, data["kind"]) == (code, kind)
 
 
+# `_session` is where `rinari "<prompt>"` goes.
+@pytest.mark.parametrize("command", ["_session", "chat"])
+@pytest.mark.parametrize(
+    ("kind", "code"),
+    [("answer", 0), ("truncated", 0), ("error", 1), ("loop", 1), ("cancelled", 130)],
+)
+def test_a_prompt_given_to_a_session_ends_as_a_run_does(
+    work, monkeypatch, command, kind, code
+) -> None:
+    from rinari.cli import agent_runtime
+
+    _provider()
+    ended = TurnResult(kind=kind, content="said", tool_calls=0, usage=None)
+    session = SimpleNamespace(end=lambda: None, pending_attachments=[], promoted_root=None)
+    monkeypatch.setattr(agent_runtime, "build_agent_session", lambda *_a, **_k: session)
+    monkeypatch.setattr(agent_runtime, "run_turn", lambda *_a, **_k: ended)
+    monkeypatch.setattr(agent_runtime, "prepare_attachment_message", lambda _s, p: p)
+    exits, data = _exits(command, "look at the notes")
+    assert (exits, data["turn"]["kind"]) == (code, kind)
+
+
 @pytest.mark.parametrize(("tool", "code"), [("fs.read", 0), ("fs.write", 1)])
 def test_an_agent_that_is_not_valid(work, tool, code) -> None:
     agents = work / ".rinari" / "agents"
