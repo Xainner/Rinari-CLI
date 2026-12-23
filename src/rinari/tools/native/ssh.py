@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import os
 import re
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -101,7 +102,7 @@ def ssh_ending(stderr_text: str, *, session_seen: bool) -> tuple[ToolErrorCode, 
 
     Returns the code, the message and whether the command certainly never ran;
     None when the client said nothing, so the status is the command's own.
-    `session_seen` is output from over there: the client writes none itself.
+    `session_seen`: the command is known to have begun over there.
     """
     failed = (
         ToolErrorCode.NETWORK_ERROR,
@@ -126,16 +127,25 @@ def ssh_ending(stderr_text: str, *, session_seen: bool) -> tuple[ToolErrorCode, 
             found = failed
         else:
             continue
-        # With output from over there, these words are the command's own (an
-        # ssh or git it ran in turn).
+        # Once it began, these words are the command's own (an ssh or git it
+        # ran in turn).
         return None if session_seen else (*found, True)
     return None
 
 
 class _ClientErrors(_BoundedBuffer):
-    """stderr, which also keeps its end: the client's verdict is its last line."""
+    """stderr, which also keeps its end: the client's verdict is its last line.
+
+    With `mark`, `started` tells that the script began: its first act over there
+    is to write that mark (`_marked`), which nobody else gets to read.
+    """
 
     tail = b""
+    started = False
+
+    def __init__(self, max_bytes: int, mark: bytes = b"") -> None:
+        super().__init__(max_bytes)
+        self.mark = mark
 
     def write(self, data: bytes) -> int:
         self.tail = (self.tail + data)[-4096:]
@@ -143,6 +153,50 @@ class _ClientErrors(_BoundedBuffer):
 
     def last_lines(self) -> str:
         return self.tail.decode("utf-8", errors="replace")
+
+
+def _says_it_began(mark: bytes) -> bytes:
+    return b"echo " + mark + b" >&2; "
+
+
+def _marked(script: bytes, mark: bytes) -> bytes:
+    """The script, which says first that it began. On its own first line, so the
+    line numbers of its errors are the ones the model wrote."""
+    return _says_it_began(mark) + script
+
+
+class _Unmarked:
+    """The error output of a marked script, without its mark.
+
+    What comes before it (notices of the client, what the login files print) is
+    held back until it arrives, up to `_HELD`: a forced command never says it.
+    """
+
+    _HELD = 65536
+
+    def __init__(self, stream, errors: _ClientErrors) -> None:
+        self._stream = stream
+        self._errors = errors
+        self._before: bytes | None = b""
+
+    def read(self, size: int = -1) -> bytes:
+        read = getattr(self._stream, "read1", self._stream.read)
+        while self._before is not None:
+            chunk = read(size)
+            text = self._before + chunk
+            before, found, after = text.partition(self._errors.mark + b"\n")
+            self._errors.started = bool(found)
+            if found or not chunk or len(text) > self._HELD:
+                self._before = None
+                # A shell that refuses the first line quotes it whole.
+                said = (before + after).replace(_says_it_began(self._errors.mark), b"")
+                if said or not chunk:
+                    return said
+            else:
+                self._before = text
+        return read(size)
+
+    read1 = read
 
 
 def hardware_results(output: str) -> dict:
@@ -261,7 +315,11 @@ def _execute(argv, ctx, timeout, stdout, stderr, *, script=None, sink=None, capt
         threading.Thread(target=_drain, args=(stream, buffer, name, sink, capture), daemon=True)
         for stream, buffer, name in (
             (process.stdout, stdout, "stdout"),
-            (process.stderr, stderr, "stderr"),
+            (
+                _Unmarked(process.stderr, stderr) if stderr.mark else process.stderr,
+                stderr,
+                "stderr",
+            ),
         )
     ]
     if script is not None:
@@ -493,7 +551,7 @@ def ssh_tools(store, bound=None):
         timeout = effective_timeout(args.get("timeout_s"), RUN_DEFAULT_TIMEOUT_S, ctx)
         max_bytes = min(ctx.limits.max_output_bytes, MAX_OUTPUT_BYTES)
         stdout = _BoundedBuffer(max_bytes)
-        stderr = _ClientErrors(max_bytes)
+        stderr = _ClientErrors(max_bytes, mark=f"rinari-began-{secrets.token_hex(8)}".encode())
         capture = _ExecutionCapture()
         with tempfile.TemporaryDirectory(dir=store.root) as directory:
             argv = _argv(Path(directory), destination, key, f"{shell} -s", stdin=True)
@@ -504,7 +562,7 @@ def ssh_tools(store, bound=None):
                     timeout["effective_s"],
                     stdout,
                     stderr,
-                    script=payload,
+                    script=_marked(payload, stderr.mark),
                     sink=ctx.output_sink,
                     capture=capture,
                 )
@@ -539,7 +597,9 @@ def ssh_tools(store, bound=None):
                 data,
             )
         elif process.returncode == 255 and (
-            ending := ssh_ending(stderr.last_lines(), session_seen=bool(stdout.size))
+            ending := ssh_ending(
+                stderr.last_lines(), session_seen=stderr.started or bool(stdout.size)
+            )
         ):
             code, message, never_ran = ending
             if never_ran:
