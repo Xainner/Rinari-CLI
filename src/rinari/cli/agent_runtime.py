@@ -298,6 +298,15 @@ def _native_channel_line(channel_host) -> str:
     )
 
 
+def _unconfirmed_delivery_line(channel_host) -> str:
+    """What to do before sending again, by what the binding lets the model ask."""
+    if "channel.delivery_get" in (getattr(channel_host, "capabilities", None) or ()):
+        return (
+            "Query uncertain deliveries with channel.delivery_get before considering another send."
+        )
+    return "When a delivery is not confirmed, look at the chat before sending it again."
+
+
 def _owner_delivery_fact(services: ServiceContainer) -> str | None:
     """What owner.deliver can reach from here, said in one line (it is on demand)."""
     host = getattr(services, "host", None)
@@ -1985,9 +1994,9 @@ def build_agent_session(
             "To deliver an existing file, locate it using available tools, import it with "
             "artifact.import, then call channel.send_attachment with the returned URI. "
             "Do not inspect visual content just to send a file, and never regenerate to "
-            "repair a delivery. Query uncertain deliveries "
-            "with channel.delivery_get before considering another send. Receiving an image permits "
-            "conversation about it, not unrequested video generation. Original attachment "
+            "repair a delivery. " + _unconfirmed_delivery_line(channel_host) + " Receiving an "
+            "image permits conversation about it, not unrequested video generation. Original "
+            "attachment "
             "URIs may be used as references; ask when the intended image is ambiguous. "
             "Narrate meaningful progress naturally. The host delivers the final answer; "
             "do not duplicate it with channel.reply. When the owner sent a voice note, you "

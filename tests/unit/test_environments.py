@@ -527,8 +527,8 @@ def test_native_chat_tools_come_with_the_binding_that_grants_them():
     with pytest.raises(EngineProtocolError):
         validate_channel({"binding_id": "x", "capabilities": ["channel.other"]})
     names = {tool.name for tool in channel_tools(lambda *a: None, binding["capabilities"])}
-    assert "channel.send" in names and "channel.poll" not in names
-    assert {"channel.reply", "channel.send_attachment", "channel.delivery_get"} <= names
+    # Only those: the host refuses the others.
+    assert names == {"channel.reply", "channel.send"}
     # On demand, like every channel tool: the turn's prompt names them.
     assert not any(tool.always_loaded for tool in channel_tools(lambda *a: None, names))
 

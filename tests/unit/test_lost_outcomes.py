@@ -296,3 +296,10 @@ def test_an_unconfirmed_delivery_says_what_to_look_at(tool, granted, look) -> No
     result = ChannelBroker().call(bound, lambda *_: None, tool, {"text": "hola"}, ctx)
 
     assert "it may have arrived" in result.error.message and look in result.error.message
+
+
+@pytest.mark.parametrize("granted", [True, False])
+def test_the_prompt_names_the_delivery_query_only_where_it_can_be_asked(granted) -> None:
+    host = SimpleNamespace(capabilities=("channel.reply", *["channel.delivery_get"] * granted))
+    line = agent_runtime._unconfirmed_delivery_line(host)
+    assert ("channel.delivery_get" in line) is granted and "before" in line
