@@ -43,6 +43,9 @@ _SEGMENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 #: A folder of the store that is a conversation's, or one of its subagents'.
 _CONVERSATION = re.compile(r"ses_\w+(-\w+)*")
 
+#: A whole output a tool saved (`ToolRuntime._spill`), as a history names it.
+_OUTPUT = re.compile(r"artifact://([\w-]+)/runtime/([\w-]+(?:\.\w+)*)")
+
 MAX_INLINE_BYTES = 256 * 1024
 SEARCH_CONTENT_BYTES = 512 * 1024
 
@@ -470,6 +473,8 @@ class ArtifactStore:
                     continue
                 total.add(done)
             stay.add(record.storage_path)
+        # A branch of a deleted conversation still opens what its history names.
+        stay |= named_outputs(db)
         for table in DESCRIBED_IN:
             for row in db.query(f"SELECT DISTINCT session_id AS ref FROM {table}"):
                 if gone(row["ref"]):
@@ -482,6 +487,23 @@ class ArtifactStore:
             if is_folder(info) and _CONVERSATION.fullmatch(folder.name) and gone(folder.name):
                 total.add(remove(folder, keep=stays))
         return total
+
+
+def named_outputs(db: Any, *, only: str = "", besides: str = "") -> set[str]:
+    """The tool outputs that the history of a living conversation names (of `only`
+    that one, or of all `besides` one), as paths of the store. A branch copies the
+    history of its source, so it names them too, however far down the line."""
+    found: set[str] = set()
+    for table, key, column in (
+        ("session_messages", "session_id", "content"),
+        ("session_messages", "session_id", "tool_calls_json"),
+        ("sessions", "id", "compact_state_json"),
+    ):
+        sql = f"SELECT {column} AS said FROM {table} WHERE instr({column}, '/runtime/') AND "
+        sql += f"{key} = ?" if only else f"{key} != ?"
+        for row in db.query(sql, (only or besides,)):
+            found.update(f"{ref}/runtime/{name}" for ref, name in _OUTPUT.findall(row["said"]))
+    return found
 
 
 def _record_from_row(row: Any) -> ArtifactRecord:

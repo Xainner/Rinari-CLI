@@ -21,7 +21,7 @@ import pytest
 from rinari.agents.orchestrator import agent_session
 from rinari.application.session_files import _NAMED_IN, SessionFiles
 from rinari.engine_protocol.protocol import CAPABILITIES
-from rinari.storage.records import SessionEventRecord
+from rinari.storage.records import SessionEventRecord, SessionMessageRecord
 from rinari.storage.repositories.agency import TeamRepository
 from tests.unit import test_session_delete as deletion
 from tests.unit.test_removal import _link, _write, open_elsewhere
@@ -143,6 +143,52 @@ def test_a_file_put_there_while_it_is_deleted_stays(services, server) -> None:
     files.remove(session_id, leaving)
 
     assert put.exists()
+
+
+def _said(services, session_id: str, turn_id: str, *outputs: Path) -> None:
+    """Its history has tool results that name those saved outputs."""
+    messages = [
+        SessionMessageRecord(
+            id=services.ctx.ids.new("msg"),
+            session_id=session_id,
+            seq=0,
+            role="tool",
+            content=json.dumps({"artifact": _uri(services, output)}) + ".",
+            turn_id=turn_id,
+        )
+        for output in outputs
+    ]
+    services.ctx.message_repo.append_many(session_id, messages)
+
+
+def _uri(services, output: Path) -> str:
+    return "artifact://" + output.relative_to(services.ctx.layout.artifacts_dir).as_posix()
+
+
+@pytest.mark.parametrize("cascade", [False, True])
+@both_clients
+def test_a_saved_output_stays_while_a_branch_names_it(client, cascade, services, server) -> None:
+    source, _ = _chat(server)
+    runtime = _artifacts(services, source) / "runtime"
+    early, late, unnamed = (_write(runtime / f"call-{n}.txt") for n in ("1", "2", "3"))
+    helper = _artifacts(services, agent_session(source, "agt_001")) / "runtime" / "call-4.txt"
+    _said(services, source, "turn_a", early, _write(helper))
+    _said(services, source, "turn_b", late)
+    child = services.sessions.fork(source, until_turn_id="turn_a").session.id
+    grandchild = services.sessions.fork(child).session.id
+
+    for gone in (child, source):
+        _delete(client, server, gone, cascade=cascade)
+        _terminal("artifacts", "gc")
+        assert early.exists() and helper.exists()
+    # The branch was cut before it, and nobody else names it.
+    assert not late.exists() and not unnamed.exists()
+    assert _call(server, "artifact.read", {"uri": _uri(services, early)})["ok"]
+
+    report, _ = _delete(client, server, grandchild, cascade=cascade)
+
+    assert report["files"]["kept"] == []
+    assert not _artifacts(services, source).exists() and not helper.parent.parent.exists()
 
 
 def test_delete_files_must_be_a_boolean(server) -> None:

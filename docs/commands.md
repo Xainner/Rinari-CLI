@@ -1105,7 +1105,8 @@ artifacts; tasks are project-scoped and never deleted with a session).
 `rinari session delete` is the same operation (`SessionService.delete`).
 Files with no row go too (`session_delete_files_v1`, 0.4.6; also in
 `conversation.delete`): always what nobody can reach any more (the whole outputs
-its tools saved, the copies that undo its changes unless another conversation's
+its tools saved (one that a branch's history names stays until the last
+conversation that names it is deleted), the copies that undo its changes unless another conversation's
 changes need them, its browser profiles, its chat folder when it is empty), and
 with cascade what it downloaded or captured into its artifacts. A chat folder with
 something in it (the owner's files, what was made for them) stays unless the

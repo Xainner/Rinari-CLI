@@ -3,7 +3,9 @@
 Its rows go in one transaction (`SessionService.delete`); these have no row:
 
 - what nobody can reach once it is gone, and always goes: the whole outputs its
-  tools saved (`artifacts/<id>/runtime`), the copies that undo its changes
+  tools saved (`artifacts/<id>/runtime`, but the ones that the history of another
+  conversation names, a branch of it: those go with the last that names them),
+  the copies that undo its changes
   `change-blobs`), the profiles of its browser, how its attachments were
   prepared, and its chat folder (`workspaces/chat_…`) when it has no file;
 - its work in its artifacts, which stays or goes (`cascade`) with them: what it
@@ -33,7 +35,7 @@ from pathlib import Path
 from typing import Any
 
 from rinari.application.context import AppContext
-from rinari.artifacts.store import RETENTION_SESSION
+from rinari.artifacts.store import RETENTION_SESSION, named_outputs
 from rinari.shared.clock import now_iso
 from rinari.shared.removal import Keep, Removal, inside, is_folder, remove
 
@@ -106,11 +108,15 @@ class SessionFiles:
         """What goes with it. Asked before its rows go: they name part of it."""
         paths = [*self._folders_of("browser/profiles", record.id), *self._preparations(record.id)]
         kept: dict[Path, bool] = {}
+        named = named_outputs(self._ctx.db, besides=record.id)
         for folder in self._folders_of("artifacts", record.id):
-            parts, stays = self._work_in(folder, record.id, cascade=cascade)
+            parts, stays = self._work_in(folder, record.id, named, cascade=cascade)
             paths += parts
             if stays:
-                kept[folder] = False
+                kept[folder] = any(
+                    path.relative_to(folder.parent).as_posix() in named for path in stays
+                )
+        paths += self._last_named(record.id, named)
         folders = self._chat_folders(record)
         used = folders_in_use(self._ctx, folders, besides=record.id)
         for name in folders:
@@ -141,10 +147,24 @@ class SessionFiles:
             delete_files=delete_files,
         )
 
+    def _last_named(self, session_id: str, named: set[str]) -> list[Path]:
+        """Outputs of deleted conversations that only this one still named."""
+        db, root = self._ctx.db, self._home / "artifacts"
+        last = named_outputs(db, only=session_id) - named
+        if last:
+            last -= {row["storage_path"] for row in db.query("SELECT storage_path FROM artifacts")}
+        paths: list[Path] = []
+        for ref in sorted({path.split("/")[0] for path in last}):
+            gone = self._ctx.session_repo.conversation_of(ref) is None
+            if gone and _is_own_folder(root / ref):
+                paths += _parts(root / ref, lambda path: path.relative_to(root).as_posix() in last)
+        return paths
+
     def _work_in(
-        self, folder: Path, session_id: str, *, cascade: bool
+        self, folder: Path, session_id: str, named: set[str], *, cascade: bool
     ) -> tuple[list[Path], list[Path]]:
-        """What goes of a folder of its artifacts, and the files with no row that stay."""
+        """What goes of a folder of its artifacts, and what stays of its files with
+        no row and of its outputs that others name."""
         db, stays = self._ctx.db, []
         rows = db.query(
             "SELECT storage_path, retention FROM artifacts WHERE session_ref = ?", (folder.name,)
@@ -154,7 +174,11 @@ class SessionFiles:
         shared = db.query_one("SELECT 1 FROM agency_posts WHERE session_id = ?", (session_id,))
 
         def goes(path: Path) -> bool:
-            retention = registered.get(path.relative_to(folder.parent).as_posix())
+            relative = path.relative_to(folder.parent).as_posix()
+            if relative in named and path.parent == folder / "runtime":
+                stays.append(path)
+                return False
+            retention = registered.get(relative)
             if retention is not None:
                 return cascade and retention == RETENTION_SESSION
             if cascade or (path.parent == folder / "runtime" and shared is None):
