@@ -872,6 +872,23 @@ permissions changed. One they would allow, or still ask for, keeps waiting.
 An approved call is judged again with the permissions as they are when the
 answer comes: if they changed after it was judged (even before its card was
 shown) and now refuse it, it does not run and the model reads the same text.
+What a conversation was allowed («in this conversation») can be seen and taken
+back (`session_grants_v1`): `session.grants.list {ref}` returns, for each one,
+its `capability` and `rule_id`, what it `covers` (`kind` any, next, paths,
+command, app, host, tool or exact, with its `values`), the `machine` it acts on,
+when it was granted, its `source` (`owner`, `parent`: a copy of what the
+conversation that opened this one had, `schedule`: approved with the task, or
+`unknown` for some from before) and `children`: whether a conversation opened
+from this one starts with a copy, and the `copies` there are now.
+`session.grants.revoke {ref, id}` takes one back, `{ref, all: true}` every one,
+with those copies (never what a child was allowed by itself). It holds before
+the next tool call, also in a turn that is running, and a call that was already
+judged but has not started is judged again; what already runs is not cut.
+Another client learns it with `session.grants.changed {session_id, change:
+"revoked", ids}`, one for each conversation, and of a new one with
+`approval.resolved {decision: "allow_session"}`. One already taken back returns
+`revoked: []`. What a project's «always», the task or the connector allows stays
+allowed: each keeps its own place to take it back.
 With `grant_binding_v1`, «allow for this conversation» binds where the rule
 is: an irreversible action on this PC (`desktop.commit`, rule
 `desktop_commit`) to its effect and app, a write outside the project

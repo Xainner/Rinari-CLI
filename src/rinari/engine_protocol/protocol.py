@@ -608,6 +608,12 @@ CAPABILITIES: dict[str, bool] = {
     # governor.compact carries summary_model_missing: true in the one
     # compaction that found the chosen summary model deleted and took it out.
     "compaction_model_missing_v1": True,
+    # What a conversation was allowed («in this conversation»): session.grants.list
+    # {ref} (what each grant covers, on which machine, where it came from and which
+    # conversations got a copy) and session.grants.revoke {ref, id | all: true}. It
+    # holds before the next tool call, also in a running turn and in the copies, and
+    # session.grants.changed {session_id, change: "revoked", ids} tells each of them.
+    "session_grants_v1": True,
 }
 
 

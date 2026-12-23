@@ -32,7 +32,7 @@ from rinari.application.session_service import (
 )
 from rinari.browser import profiles
 from rinari.cli.serializers import list_update_dict, model_dict, provider_models_dict
-from rinari.engine_protocol import protocol
+from rinari.engine_protocol import permissions, protocol
 from rinari.engine_protocol.diagnostics import RequestLog
 from rinari.engine_protocol.diagnostics import collect as collect_diagnostics
 from rinari.engine_protocol.dispatcher import EngineDispatcher
@@ -570,6 +570,8 @@ class EngineServer:
         self._dispatcher.register("models.roles.set", self._models_roles_set)
         self._dispatcher.register("resume.settings.set", self._resume_settings_set)
         self._dispatcher.register("session.permission.set", self._session_permission_set)
+        self._dispatcher.register("session.grants.list", self._session_grants_list)
+        self._dispatcher.register("session.grants.revoke", self._session_grants_revoke)
         self._dispatcher.register("session.turn.start", self._owner_message(self._turn_start))
         self._dispatcher.register("session.read", self._reading.handle)
         self._dispatcher.register("environment.errand.start", self._turns.errands.start)
@@ -4552,6 +4554,23 @@ class EngineServer:
             },
             "note": "Profiles and souls never relax this mapping; PLAN/REVIEW stay read-only.",
         }
+
+    # -- what a conversation was allowed («in this conversation») ----------------
+
+    def _session_grants_list(self, params: dict[str, Any]) -> dict[str, Any]:
+        record = self._services.sessions.show(self._need_str(params, "ref"))
+        grants = permissions.session_grants(self._services.ctx, record, self._errand_here())
+        return {"session_id": record.id, "grants": grants}
+
+    def _session_grants_revoke(self, params: dict[str, Any]) -> dict[str, Any]:
+        """One (`id`) or every one (`all: true`). In force before the next tool
+        call, also of a turn that is running; what already runs is not cut."""
+        record = self._services.sessions.show(self._need_str(params, "ref"))
+        everything = params.get("all") is True
+        if everything == (params.get("id") is not None):
+            raise EngineProtocolError(INVALID_PARAMS, "Give 'id' (one of them) or 'all': true.")
+        grant_id = None if everything else self._need_str(params, "id")
+        return permissions.take_back(self._turns, record.id, grant_id)
 
     # -- lasting grants ("always in this project") -----------------------------
 

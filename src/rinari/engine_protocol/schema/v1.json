@@ -45,6 +45,9 @@
     "scheduledPhase",
     "scheduledFile",
     "scheduledDelivery",
+    "grantCoverage",
+    "permissionMachine",
+    "sessionGrant",
     "scheduleStats",
     "browserTarget",
     "browserContext",
@@ -567,6 +570,8 @@
         "policy.get",
         "permission.grants.list",
         "permission.grants.revoke",
+        "session.grants.list",
+        "session.grants.revoke",
         "task.tree",
         "task.get",
         "verification.latest",
@@ -968,6 +973,7 @@
         "channel.delivery.failed",
         "channel.delivery.updated",
         "session.unread.changed",
+        "session.grants.changed",
         "environment.errand.updated",
         "environment.errand.finished",
         "environment.tool.finished",
@@ -3612,6 +3618,181 @@
             "number",
             "null"
           ]
+        }
+      }
+    },
+    "grantCoverage": {
+      "type": "object",
+      "description": "What a permission covers, for a client to say it in its own words. `kind`: any (every call the rule asks about), next (the next call, and from then on only the folders that one used: kept from before a grant named them), paths (those folders with what is inside them, or those files), command (that exact command, in `folder` when it names one), app (that `effect` in that app; in any when `values` is empty), host (that destination), tool (that connector tool), exact (that same target).",
+      "required": [
+        "kind",
+        "values"
+      ],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "any",
+            "next",
+            "paths",
+            "command",
+            "app",
+            "host",
+            "tool",
+            "exact"
+          ]
+        },
+        "values": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "folder": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "effect": {
+          "type": "string"
+        }
+      }
+    },
+    "permissionMachine": {
+      "type": "object",
+      "description": "The computer that acts: `id` and `name` of the environment whose Engine runs the tool.",
+      "required": [
+        "id",
+        "name"
+      ],
+      "properties": {
+        "id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        }
+      }
+    },
+    "sessionGrant": {
+      "type": "object",
+      "description": "session.grants.list (session_grants_v1): something the owner allowed for a conversation. It lasts until the conversation is deleted or it is taken back with session.grants.revoke {ref, id}, which also takes the copies in `children.copies`.",
+      "required": [
+        "id",
+        "capability",
+        "rule_id",
+        "covers",
+        "machine",
+        "lasts",
+        "granted_at",
+        "source",
+        "children"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "capability": {
+          "type": "string"
+        },
+        "rule_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The rule that asked, as in approval.requested. null: any rule of that capability (some a scheduled task gave)."
+        },
+        "covers": {
+          "$ref": "#/$defs/grantCoverage"
+        },
+        "machine": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/permissionMachine"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "null: this computer's identity could not be read."
+        },
+        "lasts": {
+          "type": "string",
+          "enum": [
+            "conversation"
+          ]
+        },
+        "granted_at": {
+          "type": "string"
+        },
+        "source": {
+          "type": "object",
+          "description": "owner: answered in this conversation. parent: a copy of what the conversation that opened this one had (`session_id`, `title`, unless it was deleted). schedule: approved with the task this run is of (`task_id`, `title`); taking it back here does not change the task. unknown: kept from before this was written down.",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "owner",
+                "parent",
+                "schedule",
+                "unknown"
+              ]
+            },
+            "session_id": {
+              "type": "string"
+            },
+            "task_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "title": {
+              "type": "string"
+            }
+          }
+        },
+        "children": {
+          "type": "object",
+          "description": "`inherit`: a conversation opened from this one starts with a copy. `copies`: the ones that have one now, those opened from them too.",
+          "required": [
+            "inherit",
+            "copies"
+          ],
+          "properties": {
+            "inherit": {
+              "type": "boolean"
+            },
+            "copies": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "id",
+                  "session_id",
+                  "title"
+                ],
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "session_id": {
+                    "type": "string"
+                  },
+                  "title": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
         }
       }
     },

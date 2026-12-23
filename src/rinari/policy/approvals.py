@@ -85,6 +85,10 @@ class ApprovalGrant:
     # Rule that asked; None = legacy capability-wide grant (task grants).
     rule_id: str | None = None
     grant_id: str | None = None
+    # A conversation's: where it came from (policy.session_grants) and the
+    # mother's grant it is a copy of, so taking that one back takes this too.
+    source: str | None = None
+    copied_from: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -211,6 +215,26 @@ class ApprovalEngine:
             )
         return ApprovalOutcome(granted=True, grant=grant, reason="approved always (tool setting)")
 
+    def still_allows(self, request: ApprovalRequest, grant: ApprovalGrant) -> bool:
+        """Whether what `grant` let through may still run: it may be taken back
+        after a call was judged and before it runs, and something else may allow
+        it all the same."""
+        if grant.scope is GrantScope.SESSION:
+            kept = list(self._session_grants)
+        elif grant.scope is GrantScope.PROJECT:
+            kept = list(self._project_grants)
+            if self._project_store is not None:
+                kept.extend(self._project_store.grants_for(grant.project_id))
+        else:
+            return True
+        return (
+            any(
+                each == grant or (grant.grant_id is not None and each.grant_id == grant.grant_id)
+                for each in kept
+            )
+            or self._find_grant(request) is not None
+        )
+
     def _find_grant(self, request: ApprovalRequest) -> ApprovalGrant | None:
         # Old «always in chats» grants no longer apply (#56).
         project_grants = list(self._project_grants) if _has_project(request) else []
@@ -219,7 +243,8 @@ class ApprovalEngine:
         for store, scope_filter in (
             (self._store.values() if self._store else [], GrantScope.PERSISTENT),
             (project_grants, GrantScope.PROJECT),
-            (self._session_grants, GrantScope.SESSION),
+            # A copy: the owner may take one back while this looks.
+            (list(self._session_grants), GrantScope.SESSION),
         ):
             for grant in store:
                 if grant.scope is not scope_filter:
@@ -324,7 +349,7 @@ class ApprovalEngine:
             project_id=request.project_id,
         )
         if scope is GrantScope.SESSION:
-            self._session_grants.append(grant)
+            grant = self._session_grants.append(grant) or grant
         elif scope is GrantScope.PROJECT:
             self._project_grants.append(grant)
         elif scope is GrantScope.PERSISTENT and self._store is not None:

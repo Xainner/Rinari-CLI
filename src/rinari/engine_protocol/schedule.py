@@ -39,6 +39,7 @@ from rinari.engine_protocol.errors import INVALID_PARAMS, TURN_RUNNING, EnginePr
 from rinari.engine_protocol.errors import PRESENCE_OFF as PRESENCE_OFF_CODE
 from rinari.engine_protocol.messages import event
 from rinari.policy.approvals import ApprovalGrant, GrantScope
+from rinari.policy.session_grants import SCHEDULE
 from rinari.schedule import record as records
 from rinari.schedule.record import NOT_DELIVERED, POSTED
 from rinari.schedule.rules import CATCH_UP_WINDOW_S, SCHEDULER_TICK_S
@@ -1037,6 +1038,7 @@ class ScheduleRunner:
                     session_id=session_id,
                     # The rule that asked: it covers that rule, not the capability.
                     rule_id=grant.get("rule_id"),
+                    source=SCHEDULE,
                 )
             )
         record = self._services.sessions.show(session_id)

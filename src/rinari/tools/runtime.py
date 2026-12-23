@@ -732,6 +732,9 @@ class ToolRuntime:
                     details=dict(error.details or {}) if error is not None else None,
                 )
         approved: list[str] = []
+        # The lasting permissions it goes through with, to look at again when it runs.
+        leaning: list[tuple] = []
+        before = ctx
         for action in actions:
             if tool_name.startswith("channel.") and ctx.channel_host is None:
                 return self._error(ctx, ToolErrorCode.PERMISSION_DENIED, "No channel binding")
@@ -779,6 +782,7 @@ class ToolRuntime:
                         mcp=getattr(action, "mcp", None),
                         recheck=recheck,
                         grant_target=getattr(action, "grant_key", None) or decision.grant_target,
+                        leaning=leaning,
                     )
                 except CancelledError:
                     # A subagent has less time than an approval waits, and who started
@@ -831,9 +835,13 @@ class ToolRuntime:
 
         # A call the owner approved does not reuse a run started before (function 8).
         run.approved = bool(approved)
+
+        def again():
+            return self._authorize(tool, arguments, before, tool_call_id)
+
         sources = [s for s in (_external_source(a, tool, ctx) for a in actions) if s]
         if not sources or ctx.turn_state is None:
-            return run
+            return self._unless_taken_back(run, leaning, again)
 
         def run_and_mark():
             try:
@@ -844,7 +852,24 @@ class ToolRuntime:
                     ctx.turn_state.mark_external(source, origin)
 
         run_and_mark.approved = bool(approved)
-        return run_and_mark
+        return self._unless_taken_back(run_and_mark, leaning, again)
+
+    def _unless_taken_back(self, run, leaning: list[tuple], again: Callable[[], Any]):
+        """`run`, judged again when a permission it goes through with was taken
+        back since: the reads of a round are judged together before any runs,
+        and one of them may wait a long time for its answer."""
+        still_allows = getattr(self.approvals, "still_allows", None)
+        if not leaning or still_allows is None:
+            return run
+
+        def checked():
+            if all(still_allows(request, grant) for request, grant in leaning):
+                return run()
+            judged = again()
+            return judged() if callable(judged) else judged
+
+        checked.approved = run.approved
+        return checked
 
     def _decide(self, tool: ToolDefinition, action, ctx: ToolContext):
         env = getattr(action, "env", ())
@@ -1136,6 +1161,7 @@ class ToolRuntime:
         mcp=None,
         recheck=None,
         grant_target=None,
+        leaning: list[tuple] | None = None,
     ) -> tuple[bool, ToolContext]:
         scope_key = grant_scope_key(ctx)
         on_always = self._save_tool_allow(decision, ctx, mcp)
@@ -1164,6 +1190,8 @@ class ToolRuntime:
             pauses=(lambda: pauses(ctx.session_id)) if callable(pauses) else None,
         )
         outcome = self.approvals.check(request)
+        if leaning is not None and outcome.granted and outcome.grant is not None:
+            leaning.append((request, outcome.grant))
         self._event(
             "ToolApproved" if outcome.granted else "ApprovalDenied",
             {
