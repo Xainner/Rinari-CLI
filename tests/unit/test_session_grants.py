@@ -72,8 +72,8 @@ class Scripted:
         return self.steps.pop(0) if self.steps else DONE
 
 
-@pytest.fixture
-def services(app_ctx, tmp_path):
+@pytest.fixture(name="services")
+def _services(app_ctx, tmp_path):
     home = tmp_path / "home"
     home.mkdir()
     container = build_services(app_ctx, user_home=home)
@@ -87,8 +87,8 @@ def services(app_ctx, tmp_path):
     return container
 
 
-@pytest.fixture
-def server(services, tmp_path):
+@pytest.fixture(name="server")
+def _server(services, tmp_path):
     engine = EngineServer(services, user_home=tmp_path / "home")
     yield engine
     engine.close()

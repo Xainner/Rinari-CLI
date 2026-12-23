@@ -48,6 +48,8 @@
     "grantCoverage",
     "permissionMachine",
     "sessionGrant",
+    "approvalDuration",
+    "approvalOperation",
     "scheduleStats",
     "browserTarget",
     "browserContext",
@@ -3623,7 +3625,7 @@
     },
     "grantCoverage": {
       "type": "object",
-      "description": "What a permission covers, for a client to say it in its own words. `kind`: any (every call the rule asks about), next (the next call, and from then on only the folders that one used: kept from before a grant named them), paths (those folders with what is inside them, or those files), command (that exact command, in `folder` when it names one), app (that `effect` in that app; in any when `values` is empty), host (that destination), tool (that connector tool), exact (that same target).",
+      "description": "What a permission covers, for a client to say it in its own words. `kind`: any (every call the rule asks about), next (the next call, and from then on only the folders that one used: kept from before a grant named them), paths (those folders with what is inside them, or those files), command (that exact command, in `folder` when it names one), app (that `effect` in that app; in any when `values` is empty), host (that destination), tool (that connector tool), exact (that same target), call (an answer that keeps nothing: this one call).",
       "required": [
         "kind",
         "values"
@@ -3639,7 +3641,8 @@
             "app",
             "host",
             "tool",
-            "exact"
+            "exact",
+            "call"
           ]
         },
         "values": {
@@ -3661,7 +3664,7 @@
     },
     "permissionMachine": {
       "type": "object",
-      "description": "The computer that acts: `id` and `name` of the environment whose Engine runs the tool.",
+      "description": "The computer that acts: `id` and `name` of the environment whose Engine runs the tool. `id` null: another machine that a command reaches from there (ssh), by the name the command gives it.",
       "required": [
         "id",
         "name"
@@ -3792,6 +3795,162 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "approvalDuration": {
+      "type": "object",
+      "description": "What one answer allows (approval_operation_v1). `lasts`: once, conversation (until it is deleted or taken back with session.grants.revoke), project (always in this project: permission.grants.revoke) or tool_setting (Allow saved with the connector's tool). `children`: the conversations opened from this one get it too.",
+      "required": [
+        "choice",
+        "lasts",
+        "covers",
+        "children"
+      ],
+      "properties": {
+        "choice": {
+          "type": "string",
+          "enum": [
+            "allow_once",
+            "allow_session",
+            "allow_project"
+          ]
+        },
+        "lasts": {
+          "type": "string",
+          "enum": [
+            "once",
+            "conversation",
+            "project",
+            "tool_setting"
+          ]
+        },
+        "covers": {
+          "$ref": "#/$defs/grantCoverage"
+        },
+        "children": {
+          "type": "boolean"
+        }
+      }
+    },
+    "approvalOperation": {
+      "type": "object",
+      "description": "`operation` in approval.requested and in the cards of approval.list (approval_operation_v1): what waits, read from the call that will run and never from what the model says of it. The one thing the model declares is `action.declared_effect`. Values are redacted like the text of the card.",
+      "required": [
+        "action",
+        "resource",
+        "machine",
+        "durations"
+      ],
+      "properties": {
+        "action": {
+          "type": "object",
+          "required": [
+            "tool",
+            "capability",
+            "rule_id"
+          ],
+          "properties": {
+            "tool": {
+              "type": "string",
+              "description": "The tool that runs."
+            },
+            "capability": {
+              "type": "string"
+            },
+            "rule_id": {
+              "type": "string"
+            },
+            "mode": {
+              "type": "string",
+              "enum": [
+                "read",
+                "send"
+              ],
+              "description": "network.outbound: whether it sends data."
+            },
+            "declared_effect": {
+              "type": "string",
+              "description": "desktop.commit: the effect the model says it has (send, delete, ...). What it does is `resource.control`."
+            }
+          }
+        },
+        "resource": {
+          "type": "object",
+          "description": "What it touches. `kind` says what `values` are: paths, command (run in `folder`), host (`address` and `method` of the request), page (its address; empty when the browser could not say which one; `title`, the `element` as the call names it, the `script` it would run, the local `files` it would upload), app (`control`: what it presses or writes in; empty when the app is not known), tool (a connector's), service (what it creates and its cost) or unknown.",
+          "required": [
+            "kind",
+            "values"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "paths",
+                "command",
+                "host",
+                "page",
+                "app",
+                "tool",
+                "service",
+                "unknown"
+              ]
+            },
+            "values": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "folder": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "address": {
+              "type": "string"
+            },
+            "method": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            },
+            "element": {
+              "type": "string"
+            },
+            "script": {
+              "type": "string"
+            },
+            "files": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "control": {
+              "type": "string"
+            }
+          }
+        },
+        "machine": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/permissionMachine"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "null: this computer's identity could not be read."
+        },
+        "durations": {
+          "type": "array",
+          "description": "One for each answer the card offers besides deny, in the order of `choices`.",
+          "items": {
+            "$ref": "#/$defs/approvalDuration"
           }
         }
       }

@@ -69,6 +69,9 @@ class ApprovalRequest:
     # The owner's home folder: a folder as wide as it never covers a path-bound
     # call (a grant kept from before calls were bound narrower than that).
     user_home: str | None = None
+    # The operation as data (policy.operations.describe), read from the call
+    # that waits. Made when it is asked, not when a grant already covers it.
+    operation: Callable[[], dict[str, Any]] | None = field(default=None, repr=False, compare=False)
     # Whether the turn pauses if nobody answers in time (asked at that
     # moment); without it, or False, the turn goes on without the step.
     pauses: Callable[[], bool] | None = field(default=None, repr=False, compare=False)
@@ -328,7 +331,7 @@ class ApprovalEngine:
                 scope_key=request.project_id or "chats",
                 capability=request.capability,
                 rule_id=request.rule_id,
-                target=_lasting_target(request),
+                target=lasting_target(request),
                 description=request.description,
             )
             return ApprovalOutcome(granted=True, grant=grant, reason="approved always here")
@@ -447,7 +450,7 @@ def _inside(child: str, parent: str) -> bool:
     return child_path == parent_path or parent_path in child_path.parents
 
 
-def _lasting_target(request: ApprovalRequest) -> str | None:
+def lasting_target(request: ApprovalRequest) -> str | None:
     """What an "always" grant keeps: the host or destination for exact rules,
     the folder for writes outside the project, nothing (the rule) otherwise."""
     if request.rule_id in PATH_BOUND:

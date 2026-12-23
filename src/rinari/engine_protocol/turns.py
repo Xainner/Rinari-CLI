@@ -19,6 +19,7 @@ import logging
 import queue
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -417,6 +418,8 @@ class TurnManager:
         from rinari.policy.session_grants import SessionGrantRegistry
 
         self.grants = SessionGrantRegistry(services.ctx.db)
+        # This environment as {id, name}: the computer that acts in an approval.
+        self.here: Callable[[], dict[str, Any] | None] | None = None
         # Child sessions a conversation opens for a separate piece of work.
         from rinari.engine_protocol.children import ChildSessions
 
@@ -3459,6 +3462,19 @@ class TurnManager:
     def _prompt_for_current_turn(self, request: ApprovalRequest) -> str:
         return self._answer_approval(request, getattr(self._local, "token", None))
 
+    def _operation(self, request: ApprovalRequest) -> dict[str, Any]:
+        """approval_operation_v1: the operation as data, the same for every client."""
+        if request.operation is None:
+            return {}
+        try:
+            operation = request.operation()
+        except Exception:  # the card still says what it says without it
+            logger.exception("an approval could not say its operation")
+            return {}
+        if operation["machine"] is None and self.here is not None:
+            operation["machine"] = self.here()
+        return {"operation": redact_value(operation)}
+
     def _answer_approval(self, request: ApprovalRequest, token: Any | None = None) -> str:
         token = request.cancellation or token
         if token is not None and getattr(token, "cancelled", False):
@@ -3528,6 +3544,7 @@ class TurnManager:
             # Every window can say how long it waits and when it lapsed.
             "requested_at": now_iso(self._services.ctx.clock),
             "expires_at": _iso_after(self._services.ctx.clock, APPROVAL_TIMEOUT_S),
+            **self._operation(request),
         }
         with self._lock:
             pending.card = {

@@ -6513,6 +6513,25 @@ another PC. Conversations live in one; devices and chats are only windows.
   `approval.list {session_id?}` returns the ones waiting now with the same
   card. The first answer wins: an `approval.resolve` that arrives after the
   approval closed returns the decision that was taken (`deny` when it expired).
+- **What an approval authorises** (`approval_operation_v1`): `approval.requested`
+  and the cards of `approval.list` carry `operation`, read from the call that
+  will run and never from what the model says of it, for a client to say it in
+  its own words. The text fields stay as they were.
+  - `action`: the `tool`, its `capability` and the `rule_id` that asks; `mode`
+    (`read` or `send`) of a request; `declared_effect` of an action on this PC
+    that cannot be undone, the one thing here the model declares.
+  - `resource`: `kind` and `values`. `paths`; `command` with the `folder` it runs
+    in; `host` with the `address` and `method`; `page` with its address (empty
+    when the browser cannot say which one for certain), its `title`, the
+    `element`, the `script` it would run and the `files` it would upload; `app`
+    with the `control` it presses or writes in; `tool` of a connector; `service`;
+    `unknown`.
+  - `machine {id, name}`: the environment that acts. `id: null` is another
+    machine a command reaches from there (`ssh host ...`).
+  - `durations`: one for each answer offered, with how long it `lasts` (`once`,
+    `conversation`, `project`, `tool_setting`), what it `covers` (the same as in
+    `session.grants.list`: it is read from what the grant will be matched by) and
+    whether the conversations opened from this one get it (`children`).
 - **An approval nobody answered** (`approval_pause_v1`) is not a «no». A turn
   the owner's conversation waits for (their message, a goal, a conversation
   that goes on after a process it left running or a report it waited for)

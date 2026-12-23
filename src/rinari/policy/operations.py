@@ -8,9 +8,17 @@ description, so the list and the card cannot promise less than is allowed.
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from typing import Any
 
-from rinari.policy.approvals import _EXACT, PATH_BOUND
+from rinari.policy.approvals import (
+    _EXACT,
+    PATH_BOUND,
+    ApprovalRequest,
+    lasting_target,
+    session_binding,
+)
+from rinari.policy.engine import remote_actions
 
 
 def reaches_children(capability: str) -> bool:
@@ -31,6 +39,8 @@ def coverage(capability: str, rule_id: str | None, target: str | None) -> dict[s
     app         that `effect` in that app (in any, when it names none)
     host, tool  that destination, that connector tool
     exact       that same target, byte for byte
+
+    (`call`, in an answer that keeps nothing: this one call.)
     """
     if capability == "desktop.commit":
         effect, _, app = (target or "send|").partition("|")
@@ -49,3 +59,126 @@ def coverage(capability: str, rule_id: str | None, target: str | None) -> dict[s
     if capability.startswith("mcp."):
         return {"kind": "tool", "values": [target]}
     return {"kind": "exact", "values": [target]}
+
+
+def describe(
+    tool: str,
+    action: Any,
+    request: ApprovalRequest,
+    *,
+    arguments: dict[str, Any],
+    folder: str | None = None,
+    files: Sequence[str] = (),
+    page: Callable[[], dict[str, Any] | None] = lambda: None,
+) -> dict[str, Any]:
+    """What `request` asks for: the action, what it touches, the computer that
+    acts and what each answer allows. Read from the call that will run (its
+    classified `action` and `arguments`), never from what the model says of it.
+
+    `machine` is None when it is the computer of this Engine: who knows its
+    name fills it in.
+    """
+    return {
+        "action": {
+            "tool": tool,
+            "capability": request.capability,
+            "rule_id": request.rule_id,
+            **({"mode": action.mode or "read"} if request.capability == "network.outbound" else {}),
+            **_declared(request),
+        },
+        "resource": _resource(action, request, arguments, folder, files, page),
+        "machine": _remote_machine(action, request),
+        "durations": [_duration(request, choice) for choice in request.choices if choice != "deny"],
+    }
+
+
+def _declared(request: ApprovalRequest) -> dict[str, str]:
+    """The effect of an irreversible action on this PC is the one thing here
+    the model declares: what it does is `resource.control`."""
+    if request.capability != "desktop.commit" or "|" not in (request.target or ""):
+        return {}
+    return {"declared_effect": str(request.target).partition("|")[0]}
+
+
+def _resource(action, request, arguments, folder, files, page) -> dict[str, Any]:
+    capability, target = request.capability, request.target
+    shown = [target] if target else []
+    if capability in ("fs.read", "fs.write", "git.local"):
+        return {"kind": "paths", "values": shown}
+    if capability == "shell.exec":
+        return {"kind": "command", "values": shown, "folder": folder}
+    if capability == "network.outbound":
+        address, method = str(action.target or ""), arguments.get("method")
+        return {
+            "kind": "host",
+            "values": shown,
+            **({"address": address} if address and address != target else {}),
+            **({"method": method.upper()} if isinstance(method, str) and method else {}),
+        }
+    if capability.startswith("browser."):
+        where, element = page() or {}, arguments.get("selector")
+        return {
+            "kind": "page",
+            "values": [where["url"]] if where.get("url") else [],
+            **({"title": where["title"]} if where.get("title") else {}),
+            **({"element": element} if isinstance(element, str) and element else {}),
+            **({"script": target} if target else {}),
+            **({"files": list(files)} if files else {}),
+        }
+    if capability.startswith("desktop."):
+        control = target or ""
+        if capability == "desktop.commit":
+            control = control.partition("|")[2] or control
+        app = getattr(action, "bound_to", None)
+        return {
+            "kind": "app",
+            "values": [app] if app else [],
+            **({"control": control} if control else {}),
+        }
+    if capability.startswith("mcp."):
+        return {"kind": "tool", "values": shown}
+    if capability == "media.generate":
+        return {"kind": "service", "values": shown}
+    return {"kind": "unknown", "values": shown}
+
+
+def _remote_machine(action: Any, request: ApprovalRequest) -> dict[str, Any] | None:
+    """The machine a command runs on when it is reached from here (`ssh host ...`):
+    not one of the environments that Rinari lives in, so it has no id."""
+    if request.capability != "shell.exec":
+        return None
+    hosts = [
+        each.host
+        for each in remote_actions(action.command or "", getattr(action, "shell", None))
+        if each.kind == "exec"
+    ]
+    return {"id": None, "name": ", ".join(dict.fromkeys(hosts))} if hosts else None
+
+
+def _duration(request: ApprovalRequest, choice: str) -> dict[str, Any]:
+    """What one answer allows and for how long, from what it would keep."""
+    capability, rule_id = request.capability, request.rule_id
+    if choice == "allow_session":
+        return {
+            "choice": choice,
+            "lasts": "conversation",
+            "covers": coverage(capability, rule_id, session_binding(request)),
+            "children": reaches_children(capability),
+        }
+    if choice == "allow_project":
+        # A connector tool's is Allow saved with its server: every conversation's.
+        saved = request.on_always is not None
+        return {
+            "choice": choice,
+            "lasts": "tool_setting" if saved else "project",
+            "covers": coverage(
+                capability, rule_id, request.target if saved else lasting_target(request)
+            ),
+            "children": True,
+        }
+    return {
+        "choice": choice,
+        "lasts": "once",
+        "covers": {"kind": "call", "values": []},
+        "children": False,
+    }

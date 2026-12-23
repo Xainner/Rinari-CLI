@@ -31,6 +31,7 @@ from rinari.policy.engine import (
     PolicyEngine,
     SessionScope,
 )
+from rinari.policy.operations import describe
 from rinari.policy.sandbox import FilesystemSandbox
 from rinari.shared.clock import Clock, SystemClock, now_iso
 from rinari.shared.errors import (
@@ -120,6 +121,24 @@ def _current_permissions(ctx: ToolContext) -> ToolContext:
         return refresh(ctx)
     except Exception:  # unreadable now: the ones the turn started with
         return ctx
+
+
+def _page(ctx: ToolContext, arguments: dict) -> dict[str, Any] | None:
+    """The page a browser call acts on, as the browser says it: the one the call
+    names, the one in front, or the only one. None when that is not certain."""
+    browser = getattr(ctx, "browser", None)
+    if browser is None or not getattr(browser, "connected", False):
+        return None
+    try:
+        pages = browser.targets()
+    except Exception:  # a browser that does not answer: the call will say so
+        return None
+    named = arguments.get("target_id")
+    if named:
+        found = [page for page in pages if page.get("target_id") == named]
+    else:
+        found = [page for page in pages if page.get("active")] or pages
+    return found[0] if len(found) == 1 else None
 
 
 def scope_from_context(ctx: ToolContext) -> SessionScope:
@@ -783,6 +802,7 @@ class ToolRuntime:
                         recheck=recheck,
                         grant_target=getattr(action, "grant_key", None) or decision.grant_target,
                         leaning=leaning,
+                        operation=self._operation(tool, action, actions, arguments, ctx),
                     )
                 except CancelledError:
                     # A subagent has less time than an approval waits, and who started
@@ -1151,6 +1171,33 @@ class ToolRuntime:
 
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _operation(tool: ToolDefinition, action, actions, arguments: dict, ctx: ToolContext):
+        """What a card says is waiting, from this very call (policy.operations)."""
+
+        def place(value) -> str:
+            with contextlib.suppress(Exception):  # the tool reports a bad path itself
+                return str(ctx.sandbox.resolve(value, base=ctx.cwd))
+            return str(value)
+
+        def describe_it(request: ApprovalRequest) -> dict[str, Any]:
+            return describe(
+                tool.name,
+                action,
+                request,
+                arguments=arguments,
+                folder=place(action.cwd) if getattr(action, "cwd", None) else str(ctx.cwd),
+                # Uploading: the file it reads to send, judged on its own before.
+                files=[
+                    place(each.target)
+                    for each in actions
+                    if each is not action and each.capability == "fs.read" and each.target
+                ],
+                page=lambda: _page(ctx, arguments),
+            )
+
+        return describe_it
+
     def _request_approval(
         self,
         tool: ToolDefinition,
@@ -1162,6 +1209,7 @@ class ToolRuntime:
         recheck=None,
         grant_target=None,
         leaning: list[tuple] | None = None,
+        operation: Callable[[ApprovalRequest], dict[str, Any]] | None = None,
     ) -> tuple[bool, ToolContext]:
         scope_key = grant_scope_key(ctx)
         on_always = self._save_tool_allow(decision, ctx, mcp)
@@ -1189,6 +1237,9 @@ class ToolRuntime:
             user_home=str(ctx.user_home) if ctx.user_home is not None else None,
             pauses=(lambda: pauses(ctx.session_id)) if callable(pauses) else None,
         )
+        if operation is not None:
+            asked = request
+            request = dataclasses.replace(request, operation=lambda: operation(asked))
         outcome = self.approvals.check(request)
         if leaning is not None and outcome.granted and outcome.grant is not None:
             leaning.append((request, outcome.grant))

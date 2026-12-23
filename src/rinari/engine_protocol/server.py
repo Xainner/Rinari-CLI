@@ -336,6 +336,7 @@ class EngineServer:
         self._turns.on_result = self._reading.result
         # Errands between environments (E6a): what died with the last process
         # is interrupted, and the host learns it with environment.errand.get.
+        self._turns.here = self._errand_here
         self._turns.errands.here = self._errand_here
         self._turns.errands.recover()
         # Presencia on a server uses this computer only when the owner allows it here.

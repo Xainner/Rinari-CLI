@@ -614,6 +614,11 @@ CAPABILITIES: dict[str, bool] = {
     # holds before the next tool call, also in a running turn and in the copies, and
     # session.grants.changed {session_id, change: "revoked", ids} tells each of them.
     "session_grants_v1": True,
+    # approval.requested and the cards of approval.list carry `operation`, read from
+    # the call that waits: action, resource, machine (the computer that acts) and
+    # durations (what each answer allows, for how long, and whether the conversations
+    # opened from this one get it). The text fields stay as they were.
+    "approval_operation_v1": True,
 }
 
 
