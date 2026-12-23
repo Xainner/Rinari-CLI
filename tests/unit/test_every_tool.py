@@ -33,7 +33,8 @@ class _Host:
 
 def every_tool() -> ToolRegistry:
     registry = builtin_catalog()
-    store = SimpleNamespace(_ctx=SimpleNamespace(layout=SimpleNamespace(root=Path(tempfile.mkdtemp()))))
+    layout = SimpleNamespace(root=Path(tempfile.mkdtemp()))
+    store = SimpleNamespace(_ctx=SimpleNamespace(layout=layout))
     host = _Host()
     extra = [
         *job_watch_tools(host),
