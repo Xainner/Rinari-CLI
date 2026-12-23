@@ -26,6 +26,7 @@ from rinari.policy.engine import PermissionProfile, named_profile, normalize_pro
 from rinari.policy.session_grants import hand_on_copies
 from rinari.presence import LINEAGE_PRESENCE, is_presence
 from rinari.projects.detector import ProjectDetection, detect_project
+from rinari.runtime.durable_history import whole_conversation
 from rinari.sessions.turn_lock import (
     CANCEL_WHERE_IT_RUNS,
     SessionTurnLock,
@@ -551,8 +552,7 @@ class SessionService:
             parent_id = ancestor.forked_from
             ancestor = self._ctx.session_repo.get(parent_id) if parent_id else None
         now = self._now()
-        originals = self._ctx.message_repo.list(source.id)
-        compact_state = source.compact_state
+        originals, compact_state = whole_conversation(self._ctx, source)
         until = None
         if until_turn_id is not None:
             last = max(

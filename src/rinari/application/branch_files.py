@@ -39,6 +39,14 @@ _LONGEST = 1024
 _SEPARATORS = re.compile(r"[\\/]+")
 #: Where the name of a file may end, when the sentence goes on after it.
 _ENDS = re.compile(r"[\s'`)\]},;:#]")
+#: A letter as JSON writes it where it keeps to ASCII.
+_ESCAPED = re.compile(r"\\+u([0-9a-fA-F]{4})")
+
+
+def _letters(said: str) -> str:
+    """The same words with their escaped letters (`_ESCAPED`) as they are."""
+    said = _ESCAPED.sub(lambda letter: chr(int(letter[1], 16)), said)
+    return said.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
 
 
 class BranchFiles:
@@ -120,9 +128,10 @@ class BranchFiles:
             return self._ids.get(said[0], said[0])
         address = said["lead"] == ARTIFACT_SCHEME
         shape = _IN_ADDRESS if address else _IN_PATH
-        after = shape.match(said.string, said.end(), said.end() + _LONGEST)
+        found = shape.match(said.string, said.end(), said.end() + _LONGEST)
+        after = found[0] if found else ""
         folder, here = said["owner"] + said["agent"], self._target + said["agent"]
-        name = self._named(folder, after[0] if after else "")
+        name = self._named(folder, after) or self._named(folder, _letters(after))
         # Of a file that is gone, an address is the branch's all the same; its path
         # still says where it was.
         ours = self._link(folder, name, here) if name else address

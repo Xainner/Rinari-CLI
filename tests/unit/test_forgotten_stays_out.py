@@ -365,13 +365,18 @@ def _contents(services, session_id: str) -> list[str]:
     return [m.content for m in rows if m.role == "user" and not m.origin]
 
 
-def test_an_imported_conversation_forgets_a_turn_too(terminal) -> None:
-    """Its messages have no turn id: the turn lasts until the next one sent."""
+@pytest.mark.parametrize("named", [True, False])
+def test_an_imported_conversation_forgets_a_turn_too(terminal, named) -> None:
+    """In one of an older document its messages name no turn: it lasts until the next
+    one sent."""
     services, record = terminal
     _say(services, record, "hola", FORGOTTEN, KEPT)
-    document = json.dumps(export_session(services, record.id), ensure_ascii=False)
-    copy = import_session(services, document)
-    assert {m.turn_id for m in services.ctx.message_repo.list(copy.id)} == {None}
+    document = export_session(services, record.id)
+    for message in document["messages"] if not named else ():
+        del message["turn_id"]
+    copy = import_session(services, json.dumps(document, ensure_ascii=False))
+    turns = {m.turn_id for m in services.ctx.message_repo.list(copy.id)}
+    assert len(turns) == 3 and None not in turns if named else turns == {None}
     _forget(services, copy.id, FORGOTTEN)
     kept, _ = services.memory.redact_history(services.ctx.message_repo.list(copy.id))
     assert [m.content for m in kept if m.role != "tool" and not m.origin] == [

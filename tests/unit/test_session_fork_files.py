@@ -20,6 +20,7 @@ import pytest
 from rinari.agents.orchestrator import agent_session
 from rinari.application.vision import observation_origin
 from rinari.artifacts.transfer import media_bytes
+from rinari.cli.agent_runtime import _restore_history
 from rinari.documents.revisions import RevisionStore
 from rinari.storage.records import SessionEventRecord, SessionMessageRecord
 from tests.unit import test_session_delete as deletion
@@ -382,3 +383,73 @@ def test_signed_blocks_come_as_they_are_or_not_at_all(services, server, source) 
 
     copies = services.ctx.message_repo.list(branch)
     assert [copy.continuation for copy in copies[-2:]] == [signed, None]
+
+
+@pytest.mark.parametrize("summarized", [False, True])
+def test_a_result_that_a_crash_left_in_the_events_comes_too(services, server, summarized) -> None:
+    session, _ = _chat(server)
+    call = {"id": "c1", "name": "fs.read", "arguments": {"path": "notes.txt"}}
+    _say(services, session, "turn_a", "user", "read it")
+    _say(services, session, "turn_a", "assistant", "", tool_calls=[call])
+    done = {"tool_call_id": "c1", "observation": "what it read"}
+    _event(services, session, "turn_a", "tool.completed", **done)
+    _say(services, session, "turn_b", "user", "go on")
+    if summarized:
+        covered = [row.id for row in services.ctx.message_repo.list(session)[:2]]
+        record = services.sessions.show(session)
+        record.compact_state = {
+            "projection_version": 1,
+            "summary": "It read the notes.",
+            "covered_message_ids": covered,
+        }
+        services.ctx.session_repo.update(record)
+
+    branch = _branch(server, session)
+    rows = services.ctx.message_repo.list(branch)
+    assert [(row.role, row.content) for row in rows] == [
+        ("user", "read it"),
+        ("assistant", ""),
+        ("tool", "what it read"),
+        ("user", "go on"),
+    ]
+    assert rows[2].turn_id == rows[1].turn_id != rows[3].turn_id
+    # What the model reads there is what it reads in the source.
+    seen, there = (
+        [(m.role, m.content) for m in _restore_history(services, services.sessions.show(ref))]
+        for ref in (session, branch)
+    )
+    assert there == seen and ("tool" in dict(seen)) is not summarized
+
+
+def test_what_an_old_failed_turn_did_comes_too(services, server) -> None:
+    session, _ = _chat(server)
+    _say(services, session, "turn_a", "user", "write it")
+    _event(services, session, "turn_a", "turn.started")
+    asked = {"tool_call_id": "c1", "tool": "fs.write", "full_arguments": {"path": "notes.txt"}}
+    _event(services, session, "turn_a", "tool.requested", **asked)
+    _event(services, session, "turn_a", "tool.completed", tool_call_id="c1", observation="written")
+    _event(services, session, "turn_a", "turn.failed")
+
+    rows = services.ctx.message_repo.list(_branch(server, session))
+    assert [(row.role, row.content) for row in rows] == [
+        ("user", "write it"),
+        ("assistant", ""),
+        ("tool", "written"),
+    ]
+    call = {"id": "c1", "name": "fs.write", "arguments": {"path": "notes.txt"}}
+    assert rows[1].tool_calls == [call] and rows[2].tool_call_id == "c1"
+    assert len({row.turn_id for row in rows}) == 1
+
+
+def test_a_file_named_with_escaped_letters_is_the_branchs_too(services, server) -> None:
+    session, _ = _chat(server)
+    name = "el año 😀, v2.txt"
+    saved = _write(_folder(services, session) / "downloads" / name, "mine")
+    said = json.dumps({"path": str(saved)})
+    assert "\\u00f1" in said
+    _say(services, session, "turn_a", "tool", said, tool_call_id="c1", name="shell.exec")
+
+    branch = _branch(server, session)
+    [row] = services.ctx.message_repo.list(branch)
+    ours = _folder(services, branch) / "downloads" / name
+    assert Path(json.loads(row.content)["path"]) == ours and ours.is_file()

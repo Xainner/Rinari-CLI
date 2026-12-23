@@ -1,8 +1,16 @@
 """Write-through conversation boundaries and safe provider projection after interruption."""
 
 from collections.abc import Callable, Iterable
+from typing import Any
 
 from rinari.models.types import ChatMessage
+from rinari.storage.records import SessionMessageRecord, SessionRecord
+
+#: The events that `completed_observations` and `recover_legacy_turns` read.
+_OF_CALLS = (
+    *("turn.started", "turn.failed", "turn.cancelled", "ToolRequested", "tool.requested"),
+    *("tool.completed", "tool.failed", "tool.cancelled"),
+)
 
 
 class DurableHistory(list[ChatMessage]):
@@ -58,6 +66,72 @@ def complete_tool_pairs(messages: Iterable[ChatMessage], observations=None) -> l
             pending[call.id] = (call, message.message_id)
     finish()
     return result
+
+
+def whole_conversation(
+    ctx, session: SessionRecord
+) -> tuple[list[SessionMessageRecord], dict[str, Any] | None]:
+    """The messages of a conversation and its summary, for a copy: it takes no events.
+
+    What a crash left only there comes as rows, where a resume puts it: the result of
+    a call that ended before its row was saved, and the calls of an old failed turn.
+    """
+    records, state = ctx.message_repo.list(session.id), session.compact_state
+    calls = {(r.turn_id, call.get("id")) for r in records for call in r.tool_calls or ()}
+    calls -= {(r.turn_id, r.tool_call_id) for r in records if r.role == "tool"}
+    silent = {r.turn_id for r in records} - {r.turn_id for r in records if r.role == "assistant"}
+    if not calls and not silent - {None}:
+        return records, state
+    events = ctx.db.query(
+        "SELECT type, payload_json FROM session_events WHERE session_id = ? "
+        f"AND type IN ({', '.join('?' for _ in _OF_CALLS)}) ORDER BY seq",
+        (session.id, *_OF_CALLS),
+    )
+    results, lost = completed_observations(records, events), recover_legacy_turns(records, events)
+    covered = list((state or {}).get("covered_message_ids") or ())
+    rows: list[SessionMessageRecord] = []
+    pending: dict[str, tuple[SessionMessageRecord, dict[str, Any]]] = {}
+
+    def add(beside: SessionMessageRecord, identity: str, role: str, content: str, **said) -> None:
+        rows.append(
+            SessionMessageRecord(
+                id=identity,
+                session_id=session.id,
+                seq=beside.seq,
+                role=role,
+                content=content,
+                created_at=beside.created_at,
+                turn_id=beside.turn_id,
+                **said,
+            )
+        )
+
+    def settle() -> None:
+        for call_id, (asked, call) in pending.items():
+            if (said := results.get((asked.id, call_id))) is None:
+                continue
+            identity = f"{asked.id}-{call_id}"
+            add(asked, identity, "tool", said, tool_call_id=call_id, name=call.get("name"))
+            if asked.id in covered:
+                covered.append(identity)
+        pending.clear()
+
+    for record, after in zip(records, [*records[1:], None], strict=True):
+        if record.role == "tool":
+            pending.pop(record.tool_call_id, None)
+        else:
+            settle()
+        rows.append(record)
+        pending.update((call.get("id"), (record, call)) for call in record.tool_calls or ())
+        if after is None or after.turn_id != record.turn_id:
+            settle()
+            for m in lost.get(record.turn_id, ()):
+                asked = [
+                    {"id": c.id, "name": c.name, "arguments": c.arguments} for c in m.tool_calls
+                ]
+                said = {"tool_calls": asked or None, "tool_call_id": m.tool_call_id, "name": m.name}
+                add(record, m.message_id, m.role, m.content, **said)
+    return rows, state and state | {"covered_message_ids": covered} if covered else state
 
 
 def recover_legacy_turns(records, events):

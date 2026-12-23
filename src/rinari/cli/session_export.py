@@ -67,6 +67,7 @@ def export_session(s, ref: str | None) -> dict:
                 "turn_id": getattr(m, "turn_id", None),
                 "role": m.role,
                 "content": m.content,
+                "display_content": getattr(m, "display_content", None),
                 "tool_call_id": m.tool_call_id,
                 "name": m.name,
                 "tool_calls": [
@@ -195,6 +196,7 @@ def import_document(s, text: str) -> ImportedSession:
     )
     s.ctx.session_repo.insert(record)
     messages = []
+    turns: dict[str, str] = {}
     for i, m in enumerate((row.message for row in view.messages), start=1):
         # The wire shape the message rows store: dicts, never ToolCall objects
         # (json.dumps could not write those, and the import failed).
@@ -207,6 +209,9 @@ def import_document(s, text: str) -> ImportedSession:
             for tc in (m.get("tool_calls") or [])
             if isinstance(tc, dict)
         ]
+        turn_id, shown = m.get("turn_id"), m.get("display_content")
+        if isinstance(turn_id, str) and turn_id not in turns:
+            turns[turn_id] = s.ctx.ids.new("turn")
         messages.append(
             SessionMessageRecord(
                 id=s.ctx.ids.new("msg"),
@@ -218,6 +223,8 @@ def import_document(s, text: str) -> ImportedSession:
                 tool_call_id=m.get("tool_call_id"),
                 name=m.get("name"),
                 created_at=m.get("created_at") or now,
+                turn_id=turns.get(turn_id) if isinstance(turn_id, str) else None,
+                display_content=shown if isinstance(shown, str) else None,
                 origin=m.get("origin") if isinstance(m.get("origin"), dict) else None,
             )
         )

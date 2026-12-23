@@ -17,6 +17,7 @@ import pytest
 from rinari.application.context import build_app_context
 from rinari.application.provider_service import AddProviderInput
 from rinari.application.services import build_services
+from rinari.cli.agent_runtime import _persist_event
 from rinari.engine_protocol.elsewhere import repo_key
 from rinari.engine_protocol.server import EngineServer
 from rinari.shared.clock import FakeClock
@@ -216,6 +217,51 @@ def test_a_conversation_goes_on_in_the_other_engine_with_its_files_summary_and_l
     # Repeating does not make a second one.
     again = _ok(server, "session.import", {"path": package["path"]})
     assert again["created"] is False and again["session"]["id"] == new["id"]
+
+
+def test_it_can_be_branched_from_an_answer_where_it_went_on(engines):
+    pc, pc_services, pc_ctx = engines("PC de casa")
+    server, _services, ctx = engines("Servidor")
+    sid, old_ids = _conversation(pc, pc_services, pc_ctx)
+    for turn, ids in (("turn_a", old_ids[:2]), ("turn_b", old_ids[2:])):
+        for message_id in ids:
+            pc_ctx.db.execute(
+                "UPDATE session_messages SET turn_id = ? WHERE id = ?", (turn, message_id)
+            )
+    package = _ok(pc, "session.export", {"session_id": sid})["package"]
+    new = _ok(server, "session.import", {"path": package["path"]})["session"]
+
+    first, answer, last = (m.turn_id for m in ctx.message_repo.list(new["id"]))
+    # The same turns, by ids of their own: it may come back to where it started.
+    assert first == answer != last and None not in (first, last)
+    assert not {first, last} & {"turn_a", "turn_b"}
+    branch = _ok(server, "session.branch", {"ref": new["id"], "until_turn_id": answer})["session"]
+    assert [m.role for m in ctx.message_repo.list(branch["id"])] == ["user", "assistant"]
+
+
+def test_a_result_that_a_crash_left_in_the_events_travels(engines):
+    pc, pc_services, pc_ctx = engines("PC de casa")
+    server, _services, ctx = engines("Servidor")
+    sid, _ids = _conversation(pc, pc_services, pc_ctx)
+    call = {"id": "c1", "name": "fs.read", "arguments": {"path": "notes.txt"}}
+    asked = SessionMessageRecord(
+        id=pc_ctx.ids.new("msg"),
+        session_id=sid,
+        seq=0,
+        role="assistant",
+        content="",
+        tool_calls=[call],
+        created_at="2026-12-01T00:00:03Z",
+        turn_id="turn_a",
+    )
+    pc_ctx.message_repo.append_many(sid, [asked])
+    done = {"turn_id": "turn_a", "tool_call_id": "c1", "observation": "what it read"}
+    _persist_event(pc_services, sid, "tool.completed", done)
+    package = _ok(pc, "session.export", {"session_id": sid})["package"]
+    new = _ok(server, "session.import", {"path": package["path"]})["session"]
+
+    last = ctx.message_repo.list(new["id"])[-1]
+    assert (last.role, last.content, last.tool_call_id) == ("tool", "what it read", "c1")
 
 
 def test_without_an_account_the_only_provider_of_that_kind_keeps_the_model(engines):

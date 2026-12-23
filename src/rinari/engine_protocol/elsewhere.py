@@ -59,6 +59,7 @@ from rinari.engine_protocol import presence_travel
 from rinari.engine_protocol.errors import INVALID_PARAMS, TURN_RUNNING, EngineProtocolError
 from rinari.engine_protocol.snapshots import session_to_dict
 from rinari.policy.engine import normalize_profile
+from rinari.runtime.durable_history import whole_conversation
 from rinari.shared.clock import iso_utc, now_iso
 from rinari.shared.copies import work_tree
 from rinari.shared.errors import NotFoundError
@@ -215,7 +216,7 @@ class Elsewhere:
 
     def _check(self, record: Any) -> dict[str, Any]:
         ctx = self._ctx
-        messages = ctx.message_repo.list(record.id)
+        messages, _ = whole_conversation(ctx, record)
         files = [a for a in self._store().list(session_id=record.id, limit=10_000)]
         files = [a for a in files if a.namespace != EXPORT_NAMESPACE]
         checklist = self._services_checklist().get(record.id)
@@ -349,7 +350,7 @@ class Elsewhere:
             if a.namespace != EXPORT_NAMESPACE
         ]
         checklist = self._services_checklist().get(record.id)
-        messages = ctx.message_repo.list(record.id)
+        messages, compact_state = whole_conversation(ctx, record)
         here = self._here()
         package = {
             "format": FORMAT,
@@ -367,7 +368,7 @@ class Elsewhere:
                 "permission_profile": normalize_profile(record.permission_profile).value,
                 # G-2: it goes on in the same profile there, when that one exists.
                 "rinari_profile_id": record.rinari_profile_id,
-                "compact_state": record.compact_state,
+                "compact_state": compact_state,
                 "active_skills": [list(pair) for pair in (record.active_skills or ())],
                 "git_branch": record.git_branch,
                 "soul_id": record.soul_id,
@@ -676,6 +677,7 @@ class Elsewhere:
                     retention=str(entry.get("retention") or "session"),
                 )
         ids: dict[str, str] = {}
+        turns: dict[str, str] = {}
         messages: list[SessionMessageRecord] = []
         with package_zip.open("messages.jsonl") as lines:
             for raw in lines:
@@ -685,6 +687,8 @@ class Elsewhere:
                 new_id = ctx.ids.new("msg")
                 if item.get("id"):
                     ids[str(item["id"])] = new_id
+                if turn_id := str(item.get("turn_id") or ""):
+                    turns.setdefault(turn_id, ctx.ids.new("turn"))
                 messages.append(
                     SessionMessageRecord(
                         id=new_id,
@@ -696,6 +700,7 @@ class Elsewhere:
                         tool_call_id=item.get("tool_call_id"),
                         name=item.get("name"),
                         created_at=str(item.get("created_at") or now_iso(ctx.clock)),
+                        turn_id=turns.get(turn_id),
                         images=item.get("images") or None,
                         attachments=item.get("attachments") or None,
                         display_content=item.get("display_content"),
@@ -907,6 +912,7 @@ def _message_out(message: Any) -> dict[str, Any]:
         "tool_call_id": message.tool_call_id,
         "name": message.name,
         "created_at": message.created_at,
+        "turn_id": message.turn_id,
         "images": message.images,
         "attachments": message.attachments,
         "display_content": message.display_content,

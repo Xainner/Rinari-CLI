@@ -5,9 +5,10 @@ dicts instead of ToolCall objects (seen on ses_01M2K6497GMFJDD8BB2C5J5S4D,
 whose export crashed with AttributeError: 'dict' object has no attribute 'id').
 """
 
+import json
 from types import SimpleNamespace
 
-from rinari.cli.session_export import export_session
+from rinari.cli.session_export import export_session, import_session
 
 
 def _session(**overrides):
@@ -171,6 +172,39 @@ def test_export_roundtrip_real_storage(app_ctx, tmp_path) -> None:
     assert document["messages"][0]["tool_calls"] == [
         {"id": "c1", "name": "shell.exec", "arguments": {"command": "ls"}}
     ]
+
+
+def test_an_import_keeps_the_turns_and_what_was_shown(app_ctx, tmp_path) -> None:
+    from rinari.storage.records import SessionMessageRecord
+
+    s, record = _real_services(app_ctx, tmp_path)
+    said = [
+        ("turn_a", "user", "read it\\n[text of the paper]", "read it"),
+        ("turn_a", "assistant", "done", None),
+        ("turn_b", "user", "go on", None),
+        (None, "user", "from before there were turns", None),
+    ]
+    rows = [
+        SessionMessageRecord(
+            id=f"n{index}",
+            session_id=record.id,
+            seq=0,
+            role=role,
+            content=content,
+            display_content=shown,
+            created_at="2026-09-15T00:00:01.000Z",
+            turn_id=turn_id,
+        )
+        for index, (turn_id, role, content, shown) in enumerate(said)
+    ]
+    s.ctx.message_repo.append_many(record.id, rows)
+
+    made = import_session(s, json.dumps(export_session(s, record.id)))
+    came = s.ctx.message_repo.list(made.id)[1:]
+    assert [m.display_content for m in came] == ["read it", None, None, None]
+    first, answer, last, before = (m.turn_id for m in came)
+    assert first == answer != last and not {first, last} & {"turn_a", "turn_b", None}
+    assert before is None
 
 
 def test_export_runtime_states_do_not_mutate(app_ctx, tmp_path) -> None:
