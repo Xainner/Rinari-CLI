@@ -2651,6 +2651,7 @@ project doctor
 Useful:
 
 ```bash
+rinari project remove            # one with conversations is archived; `project add` brings it back
 rinari project current
 rinari project instructions
 rinari project instructions --show

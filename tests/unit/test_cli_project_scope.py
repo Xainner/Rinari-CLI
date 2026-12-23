@@ -10,6 +10,7 @@ from rinari.application.context import build_app_context
 from rinari.application.services import build_services
 from rinari.mcp.client import McpError
 from rinari.shared.paths import ENV_HOME
+from tests.unit.test_cli_commands_coverage import _provider
 from tests.unit.test_session_delete import _terminal
 
 
@@ -88,3 +89,35 @@ def test_skills_and_hooks_of_a_project_without_git_are_found_from_inside_it(
     monkeypatch.chdir(work / "sub")
     assert "tidy" in _listed("skills", "list")
     assert "h" in _terminal("hooks", "list").output
+
+
+def _projects() -> list[tuple[str, bool]]:
+    data = json.loads(_terminal("project", "list", as_json=True).stdout)["data"]
+    return [(row["id"], row["archived"]) for row in data]
+
+
+def test_removing_a_project_with_conversations_archives_it(work, services) -> None:
+    (project, _), = _projects()
+    s = services()
+    _provider()
+    session = s.sessions.new(cwd=work)
+    assert session.project_id == project
+    removed = _terminal("project", "remove", ".")
+    assert removed.exit_code == 0 and "archived" in removed.output
+    assert _projects() == [(project, True)]
+    assert s.sessions.show(session.id).project_id == project
+    # Adding it again brings it back.
+    assert _terminal("project", "add", ".").exit_code == 0
+    assert _projects() == [(project, False)]
+
+
+def test_removing_a_project_without_conversations_forgets_it(work) -> None:
+    assert _terminal("project", "remove", ".").exit_code == 0
+    assert _projects() == []
+
+
+def test_adding_an_archived_project_brings_it_back(work, services) -> None:
+    (project, _), = _projects()
+    services().projects.archive(project)
+    assert _terminal("project", "add", ".").exit_code == 0
+    assert _projects() == [(project, False)]

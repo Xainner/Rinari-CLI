@@ -101,7 +101,12 @@ def list_cmd(ctx: typer.Context) -> None:
     """List known projects in the registry."""
     with services(ctx) as s:
         rows = [
-            {"id": r.id, "root": r.canonical_root, "fingerprint": r.git_fingerprint}
+            {
+                "id": r.id,
+                "root": r.canonical_root,
+                "fingerprint": r.git_fingerprint,
+                "archived": r.archived,
+            }
             for r in s.ctx.project_repo.list()
         ]
         if is_json(ctx):
@@ -111,7 +116,8 @@ def list_cmd(ctx: typer.Context) -> None:
             typer.echo("no registered projects")
             return
         for row in rows:
-            typer.echo(f"  {row['id']}  {row['root']}")
+            mark = "  (archived)" if row["archived"] else ""
+            typer.echo(f"  {row['id']}  {row['root']}{mark}")
 
 
 @app.command("add")
@@ -119,7 +125,8 @@ def list_cmd(ctx: typer.Context) -> None:
 def add(ctx: typer.Context, path: str = typer.Argument(".")) -> None:
     """Register a project root in the registry."""
     with services(ctx) as s:
-        record = s.projects.upsert(Path(path).resolve())
+        # `add` and not `upsert`: adding an archived project brings it back.
+        record, _created = s.projects.add(Path(path))
         data = {"id": record.id, "root": record.canonical_root}
         if is_json(ctx):
             emit_json(success_envelope("project.add", data))
@@ -169,11 +176,25 @@ def remove(ctx: typer.Context, path: str = typer.Argument(".")) -> None:
             from rinari.shared.errors import NotFoundError
 
             raise NotFoundError(f"Project not registered: {target}")
-        s.ctx.db.execute("DELETE FROM projects WHERE id = ?", (record.id,))
+        kept = s.ctx.db.query_one(
+            "SELECT COUNT(*) AS n FROM sessions WHERE project_id = ?", (record.id,)
+        )["n"]
+        # Conversations name their project: with any, it is archived, as the app does.
+        if kept:
+            s.projects.archive(record.id)
+        else:
+            s.ctx.db.execute("DELETE FROM projects WHERE id = ?", (record.id,))
         if is_json(ctx):
-            emit_json(success_envelope("project.remove", {"id": record.id}))
+            data = {"id": record.id, "archived": bool(kept), "sessions_kept": kept}
+            emit_json(success_envelope("project.remove", data))
             return
-        typer.echo(f"removed {record.canonical_root}")
+        if kept:
+            typer.echo(
+                f"archived {record.canonical_root}: its {kept} conversation(s) keep it. "
+                "`rinari project add` brings it back."
+            )
+        else:
+            typer.echo(f"removed {record.canonical_root}")
 
 
 @app.command("instructions")
