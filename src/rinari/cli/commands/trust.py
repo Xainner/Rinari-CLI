@@ -6,8 +6,8 @@ import typer
 
 from rinari.cli.deps import is_json, services, with_error_handling
 from rinari.cli.output import emit_json, success_envelope
-from rinari.trust import STATE_TRUSTED, TrustStatus
 from rinari.shared.errors import RinariError
+from rinari.trust import STATE_TRUSTED, TrustStatus
 
 app = typer.Typer(help="Manage project trust.", no_args_is_help=True)
 

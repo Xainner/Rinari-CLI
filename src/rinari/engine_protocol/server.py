@@ -28,7 +28,6 @@ from rinari.application.session_service import (
     SESSION_STATE_CLOSED,
 )
 from rinari.browser import profiles
-from rinari.shared import open_copies
 from rinari.cli.serializers import model_dict
 from rinari.engine_protocol import protocol
 from rinari.engine_protocol.diagnostics import RequestLog
@@ -65,6 +64,7 @@ from rinari.memory.forgotten import starts_turn
 from rinari.models.router import ModelRouter
 from rinari.projects.detector import is_home_root
 from rinari.projects.git_head import HEADS
+from rinari.shared import open_copies
 from rinari.shared.copies import COPIES_DIR, work_tree
 from rinari.shared.errors import (
     ConflictError,

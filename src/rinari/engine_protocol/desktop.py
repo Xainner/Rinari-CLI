@@ -12,11 +12,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from rinari.shared import open_copies
 from rinari.engine_protocol.errors import INVALID_PARAMS, TURN_RUNNING, EngineProtocolError
 from rinari.engine_protocol.messages import event
 from rinari.engine_protocol.snapshots import session_to_dict
 from rinari.policy.engine import is_sensitive_file
+from rinari.shared import open_copies
 
 PREVIEW_LIMIT = 512 * 1024
 MAX_FILE_WATCHES = 64

@@ -97,7 +97,7 @@ def _projects() -> list[tuple[str, bool]]:
 
 
 def test_removing_a_project_with_conversations_archives_it(work, services) -> None:
-    (project, _), = _projects()
+    ((project, _),) = _projects()
     s = services()
     _provider()
     session = s.sessions.new(cwd=work)
@@ -117,7 +117,7 @@ def test_removing_a_project_without_conversations_forgets_it(work) -> None:
 
 
 def test_adding_an_archived_project_brings_it_back(work, services) -> None:
-    (project, _), = _projects()
+    ((project, _),) = _projects()
     services().projects.archive(project)
     assert _terminal("project", "add", ".").exit_code == 0
     assert _projects() == [(project, False)]

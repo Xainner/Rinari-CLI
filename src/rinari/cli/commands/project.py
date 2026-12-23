@@ -58,7 +58,6 @@ def root_cmd(ctx: typer.Context) -> None:
 def info(ctx: typer.Context) -> None:
     """Show project identity, git state, and trust."""
     cwd = Path.cwd()
-    home = Path.home()
     with services(ctx) as s:
         det = s.sessions.project_detection(cwd)
         root = det.project_root
@@ -200,7 +199,6 @@ def instructions(
 ) -> None:
     """Show the layered project instruction chain for the current directory."""
     cwd = Path.cwd()
-    home = Path.home()
     with services(ctx) as s:
         det = s.sessions.project_detection(cwd)
         trusted = True
@@ -241,7 +239,6 @@ def instructions(
 def doctor(ctx: typer.Context) -> None:
     """Check project health: detection, git, trust, instructions."""
     cwd = Path.cwd()
-    home = Path.home()
     with services(ctx) as s:
         det = s.sessions.project_detection(cwd)
         root = det.project_root

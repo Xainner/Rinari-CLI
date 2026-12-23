@@ -8,8 +8,6 @@ disable). Installs are reviewed first (rinari.skills.review).
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import typer
 
 from rinari.cli.deps import is_json, services, with_error_handling, working_project
