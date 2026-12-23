@@ -288,3 +288,23 @@ def test_a_hook_that_fails(work, tmp_path, ends, code) -> None:
 def test_validating_a_skill_that_is_not_there(work) -> None:
     result = _terminal("skills", "validate", "nobody")
     assert result.exit_code == 1 and "skill not found: nobody" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        ("mcp", "remove", "nothing"),
+        ("api", "remove", "nothing"),
+        ("plugins", "remove", "nothing"),
+        ("artifacts", "remove", "artifact://ses_x/a/b"),
+        ("skills", "remove", "nothing"),
+        ("network", "remove", "nothing.example.com"),
+        ("trust", "remove", "."),
+        ("undo", "remove", "chk_nothing"),
+    ],
+)
+def test_removing_what_is_not_there(work, command) -> None:
+    text, told = _terminal(*command), _terminal(*command, as_json=True)
+    assert (text.exit_code, told.exit_code) == (1, 1), text.output
+    answer = json.loads(told.stdout)
+    assert answer["ok"] is False and command[-1].strip(".") in answer["error"]["message"]

@@ -7,6 +7,7 @@ import typer
 from rinari.cli.deps import is_json, services, with_error_handling
 from rinari.cli.output import emit_json, success_envelope
 from rinari.trust import STATE_TRUSTED, TrustStatus
+from rinari.shared.errors import RinariError
 
 app = typer.Typer(help="Manage project trust.", no_args_is_help=True)
 
@@ -98,10 +99,9 @@ def trust_remove(
     """Revoke trust for a project directory."""
     with services(ctx) as s:
         removed = s.trust.remove(path)
+        if not removed:
+            raise RinariError(f"No trust entry for: {path}")
         if is_json(ctx):
             emit_json(success_envelope("trust.remove", {"removed": removed}))
             return
-        if removed:
-            typer.echo(f"Trust removed: {path}")
-        else:
-            typer.echo(f"No trust entry for: {path}")
+        typer.echo(f"Trust removed: {path}")

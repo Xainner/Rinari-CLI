@@ -325,10 +325,12 @@ def skills_remove_cmd(ctx: typer.Context, name: str = typer.Argument(...)) -> No
     """Remove an installed user skill (never touches packaged/project skills)."""
     with services(ctx) as s:
         removed = s.skills.remove(name)
+        if not removed:
+            raise RinariError(f"no user skill installed: {name}")
         if is_json(ctx):
             emit_json(success_envelope("skills.remove", {"removed": removed}))
             return
-        typer.echo(f"removed {name}" if removed else f"no user skill installed: {name}")
+        typer.echo(f"removed {name}")
 
 
 @app.command("pending")

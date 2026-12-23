@@ -11,6 +11,7 @@ import typer
 
 from rinari.cli.deps import is_json, services, with_error_handling
 from rinari.cli.output import emit_json, success_envelope
+from rinari.shared.errors import RinariError
 
 app = typer.Typer(help="Undo agent changes via checkpoints.")
 
@@ -141,10 +142,9 @@ def undo_remove(
     """Remove a checkpoint (does not touch the working tree)."""
     with services(ctx) as s:
         removed = s.checkpoints.remove(checkpoint_id)
+        if not removed:
+            raise RinariError(f"Checkpoint not found: {checkpoint_id}")
         if is_json(ctx):
             emit_json(success_envelope("undo.remove", {"id": checkpoint_id, "removed": removed}))
             return
-        if not removed:
-            typer.echo(f"Checkpoint not found: {checkpoint_id}")
-        else:
-            typer.echo(f"Removed {checkpoint_id}")
+        typer.echo(f"Removed {checkpoint_id}")

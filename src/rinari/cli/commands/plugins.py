@@ -200,10 +200,12 @@ def plugins_remove(
     with services(ctx) as s:
         root = project_folder(s) if source == "project" else None
         removed = s.plugins.remove(name, source=source, project=root)
+        if not removed:
+            raise RinariError(f"no such plugin: {name} ({source})")
         if is_json(ctx):
             emit_json(success_envelope("plugins.remove", {"removed": removed}))
             return
-        typer.echo(f"removed {name}" if removed else f"no such plugin: {name} ({source})")
+        typer.echo(f"removed {name}")
 
 
 @app.command("permissions")

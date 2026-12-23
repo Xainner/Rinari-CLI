@@ -6,6 +6,7 @@ import typer
 
 from rinari.cli.deps import is_json, project_folder, services, with_error_handling
 from rinari.cli.output import emit_json, success_envelope
+from rinari.shared.errors import RinariError
 
 app = typer.Typer(help="Inspect and manage artifacts (file-backed spill store).")
 
@@ -115,10 +116,12 @@ def artifacts_remove(ctx: typer.Context, uri: str = typer.Argument(...)) -> None
     """Remove an artifact (file + metadata)."""
     with services(ctx) as s:
         removed = s.artifacts.remove(uri)
+        if not removed:
+            raise RinariError(f"Artifact not found: {uri}")
         if is_json(ctx):
             emit_json(success_envelope("artifacts.remove", {"uri": uri, "removed": removed}))
             return
-        typer.echo(f"Removed {uri}" if removed else f"Artifact not found: {uri}")
+        typer.echo(f"Removed {uri}")
 
 
 @app.command("gc")

@@ -107,10 +107,12 @@ def api_remove(
     """Remove a registered spec and its generated tools."""
     with services(ctx) as s:
         removed = s.api.remove(name, scope)
+        if not removed:
+            raise RinariError(f"no such spec: {name} ({scope})")
         if is_json(ctx):
             emit_json(success_envelope("api.remove", {"removed": removed}))
             return
-        typer.echo(f"removed {name}" if removed else f"no such spec: {name} ({scope})")
+        typer.echo(f"removed {name}")
 
 
 @app.command("show")

@@ -221,10 +221,12 @@ def mcp_remove(
     """Remove a configured MCP server."""
     with services(ctx) as s:
         removed = s.mcp.remove(name, scope)
+        if not removed:
+            raise RinariError(f"no such server: {name} ({scope})")
         if is_json(ctx):
             emit_json(success_envelope("mcp.remove", {"removed": removed}))
             return
-        typer.echo(f"removed {name}" if removed else f"no such server: {name} ({scope})")
+        typer.echo(f"removed {name}")
 
 
 @app.command("enable")
