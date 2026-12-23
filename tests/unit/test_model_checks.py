@@ -380,3 +380,23 @@ def test_the_terminal_tells_a_failure_from_what_was_not_asked(tmp_path, monkeypa
 
 def test_the_clients_are_told_that_a_test_says_all_that() -> None:
     assert protocol.CAPABILITIES["model_test_checks_v1"] is True
+
+
+def test_what_a_test_saw_of_the_tools_decides_if_it_may_go_on_with_a_turn(
+    services, lists, tmp_path
+) -> None:
+    from rinari.cli import agent_runtime
+    from rinari.models.roles import set_roles
+
+    for name in ("mx-a", "mx-b"):
+        services.models.add("main", name, name)
+    services.models.use("mx-a")
+    record = services.sessions.new(tmp_path, forced_chat=True)
+    set_roles(services.ctx, services.models, fallback="mx-b")
+    for says, calls in (
+        (_without_tools(_refused(400, "no tools here")), False),
+        (_calls_the_tool(), True),
+    ):
+        lists.says = says
+        services.models.test("mx-b")
+        assert agent_runtime._fallback_caller(services, record).calls_tools is calls

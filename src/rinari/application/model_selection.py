@@ -189,7 +189,7 @@ def uses(
     way."""
     facts = effective_metadata(provider, model) if facts is None else facts
     makes = outputs(provider, model, facts)
-    tools = _flag(facts.get("tool_calls"))
+    tools = _calls_tools(model, facts)
     if model.answered_at is not None:
         # Every call and every test asks for text.
         writes: bool | None = True
@@ -207,6 +207,15 @@ def uses(
         VISION: _flag(facts.get("vision") if sees is None else sees),
         IMAGE: None if makes is None else "image" in makes,
     }
+
+
+def _calls_tools(model: ModelRecord, facts: dict[str, Any]) -> bool | None:
+    """What a test saw goes before what is announced. That it did not call the
+    one it was offered settles nothing: the server took it."""
+    seen = ((model.last_test or {}).get("checks") or {}).get("tools") or {}
+    if seen.get("result") == "yes":
+        return True
+    return False if seen.get("reason") == "refused" else _flag(facts.get("tool_calls"))
 
 
 def _flag(value: Any) -> bool | None:

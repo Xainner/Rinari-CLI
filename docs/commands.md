@@ -2524,6 +2524,17 @@ multiply: the retries, a renewed sign-in, a request without what the provider
 refused, the search for the protocol of a model. The fallback model goes on with
 what is left of it, or with three attempts.
 
+The fallback model takes over only when it can go on with the turn: it calls
+tools if the turn has them, it takes the pictures that the turn needs seen (or
+the visual model does), and the request fits its window, compacted for it when
+that is what it takes. One that cannot is skipped, and so is one that its
+provider no longer lists or whose provider is off. `model.fallback` says so once
+per turn, with `skipped: true`, `skipped_model` and `skip_reason` (`tools`,
+`images`, `window`, `unlisted`, `provider_off`, `not_for_text`). `to_model` is
+then the model that stays, and the turn ends with the failure it had. A test of
+a model (`models test`) that saw it call a tool, or its server refuse one, goes
+before what its provider or the catalog say.
+
 ---
 
 ## `models alias`

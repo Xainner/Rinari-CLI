@@ -240,6 +240,8 @@ class VisionCaller:
     def __init__(self, services, record, main):
         self.services, self.record, self.main = services, record, main
         self.router, self.provider, self.model_id = main.router, main.provider, main.model_id
+        # Whether it calls tools, for who knows more than its capabilities say.
+        self.calls_tools: bool | None = None
         self.activity_sink = None
         self.event_sink = None
         self.token = None

@@ -35,6 +35,14 @@ class ModelCaller:
         return self.router.invoke_stream(self.provider, self.model_id, request, on_delta)
 
 
+@dataclass(frozen=True, slots=True)
+class Unfit:
+    """The fallback model that the owner chose, which cannot be one now, and why."""
+
+    model_id: str | None
+    reason: str
+
+
 class SessionModelGateway:
     """Stable indirection between AgentLoop and the active ModelCaller.
 
@@ -48,7 +56,7 @@ class SessionModelGateway:
         self._current = current
         self._primary = current
         # The fallback model's caller, built on demand (plan 0.4.0 #80).
-        self.fallback_factory: Callable[[], ModelCaller | None] | None = None
+        self.fallback_factory: Callable[[], ModelCaller | Unfit | None] | None = None
         self.on_fallback = False
 
     @property
@@ -63,23 +71,27 @@ class SessionModelGateway:
         self._primary = caller
         self.on_fallback = False
 
-    def use_fallback(self) -> ModelCaller | None:
-        """Switch this turn to the fallback model; None when there is none."""
+    def fallback(self) -> ModelCaller | Unfit | None:
+        """The fallback model for this turn, or None when there is none. Nothing
+        changes until `use_fallback`: it may not be able to go on with it."""
         if self.on_fallback or self.fallback_factory is None:
             return None
         try:
             caller = self.fallback_factory()
         except Exception:
             return None
-        if caller is None:
-            return None
+        if caller is None or isinstance(caller, Unfit):
+            return caller
         primary = self._primary
         for name in ("activity_sink", "event_sink", "token", "budget_getter"):
             if hasattr(primary, name) and hasattr(caller, name):
                 setattr(caller, name, getattr(primary, name))
+        return caller
+
+    def use_fallback(self, caller: ModelCaller) -> None:
+        """Switch this turn to the fallback model."""
         self._current = caller
         self.on_fallback = True
-        return caller
 
     def restore_primary(self) -> None:
         """A new turn tries the conversation's own model again."""

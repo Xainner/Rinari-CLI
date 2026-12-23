@@ -2493,16 +2493,27 @@ def _caller_for(services: ServiceContainer, record: SessionRecord) -> ModelCalle
 
 
 def _fallback_caller(services: ServiceContainer, record: SessionRecord):
-    """The fallback model's caller for this conversation (plan 0.4.0 #80), or None."""
-    from rinari.models.roles import role_caller
+    """The fallback model's caller for this conversation (plan 0.4.0 #80), why the
+    one the owner chose cannot be it (`Unfit`), or None without another model."""
+    from rinari.application.model_selection import CHAT, FALLBACK, choice, uses
+    from rinari.models.roles import get_roles
+    from rinari.runtime.model_caller import Unfit
 
-    router = ModelRouter(services.providers, services.models)
-    caller = role_caller(services.ctx, router, "fallback", exclude_model_id=record.model_id)
-    if caller is None:
+    ctx = services.ctx
+    model_id = get_roles(ctx).get("fallback")
+    model = ctx.model_repo.get(model_id) if model_id and model_id != record.model_id else None
+    if model is None:
         return None
-    return _caller_for(
-        services, replace(record, provider_id=caller.provider.id, model_id=caller.model_id)
-    )
+    provider = ctx.provider_repo.get(model.provider_id)
+    found = choice(ctx, model, provider, CHAT)
+    if not found.selectable:
+        return Unfit(model.id, found.reason)
+    if found.serves is False:
+        return Unfit(model.id, "not_for_text")
+    caller = _caller_for(services, replace(record, provider_id=provider.id, model_id=model.id))
+    # Whether that matters is up to the turn: it may have no tools.
+    caller.calls_tools = uses(provider, model)[FALLBACK]
+    return caller
 
 
 def _auxiliary_caller(services: ServiceContainer, fallback):

@@ -26,6 +26,7 @@ from rinari.models.types import ModelResponse, ProviderCapabilities, StopReason
 from rinari.providers import metadata
 from rinari.providers.catalog import PROVIDER_CATALOG, product_for
 from rinari.providers.errors import ProviderError
+from rinari.runtime.model_caller import Unfit
 from rinari.shared.errors import ModelNotListedError, ProviderDisabledError
 from rinari.voice.settings import VoiceSettings
 from tests.unit import test_agent_loop
@@ -240,7 +241,7 @@ def _who(services, server, record) -> dict[str, str | None]:
     names = {m.id: name for name, m in _saved(services).items()}
 
     def name(caller) -> str | None:
-        if caller is None:
+        if caller is None or isinstance(caller, Unfit):
             return None
         caller = getattr(caller, "main", caller)
         return names[getattr(caller, "model_id", None) or caller.id]
@@ -696,7 +697,7 @@ def test_a_provider_turned_off_is_respected_everywhere(services, server, lists, 
     from rinari.context.settings import summarizer
 
     router = ModelRouter(services.providers, services.models)
-    assert agent_runtime._fallback_caller(services, record) is None
+    assert agent_runtime._fallback_caller(services, record) == Unfit(_a.id, "provider_off")
     assert role_caller(services.ctx, router, "auxiliary") is None
     assert agent_runtime.caller_for_agent(services, record, "explore") is None
     assert specialist(services, main, settings(services)) is None
@@ -841,5 +842,6 @@ def test_a_role_is_not_filled_by_a_model_that_cannot_do_it(
     record = services.sessions.new(tmp_path, forced_chat=True)
     set_roles(services.ctx, services.models, fallback="mx-paint", auxiliary="mx-paint")
     router = ModelRouter(services.providers, services.models)
-    assert agent_runtime._fallback_caller(services, record) is None
+    paints = _saved(services)["mx-paint"].id
+    assert agent_runtime._fallback_caller(services, record) == Unfit(paints, "not_for_text")
     assert role_caller(services.ctx, router, "auxiliary") is None

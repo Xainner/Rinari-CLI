@@ -650,7 +650,9 @@ CAPABILITIES: dict[str, bool] = {
     # answers at that address; provider_error_code is MODEL_NOT_FOUND there too) or the
     # `model` (it does not have it, by its own words: model_missing). `retry_at`: from
     # when it may be asked again, as it said (UTC). `held`: it was not asked, because
-    # another call of this Engine had been told to wait.
+    # another call of this Engine had been told to wait. model.fallback with `skipped`,
+    # `skipped_model` and `skip_reason`: the fallback cannot go on with this turn, and
+    # `to_model` is the model that stays.
     "model_failures_v1": True,
 }
 

@@ -227,6 +227,8 @@ class AgentContext:
     # «Enviar ahora» (#31): set to end the answer being written; the next
     # step reads the owner's message. Cleared once honoured.
     step_interrupt: threading.Event | None = None
+    # The fallback model was found not to fit in this turn, and it was told.
+    fallback_skipped: bool = False
     # Reads whose full text this conversation already holds (tools.read_cache);
     # created on first use and cleared when compaction rewrites the history.
     read_cache: Any = None
@@ -501,6 +503,7 @@ class AgentLoop:
             primary = getattr(self._provider, "primary_model_id", None)
             if primary:
                 ctx.model_ref = primary
+        ctx.fallback_skipped = False
         loop = loop if loop is not None else LoopDetector()
         governor = governor if governor is not None else TurnGovernor()
         started_payload: dict = {"preview": user_message[:PREVIEW_CHARS]}
@@ -952,7 +955,9 @@ class AgentLoop:
                         empty_retried = True
                         ctx.history.append(ChatMessage.harness(_EMPTY_REMINDER, "empty"))
                         continue
-                    if self._switch_to_fallback(ctx, "empty_response", "two empty answers"):
+                    if self._switch_to_fallback(
+                        ctx, "empty_response", "two empty answers", request, cancel
+                    ):
                         empty_retried = False
                         ctx.history.append(ChatMessage.harness(_EMPTY_REMINDER, "empty"))
                         continue
@@ -1904,21 +1909,11 @@ class AgentLoop:
         cancellation: CancellationToken,
         call_token: CancellationToken,
     ) -> Any:
-        from rinari.models.visual_context import last_owner_message
-        from rinari.runtime.vision import visual_status
+        unseen = _unseen(self._provider, request)
+        if unseen is not None:
+            from rinari.shared.errors import InvalidUsageError
 
-        last_user = last_owner_message(request.messages)
-        # The owner's images and those a tool read to look at them need a way
-        # to be seen; a capture or a created image goes back with a note when
-        # the model cannot see it, and the turn goes on (#11, #28).
-        from rinari.runtime.vision import needs_sight
-
-        if any(message.images and needs_sight(message) for message in request.messages[last_user:]):
-            decision = visual_status(self._provider)
-            if not decision.available:
-                from rinari.shared.errors import InvalidUsageError
-
-                raise InvalidUsageError(decision.reason)
+            raise InvalidUsageError(unseen)
         capabilities = self._provider.capabilities()
         streaming = on_delta is not None and getattr(capabilities, "streaming", False)
         # Both streaming and non-streaming HTTP calls can block in a socket
@@ -2013,15 +2008,7 @@ class AgentLoop:
                     unattended=getattr(turn_state, "unattended", False)
                     or getattr(turn_state, "default_left_list", False),
                 )
-                if fallback_reason == "QUOTA_EXHAUSTED" and self._switch_to_fallback(
-                    ctx, fallback_reason, str(exc), model_call_id
-                ):
-                    # Out of quota: no point waiting, the fallback goes now (#80).
-                    retries = 0
-                    restart_output()
-                    allowance.hand_over()
-                    request = replace(request, model=ctx.model_ref)
-                    continue
+                # Nothing to wait for when it is out of quota: the fallback goes now (#80).
                 reason = _transient_failure(exc)
                 if reason is not None and not _streams(self._provider) and _router_retried(exc):
                     # A non-streaming call was already retried by the router.
@@ -2039,15 +2026,20 @@ class AgentLoop:
                     or not allowance.fits(delay)
                     or not (held or _reserve_retry(budget))
                 ):
-                    if fallback_reason is not None and self._switch_to_fallback(
-                        ctx, fallback_reason, str(exc), model_call_id
-                    ):
-                        retries = 0
-                        restart_output()
-                        allowance.hand_over()
-                        request = replace(request, model=ctx.model_ref)
-                        continue
-                    raise
+                    moved = (
+                        self._switch_to_fallback(
+                            ctx, fallback_reason, str(exc), request, cancel, model_call_id
+                        )
+                        if fallback_reason is not None
+                        else None
+                    )
+                    if moved is None:
+                        raise
+                    retries = 0
+                    restart_output()
+                    allowance.hand_over()
+                    request = moved
+                    continue
                 allowance.spend(delay)
                 delay += getattr(exc, "spread_s", 0.0)
                 retries += 1
@@ -2066,28 +2058,64 @@ class AgentLoop:
                 _cancellable_wait(delay, cancel, ctx.step_interrupt)
 
     def _switch_to_fallback(
-        self, ctx: AgentContext, reason: str, message: str, model_call_id: str | None = None
-    ) -> bool:
-        """Go on with the fallback model for the rest of this turn (plan 0.4.0 #80)."""
-        use = getattr(self._provider, "use_fallback", None)
-        if not callable(use):
-            return False
-        previous = ctx.model_ref
-        caller = use()
+        self,
+        ctx: AgentContext,
+        reason: str,
+        message: str,
+        request: ModelRequest,
+        cancel: CancellationToken,
+        model_call_id: str | None = None,
+    ) -> ModelRequest | None:
+        """Go on with the fallback model for the rest of this turn (plan 0.4.0 #80),
+        with `request` the way that model can take it.
+
+        None without one, or when it cannot take it. That is told once, and what
+        failed stays the failure of the turn: another one, of a model nobody
+        chose for it, would hide it.
+        """
+        from rinari.context.preparation import ContextPreparationError
+        from rinari.runtime.model_caller import Unfit
+        from rinari.shared.errors import NetworkError, ProviderModelError
+
+        gateway = self._provider
+        offer = getattr(gateway, "fallback", None)
+        caller = offer() if callable(offer) and not ctx.fallback_skipped else None
         if caller is None:
-            return False
-        ctx.model_ref = getattr(caller, "model_id", None) or ctx.model_ref
+            return None
+        previous = ctx.model_ref
+        model_id = getattr(caller, "model_id", None)
+        skip = caller.reason if isinstance(caller, Unfit) else _cannot_take(caller, request)
+        if skip is None:
+            gateway.use_fallback(caller)
+            ctx.model_ref = model_id or previous
+            try:
+                # Its window may be smaller: what is sent is compacted for it.
+                fitted = self._next_request(ctx, cancel, request.tools)
+                request = replace(
+                    request,
+                    model=ctx.model_ref,
+                    messages=fitted.messages,
+                    tools=fitted.tools,
+                )
+            except (ContextPreparationError, ProviderModelError, NetworkError):
+                gateway.restore_primary()
+                ctx.model_ref = previous
+                skip = "window"
         payload = {
             "from_model": previous,
+            # The one the turn goes on with: after a skip, still the same.
             "to_model": ctx.model_ref,
             "reason": reason,
             "message": message[:300],
         }
         if model_call_id:
             payload["model_call_id"] = model_call_id
+        if skip is not None:
+            ctx.fallback_skipped = True
+            payload.update(skipped=True, skipped_model=model_id, skip_reason=skip)
         self._emit_activity("model.fallback", payload)
         self._emit(ctx.session_id, "ModelFallback", payload)
-        return True
+        return request if skip is None else None
 
     def _guarded_delta(self, ctx: AgentContext, on_delta: DeltaFn | None) -> DeltaFn | None:
         """Abort a live stream promptly on cancel (Â§8/Etapa D).
@@ -2677,6 +2705,35 @@ def _spread(delay: float) -> float:
     if delay <= 0:
         return 0.0
     return round(delay * random.uniform(1 - RETRY_JITTER, 1 + RETRY_JITTER), 2)
+
+
+def _unseen(provider: Any, request: ModelRequest) -> str | None:
+    """Why the pictures that the turn needs seen cannot be, None when they can.
+
+    The owner's images and those a tool read to look at them need a way to be
+    seen; a capture or a created image goes back with a note when the model
+    cannot see it, and the turn goes on (#11, #28).
+    """
+    from rinari.models.visual_context import last_owner_message
+    from rinari.runtime.vision import needs_sight, visual_status
+
+    last_user = last_owner_message(request.messages)
+    if not any(message.images and needs_sight(message) for message in request.messages[last_user:]):
+        return None
+    decision = visual_status(provider)
+    return None if decision.available else decision.reason or "no model sees them"
+
+
+def _cannot_take(caller: Any, request: ModelRequest) -> str | None:
+    """What a model lacks to go on with `request`, whatever its size."""
+    calls_tools = getattr(caller, "calls_tools", None)
+    if calls_tools is None:
+        calls_tools = getattr(caller.capabilities(), "tool_calls", True)
+    if request.tools and not calls_tools:
+        return "tools"
+    from rinari.models.visual_context import select_visual_context
+
+    return "images" if _unseen(caller, select_visual_context(request)) is not None else None
 
 
 def _allowance(budget: BudgetMeter | None) -> Any:
