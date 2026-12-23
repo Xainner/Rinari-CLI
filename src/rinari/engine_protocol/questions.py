@@ -132,8 +132,9 @@ class QuestionBroker:
         self.services.sessions.show(session_id)
         requests = {}
         with self.lock:
-            for row in self.services.ctx.event_repo.list(session_id):
-                if row.type.startswith("question.") and row.payload.get("request_id"):
+            said_in = ("question.requested", "question.resolved", "question.expired")
+            for row in self.services.ctx.event_repo.list(session_id, types=said_in):
+                if row.payload.get("request_id"):
                     requests[row.payload["request_id"]] = dict(row.payload)
             for request in requests.values():
                 if request.get("status") == "pending" and request["request_id"] not in self.pending:

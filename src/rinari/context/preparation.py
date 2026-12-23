@@ -56,15 +56,11 @@ def _keep_whole(service, ctx, message):
 
 
 def history_revision(service, ctx):
-    records = service._ctx.message_repo.list(ctx.session_id)
-    memory = getattr(ctx.tool_ctx, "memory", None)
-    if memory is not None:
-        records, _ = memory.redact_history(records)
-    return hashlib.sha256(
-        json.dumps(
-            [dataclasses.asdict(r) for r in records], sort_keys=True, ensure_ascii=False
-        ).encode()
-    ).hexdigest()
+    """Which messages the conversation has and which of them were forgotten. A stored one
+    never changes, so none is read."""
+    stored = [[seq, one] for seq, one, _ in service._ctx.message_repo.places(ctx.session_id)]
+    forgotten = service._ctx.memory_repo.suppressed_message_ids(ctx.session_id)
+    return hashlib.sha256(json.dumps([stored, sorted(forgotten)]).encode()).hexdigest()
 
 
 def invoke_summary(caller, request, cancel):
@@ -344,6 +340,14 @@ def prepare(service, ctx, request, caller, rebuild, emit, cancel):
                 },
             )
 
+        def still_the_same():
+            """Before each call: one that takes several does not go on sending what was
+            forgotten after the first."""
+            if history_revision(service, ctx) != source_revision:
+                raise ContextPreparationError(
+                    "Context changed while compacting. Retry with the current session state."
+                )
+
         def summarize(summary_request):
             # One retry: a model that answered with nothing, or spent its
             # output on reasoning, often summarizes on a second call (a manual
@@ -351,6 +355,7 @@ def prepare(service, ctx, request, caller, rebuild, emit, cancel):
             # before, the failure did not say which condition it hit.
             problem = None
             for _attempt in range(2):
+                still_the_same()
                 if meter is not None:
                     from rinari.runtime.budget import NETWORK_CALLS, TOOL_CALLS
 
@@ -494,10 +499,8 @@ def prepare(service, ctx, request, caller, rebuild, emit, cancel):
         else:
             with service._ctx.db.transaction():
                 fresh = service._ctx.session_repo.get(ctx.session_id)
-                if (
-                    fresh.compact_state != record.compact_state
-                    or history_revision(service, ctx) != source_revision
-                ):
+                still_the_same()
+                if fresh.compact_state != record.compact_state:
                     raise ContextPreparationError(
                         "Context changed while compacting. Retry with the current session state."
                     )

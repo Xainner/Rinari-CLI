@@ -382,7 +382,12 @@ class DesktopWorkspace:
             # events that name it: its messages say when it was.
             said = self.services.ctx.message_repo.list_for_turns(record.id, [turn_id])
             turn_found = bool(said)
-            for row in self.services.ctx.event_repo.list(record.id):
+            events = self.services.ctx.event_repo
+            first = events.first_of(record.id, turn_id)
+            moves = ("SessionPromotedToProject", "session.moved", EVENT_SESSION_FORKED)
+            for row in events.list(record.id, types=moves):
+                if first is not None and row.seq > first.seq:
+                    break
                 moved_to = None
                 if row.type == "SessionPromotedToProject":
                     moved_to = row.payload.get("project_root")
@@ -400,10 +405,9 @@ class DesktopWorkspace:
                         root = Path(folder)
                         turn_found = True
                         break
-                if row.turn_id == turn_id or row.payload.get("turn_id") == turn_id:
-                    root = Path(row.payload.get("workspace_root") or root)
-                    turn_found = True
-                    break
+            if first is not None:
+                root = Path(first.payload.get("workspace_root") or root)
+                turn_found = True
             changeset = self.services.ctx.turn_change_repo.get_by_turn(turn_id)
             if changeset is not None and changeset["session_id"] != record.id:
                 raise EngineProtocolError(

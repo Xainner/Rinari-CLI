@@ -284,6 +284,27 @@ def test_a_turn_reads_as_much_however_long_the_conversation_is(
     assert read[6] == read[30]
 
 
+def test_what_is_asked_of_a_turn_reads_as_much_however_long_the_conversation_is(
+    services, server, tmp_path, monkeypatch
+) -> None:
+    (tmp_path / "a.txt").write_text("x", encoding="utf-8")
+    read = {}
+    for length in (3, 30):
+        sid = _chat(services, tmp_path)
+        _turns(services, sid, 0, length)
+        _event(services, sid, "turn_1", "question.requested", request_id="q1", status="answered")
+        with monkeypatch.context() as patch:
+            watched = _Read(services.ctx.db, patch)
+            asked = {"session_id": sid, "turn_id": "turn_1", "path": "a.txt"}
+            assert server._desktop.resolve_file(asked).path == tmp_path / "a.txt"
+            assert len(server._turns.questions.list(sid)["questions"]) == 1
+            server._turns.emit_persisted_activity(
+                "followup.resolved", session_id=sid, turn_id="turn_1", payload={}
+            )
+        read[length] = len(watched.events)
+    assert read[3] == read[30] < 12
+
+
 def test_the_conversation_is_read_once_inside_its_turn(
     services, server, tmp_path, monkeypatch
 ) -> None:

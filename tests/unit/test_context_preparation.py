@@ -410,6 +410,33 @@ def test_changed_durable_history_invalidates_inflight_summary(app_ctx):
     assert not app_ctx.session_repo.get(ctx.session_id).compact_state
 
 
+def test_what_is_forgotten_between_two_calls_of_a_summary_is_not_sent_again(app_ctx):
+    service, ctx, caller, calls, rebuild = setup(app_ctx)
+    prepare(service, ctx, rebuild(ctx), caller, rebuild, lambda *_: None, CancellationToken())
+    assert len(calls) > 1  # This one takes several.
+
+    app_ctx.session_repo.update_fields("compact", compact_state=None)
+    ctx.compact_state_text = None
+    ctx.history = [
+        ChatMessage(role=role, content=f"{n} " + "x" * 500)
+        for n in range(30)
+        for role in ("user", "assistant")
+    ] + [ChatMessage.user("continue")]
+    asked = []
+
+    def invoke(request):
+        asked.append(request)
+        app_ctx.memory_repo.source_suppression_insert("compact", ctx.history[40].message_id, "now")
+        return ModelResponse(content="summary")
+
+    caller.invoke = invoke
+    ctx.force_compaction = True
+    with pytest.raises(ContextPreparationError, match="Context changed"):
+        prepare(service, ctx, rebuild(ctx), caller, rebuild, lambda *_: None, CancellationToken())
+    assert len(asked) == 1
+    assert not app_ctx.session_repo.get(ctx.session_id).compact_state
+
+
 def _manual(ctx):
     ctx.force_compaction = True
     ctx.compaction_reason = "manual"
