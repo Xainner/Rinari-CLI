@@ -22,6 +22,7 @@ import re
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 
+from rinari.connector_search import Asked, asked_of, families, most_telling, says_name
 from rinari.search_score import (
     IN_ENGLISH,
     Candidate,
@@ -106,10 +107,9 @@ def brief(text: str, limit: int = BRIEF_CHARS) -> str:
 
 # Marks, inside search_capabilities' rows, the chosen service that fits the query.
 _PREFERRED = "_owner_choice"
-# How well a row matches, before what is preferred among tools: what compares with
-# a skill's. And how much of the query it answers.
+# How a row matches (a `Match`), before what is preferred among tools: what compares
+# with a skill's.
 _MATCH = "_match"
-_SHARE = "_share"
 
 # How a query writes a name: a word with a separator or an inner capital.
 _WRITTEN = re.compile(r"[^\s,;+`'\"()\[\]{}<>]+")
@@ -179,6 +179,10 @@ class _Found:
     ranking: Ranking
     #: The tools it names, when it says nothing else.
     only_named: list[str]
+    #: The connectors it names: everything else here is what they have.
+    asked: Asked | None = None
+    #: The ones it names that have nothing of the kind: what was found is elsewhere.
+    without: tuple[str, ...] = ()
 
 
 def _find(
@@ -194,14 +198,35 @@ def _find(
         if tool is not None:
             tools.setdefault(tool.name, tool)
     procedures = {f"skill:{row.get('name') or ''}": row for row in skills}
-    ranking = rank(
-        query,
-        [
-            *map(_candidate, tools.values()),
-            *(replace(skill_candidate(row), key=key) for key, row in procedures.items()),
-        ],
-    )
     named, nothing_else = _named(query, tools)
+    asked, without = None, ()
+    if not nothing_else:
+        texts = {name: f"{_own_name(tool)} {tool.description}" for name, tool in tools.items()}
+        texts |= {key: _said_by(row) for key, row in procedures.items()}
+        asked = asked_of(query, tools, texts)
+
+    def ranked(said: str, among: Callable[[str], bool]) -> Ranking:
+        found = [_candidate(tool) for name, tool in tools.items() if among(name)]
+        for key, row in procedures.items():
+            if among(key):
+                found.append(replace(skill_candidate(row), key=key))
+        return rank(said, found)
+
+    if asked is None:
+        ranking = ranked(query, lambda _key: True)
+    else:
+        # Inside the connectors it names: their tools, any it writes whole, and the
+        # skills that name them too. What a word says is measured among these.
+        inside = {*asked.tools, *named}
+        inside |= {key for key in procedures if says_name(asked, texts[key])}
+        ranking = ranked(asked.rest or query, inside.__contains__)
+        if asked.rest and not ranking.matches and not asked.by_group:
+            # Nothing in them says it, and something else says most of it: the name was
+            # only a word of the request («a screenshot of the home page»).
+            elsewhere = ranked(asked.rest, lambda key: key not in inside)
+            best = elsewhere.matches[0].found if elsewhere.matches else frozenset()
+            if len(best) >= _CONFIGURED_MIN_TERMS and elsewhere.share(best) >= _MOST:
+                ranking, asked, without = elsewhere, None, tuple(asked.groups)
     # Words some tool or skill carries in its name or declares.
     declared = {word for match in ranking.matches for word in match.named}
     scored: list[tuple[int, float, Match, bool]] = []
@@ -235,8 +260,7 @@ def _find(
             "risk": tool.risk,
             "side_effects": tool.side_effects,
             "score": round(max(score, 0.001), 3),
-            _MATCH: match.score,
-            _SHARE: ranking.share(match.found),
+            _MATCH: match,
         }
         server = (tool.manifest or {}).get("server")
         if server and row["source"] == SOURCE_MCP:
@@ -245,15 +269,16 @@ def _find(
             row[_PREFERRED] = str(tool.manifest["configured_service"])
         rows.append(row)
     found = [
-        {
-            **procedures[match.key],
-            _MATCH: match.score,
-            _SHARE: ranking.share(match.found),
-        }
+        {**procedures[match.key], _MATCH: match}
         for match in ranking.matches
         if match.key in procedures
     ]
-    return _Found(rows, found, ranking, named if nothing_else else [])
+    return _Found(rows, found, ranking, named if nothing_else else [], asked, without)
+
+
+def _said_by(skill: Mapping) -> str:
+    said = [skill.get("name"), skill.get("description"), *(skill.get("triggers") or ())]
+    return " ".join(str(part) for part in said if part)
 
 
 def search_capabilities(
@@ -266,7 +291,7 @@ def search_capabilities(
     extra = extra_sources() if extra_sources is not None else ()
     rows = _find(registry, query, extra=extra).tools[: max(1, limit)]
     for row in rows:
-        del row[_MATCH], row[_SHARE]
+        del row[_MATCH]
     return rows
 
 
@@ -291,6 +316,8 @@ _NEAR = 0.15
 # unequivocal: one full card is all it takes to act.
 _RIVAL = 0.6
 _MOST = 0.5
+# Families and names a listing of a connector gives at a time.
+_LISTED = 40
 # Skills an answer shows, at most, and names it gives of what matches less.
 _SKILLS_IN_SEARCH = 3
 _OTHERS_NAMED = 3
@@ -298,8 +325,18 @@ _OTHERS_NAMED = 3
 # ones, as long as they are short. One more is an exact name away.
 _CARDS_IN_SEARCH = 3
 _CARDS_CHARS = 2_000
+_MANY = 5
 # A limit over the usual page asks for everything that matches.
 _PAGE = 10
+
+
+def _as_good(match: Match, best: Match, inside: bool = False) -> bool:
+    """Whether what `best` answers, `match` answers nearly as well.
+
+    Inside a connector, also when its name has the same words of the query, however
+    it writes them: «companies» is all of that family, `get_company` too."""
+    same_words = inside and bool(best.named) and best.named <= match.named
+    return same_words or match.score >= best.score * _RIVAL
 
 
 def _outside_list(ctx, registry: ToolRegistry, name: str) -> bool:
@@ -308,6 +345,8 @@ def _outside_list(ctx, registry: ToolRegistry, name: str) -> bool:
         return False
     return not exposure.in_list(name, registry)
 
+
+_NOTHING = Match("", 0.0, frozenset(), frozenset())
 
 # What only the owner can change: with it in the way, the thing to do is to tell
 # them, not to look for the closest thing that runs.
@@ -401,6 +440,20 @@ class _Here:
             bool(_OWNERS & set(state["requires"])),
         )
 
+    def item(self, name: str) -> dict:
+        tool = self._registry.get(name)
+        return {"name": name, "description": tool.description if tool is not None else ""}
+
+    def searched_by(self, name: str) -> str:
+        tool = self._registry.get(name)
+        return _own_name(tool) if tool is not None else name
+
+    def about(self, group: str) -> str:
+        """What a connector says of itself, which the index may have cut to fit."""
+        from rinari.tools.index import connector_says
+
+        return connector_says(self._registry, group)
+
     def outside(self, name: str) -> bool:
         return self._registry.get(name) is not None and _outside_list(
             self._ctx, self._registry, name
@@ -468,6 +521,87 @@ class _Answer:
     barred: str = ""
     #: Names that match less, when one match is all it takes.
     others: tuple[str, ...] = ()
+    #: What a connector has, how to go on, and what it says of itself.
+    listing: str = ""
+    families: tuple[dict, ...] = ()
+    names: tuple[str, ...] = ()
+    about: str = ""
+
+
+def _listing(found: _Found, here: _Here, limit: int) -> _Answer | None:
+    """What a connector has, when the query only names it or nothing in it matches;
+    or what matches in it, when that is more than an answer shows.
+
+    By its names: ten rows of a hundred operations, the first of the alphabet, said
+    nothing of the others nor how to see them. Following what the answers say to
+    search, all of them are seen."""
+    asked = found.asked
+    if asked is None or (asked.rest and found.skills and not found.tools):
+        return None
+    groups = " and ".join(asked.groups)
+    whole = not asked.rest or not found.tools
+    if whole:
+        names = asked.tools
+        # The few of a small one come with their cards, as any answer.
+        few = _CARDS_IN_SEARCH if found.tools else 0
+        said = [f"{groups} {'has' if len(asked.services) == 1 else 'have'} {len(names)} tools."]
+    else:
+        best = max((item[_MATCH] for item in found.tools), key=lambda match: match.score)
+        names = [item["name"] for item in found.tools if _as_good(item[_MATCH], best, True)]
+        few = limit
+        said = [f"{len(names)} tools of {groups} match alike."]
+    if len(names) <= few:
+        return None
+    if whole and asked.rest:
+        unknown = ", ".join(f"«{word}»" for word in asked.rest.split()[:_OTHERS_NAMED])
+        said.insert(0, f"Nothing in {groups} says {unknown}. {IN_ENGLISH}")
+    if not any(here.runs(name) for name in names):
+        said.append(f"None of them can be called here. {here.state(names[0])[0]['reason']}")
+    answer = _Answer(
+        tools=[],
+        skills=[_skill_row(item, here) for item in found.skills[:_SKILLS_IN_SEARCH]],
+        lead=None,
+        about=here.about(groups) if whole and not asked.after else "",
+    )
+    if len(names) <= limit and not asked.after:
+        said.append("Search the exact name of one for its schema and call.")
+        rows = [_tool_row(here.item(name), here) for name in names]
+        return replace(answer, tools=rows, listing=" ".join(said))
+    if whole and len(asked.services) > 1:
+        said.append(f"Search one at a time: {', '.join(asked.groups)}.")
+        return replace(answer, listing=" ".join(said))
+    return _by_name(answer, names, said, asked, whole, here)
+
+
+def _by_name(
+    answer: _Answer, names: list[str], said: list[str], asked: Asked, whole: bool, here: _Here
+) -> _Answer:
+    """More tools than fit, by their names: the families of a whole connector, or the
+    names of what matches in it. `_LISTED` at a time, with how to go on."""
+    group = f"{asked.groups[0]}." if len(asked.services) == 1 else ""
+    own = {name.removeprefix(group): here.searched_by(name) for name in names}
+    grouped, alone = families(own, _PAGE) if whole else ([], list(own))
+    entries = {family.word: family for family in grouped} | dict.fromkeys(alone)
+    left = [name for name in sorted(entries) if name > asked.after]
+    shown, more = left[:_LISTED], left[_LISTED:]
+    rows = []
+    for family in filter(None, map(entries.get, shown)):
+        telling = most_telling(family, own)
+        able = [name for name in telling if here.runs(group + name)]
+        row = {"family": family.word, "tools": len(telling), "such_as": (able or telling)[:2]}
+        rows.append(row if able else row | {"available": False})
+    if rows:
+        said.append(f'Search "{asked.groups[0]} <family>" for all of a family.')
+    said.append(f"Search the exact name of one, {group}<name>, for its schema and call.")
+    if more:
+        again = " ".join([*asked.groups, asked.rest]).strip()
+        said.append(f'{len(more)} more: search "{again} after:{shown[-1]}" to go on.')
+    return replace(
+        answer,
+        listing=" ".join(said),
+        families=tuple(rows),
+        names=tuple(name for name in shown if entries[name] is None),
+    )
 
 
 def _answer(found: _Found, here: _Here, limit: int) -> _Answer:
@@ -486,6 +620,8 @@ def _answer(found: _Found, here: _Here, limit: int) -> _Answer:
                 here.add_call(row)
         lead = next((item for item in named if here.runs(item["name"])), None)
         return _Answer(rows, [], lead, barred="" if lead else here.barred(named[0], False)[0])
+    if (listing := _listing(found, here, limit)) is not None:
+        return listing
     everything = limit > _PAGE
     tools = found.tools[: max(limit, _PAGE) * 2]
     skills = found.skills[:_PAGE]
@@ -495,27 +631,33 @@ def _answer(found: _Found, here: _Here, limit: int) -> _Answer:
     # A skill leads only when it answers better than every tool that runs: a word
     # in common made one go first in half of the searches. And never before the
     # service the owner chose.
-    typed = max((item[_MATCH] for item in runs), default=0.0)
-    if usable and usable[0][_MATCH] > typed and not (lead and lead.get(_PREFERRED)):
+    typed = max((item[_MATCH].score for item in runs), default=0.0)
+    if usable and usable[0][_MATCH].score > typed and not (lead and lead.get(_PREFERRED)):
         lead, by_skill = usable[0], True
-    best = lead[_MATCH] if lead else 0.0
+    best = lead[_MATCH] if lead else _NOTHING
     barred, owners = "", False
     better = [(item, False) for item in tools if item not in runs]
     better += [(item, True) for item in skills if item not in usable]
-    top, skill = max(better, key=lambda pair: pair[0][_MATCH], default=({_MATCH: 0.0}, False))
-    if best < top[_MATCH] * _RIVAL:
+    top, skill = max(
+        better, key=lambda pair: pair[0][_MATCH].score, default=({_MATCH: _NOTHING}, False)
+    )
+    if best.score < top[_MATCH].score * _RIVAL:
         # Nothing that runs answers nearly as well. When only the owner can change
         # it, that is what to tell them, not the closest thing that runs.
         barred, owners = here.barred(top, skill)
-        if owners or best < top[_MATCH] * _NEAR:
+        if owners or best.score < top[_MATCH].score * _NEAR:
             lead, best = None, top[_MATCH]
-    rivals = [item for item in [*runs, *usable] if item[_MATCH] >= best * _RIVAL]
-    alone = len(rivals) == 1 and not everything and lead is not None and lead[_SHARE] >= _MOST
-    floor = 0.0 if everything else best * (_RIVAL if alone else _NEAR)
+    inside = found.asked is not None
+    rivals = [item for item in [*runs, *usable] if _as_good(item[_MATCH], best, inside)]
+    alone = len(rivals) == 1 and not everything and lead is not None
+    alone = alone and found.ranking.share(best.found) >= _MOST
+    floor = 0.0 if everything else best.score * (_RIVAL if alone else _NEAR)
 
     def shown(item: dict, able: list[dict]) -> bool:
         # What cannot run is worth its line only when it is as good as what leads.
-        return item[_MATCH] >= (floor if everything or item in able else best * _RIVAL)
+        if item in able or everything:
+            return item[_MATCH].score >= floor
+        return _as_good(item[_MATCH], best, inside)
 
     listed = [item for item in tools if shown(item, runs)][:limit]
     if lead is not None and not by_skill and lead not in listed:
@@ -523,8 +665,9 @@ def _answer(found: _Found, here: _Here, limit: int) -> _Answer:
     rows = []
     room, given = _CARDS_CHARS, 0
     for item in listed:
-        # With something better that cannot run, only the closest that does.
-        most = 1 if barred else _CARDS_IN_SEARCH
+        # One with something better that cannot run, and one with many equals: the
+        # third of eight is no likelier to be the one than the last.
+        most = 1 if barred or len(rivals) > _MANY else _CARDS_IN_SEARCH
         full = lead is not None and item in rivals and given < most
         full = full and (room > 0 or not given)
         row = _tool_row(item, here, full=full)
@@ -533,8 +676,8 @@ def _answer(found: _Found, here: _Here, limit: int) -> _Answer:
             given += 1
         rows.append(row)
     less = sorted(
-        (item for item in [*runs, *usable] if best * _NEAR <= item[_MATCH] < floor),
-        key=lambda item: -item[_MATCH],
+        (item for item in [*runs, *usable] if best.score * _NEAR <= item[_MATCH].score < floor),
+        key=lambda item: -item[_MATCH].score,
     )
     return _Answer(
         rows,
@@ -557,6 +700,8 @@ def _next_step(row: dict, match: str) -> str:
 def _guidance(found: _Found, answer: _Answer) -> str:
     """What to do next. It names to use only what runs here; what answers better
     and cannot run comes with what stops it, so the owner hears it."""
+    if answer.listing:
+        return answer.listing
     # Most of the query in no name or description: nothing here covers it, and the
     # first of what shares a word is only the closest.
     foreign = in_english(found.ranking)
@@ -603,6 +748,11 @@ def _guidance(found: _Found, answer: _Answer) -> str:
         said.append(f"Also match, less: {', '.join(answer.others)}. More with limit {_PAGE * 2}.")
     if found.only_named:
         said.append("Say what you need in words to see others.")
+    if found.asked is not None:
+        groups = " and ".join(found.asked.groups)
+        said.append(f"Searched only in {groups}: that name alone lists all it has.")
+    if found.without:
+        said.append(f"Nothing in {' or '.join(found.without)} says it.")
     return " ".join(filter(None, said))
 
 
@@ -640,7 +790,8 @@ def capability_search_tool(registry: ToolRegistry, skills=None) -> ToolDefinitio
         said = [word for word in words(query) if word not in found.ranking.common]
 
         def asked_for(name: str) -> bool:
-            return any(alike(word, part) for word in said for part in words(name))
+            parts = words(name)
+            return any(alike(word, part) for word in said for part in [*parts, "".join(parts)])
 
         guidance = " ".join([_guidance(found, answer), *turned_off(registry, asked_for)])
         return ToolResult(
@@ -649,12 +800,15 @@ def capability_search_tool(registry: ToolRegistry, skills=None) -> ToolDefinitio
                 "query": query,
                 "skills": answer.skills,
                 "results": answer.tools,
-                "matched": bool(answer.tools or answer.skills),
+                **({"families": list(answer.families)} if answer.families else {}),
+                **({"names": list(answer.names)} if answer.names else {}),
+                "matched": bool(found.tools or found.skills),
                 **(
                     {"diagnostics": list(registry.diagnostics)[:_DIAGNOSTICS_IN_SEARCH]}
                     if registry.diagnostics
                     else {}
                 ),
+                **({"about": answer.about} if answer.about else {}),
                 "guidance": guidance,
             },
             origin="capability",

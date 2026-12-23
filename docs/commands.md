@@ -1087,6 +1087,12 @@ to activate the first one when it answers the request better than any tool that
 matches. An exact name, or a request that one match answers far better than the
 rest, comes back as one full card (schema and exact `tool.call`) and the names of
 what matches less; an ambiguous one as short rows, with a card for the nearest.
+A request that names a connector is answered inside it. Its name alone gives all
+it has: the rows of a small one and, of one with more tools than `limit`,
+`families[] {family, tools, such_as[], available?}` (a word of their names, how
+many have it, one or two of them), `names[]` for the ones no word groups, and
+`about`, what its server says of itself. `guidance` has the next search word by
+word, `after:<name>` included when more are left; `results` is then empty.
 Skill validation checks required tools against every built-in tool
 (`rinari.*`, `skills.*`…), not only the native ones, and skips MCP/plugin tools.
 Steering (`turn_steering_v1`):

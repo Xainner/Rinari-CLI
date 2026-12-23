@@ -781,7 +781,11 @@ def _among_three(data: dict, right: set[str]) -> bool:
 def _calls_to_act(data: dict, right: set[str]) -> int:
     """Searches or activations still needed before the right one can be used."""
     # Not there: another search, and then its card. Named: the search of its name.
-    named = any(name in re.findall(r"[\w.]*\w", data["guidance"]) for name in right)
+    named = {name.rsplit(".", 1)[-1] for name in data.get("names", ())}
+    named |= {name for family in data.get("families", ()) for name in family["such_as"]}
+    named = named & {name.rsplit(".", 1)[-1] for name in right} or any(
+        name in re.findall(r"[\w.]*\w", data["guidance"]) for name in right
+    )
     best = 1 if named else 2
     for row in data["results"]:
         if row["name"] in right:
@@ -831,11 +835,13 @@ HALVES = {"tune": TASKS[::2], "held": TASKS[1::2]}
 # more calls it takes on average before the right one can be used.
 REACHED = {
     ("tune", "en"): (0.94, 1.00, 0, 1_050, 0.03),
-    ("tune", "es"): (0.43, 0.54, 0, 1_950, 0.75),
-    ("tune", "de"): (0.34, 0.46, 0, 1_700, 0.95),
-    ("held", "en"): (0.83, 0.91, 0, 1_600, 0.12),
-    ("held", "es"): (0.49, 0.60, 0, 2_150, 0.63),
-    ("held", "de"): (0.37, 0.51, 0, 1_700, 0.95),
+    ("tune", "es"): (0.43, 0.54, 0, 1_750, 0.75),
+    ("tune", "de"): (0.34, 0.49, 0, 1_500, 0.97),
+    ("held", "en"): (0.83, 0.91, 0, 1_550, 0.12),
+    # A connector named in a language its tools do not speak is answered with its
+    # families: before, the right one was at times in the first rows of its alphabet.
+    ("held", "es"): (0.49, 0.57, 0, 1_800, 0.72),
+    ("held", "de"): (0.37, 0.46, 0, 1_500, 1.03),
 }
 # The same for the exact name of a tool, over every registered one.
 EXACT_BYTES = 950
@@ -996,3 +1002,20 @@ def test_a_turn_another_agent_started_is_offered_only_what_reads(world) -> None:
     assert suggested(data) is None
     assert "another agent's message" in _row(data, "agent.spawn")["reason"]
     assert suggested(world.search("fs.read")) == "fs.read"
+
+
+def test_the_name_of_a_large_connector_gives_all_it_has_by_families(world) -> None:
+    """Ten rows and three schemas, the first by the alphabet, whatever it had."""
+    data = world.search("Back Office")
+    total = sum(row["tools"] for row in data["families"]) + len(data["names"])
+    assert total == len(office_operations()) == 120
+    assert len(json.dumps(data).encode()) < 2_300
+    # The one the others do not let guess: every family has a list.
+    invoices = next(row for row in data["families"] if row["family"] == "invoice")
+    assert invoices == {
+        "family": "invoice",
+        "tools": 8,
+        "such_as": ["mark_invoice_paid", "send_invoice"],
+    }
+    family = [row["name"] for row in world.search("mcp.Back_Office invoice")["results"]]
+    assert {full_name("office:send_invoice"), full_name("office:list_invoices")} <= set(family)

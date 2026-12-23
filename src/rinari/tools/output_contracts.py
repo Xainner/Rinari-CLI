@@ -144,7 +144,9 @@ FIELDS = {
     "rinari.session": "session:o turns:a turns_total:i turns_shown:i note:s",
     "rinari.turn": "id:s outcome:s session_id:s tools:a? events:a? note:s",
     "skills.deactivate": "name:s active:b removed:b",
-    "capability.search": "query:s results:a matched:b diagnostics:a",
+    "capability.search": (
+        "query:s results:a families:a? names:a? matched:b about:s? diagnostics:a"
+    ),
     "capability.activate": "in_list:a outside_list:a note:s",
     "capability.deactivate": "deactivated:a note:s",
     "agent.spawn": "agent_id:s agent:s state:s limits:o",

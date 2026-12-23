@@ -56,17 +56,36 @@ _CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 _WORD = re.compile(r"[^\W_]+")
 
 
-def fold(text: str) -> str:
-    """Lowercase without accents: «configuración» is «configuracion»."""
-    text = str(text or "").lower()
+def _plain(text: str) -> str:
+    text = str(text or "")
     if text.isascii():
         return text
     return "".join(c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c))
 
 
+def fold(text: str) -> str:
+    """Lowercase without accents: «configuración» is «configuracion»."""
+    return _plain(text).lower()
+
+
 def words(text: str) -> list[str]:
     """The words of a text as they are compared; a name is read by its parts."""
     return _WORD.findall(fold(_CAMEL.sub(" ", str(text or ""))))
+
+
+def _unsplit(text: str) -> list[str]:
+    """The same with its inner capitals left alone: DeskFlow is also «deskflow»."""
+    return _WORD.findall(fold(text))
+
+
+def _as_written(query: str, vocabulary: Iterable[str]) -> list[str]:
+    """The words of a query. One with inner capitals stays whole when some candidate
+    has it whole, and is read by its parts when none does."""
+    said: list[str] = []
+    for token in _WORD.findall(_plain(query)):
+        whole = token.lower()
+        said += [whole] if whole in vocabulary else words(token)
+    return said
 
 
 def alike(one: str, other: str) -> float:
@@ -108,16 +127,16 @@ class _Reading:
 @functools.lru_cache(maxsize=8_192)
 def _read(name: str, declared: tuple[str, ...], text: str) -> _Reading:
     first = re.split(r"(?<=[.!?])\s|\n", text.strip(), maxsplit=1)[0]
-    weights = dict.fromkeys(words(text), IN_TEXT)
-    weights.update(dict.fromkeys(words(first), FIRST_SENTENCE))
-    phrases = [tuple(words(item)) for item in declared]
+    weights = dict.fromkeys([*words(text), *_unsplit(text)], IN_TEXT)
+    weights.update(dict.fromkeys([*words(first), *_unsplit(first)], FIRST_SENTENCE))
+    phrases = {tuple(read(item)): None for item in declared for read in (words, _unsplit)}
     # One word of a phrase is only that: «summary» is not the trigger «write a
     # summary», nor «office» the server «Back Office».
     for word in (word for phrase in phrases for word in phrase):
         weights.setdefault(word, IN_TEXT)
     weights.update({phrase[0]: NAMED for phrase in phrases if len(phrase) == 1})
     parts = tuple(dict.fromkeys(words(name)))
-    weights.update(dict.fromkeys(parts, NAMED))
+    weights.update(dict.fromkeys([*parts, *_unsplit(name)], NAMED))
     return _Reading(parts, weights, tuple(phrase for phrase in phrases if len(phrase) > 1))
 
 
@@ -194,12 +213,12 @@ def _near(word: str, vocabulary: Iterable[str]) -> str | None:
 
 def rank(query: str, candidates: Sequence[Candidate]) -> Ranking:
     """The candidates that carry some word of `query`, the best answer first."""
-    said = words(query)
+    readings = [_read(c.name, c.declared, c.text) for c in candidates]
+    vocabulary = {word for reading in readings for word in reading.weights}
+    said = _as_written(query, vocabulary)
     asked = list(dict.fromkeys(said))
     if not asked or not candidates:
         return Ranking([], {})
-    readings = [_read(c.name, c.declared, c.text) for c in candidates]
-    vocabulary = {word for reading in readings for word in reading.weights}
     heads: dict[str, list[str]] = {}
     for word in vocabulary:
         heads.setdefault(word[:_HEAD], []).append(word)
@@ -223,6 +242,7 @@ def rank(query: str, candidates: Sequence[Candidate]) -> Ranking:
     for candidate, reading in zip(candidates, readings, strict=True):
         whole = {word for p in reading.phrases if says(p, said) for word in p}
         found: dict[str, float] = {}
+        named = set()
         for word in asked:
             best = 0.0
             for form, part in forms[word].items():
@@ -230,6 +250,8 @@ def rank(query: str, candidates: Sequence[Candidate]) -> Ranking:
                 if place < NAMED and len(word) < MIN_TEXT_CHARS and not only_glue:
                     continue
                 best = max(best, place * part)
+                if place == NAMED:
+                    named.add(word)
             if best:
                 found[word] = best
         if not found:
@@ -240,10 +262,7 @@ def rank(query: str, candidates: Sequence[Candidate]) -> Ranking:
         # is half of «scheduled task run shell command periodically».
         score *= sum(weights[word] for word in found) / known if known else 1.0
         score *= 1 + WHOLE_NAME * covered / max(1, len(reading.name))
-        named = frozenset(
-            w for w in found if any(f in reading.name or f in whole for f in forms[w])
-        )
-        matches.append(Match(candidate.key, score, frozenset(found), named))
+        matches.append(Match(candidate.key, score, frozenset(found), frozenset(named)))
     # Ties go by name: never by what connected or was registered first.
     matches.sort(key=lambda match: (-round(match.score, 6), match.key))
     unknown = [word for word in asked if not weights[word]]

@@ -2134,8 +2134,20 @@ remote operation keeps `ssh.inspect` core, since it is its only tool.
     (schema and exact `tool.call`), and one line with the names of what matches
     less. Otherwise short rows (name, first sentence, `in_list`, and what a call
     would meet only when there is something to say), with full cards for up to
-    three rivals while they are short; an exact name brings any other's. A `limit`
-    over 10 lists everything that matches.
+    three rivals while they are short (one, with more than five); an exact name
+    brings any other's. A `limit` over 10 lists everything that matches.
+  - A query that names a connector looks only inside it: by what its tools are called
+    by (`mcp.Back_Office`), or by its name however it is written, unless others say
+    that word too (with a connector called Browser, «browser» is still the browser).
+    What a word says is then measured among its tools. When nothing in it matches,
+    the answer says so and shows what it has, or what matches elsewhere if that
+    covers most of the request (`rinari.connector_search`).
+  - The name alone gives all it has. A large one comes by families: a word of its
+    tools' names that at most ten of them carry, so searching `mcp.<name> <family>`
+    shows the whole family; the first examples are the ones the others do not let
+    guess. More than ten equal matches come by name. Forty entries at a time, and
+    the answer gives the search that goes on (`after:<name>`): doing only what the
+    answers say, every tool of a connector is seen.
   - Names and descriptions are mostly in English. When the best match covers less
     than half of a query and no candidate has the rest, the answer says so and
     asks for the search again in English.

@@ -217,7 +217,7 @@ def _said(available: bool | None, reason: str, *requires: str) -> dict[str, Any]
     return {"available": available, "reason": reason, "requires": list(requires)}
 
 
-def _connectors(registry: Any) -> dict[str, Mapping[str, Any]]:
+def connectors_of(registry: Any) -> dict[str, Mapping[str, Any]]:
     """The connectors of the conversation `registry` belongs to, by name."""
     service = getattr(getattr(registry, "context", None), "mcp", None)
     if service is None or not hasattr(service, "connectors_for"):
@@ -236,7 +236,7 @@ def turned_off(registry: Any, named: Callable[[str], bool]) -> list[str]:
 
     return [
         str(unavailable_reason(name, "disabled"))
-        for name, row in _connectors(registry).items()
+        for name, row in connectors_of(registry).items()
         if row.get("status") == "disabled" and named(name)
     ]
 
@@ -249,7 +249,7 @@ def absent_server(name: str, registry: Any) -> tuple[Mapping[str, Any], str] | N
 
     if not name.startswith("mcp."):
         return None
-    rows = _connectors(registry)
+    rows = connectors_of(registry)
     server = server_of(name, rows)
     if server is None:
         return None
@@ -270,5 +270,6 @@ __all__ = [
     "Refusal",
     "absent_server",
     "call_meets",
+    "connectors_of",
     "turned_off",
 ]

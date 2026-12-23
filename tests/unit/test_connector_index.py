@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import random
 import threading
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -23,7 +24,13 @@ from rinari.models.types import ToolCall
 from rinari.tools.definition import RISK_LOW, SIDE_EFFECT_NONE, ToolDefinition, ToolErrorCode
 from rinari.tools.definition import ToolResult as Result
 from rinari.tools.door import unwrap
-from rinari.tools.index import Connector, connected_index, connectors_from, deferred_index
+from rinari.tools.index import (
+    MAX_CONNECTED,
+    Connector,
+    connected_index,
+    connectors_from,
+    deferred_index,
+)
 from rinari.tools.registry import ToolRegistry
 
 from .test_mcp_background import FailingTransport, FakeServer, wait_for
@@ -317,3 +324,77 @@ def test_search_ranks_by_match_never_by_arrival_order() -> None:
     # Equal matches tie-break by name; the better match goes first.
     assert names[:3] == ("mcp.alpha.list_issues", "mcp.mid.list_issues", "mcp.zeta.list_issues")
     assert names[3] == "mcp.mid.issue_comments"
+
+
+# ---------------------------------------------------------------------------
+# The notes on what is connected share one room (plan 0.4.6): with ten servers
+# they took 11,000 characters of every request.
+# ---------------------------------------------------------------------------
+
+
+def _ten(note: str = "Use the search first. ", tools: int = 20) -> tuple[ToolRegistry, list]:
+    registry, connectors = ToolRegistry(), []
+    for index in range(10):
+        name = f"service{index}"
+        connectors.append(
+            Connector(
+                name,
+                "connected",
+                description=f"What {name} keeps, said in one sentence.",
+                instructions=note * (5 + 10 * index),
+            )
+        )
+        for number in range(tools):
+            registry.register(_mcp_tool(name, f"do_thing_{number:02d}", "Does it."))
+    return registry, connectors
+
+
+def test_many_connectors_share_the_room_of_their_notes() -> None:
+    registry, connectors = _ten()
+    text = deferred_index(registry, connected=True, connectors=connectors)
+    header, *lines = text.splitlines()
+    assert len("\n".join(lines)) <= MAX_CONNECTED + 200
+    # Every one keeps its line, what it is for and how to see the rest of it.
+    for connector in connectors:
+        assert any(line.startswith(f"- mcp.{connector.name}: ") for line in lines)
+        assert f"What {connector.name} keeps, said in one sentence." in text
+    assert "Searching the name of a connector alone gives all it has and says." in header
+    # The shortest note is whole; the ones that are not are named.
+    assert ("Use the search first. " * 5).strip() + "\n" in text
+    cut = lines[-1]
+    assert cut.startswith("Part of what these say of themselves was left out to fit: ")
+    assert "mcp.service0" not in cut and "mcp.service9" in cut
+
+
+def test_with_too_many_for_the_room_each_keeps_its_line() -> None:
+    registry, connectors = _ten(tools=40)
+    waiting = [Connector(f"other{index}", "reauth_required") for index in range(8)]
+    text = deferred_index(registry, connected=True, connectors=[*connectors, *waiting])
+    assert all(f"- mcp.other{index} (needs reconnecting)" in text for index in range(8))
+    assert all(f"- mcp.service{index}: " in text for index in range(10))
+    assert len(text) < MAX_CONNECTED + 700
+
+
+def test_the_room_is_shared_the_same_way_from_turn_to_turn() -> None:
+    registry, connectors = _ten()
+    texts = {
+        deferred_index(registry, connected=True, connectors=order)
+        for order in (connectors, list(connectors), connectors[::-1])
+    }
+    assert len(texts) == 1
+
+
+def test_one_connector_is_written_as_before() -> None:
+    registry, connectors = _ten()
+    first = [c for c in connectors if c.name == "service0"]
+    alone = ToolRegistry()
+    for name in registry.names():
+        if name.startswith("mcp.service0."):
+            alone.register(registry.get(name))
+    text = deferred_index(alone, connected=True, connectors=first)
+    assert "left out to fit" not in text
+    assert "mcp.service0.do_thing_15, and 4 more" in text
+    # One that says more than a note holds is told to be cut, not only with «…».
+    long = [replace(first[0], instructions="Use the search first. " * 60)]
+    said = deferred_index(alone, connected=True, connectors=long)
+    assert "left out to fit: mcp.service0." in said and len(said) < len(text) + 600
