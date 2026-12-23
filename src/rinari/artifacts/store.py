@@ -490,17 +490,22 @@ class ArtifactStore:
 
 
 def named_outputs(db: Any, *, only: str = "", besides: str = "") -> set[str]:
-    """The tool outputs that the history of a living conversation names (of `only`
-    that one, or of all `besides` one), as paths of the store. A branch copies the
-    history of its source, so it names them too, however far down the line."""
+    """The tool outputs that the history of a living conversation names, as paths of
+    the store: of `only` that one, or, `besides` one, those that name another's.
+    A branch copies the history of its source, so it names them too, however far
+    down the line; one that came from no other names only its own, so a home with
+    years of conversations is not read whole each time one is deleted."""
     found: set[str] = set()
+    came_from_another = (
+        "SELECT id FROM sessions WHERE forked_from IS NOT NULL OR parent_session_id IS NOT NULL"
+    )
     for table, key, column in (
         ("session_messages", "session_id", "content"),
         ("session_messages", "session_id", "tool_calls_json"),
         ("sessions", "id", "compact_state_json"),
     ):
         sql = f"SELECT {column} AS said FROM {table} WHERE instr({column}, '/runtime/') AND "
-        sql += f"{key} = ?" if only else f"{key} != ?"
+        sql += f"{key} = ?" if only else f"{key} != ? AND {key} IN ({came_from_another})"
         for row in db.query(sql, (only or besides,)):
             found.update(f"{ref}/runtime/{name}" for ref, name in _OUTPUT.findall(row["said"]))
     return found

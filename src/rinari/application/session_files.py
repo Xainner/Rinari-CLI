@@ -5,9 +5,9 @@ Its rows go in one transaction (`SessionService.delete`); these have no row:
 - what nobody can reach once it is gone, and always goes: the whole outputs its
   tools saved (`artifacts/<id>/runtime`, but the ones that the history of another
   conversation names, a branch of it: those go with the last that names them),
-  the copies that undo its changes
-  `change-blobs`), the profiles of its browser, how its attachments were
-  prepared, and its chat folder (`workspaces/chat_…`) when it has no file;
+  the copies that undo its changes (`change-blobs`), the profiles of its browser,
+  how its attachments were prepared, and its chat folder (`workspaces/chat_…`)
+  when it has no file;
 - its work in its artifacts, which stays or goes (`cascade`) with them: what it
   downloaded or captured;
 - what there is in its chat folder, the owner's files and the ones made for
