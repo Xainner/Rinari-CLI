@@ -264,6 +264,19 @@ def test_a_run_that_did_not_get_done_is_not_kept_as_a_finished_one(server) -> No
     assert kept["Vieja"] == ("cancelled", "")
 
 
+def test_a_fallback_that_could_not_go_on_is_not_told_as_used(server) -> None:
+    _presence(server)
+    _record_starts(server)
+    _order(server, categories=["system"])
+    chat = _chat(server)
+    _emit(server, "model.fallback", {"session_id": chat, "to_model": "mx-a", "skipped": True})
+    server._turns.autonomy.tick()
+    assert _inbox(server) == []
+    _emit(server, "model.fallback", {"session_id": chat, "to_model": "mx-b"})
+    server._turns.autonomy.tick()
+    assert [item["event"] for item in _inbox(server)] == ["model.fallback"]
+
+
 def test_only_the_same_thing_again_is_one_row(server) -> None:
     """Two tasks, or two servers, have no chat to tell them apart; and a run that
     failed is not the one that went well a moment before."""
