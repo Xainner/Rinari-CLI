@@ -14,9 +14,11 @@ import sqlite3
 import time
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from rinari.agents.runtime import _SubagentRunner
 from rinari.application.context import build_app_context
 from rinari.application.provider_service import AddProviderInput
 from rinari.application.services import build_services
@@ -36,6 +38,7 @@ from rinari.policy.engine import PermissionProfile, PolicyEngine
 from rinari.policy.network import NetworkPolicy
 from rinari.policy.operations import coverage
 from rinari.policy.session_grants import SessionGrantRegistry, SessionGrants, stored_grants
+from rinari.runtime.cancellation import CancellationToken
 from rinari.shared.clock import FakeClock
 from rinari.storage.db import Database
 from rinari.storage.migrations.runner import MigrationRunner, discover_migrations
@@ -369,6 +372,46 @@ def test_a_call_judged_before_it_was_taken_back_is_judged_again(tmp_path) -> Non
     result = runtime.execute("fs.write", arguments, ctx, prepared=second)
     assert not result.ok and [r.rule_id for r in asked] == ["write_outside_root"]
     assert not (out / "b").exists()
+
+
+def test_a_call_of_a_subagent_is_judged_again_once_the_grant_is_gone(tmp_path) -> None:
+    """A subagent asks through its parent: the same holds for what it was let do."""
+    ctx = _ctx(tmp_path, profile=PermissionProfile.WORKSPACE)
+    registry = SessionGrantRegistry(_db(tmp_path))
+    out = tmp_path / "out"
+    out.mkdir()
+    grant = registry.for_session("s1").append(
+        _grant("s1", str(out), capability="fs.write", rule_id="write_outside_root")
+    )
+    asked: list[ApprovalRequest] = []
+    parent = SimpleNamespace(
+        approvals=ApprovalEngine(
+            prompt=lambda r: (asked.append(r), "n")[1], session_grants=registry.for_session("s1")
+        )
+    )
+    spec = SimpleNamespace(
+        token=CancellationToken(),
+        session_id="s1",
+        agent_id="agent_1",
+        definition=SimpleNamespace(name="worker"),
+    )
+    config = SimpleNamespace(parent_runtime=lambda: parent, parent_token=None)
+    tools = ToolRegistry()
+    tools.register_all(all_native_tools())
+    runtime = ToolRuntime(
+        tools,
+        PolicyEngine(network=NetworkPolicy()),
+        _SubagentRunner(config)._approvals(spec),
+        clock=ctx.clock,
+    )
+    arguments = {"path": str(out / "a"), "content": "x"}
+    judged = runtime.prepare("fs.write", arguments, ctx, "c1")
+    registry.revoke("s1", grant.grant_id)
+
+    result = runtime.execute("fs.write", arguments, ctx, prepared=judged)
+
+    assert not result.ok and [r.rule_id for r in asked] == ["write_outside_root"]
+    assert not (out / "a").exists()
 
 
 def test_a_grant_of_one_rule_kept_in_a_file_comes_back_for_that_rule(tmp_path) -> None:
