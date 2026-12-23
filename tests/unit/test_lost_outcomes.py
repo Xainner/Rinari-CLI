@@ -282,15 +282,16 @@ def test_an_old_result_that_never_said_how_it_ended_still_says_so() -> None:
 
 
 @pytest.mark.parametrize(
-    ("tool", "look"),
+    ("tool", "granted", "look"),
     [
-        ("channel.reply", "channel.delivery_get"),
-        ("owner.deliver", "Look at the chat"),
+        ("channel.reply", [], "Look at the chat"),
+        ("channel.reply", ["channel.delivery_get"], "channel.delivery_get"),
+        ("owner.deliver", ["channel.delivery_get"], "Look at the chat"),
     ],
 )
-def test_an_unconfirmed_delivery_says_what_to_look_at(tool, look) -> None:
+def test_an_unconfirmed_delivery_says_what_to_look_at(tool, granted, look) -> None:
     bound = _bound()
-    bound.channel["capabilities"].append("owner.deliver")
+    bound.channel["capabilities"] += ["owner.deliver", *granted]
     ctx = SimpleNamespace(tool_call_id="c1", deadline_at=time.time() + 0.1, cancellation=None)
     result = ChannelBroker().call(bound, lambda *_: None, tool, {"text": "hola"}, ctx)
 
