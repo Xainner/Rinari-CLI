@@ -252,6 +252,8 @@ class Autonomy:
                     self._take(name, payload, now)
                 except Exception:
                     logger.exception("autonomy could not take %s", name)
+            # Before she is told of anything: what was answered meanwhile leaves.
+            self._drop_answered(now)
             self._sort_new(now)
             self._wake_matched(now)
             self.messages.tick(now)
@@ -259,6 +261,37 @@ class Autonomy:
             if now - self._last_prune > 3600:
                 self._last_prune = now
                 self._prune(now)
+
+    def _drop_answered(self, now: float) -> None:
+        """What told that a chat waits for a permission or an answer is seen once
+        that chat no longer does: answered anywhere, expired, its turn over or
+        the chat deleted. Read from who waits now, so nothing has to announce it."""
+        rows = self._ctx.db.query(
+            "SELECT id, event, session_id FROM presence_inbox WHERE event IN "
+            "('approval.requested', 'question.requested') AND status != 'seen' "
+            "AND session_id IS NOT NULL"
+        )
+        if not rows:
+            return
+        waiting = self._turns.waiting_counts()
+        gone = []
+        for row in rows:
+            session = row["session_id"]
+            kind = "approvals" if row["event"] == "approval.requested" else "questions"
+            # A subagent's request is its conversation's.
+            if not any(
+                counts[kind]
+                for who, counts in waiting.items()
+                if who == session or who.startswith(f"{session}-")
+            ):
+                gone.append(row["id"])
+        for item_id in gone:
+            self._ctx.db.execute(
+                "UPDATE presence_inbox SET status = 'seen', updated_at = ? WHERE id = ?",
+                (iso_utc(now), item_id),
+            )
+        if gone:
+            self._changed("inbox")
 
     def _recover(self) -> None:
         """An action left running by the last process did not finish, and a

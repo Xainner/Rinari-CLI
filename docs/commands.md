@@ -5704,6 +5704,11 @@ standing order of the owner's asks for it. Without an order she never acts.
     her own message started (`chat.open`, `chat.send`): her work never wakes
     her.
 
+  An item that says a chat waits (`chat_waiting`) is marked seen by itself once
+  that chat no longer does (answered anywhere, expired, its turn over or the chat
+  deleted), with `presence.autonomy.changed`; one already answered when she would
+  be told is not told.
+
   A run of a rule or a watched folder with nothing to do that time (`skipped`,
   `quiet`) is left out too.
 

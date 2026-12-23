@@ -815,3 +815,33 @@ def test_a_request_to_an_app_is_not_told_as_a_message_that_came_in(server, tool,
     assert (item["category"], item["detail"]) == ("system", tool)
     _wait(lambda: starts, tick=server._turns.autonomy.tick)
     assert kind in starts[0]["message"] and "no message came in" in starts[0]["message"]
+
+
+def test_what_waits_for_the_owner_leaves_once_the_chat_no_longer_does(server, monkeypatch) -> None:
+    _presence(server)
+    chat = _chat(server)
+    starts = _record_starts(server)
+    waiting: dict[str, dict[str, int]] = {chat: {"approvals": 1, "questions": 1}}
+    monkeypatch.setattr(server._turns, "waiting_counts", lambda: waiting)
+    autonomy, said = server._turns.autonomy, []
+    monkeypatch.setattr(autonomy, "_emit", lambda name, payload: said.append((name, payload)))
+    for name in ("approval.requested", "question.requested", "turn.failed"):
+        _emit(server, name, {"session_id": chat})
+
+    def unseen() -> set[str]:
+        autonomy.tick()
+        return {item["event"] for item in _inbox(server, unseen=True)}
+
+    assert unseen() == {"approval.requested", "question.requested", "turn.failed"}
+    waiting[chat] = {"approvals": 0, "questions": 1}
+    said.clear()
+    assert unseen() == {"question.requested", "turn.failed"}
+    assert ("presence.autonomy.changed", {"what": "inbox"}) in said
+    waiting.clear()
+    assert unseen() == {"turn.failed"}
+
+    # Answered before she was told: an order of theirs does not wake her.
+    _order(server, text="Tell me when a chat waits", categories=["chat_waiting"])
+    _emit(server, "approval.requested", {"session_id": _chat(server)})
+    autonomy.tick()
+    assert starts == []
