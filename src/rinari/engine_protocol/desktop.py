@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from rinari.shared import open_copies
 from rinari.engine_protocol.errors import INVALID_PARAMS, TURN_RUNNING, EngineProtocolError
 from rinari.engine_protocol.messages import event
 from rinari.engine_protocol.snapshots import session_to_dict
@@ -470,9 +471,7 @@ class DesktopWorkspace:
         Se abre una copia, no el original del almacén: lo que la aplicación
         guarde no altera una revisión inmutable.
         """
-        import hashlib
         import shutil
-        import tempfile
 
         from rinari.artifacts.store import parse_uri
 
@@ -499,12 +498,7 @@ class DesktopWorkspace:
         display = (
             name.split("-", 1)[1] if len(name.split("-", 1)[0]) == 64 and "-" in name else name
         )
-        folder = (
-            Path(tempfile.gettempdir())
-            / "rinari-open"
-            / hashlib.sha256(uri.encode()).hexdigest()[:16]
-        )
-        folder.mkdir(parents=True, exist_ok=True)
+        folder = open_copies.folder_of(uri)
         target = folder / display
         if not target.is_file() or target.stat().st_size != record.byte_count:
             shutil.copyfile(source, target)

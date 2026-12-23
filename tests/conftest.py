@@ -9,6 +9,12 @@ def isolate_native_credential_store(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def isolate_opened_copies(monkeypatch, tmp_path):
+    """The Engine cleans them when it starts: never the ones of whoever tests."""
+    monkeypatch.setattr("rinari.shared.open_copies.root", lambda: tmp_path / "rinari-open")
+
+
+@pytest.fixture(autouse=True)
 def instant_model_retries(monkeypatch):
     """A transient model failure is retried without the real wait."""
     monkeypatch.setattr("rinari.runtime.agent.MODEL_RETRY_DELAYS_S", (0.0, 0.0))

@@ -320,6 +320,20 @@ class ArtifactStore:
 
     # -- read ------------------------------------------------------------
 
+    def shown_uris(self) -> list[str]:
+        """The artifacts that a conversation that still exists can show."""
+        conversations = self._ctx.session_repo
+        rows = self._ctx.db.query("SELECT session_ref, namespace, name FROM artifacts")
+        there = {
+            ref: conversations.conversation_of(ref) is not None
+            for ref in {row["session_ref"] for row in rows}
+        }
+        return [
+            f"{ARTIFACT_SCHEME}{row['session_ref']}/{row['namespace']}/{row['name']}"
+            for row in rows
+            if there[row["session_ref"]]
+        ]
+
     def meta(self, uri: str) -> ArtifactRecord:
         session, namespace, name = parse_uri(uri)
         row = self._ctx.db.query_one(

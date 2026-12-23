@@ -28,6 +28,7 @@ from rinari.application.session_service import (
     SESSION_STATE_CLOSED,
 )
 from rinari.browser import profiles
+from rinari.shared import open_copies
 from rinari.cli.serializers import model_dict
 from rinari.engine_protocol import protocol
 from rinari.engine_protocol.diagnostics import RequestLog
@@ -988,6 +989,12 @@ class EngineServer:
         threading.Thread(
             target=profiles.sweep, args=(self._services.ctx.home,), daemon=True
         ).start()
+        # Copies of artifacts that were opened outside and nobody can show now.
+        threading.Thread(target=self._sweep_open_copies, daemon=True).start()
+
+    def _sweep_open_copies(self) -> None:
+        with contextlib.suppress(Exception):  # The Engine may be closing already.
+            open_copies.sweep(self._services.artifacts.shown_uris())
 
     def close(self) -> None:
         # The Agency board ticks on its own thread and reads the database.
