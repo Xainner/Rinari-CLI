@@ -62,15 +62,87 @@ REMOTE_SHELLS = ("bash", "sh")
 MAX_SCRIPT_BYTES = 64 * 1024
 RUN_DEFAULT_TIMEOUT_S = 60.0
 RUN_MAX_TIMEOUT_S = 600.0
-# OpenSSH reports its own failures with exit status 255. A script may also
-# exit 255, so the status alone is not enough: these diagnostics are ssh's.
-_SSH_DIAGNOSTIC = re.compile(
-    r"^ssh: |host key verification failed|remote host identification has changed|"
-    r"permission denied \(|connection (refused|timed out|closed|reset)|"
-    r"could not resolve hostname|no route to host|network is unreachable|"
-    r"^client_loop: |^connection to .+ closed by remote host",
-    re.IGNORECASE | re.MULTILINE,
+# OpenSSH reports its own failures with exit status 255, which a script may use
+# too, so what happened is read from the client's own lines: only its words, only
+# at the start of a line (the reason after a colon is the system's, in its
+# language), and the last one (what the script said came before it).
+_SSH_REFUSED_KEY = re.compile(
+    r"host key verification failed|@\s+WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED",
+    re.IGNORECASE,
 )
+_SSH_REFUSED_LOGIN = re.compile(r"[^\s:]+@\S+: Permission denied \([\w.,@-]+\)\.", re.IGNORECASE)
+_SSH_NEVER_STARTED = re.compile(
+    r"ssh: |kex_exchange_identification: |ssh_exchange_identification: |banner exchange: |"
+    r"Connection timed out during banner exchange|Unable to negotiate with |"
+    r"Connection to \S+ port \d+ timed out",
+    re.IGNORECASE,
+)
+# Said before a session starts, and also when one is cut.
+_SSH_CLOSED = re.compile(
+    r"Received disconnect from |Disconnected from |"
+    r"Connection (closed|reset) by .+ port \d+",
+    re.IGNORECASE,
+)
+_SSH_BROKEN = re.compile(
+    r"client_loop: |Timeout, server |Connection to .+ closed by remote host\.|"
+    r"Read from remote host |packet_write_wait: ",
+    re.IGNORECASE,
+)
+# The client gave up, and its words do not say at which moment.
+_SSH_EITHER = re.compile(
+    r"ssh_dispatch_run_fatal: |ssh_packet_\w+: |Corrupted MAC on input|Bad packet length |"
+    r"padding error: ",
+    re.IGNORECASE,
+)
+
+
+def ssh_ending(stderr_text: str, *, session_seen: bool) -> tuple[ToolErrorCode, str, bool] | None:
+    """What OpenSSH itself said about an exit status 255.
+
+    Returns the code, the message and whether the command certainly never ran;
+    None when the client said nothing, so the status is the command's own.
+    `session_seen` is output from over there: the client writes none itself.
+    """
+    failed = (
+        ToolErrorCode.NETWORK_ERROR,
+        "SSH connection failed; inspect stderr and destination connectivity",
+    )
+    for line in reversed(stderr_text.splitlines()):
+        if _SSH_BROKEN.match(line) or _SSH_EITHER.match(line):
+            return (*failed, False)
+        if _SSH_CLOSED.match(line):
+            return (*failed, not session_seen)
+        if _SSH_REFUSED_KEY.match(line):
+            found = (
+                ToolErrorCode.AUTH_REQUIRED,
+                "Verify the host key in known_hosts; Rinari will not replace it",
+            )
+        elif _SSH_REFUSED_LOGIN.match(line):
+            found = (
+                ToolErrorCode.AUTH_REQUIRED,
+                "SSH authentication failed; verify the configured user and identity",
+            )
+        elif _SSH_NEVER_STARTED.match(line):
+            found = failed
+        else:
+            continue
+        # With output from over there, these words are the command's own (an
+        # ssh or git it ran in turn).
+        return None if session_seen else (*found, True)
+    return None
+
+
+class _ClientErrors(_BoundedBuffer):
+    """stderr, which also keeps its end: the client's verdict is its last line."""
+
+    tail = b""
+
+    def write(self, data: bytes) -> int:
+        self.tail = (self.tail + data)[-4096:]
+        return super().write(data)
+
+    def last_lines(self) -> str:
+        return self.tail.decode("utf-8", errors="replace")
 
 
 def hardware_results(output: str) -> dict:
@@ -232,32 +304,6 @@ def _execute(argv, ctx, timeout, stdout, stderr, *, script=None, sink=None, capt
     return process, timed_out
 
 
-def _transport_failure(stderr_text: str) -> tuple[ToolErrorCode, str] | None:
-    diagnostic = stderr_text.lower()
-    if (
-        "host key verification failed" in diagnostic
-        or "host identification has changed" in diagnostic
-    ):
-        return (
-            ToolErrorCode.AUTH_REQUIRED,
-            "Verify the host key in known_hosts; Rinari will not replace it",
-        )
-    if "permission denied" in diagnostic:
-        return (
-            ToolErrorCode.AUTH_REQUIRED,
-            "SSH authentication failed; verify the configured user and identity",
-        )
-    return None
-
-
-def _never_connected(stderr_text: str) -> bool:
-    """OpenSSH failed before the script could start: nothing ran over there."""
-    diagnostic = stderr_text.lower()
-    return _transport_failure(stderr_text) is not None or any(
-        sign in diagnostic for sign in ("ssh: connect to host", "could not resolve hostname")
-    )
-
-
 def _unknown_end(code: ToolErrorCode, message: str, data: dict) -> ToolResult:
     from rinari.tools.outcome import uncertain_data, uncertain_message
 
@@ -359,7 +405,7 @@ def ssh_tools(store, bound=None):
         if ctx.deadline_at is not None:
             timeout = min(timeout, max(0.01, ctx.deadline_at - time.time()))
         output = _BoundedBuffer(min(ctx.limits.max_output_bytes, 65536))
-        errors = _BoundedBuffer(8192)
+        errors = _ClientErrors(8192)
         with tempfile.TemporaryDirectory(dir=store.root) as directory:
             argv = _argv(Path(directory), destination, key, COMMANDS[args["section"]], stdin=False)
             try:
@@ -388,15 +434,24 @@ def ssh_tools(store, bound=None):
         if timed_out:
             return _fail(ToolErrorCode.TIMEOUT, "SSH inspection timed out", data=partial)
         if process.returncode != 0:
-            known = _transport_failure(errors.text())
-            if known is not None:
-                code, message = known
+            # A fixed reading command: any output that arrived does not change
+            # what stopped it.
+            ending = (
+                ssh_ending(errors.last_lines(), session_seen=False)
+                if process.returncode == 255
+                else None
+            )
+            if ending is not None:
+                code, message, _ = ending
             elif process.returncode == 127:
                 code = ToolErrorCode.DEPENDENCY_ERROR
                 message = "The remote inspection utility is unavailable"
             else:
-                code = ToolErrorCode.NETWORK_ERROR
-                message = "SSH connection failed; inspect stderr and destination connectivity"
+                code = ToolErrorCode.DEPENDENCY_ERROR
+                message = (
+                    f"The remote inspection command exited with status {process.returncode}; "
+                    "read stderr"
+                )
             return _fail(code, message, data=partial)
         return ToolResult(
             ok=True,
@@ -438,7 +493,7 @@ def ssh_tools(store, bound=None):
         timeout = effective_timeout(args.get("timeout_s"), RUN_DEFAULT_TIMEOUT_S, ctx)
         max_bytes = min(ctx.limits.max_output_bytes, MAX_OUTPUT_BYTES)
         stdout = _BoundedBuffer(max_bytes)
-        stderr = _BoundedBuffer(max_bytes)
+        stderr = _ClientErrors(max_bytes)
         capture = _ExecutionCapture()
         with tempfile.TemporaryDirectory(dir=store.root) as directory:
             argv = _argv(Path(directory), destination, key, f"{shell} -s", stdin=True)
@@ -483,12 +538,11 @@ def ssh_tools(store, bound=None):
                 "there before running it again",
                 data,
             )
-        elif process.returncode == 255 and _SSH_DIAGNOSTIC.search(data["stderr"]):
-            code, message = _transport_failure(data["stderr"]) or (
-                ToolErrorCode.NETWORK_ERROR,
-                "SSH connection failed; inspect stderr and destination connectivity",
-            )
-            if _never_connected(data["stderr"]):
+        elif process.returncode == 255 and (
+            ending := ssh_ending(stderr.last_lines(), session_seen=bool(stdout.size))
+        ):
+            code, message, never_ran = ending
+            if never_ran:
                 result = _fail(code, message, data=data)
             else:
                 result = _unknown_end(
