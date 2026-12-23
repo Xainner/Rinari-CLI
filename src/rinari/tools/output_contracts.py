@@ -48,7 +48,7 @@ FIELDS = {
     "git.show": "ref:s stat:s truncated:b",
     "git.branch": "current:s? branches:a",
     # exit_code is null while a background (or moved-to-background) command runs.
-    "shell.exec": "exit_code:i? stdout:s stderr:s truncated:b handle:s running:b",
+    "shell.exec": "exit_code:i? stdout:s stderr:s truncated:b handle:s background:b",
     "process.start": "handle:s pid:i? running:b name:s? port:i? ready:b? reused:b?",
     "process.wait": "handle:s exit_code:i? timed_out:b",
     "process.output": "handle:s stdout:s stderr:s cursor:o has_more:b running:b exit_code:i?",
@@ -143,8 +143,10 @@ FIELDS = {
     "capability.activate": "in_list:a outside_list:a note:s",
     "capability.deactivate": "deactivated:a note:s",
     "agent.spawn": "agent_id:s agent:s state:s limits:o",
-    "agent.wait": "agent_id:s state:s status:s timed_out:b",
-    "agent.result": "agent_id:s state:s",
+    "agent.wait": (
+        "agent_id:s? agent:s? state:s? status:s? summary:s? timed_out:b? agents:a?"
+    ),
+    "agent.result": "agent_id:s? agent:s? state:s? status:s? summary:s?",
     "agent.message": "agent_id:s accepted:b delivery:s note:s",
     "agent.cancel": "agent_id:s cancelled:b",
     "agent.synthesize": "conflicts:a",
@@ -174,7 +176,10 @@ FIELDS = {
     "image.upscale": "operation:s connector:s model:s cost:s images:a note:s",
     "image.remove_background": "operation:s connector:s model:s cost:s images:a note:s",
     "verify.record": "id:s kind:s result:s summary:s",
-    "verify.plan": "checks:a",
+    "verify.plan": (
+        "changed:a targeted:a adjacent:a broader:a test_commands:a lint_commands:a "
+        "typecheck_commands:a build_commands:a risk:s reasons:a"
+    ),
     "verify.evaluate": "outcome:s reasons:a",
     "ssh.inspect": "target_id:s section:s revision:s output:s sections:o",
     "ssh.run": "target_id:s revision:s shell:s exit_code:i stdout:s stderr:s truncated:b",
@@ -189,7 +194,9 @@ FIELDS = {
     "web.download": "path:s bytes:i sha256:s content_type:s truncated:b provenance:o",
     "web.cite": "citation:o",
     "web.sources": "sources:a",
-    "http.request": "url:s status:i headers:o text:s truncated:b",
+    "http.request": (
+        "url:s status:i headers:o truncated:b body:s? body_preview:s? artifact:o? binary:b?"
+    ),
     "http.sse": "url:s events:a count:i stopped_early:b timed_out:b elapsed_ms:n",
     "browser.status": "state:s endpoint:s? managed:b targets:i",
     "browser.launch": "endpoint:s",
