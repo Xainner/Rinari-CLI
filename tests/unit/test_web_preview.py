@@ -1,5 +1,6 @@
 import http.client
 import json
+from dataclasses import replace
 from urllib.parse import urlsplit
 
 import pytest
@@ -68,6 +69,29 @@ def test_static_html_assets_revision_and_stop(preview):
     server._previews.stop(lookup)
     with pytest.raises(EngineProtocolError):
         server._previews.status(lookup)
+
+
+def test_the_list_is_of_the_project_however_many_conversations_came_after(preview, tmp_path):
+    server, _root, params = preview
+    folder = tmp_path / "project"
+    folder.mkdir()
+    project = server._services.projects.add(folder)[0]
+    started = server._previews.start(params)
+    sessions, db = server._services.ctx.session_repo, server._services.ctx.db
+    first = sessions.get(params["session_id"])
+    with db.transaction():
+        db.execute("UPDATE sessions SET project_id = ? WHERE id = ?", (project.id, first.id))
+        for index in range(501):
+            later = {"id": f"ses_{index}", "last_active_at": f"2999-01-01T00:00:00.{index:03}Z"}
+            sessions.insert(replace(first, project_id=project.id, **later))
+        sessions.insert(replace(first, id="ses_elsewhere", project_id=None))
+
+    def shown(session_id):
+        listed = server._previews.list({"session_id": session_id})["previews"]
+        return [item["preview_id"] for item in listed]
+
+    assert shown("ses_500") == shown(first.id) == [started["preview_id"]]
+    assert shown("ses_elsewhere") == []
 
 
 def test_server_rejects_other_hosts_paths_secrets_and_writes(preview, monkeypatch):
