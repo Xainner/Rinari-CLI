@@ -272,6 +272,14 @@ def test_a_button_of_an_engine_that_ended_reads_as_late(
 ) -> None:
     sid = chat(server, tmp_path)
     card = waiting(server, monkeypatch, sid, tmp_path / "a")["approval_id"]
+    ask(server, "session.turn.cancel", session_id=sid)
+    until(server, sid, *ENDINGS)
+    while server.turns.has_active_turn(sid):
+        time.sleep(0.01)
+    # As one killed while it waited leaves it: asked, never closed, no lock held.
+    services.ctx.db.execute(
+        "DELETE FROM session_events WHERE type IN ('approval.expired', 'approval.resolved')"
+    )
     another = EngineServer(services, user_home=tmp_path / "home")
     try:
         late = ask(another, "approval.resolve", approval_id=card, decision="allow_once")
@@ -287,8 +295,25 @@ def test_a_button_of_an_engine_that_ended_reads_as_late(
         assert error["code"] == "APPROVAL_NOT_FOUND"
     finally:
         another.close()
-    ask(server, "session.turn.cancel", session_id=sid)
+
+
+def test_one_that_still_waits_in_another_engine_is_not_late(
+    server, services, tmp_path, monkeypatch
+) -> None:
+    sid = chat(server, tmp_path)
+    card = waiting(server, monkeypatch, sid, tmp_path / "a")["approval_id"]
+    another = EngineServer(services, user_home=tmp_path / "home")
+    try:
+        error = refused(another, "approval.resolve", approval_id=card, decision="allow_once")
+        assert error["code"] == "APPROVAL_NOT_FOUND"
+    finally:
+        another.close()
+    assert not services.ctx.db.query(
+        "SELECT 1 FROM session_events WHERE type = 'ApprovalAnsweredLate'"
+    )
+    ask(server, "approval.resolve", approval_id=card, decision="allow_once")
     until(server, sid, *ENDINGS)
+    assert (tmp_path / "a").exists()
 
 
 @pytest.mark.parametrize(("closes", "reason"), [("nobody", "timeout"), ("stop", "turn_cancelled")])

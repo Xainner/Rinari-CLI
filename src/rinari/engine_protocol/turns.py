@@ -43,6 +43,7 @@ from rinari.engine_protocol.token_usage import TurnTokenTracker
 from rinari.models.types import ChatMessage
 from rinari.policy.approvals import ApprovalRequest, session_binding
 from rinari.policy.engine import PermissionProfile, normalize_profile
+from rinari.sessions.turn_lock import is_held, lock_path
 from rinari.shared.clock import now_iso
 from rinari.shared.errors import CancelledError, RinariError
 from rinari.shared.redaction import redact_value
@@ -3821,9 +3822,11 @@ class TurnManager:
     def _approval_on_record(self, approval_id: str) -> dict[str, Any] | None:
         """How one that this process does not know ended, by what its conversation
         kept: a button may be pressed days later, with another Engine running.
-        One that was only asked was still waiting when its Engine ended."""
+        One that was only asked was still waiting when its Engine ended, unless a
+        turn still runs in its conversation: then it waits there, in another
+        process of this home, and nothing is known to say or to count."""
         rows = self._services.ctx.db.query(
-            "SELECT type, payload_json FROM session_events WHERE type IN "
+            "SELECT session_id, type, payload_json FROM session_events WHERE type IN "
             "('approval.requested', 'approval.resolved', 'approval.expired') "
             "AND json_extract(payload_json, '$.approval_id') = ? ORDER BY seq",
             (approval_id,),
@@ -3836,6 +3839,8 @@ class TurnManager:
             reason = payload.get("reason") or "answered"
             decision = payload["decision"]
             return {"status": "resolved", "decision": decision, "reason": reason, "asked": asked}
+        if kind == "approval.requested" and self._runs_somewhere(str(rows[-1]["session_id"])):
+            return None
         reason = payload.get("reason") if kind == "approval.expired" else "engine_restarted"
         return {
             "status": "expired",
@@ -3843,6 +3848,11 @@ class TurnManager:
             "reason": reason or "timeout",
             "asked": asked,
         }
+
+    def _runs_somewhere(self, session_id: str) -> bool:
+        """Whether a turn runs in the conversation, here or in another process."""
+        path = lock_path(self._services.ctx.layout.dir("sessions"), session_id)
+        return self.has_active_turn(session_id) or is_held(path, session_id)
 
     def _count_late(self, closed: dict[str, Any]) -> None:
         """Keep that an answer came late, for `rinari metrics`: its codes, not what
