@@ -22,6 +22,7 @@ from rinari.agents.orchestrator import agent_session
 from rinari.application.session_files import _NAMED_IN, SessionFiles
 from rinari.engine_protocol.protocol import CAPABILITIES
 from rinari.storage.records import SessionEventRecord
+from rinari.storage.repositories.agency import TeamRepository
 from tests.unit import test_session_delete as deletion
 from tests.unit.test_removal import _link, _write, open_elsewhere
 from tests.unit.test_session_delete import _call, _delete, _insert, _terminal
@@ -112,23 +113,99 @@ def test_what_nobody_can_reach_any_more_goes(client, cascade, services, server, 
 
 
 @both_clients
-def test_its_work_goes_with_its_artifacts_and_not_before(client, services, server) -> None:
-    for cascade in (False, True):
+def test_downloads_go_with_cascade_and_the_chat_folder_with_its_files_only_if_asked(
+    client, services, server
+) -> None:
+    for cascade, files in ((False, False), (True, False), (False, True), (True, True)):
         session_id, folder = _chat(server)
         services.artifacts.create_text(session_id, "notes", "plan.md", "hello")
         downloaded = _write(_artifacts(services, session_id) / "report.pdf")
-        made = _write(folder / "site" / "index.html")
+        made = _write(folder / "my thesis.docx")
 
-        report, _ = _delete(client, server, session_id, cascade=cascade)
+        report, _ = _delete(client, server, session_id, cascade=cascade, files=files)
 
         assert report["cascade"]["artifacts_removed"] == int(cascade)
-        if cascade:
-            assert report["files"] == _files(removed=3)
-            assert not folder.exists() and not downloaded.parent.exists()
-        else:
-            places = {downloaded.parent: False, folder: False}
-            assert report["files"] == _files(removed=0, kept=places)
-            assert downloaded.exists() and made.exists()
+        places = {} if cascade else {downloaded.parent: False}
+        if not files:
+            places[folder] = False
+        assert report["files"] == _files(removed=2 * cascade + files, kept=places)
+        assert downloaded.exists() is not cascade
+        assert made.exists() is not files and folder.exists() is not files
+
+
+def test_a_file_put_there_while_it_is_deleted_stays(services, server) -> None:
+    """The folder was empty when the deletion looked."""
+    session_id, folder = _chat(server)
+    files = services.sessions.files
+    leaving = files.leaving(services.sessions.show(session_id), cascade=True)
+    put = _write(folder / "new.md")
+
+    files.remove(session_id, leaving)
+
+    assert put.exists()
+
+
+def test_delete_files_must_be_a_boolean(server) -> None:
+    session_id, _ = _chat(server)
+    answer = _call(server, "session.delete", {"ref": session_id, "delete_files": "yes"})
+    assert answer["error"]["code"] == "INVALID_PARAMS"
+
+
+@pytest.mark.parametrize("policy", ["remove", "delete"])
+def test_deleting_a_project_keeps_the_files_of_its_chats(
+    policy, services, server, tmp_path
+) -> None:
+    session_id, folder = _chat(server)
+    made = _write(folder / "my thesis.docx")
+    root = _write(tmp_path / "app" / "a.py").parent
+    project = services.projects.create(name="App", folders=[str(root)])
+    services.sessions.move(session_id, project.id)
+    params = {
+        "project_id": project.id,
+        "session_policy": "delete" if policy == "remove" else "archive",
+    }
+
+    answer = _call(server, "project.remove", params)["result"]
+    if policy == "delete":
+        answer = _call(server, "project.delete", {"project_id": project.id})["result"]
+
+    assert answer["files"] == _files(removed=0, kept={folder: False})
+    assert made.exists()
+
+
+@pytest.mark.parametrize("what", ["agent", "team"])
+def test_deleting_an_agent_or_a_team_keeps_the_files_of_its_chats(what, services, server) -> None:
+    agent = _call(server, "agency.agent.create", {"agent": {"name": "Writer"}})["result"]["agent"]
+    if what == "agent":
+        got = _call(server, "agency.agent.get", {"agent_id": agent["id"]})["result"]["agent"]
+        session_id = got["session_id"]
+        params = {"agent_id": agent["id"]}
+    else:
+        team = _call(server, "agency.team.create", {"team": {"name": "Desk"}})["result"]["team"]
+        joined = {"team_id": team["id"], "agent_id": agent["id"]}
+        assert _call(server, "agency.team.join", joined)["ok"]
+        session_id = TeamRepository(services.ctx.db).posts(team["id"])[0]["session_id"]
+        params = {"team_id": team["id"]}
+    folder = Path(services.sessions.show(session_id).current_cwd)
+    made = _write(folder / "report.md")
+
+    assert _call(server, f"agency.{what}.archive", params)["ok"]
+    answer = _call(server, f"agency.{what}.delete", params)["result"]
+
+    assert answer["files"]["kept"] == [{"path": str(folder), "in_use": False}]
+    assert made.exists()
+
+
+def test_the_storage_cleaning_names_the_folders_it_would_take(services, server) -> None:
+    session_id, folder = _chat(server)
+    _write(folder / "report.docx", "hello")
+    services.sessions.delete(session_id, cascade=True)
+
+    usage = _call(server, "storage.usage")["result"]
+
+    row = next(row for row in usage["sections"] if row["id"] == "workspaces")
+    assert row["folders"] == [{"path": str(folder), "bytes": 5}]
+    assert row["reclaimable"] == 5
 
 
 def test_what_stayed_of_its_artifacts_goes_when_the_owner_asks(services, server) -> None:
@@ -184,11 +261,11 @@ def test_a_branch_keeps_the_folder_it_works_in(client, services, server) -> None
     made = _write(folder / "data.csv")
     branch = _call(server, "session.branch", {"ref": source})["result"]["session"]["id"]
 
-    report, _ = _delete(client, server, source, cascade=True)
+    report, _ = _delete(client, server, source, cascade=True, files=True)
     assert report["files"] == _files(removed=0, kept={folder: True})
     assert made.exists()
 
-    report, _ = _delete(client, server, branch, cascade=True)
+    report, _ = _delete(client, server, branch, cascade=True, files=True)
     assert report["files"] == _files(removed=1)
     assert not folder.exists()
 
@@ -199,12 +276,14 @@ def test_a_folder_where_another_conversation_works_stays_whole(services, server)
     inner = _write(folder / "app" / "main.py").parent
     other = services.sessions.new(inner, title="Tests", forced_chat=True)
 
-    files = services.sessions.delete(session_id, cascade=True)["files"]
+    files = services.sessions.delete(session_id, cascade=True, delete_files=True)["files"]
     assert files == _files(removed=0, kept={folder: True})
     assert made.exists()
 
     # The last one to work there takes it.
-    assert services.sessions.delete(other.id, cascade=True)["files"] == _files(removed=2)
+    assert services.sessions.delete(other.id, cascade=True, delete_files=True)["files"] == _files(
+        removed=2
+    )
     assert not folder.exists()
 
 
@@ -217,7 +296,7 @@ def test_a_folder_that_anything_names_stays(services, server) -> None:
             made = _write(folder / "watch.py")
             _insert(db, table, column, json.dumps({"run": f"python {made}"}))
 
-            files = services.sessions.delete(session_id, cascade=True)["files"]
+            files = services.sessions.delete(session_id, cascade=True, delete_files=True)["files"]
 
             assert files == _files(removed=0, kept={folder: True}), f"{table}.{column}"
             assert made.exists()
@@ -238,7 +317,9 @@ def test_the_id_of_a_conversation_is_not_its_folder(services, server, tmp_path) 
         _insert(services.ctx.db, "agency_office_messages", "text", json.dumps(value))
         services.ctx.db.execute("UPDATE agency_office_messages SET id = id || '-'")
 
-    assert services.sessions.delete(record.id, cascade=True)["files"] == _files(removed=1)
+    assert services.sessions.delete(record.id, cascade=True, delete_files=True)["files"] == _files(
+        removed=1
+    )
     assert not folder.exists()
 
 
@@ -255,7 +336,7 @@ def test_what_another_conversation_showed_or_changed_stays(client, services, ser
     for name in ("draft.md", "more/draft.md"):
         _show(services, session_id, _write(folder / name))
 
-    report, _ = _delete(client, server, session_id, cascade=True)
+    report, _ = _delete(client, server, session_id, cascade=True, files=True)
 
     assert report["files"] == _files(removed=2, kept={picture.parent: True, folder: True})
     assert shown.exists() and picture.exists()
@@ -269,11 +350,15 @@ def test_a_folder_of_the_owner_is_never_touched(services, server, tmp_path) -> N
     mine = _write(services.ctx.home / "workspaces" / "mine" / "notes.md")
     for path in (papers, mine):
         record = services.sessions.new(path.parent, title="Papers", forced_chat=True)
-        assert services.sessions.delete(record.id, cascade=True)["files"] == _files(removed=0)
+        assert services.sessions.delete(record.id, cascade=True, delete_files=True)[
+            "files"
+        ] == _files(removed=0)
     session_id, folder = _chat(server)
     _link(folder / "papers", papers.parent)
 
-    assert services.sessions.delete(session_id, cascade=True)["files"] == _files(removed=1)
+    assert services.sessions.delete(session_id, cascade=True, delete_files=True)["files"] == _files(
+        removed=1
+    )
     assert not folder.exists()
     assert papers.exists() and mine.exists()
 
@@ -287,7 +372,7 @@ def test_a_file_open_in_a_program_goes_later_and_the_deletion_ends(
     _write(folder / "data.csv")
 
     with open_elsewhere(held, monkeypatch):
-        report, error = _delete(client, server, session_id, cascade=True)
+        report, error = _delete(client, server, session_id, cascade=True, files=True)
         assert error is None
         assert report["files"] == _files(removed=1, pending=1)
         assert not _call(server, "session.get", {"ref": session_id})["ok"]
@@ -305,7 +390,7 @@ def test_the_engine_removes_them_when_it_starts(services, server, monkeypatch) -
     session_id, folder = _chat(server)
     held = _write(folder / "report.docx")
     with open_elsewhere(held, monkeypatch):
-        services.sessions.delete(session_id, cascade=True)
+        services.sessions.delete(session_id, cascade=True, delete_files=True)
 
     server.start_background()
 
@@ -322,7 +407,10 @@ def test_what_somebody_put_there_since_is_theirs(services, server, monkeypatch) 
     others_held = _write(others_folder / "report.docx")
     with open_elsewhere(held, monkeypatch), open_elsewhere(others_held, monkeypatch):
         for each in (session_id, other):
-            assert services.sessions.delete(each, cascade=True)["files"]["pending"] == 1
+            assert (
+                services.sessions.delete(each, cascade=True, delete_files=True)["files"]["pending"]
+                == 1
+            )
     time.sleep(0.05)
     copied = _write(folder / "copied.md")
     if os.name == "nt":  # With the date of its original: Linux does not say more.
@@ -342,7 +430,7 @@ def test_a_long_removal_goes_on_while_the_client_has_its_answer(services, server
     for number in range(20):
         _write(folder / f"{number}.txt")
 
-    deleted = services.sessions.delete(session_id, cascade=True, seconds=0.0)
+    deleted = services.sessions.delete(session_id, cascade=True, delete_files=True, seconds=0.0)
 
     assert deleted["files"]["removed"] == 0 and deleted["files"]["pending"]
     for thread in threading.enumerate():
@@ -360,7 +448,7 @@ def test_an_error_with_the_files_does_not_undo_the_deletion(services, server, mo
 
     with monkeypatch.context() as patch:
         patch.setattr(SessionFiles, "_remove", fails)
-        deleted = services.sessions.delete(session_id, cascade=True)
+        deleted = services.sessions.delete(session_id, cascade=True, delete_files=True)
     assert deleted["files"] == _files(removed=0, pending=1)
     assert services.ctx.session_repo.get(session_id) is None
 
@@ -382,7 +470,7 @@ def test_the_terminal_says_where_files_stay(services, server, monkeypatch) -> No
     held = _write(folder / "report.docx")
     branch = services.sessions.fork(source).session.id
 
-    first = _terminal("session", "delete", source, "--yes", "--cascade").output
+    first = _terminal("session", "delete", source, "--yes", "--cascade", "--files").output
     assert first.splitlines() == [
         f"deleted {source}",
         f"kept files: {folder} (something else uses them)",
@@ -393,7 +481,7 @@ def test_the_terminal_says_where_files_stay(services, server, monkeypatch) -> No
     other, folder = _chat(server)
     held = _write(folder / "report.docx")
     with open_elsewhere(held, monkeypatch):
-        third = _terminal("session", "delete", other, "--yes", "--cascade").output
+        third = _terminal("session", "delete", other, "--yes", "--cascade", "--files").output
     assert third.splitlines() == [
         f"deleted {other}",
         "1 file could not be removed now: later",
@@ -402,8 +490,8 @@ def test_the_terminal_says_where_files_stay(services, server, monkeypatch) -> No
 
 def test_one_deleted_already_says_what_is_still_there(services, server, monkeypatch) -> None:
     assert CAPABILITIES["session_delete_files_v1"]
-    session_id, folder = _chat(server)
-    held = _write(folder / "report.docx")
+    session_id, _ = _chat(server)
+    held = _write(_artifacts(services, session_id) / "report.docx")
     params = {"session_id": session_id, "cascade": True}
     with open_elsewhere(held, monkeypatch):
         for _ in range(2):

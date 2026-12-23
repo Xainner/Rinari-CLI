@@ -210,7 +210,15 @@ def session_delete(
     ref: str = typer.Argument(...),
     yes: bool = typer.Option(False, "--yes", help="Skip confirmation."),
     cascade: bool = typer.Option(
-        False, "--cascade", help="Also delete its checkpoints, its artifacts and its files."
+        False,
+        "--cascade",
+        help="Also delete its checkpoints and its artifacts (what it downloaded or captured).",
+    ),
+    files: bool = typer.Option(
+        False,
+        "--files",
+        help="Also delete what is in its chat folder, your files and the ones made for you. "
+        "What something else uses stays.",
     ),
 ) -> None:
     """Delete a session and all that is only its own (irreversible)."""
@@ -221,7 +229,7 @@ def session_delete(
             if answer not in ("y", "yes"):
                 typer.echo("cancelled")
                 return
-        deleted = s.sessions.delete(record.id, cascade=cascade)
+        deleted = s.sessions.delete(record.id, cascade=cascade, delete_files=files)
         if is_json(ctx):
             emit_json(success_envelope("session.delete", deleted))
             return
@@ -233,11 +241,11 @@ def session_delete(
         ]
         if kept:
             typer.echo(f"kept: {', '.join(kept)}")
-        files = deleted["files"]
-        for place in files["kept"]:
+        report = deleted["files"]
+        for place in report["kept"]:
             used = " (something else uses them)" if place["in_use"] else ""
             typer.echo(f"kept files: {place['path']}{used}")
-        if count := files["pending"]:
+        if count := report["pending"]:
             typer.echo(f"{count} file{'' if count == 1 else 's'} could not be removed now: later")
 
 

@@ -456,8 +456,10 @@ CAPABILITIES: dict[str, bool] = {
     # A deleted conversation leaves no file that nobody can reach. session.delete
     # and conversation.delete say in `files` how many went (`removed`), how many
     # could not go now and go later (`pending`: one open in a program), and where
-    # some stay (`kept` [{path, in_use}]): those of its work, unless `cascade`,
-    # and those that something else uses (`in_use`).
+    # some stay (`kept` [{path, in_use}]): its downloads, unless `cascade`, a chat
+    # folder with something in it, unless session.delete's `delete_files` (never
+    # implied by `cascade`), and what something else uses (`in_use`). Deleting an
+    # agent, a team or a project keeps those folders and says so in `files`.
     "session_delete_files_v1": True,
     # Plan «Entornos» E6a (D16-D20): errands between environments. host.declare
     # takes `environments` [{id, name, online}], and then a turn may call

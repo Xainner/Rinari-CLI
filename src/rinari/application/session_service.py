@@ -1062,6 +1062,7 @@ class SessionService:
         ref: str,
         *,
         cascade: bool = False,
+        delete_files: bool = False,
         release: Callable[[], int] | None = None,
         seconds: float | None = None,
     ) -> dict[str, Any]:
@@ -1074,8 +1075,9 @@ class SessionService:
         here or in another process.
 
         Tasks belong to the project and stay. So do its checkpoints and its
-        artifacts, addressable by id, unless `cascade`, and the files it made
-        that have no row (`SessionFiles`: what it downloaded, its chat folder).
+        artifacts, addressable by id, unless `cascade`, with the files it made
+        that have no row (`SessionFiles`: what it downloaded). A chat folder with
+        something in it stays unless `delete_files`, which `cascade` never implies.
         A file that cannot be removed now never stops the deletion: it goes
         later, and the result says how many.
 
@@ -1099,7 +1101,7 @@ class SessionService:
             # Before the rows: cut in between, losing it costs one cache miss.
             discard(self._ctx.layout, record.id)
             checkpoint_ids = checkpoints.ids_for_session(record.id)
-            leaving = files.leaving(record, cascade=cascade)
+            leaving = files.leaving(record, cascade=cascade, delete_files=delete_files)
             whose = "(session_ref = ? OR session_ref GLOB ?)"
             described = tuple((table, "session_id") for table in DESCRIBED_IN)
             artifacts_removed = 0

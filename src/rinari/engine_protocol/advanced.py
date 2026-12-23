@@ -167,9 +167,10 @@ def storage_usage(services: Any) -> dict[str, Any]:
         bucket = totals[section or "other"]
         bucket["bytes"] += size
         bucket["files"] += files
+    cleanable = {section: _cleanable(services, section) for section in CLEANABLE}
+    sizes = {path: _size_of(path) for paths in cleanable.values() for path in paths}
     reclaimable = {
-        section: sum(_size_of(path) for path in _cleanable(services, section))
-        for section in CLEANABLE
+        section: sum(sizes[path] for path in paths) for section, paths in cleanable.items()
     }
     rows = [
         {
@@ -180,6 +181,12 @@ def storage_usage(services: Any) -> dict[str, Any]:
         }
         for key, value in totals.items()
     ]
+    for row in rows:
+        if row["id"] == "workspaces":
+            # They may hold files of the owner: which ones, before «Limpiar».
+            row["folders"] = [
+                {"path": str(path), "bytes": sizes[path]} for path in cleanable["workspaces"]
+            ]
     return {"home": str(home), "sections": rows, "total": sum(r["bytes"] for r in rows)}
 
 

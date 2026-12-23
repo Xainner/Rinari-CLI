@@ -21,6 +21,7 @@ from rinari import presence, presence_messages
 from rinari.application.project_service import default_permission
 from rinari.application.provider_service import AddProviderInput
 from rinari.application.services import ServiceContainer
+from rinari.application.session_files import total_files
 from rinari.application.session_service import (
     EVENT_SESSION_FORKED,
     SESSION_STATE_ARCHIVED,
@@ -1287,8 +1288,8 @@ class EngineServer:
 
         Tasks are project-scoped (shared across sessions) and are never
         deleted here. Checkpoints, session-retention artifacts and the files
-        it made that have no row are kept unless cascade is true; the live
-        turn queue is always drained.
+        it downloaded are kept unless cascade is true, and its chat folder unless
+        it is empty or delete_files is true; the live turn queue is always drained.
         """
         ref = params.get("ref")
         if not isinstance(ref, str) or not ref:
@@ -1296,6 +1297,9 @@ class EngineServer:
         cascade = params.get("cascade", False)
         if not isinstance(cascade, bool):
             raise EngineProtocolError(INVALID_PARAMS, "Param 'cascade' must be a boolean.")
+        delete_files = params.get("delete_files", False)
+        if not isinstance(delete_files, bool):
+            raise EngineProtocolError(INVALID_PARAMS, "Param 'delete_files' must be a boolean.")
         record = self._services.sessions.show(ref)
         self._keep_presence(record)
         if self._turns.has_active_turn(record.id):
@@ -1315,7 +1319,11 @@ class EngineServer:
             return dropped
 
         deleted = self._services.sessions.delete(
-            record.id, cascade=cascade, release=release, seconds=DELETED_FILES_S
+            record.id,
+            cascade=cascade,
+            delete_files=delete_files,
+            release=release,
+            seconds=DELETED_FILES_S,
         )
         return {
             "deleted": {"id": deleted["id"]},
@@ -3138,19 +3146,21 @@ class EngineServer:
                     details={"session_ids": active},
                 )
         affected = 0
+        files = []
         if policy == "archive":
             for record in sessions:
                 self._services.sessions.archive(record.id)
                 affected += 1
         elif policy == "delete":
             for record in sessions:
-                self._session_delete({"ref": record.id, "cascade": True})
+                files.append(self._session_delete({"ref": record.id, "cascade": True})["files"])
                 affected += 1
         project = self._services.projects.archive(project.id)
         return {
             "project": self._project_view(project),
             "session_policy": policy,
             "sessions_affected": affected,
+            "files": total_files(files),
             "filesystem_deleted": False,
         }
 
@@ -3178,8 +3188,10 @@ class EngineServer:
                 "A project session has a running turn; cancel it before deleting the project.",
                 details={"session_ids": running},
             )
-        for record in sessions:
-            self._session_delete({"ref": record.id, "cascade": True})
+        files = [
+            self._session_delete({"ref": record.id, "cascade": True})["files"]
+            for record in sessions
+        ]
         # By stored root, not through the service: the folder may be gone or no
         # longer a Git repository, and deleting must still work.
         checkpoints = self._services.checkpoints.repo.list(project.canonical_root, limit=100_000)
@@ -3194,6 +3206,7 @@ class EngineServer:
         return {
             "deleted": {"id": project.id, "root": project.canonical_root},
             "sessions_deleted": len(sessions),
+            "files": total_files(files),
             "checkpoints_deleted": len(checkpoints),
             "schedules_deleted": len(schedules),
             "records_deleted": removed,

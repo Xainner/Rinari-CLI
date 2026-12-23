@@ -105,15 +105,16 @@ def _terminal(*args, as_json=False):
         return CliRunner().invoke(app, list(args), catch_exceptions=False)
 
 
-def _delete(client, server, session_id, *, cascade=False):
+def _delete(client, server, session_id, *, cascade=False, files=False):
     """Delete it as that client does: (the report, None) or (None, the error code)."""
     if client == "terminal":
-        flags = ["--cascade"] if cascade else []
+        flags = ["--cascade"] * cascade + ["--files"] * files
         result = _terminal("session", "delete", session_id, "--yes", *flags, as_json=True)
         answer = json.loads(result.output)
         assert (result.exit_code == 0) == answer["ok"]
         return (answer["data"], None) if answer["ok"] else (None, answer["error"]["code"])
-    answer = _call(server, "session.delete", {"ref": session_id, "cascade": cascade})
+    params = {"ref": session_id, "cascade": cascade, "delete_files": files}
+    answer = _call(server, "session.delete", params)
     if not answer["ok"]:
         return None, answer["error"]["code"]
     result = answer["result"]

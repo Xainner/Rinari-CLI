@@ -1107,14 +1107,21 @@ Files with no row go too (`session_delete_files_v1`, 0.4.6; also in
 `conversation.delete`): always what nobody can reach any more (the whole outputs
 its tools saved, the copies that undo its changes unless another conversation's
 changes need them, its browser profiles, its chat folder when it is empty), and
-with cascade its work (what it downloaded or captured, its chat folder). `files
-{removed, pending, kept: [{path, in_use}]}` counts what went, what could not go
-now (a file open in another program: it goes at the next deletion or when the
-Engine starts) and names where some stay: without cascade, or because another
-conversation, a project, a scheduled task… uses that folder (`in_use`). Later the
+with cascade what it downloaded or captured into its artifacts. A chat folder with
+something in it (the owner's files, what was made for them) stays unless the
+caller sends `delete_files: true`, which `cascade` never implies; what another
+conversation showed or changed, or a folder something else uses, stays even then.
+`files {removed, pending, kept: [{path, in_use}]}` counts what went, what could
+not go now (a file open in another program: it goes at the next deletion or when
+the Engine starts) and names where some stay (`in_use`: another conversation, a
+project, a scheduled task… uses it). `agency.agent.delete`, `agency.team.delete`,
+`project.remove` and `project.delete` delete conversations with cascade and never
+ask for their files: their results carry `files`, the sum of them. Later the
 owner removes what is not in use with `rinari artifacts gc` and with
 `storage.clean {section: workspaces}` (the storage part of the app's settings),
-which leaves any folder that something uses.
+which leaves any folder that something uses; `storage.usage` names beforehand the
+folders it would take (`folders: [{path, bytes}]` on the `workspaces` section).
+Nothing that runs by itself takes a chat folder with something in it.
 `session.branch` (`ref`, `title?`, `checkpoint_id?` as history upper
 bound, `until_turn_id?` to stop after that turn's last message («Bifurcar»
 on an answer, 0.4.6; an unknown turn → `NOT_FOUND`, and a compact state that
@@ -2765,9 +2772,10 @@ rinari session fork ses_123 --name alternate-approach
 rinari resume ses_123
 ```
 
-`session delete <ref> [--cascade] [--yes]` leaves what the protocol's `session.delete`
+`session delete <ref> [--cascade] [--files] [--yes]` leaves what the protocol's `session.delete`
 leaves: the conversation goes with what memory took from it, its list, goal, changes and
-pins; its checkpoints, its artifacts and the files it made stay unless `--cascade`, and the
+pins; its checkpoints and its artifacts stay unless `--cascade`, what is in its chat folder
+(your files and the ones made for you) unless `--files`, and the
 project's tasks always do. It refuses a conversation with a turn running in any process
 (`TURN_RUNNING`, exit code 8) and Presencia's. It says where files stay, and how many could
 not be removed now: those go later. With `--json`, `data` is `{id, cascade: {queue_dropped,
@@ -2938,7 +2946,7 @@ rinari artifacts search "segmentation fault"
 
 `artifacts gc` removes what is left of deleted sessions: their artifacts, what describes
 their documents and, since 0.4.6, the files with no row that `session delete` leaves without
-`--cascade`. A session that exists keeps everything, what its subagents made too, and so do
+`--cascade`. It does not touch chat folders. A session that exists keeps everything, what its subagents made too, and so do
 artifacts kept for the project or for good. With `--json`, `data` is `{deleted, pending}`:
 `pending` are the files another program has open, for the next time.
 

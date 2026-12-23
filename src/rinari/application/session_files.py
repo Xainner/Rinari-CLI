@@ -4,10 +4,12 @@ Its rows go in one transaction (`SessionService.delete`); these have no row:
 
 - what nobody can reach once it is gone, and always goes: the whole outputs its
   tools saved (`artifacts/<id>/runtime`), the copies that undo its changes
-  (`change-blobs`), the profiles of its browser, how its attachments were
+  `change-blobs`), the profiles of its browser, how its attachments were
   prepared, and its chat folder (`workspaces/chat_…`) when it has no file;
-- its work, which stays or goes (`cascade`) with its artifacts: what it
-  downloaded or captured, and what there is in its chat folder.
+- its work in its artifacts, which stays or goes (`cascade`) with them: what it
+  downloaded or captured;
+- what there is in its chat folder, the owner's files and the ones made for
+  them: it stays unless the owner asks for those files (`delete_files`).
 
 Only what was its own. A folder where another conversation works, or that a
 project, a scheduled task, a connector… names, stays whole; so does a file that
@@ -88,6 +90,8 @@ class Leaving:
     kept: tuple[dict[str, Any], ...]
     #: Files that another conversation showed or changed.
     of_others: frozenset[str]
+    #: Whether the files of its chat folders go too; without, only an empty one.
+    delete_files: bool = False
 
 
 class SessionFiles:
@@ -98,7 +102,7 @@ class SessionFiles:
 
     # -- what goes ------------------------------------------------------------
 
-    def leaving(self, record: Any, *, cascade: bool) -> Leaving:
+    def leaving(self, record: Any, *, cascade: bool, delete_files: bool = False) -> Leaving:
         """What goes with it. Asked before its rows go: they name part of it."""
         paths = [*self._folders_of("browser/profiles", record.id), *self._preparations(record.id)]
         kept: dict[Path, bool] = {}
@@ -112,7 +116,7 @@ class SessionFiles:
         for name in folders:
             folder = self._home / WORKSPACES / name
             has_files = _has_files(folder)
-            if name not in used and (cascade or not has_files):
+            if name not in used and (delete_files or not has_files):
                 paths.append(folder)
             elif has_files:
                 kept[folder] = name in used
@@ -134,6 +138,7 @@ class SessionFiles:
             copies=tuple(row["copy"] for row in copies),
             kept=tuple({"path": str(path), "in_use": used} for path, used in kept.items()),
             of_others=of_others,
+            delete_files=delete_files,
         )
 
     def _work_in(
@@ -206,7 +211,7 @@ class SessionFiles:
 
     def write_down(self, session_id: str, leaving: Leaving) -> None:
         """Say what is to be removed, in the transaction that deletes the rows."""
-        self._save(session_id, leaving.at, leaving.paths, leaving.copies)
+        self._save(session_id, leaving.at, leaving.paths, leaving.copies, leaving.delete_files)
 
     def remove(self, session_id: str, leaving: Leaving, *, seconds: float | None = None) -> Removal:
         """Remove what goes with it, and try again what earlier deletions could not.
@@ -223,7 +228,12 @@ class SessionFiles:
             done = self._remove(
                 session_id,
                 leaving.at,
-                ((path, keep) for path in leaving.paths),
+                leaving.delete_files,
+                (
+                    # What was put there while it was being deleted stays too.
+                    (path, _keep_files if _chat_folder(path) and not leaving.delete_files else keep)
+                    for path in leaving.paths
+                ),
                 leaving.copies,
                 until,
             )
@@ -268,17 +278,18 @@ class SessionFiles:
         of_others = files_of_others(self._ctx, {session_id, *names}) if paths else set()
         # In a chat folder, what somebody put there since is not of that chat.
         keep, keep_since = _keeping(of_others), _keeping(of_others, since=at)
+        delete_files = noted.get("delete_files", False)
+        in_chat = keep_since if delete_files else _keep_files
         going = [
-            (path, keep_since if name else keep)
-            for path, name in folders.items()
-            if name not in used
+            (path, in_chat if name else keep) for path, name in folders.items() if name not in used
         ]
-        self._remove(session_id, at, going, noted["copies"], None)
+        self._remove(session_id, at, delete_files, going, noted["copies"], None)
 
     def _remove(
         self,
         session_id: str,
         at: float,
+        delete_files: bool,
         paths: Iterable[tuple[str, Keep]],
         copies: Collection[str],
         until: float | None,
@@ -290,7 +301,8 @@ class SessionFiles:
             total.add(done)
             if done.left:
                 left.append(relative)
-        self._save(session_id, at, left, self._remove_copies(list(copies), until, total))
+        copies_left = self._remove_copies(list(copies), until, total)
+        self._save(session_id, at, left, copies_left, delete_files)
         return total
 
     def _remove_copies(self, digests: list[str], until: float | None, total: Removal) -> list[str]:
@@ -327,10 +339,16 @@ class SessionFiles:
         return [key.removeprefix(_LATER) for key in keys]
 
     def _save(
-        self, session_id: str, at: float, paths: Collection[str], copies: Collection[str]
+        self,
+        session_id: str,
+        at: float,
+        paths: Collection[str],
+        copies: Collection[str],
+        delete_files: bool,
     ) -> None:
         if paths or copies:
             noted = {"at": at, "paths": list(paths), "copies": list(copies)}
+            noted["delete_files"] = delete_files
             self._ctx.config_repo.set_json(_LATER + session_id, noted, now_iso(self._ctx.clock))
         else:
             self._ctx.config_repo.delete(_LATER + session_id)
@@ -465,6 +483,22 @@ def _keeping(files: Collection[str], *, since: float | None = None) -> Keep:
     return keep
 
 
+def _keep_files(_path: str, info: os.stat_result) -> bool:
+    """Of a chat folder nobody asked to empty, only empty folders go."""
+    return not is_folder(info)
+
+
+def total_files(reports: Iterable[dict[str, Any]]) -> dict[str, Any]:
+    """What several deletions did with files, as one `files` report."""
+    removed = pending = 0
+    kept: dict[str, dict[str, Any]] = {}
+    for report in reports:
+        removed += report["removed"]
+        pending += report["pending"]
+        kept.update((place["path"], place) for place in report["kept"])
+    return {"removed": removed, "pending": pending, "kept": list(kept.values())}
+
+
 def _since(info: os.stat_result) -> float:
     """Since when a file is there as it is. A copy has the date of its original, so
     also since when it exists, where the system says it (on Linux `st_ctime` is
@@ -511,5 +545,6 @@ __all__ = [
     "SessionFiles",
     "files_of_others",
     "folders_in_use",
+    "total_files",
     "unused_folders",
 ]

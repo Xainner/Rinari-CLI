@@ -28,7 +28,7 @@ New states: `closed` (hidden from lists, restorable), `archived`
 ```text
 session.close    { ref } → marks closed; active turns must finish/cancel first
 session.archive  { ref } → marks archived; rejects new turns
-session.delete   { ref, cascade: false } → removes record
+session.delete   { ref, cascade: false, delete_files: false } → removes record
 ```
 
 Cascade semantics (engine-owned, explicit):
@@ -39,8 +39,9 @@ tasks        → NEVER deleted here: tasks are project-scoped and shared
                tests/unit/test_engine_session_lifecycle.py)
 checkpoints  → kept (addressable by id) unless cascade: true
 artifacts    → kept (store is content-addressed) unless cascade: true
-files        → what nobody can reach any more goes; what it downloaded and
-               its chat folder stay (told in `files.kept`) unless cascade: true
+files        → what nobody can reach any more goes; what it downloaded stays
+               unless cascade: true; a chat folder with something in it stays
+               unless delete_files: true (told in `files.kept`)
 context      → deleted with the session
 queue        → drained; caller is told how many were dropped
 active turn  → delete/close is rejected with TURN_RUNNING unless the

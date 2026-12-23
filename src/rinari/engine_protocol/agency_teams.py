@@ -39,6 +39,7 @@ from typing import TYPE_CHECKING, Any
 
 from rinari.agency import AgencyError
 from rinari.agency.teams import OPEN_STATUSES, READY_STATUSES
+from rinari.application.session_files import total_files
 from rinari.engine_protocol.errors import (
     AGENT_OVER_BUDGET,
     INVALID_PARAMS,
@@ -1060,11 +1061,11 @@ class AgencyTeams:
                 self._mentions.pop(session_id, None)
                 self._waits.pop(session_id, None)
                 self._direct.pop(session_id, None)
-        deleted = 0
+        files = []
         for session_id in sessions:
             try:
-                self._server._session_delete({"ref": session_id, "cascade": True})
-                deleted += 1
+                gone = self._server._session_delete({"ref": session_id, "cascade": True})
+                files.append(gone["files"])
             except NotFoundError:
                 continue
         from rinari.engine_protocol.agency import forget_place
@@ -1077,8 +1078,9 @@ class AgencyTeams:
         self._changed(team["id"], "deleted")
         return {
             "deleted": team["id"],
-            "deleted_sessions": deleted,
+            "deleted_sessions": len(files),
             "deleted_rules": len(rules),
+            "files": total_files(files),
         }
 
     def join(self, params: dict[str, Any]) -> dict[str, Any]:
