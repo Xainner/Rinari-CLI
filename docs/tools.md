@@ -2111,8 +2111,8 @@ remote operation keeps `ssh.inspect` core, since it is its only tool.
   - Words are compared whole, without case or accents, give or take a short
     ending (`scheduled`/`schedule`, `imagen`/`image`); a word that nothing
     carries is read as one that is nearly the same.
-  - A name, and what a tool or a skill declares (its server or API, its tags or
-    title, its triggers), weighs more than the description, and the first
+  - A name, and what a tool or a skill declares (its server, API or pack, its tags
+    or title, its triggers), weighs more than the description, and the first
     sentence of a description more than the rest.
   - A word that fewer tools and skills carry weighs more. That is also what tells
     a common word, in any language: there is no list of them.

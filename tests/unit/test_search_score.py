@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -168,6 +169,19 @@ def test_a_request_in_another_language_is_told_to_search_in_english(services) ->
     data = listed.handler({"query": "zzz kipalor"}, ctx).data
     assert data["skills"] == [] and "search again in English" in data["note"]
     assert "note" not in listed.handler({}, ctx).data
+
+
+def test_a_pack_is_found_by_its_name() -> None:
+    """The prompt lists the tools on demand by their packs, and tells Presencia to
+    search «agency» for the owner's teams: `agent.*` came first."""
+    registry = _registry(
+        replace(_tool("teams.list", "The owner's teams."), namespace="agency"),
+        replace(_tool("errand.create", "Leave a chief an errand."), namespace="agency"),
+        _tool("agent.cancel", "Stop an agent."),
+        _tool("agent.spawn", "Start an agent."),
+    )
+    names = [row["name"] for row in _search(registry, "agency")["results"]]
+    assert names[:2] == ["errand.create", "teams.list"]
 
 
 def test_a_skill_that_is_off_is_found_and_not_suggested(services, monkeypatch) -> None:

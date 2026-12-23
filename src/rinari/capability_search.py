@@ -126,12 +126,13 @@ def _own_name(tool: ToolDefinition) -> str:
 
 
 def _candidate(tool: ToolDefinition) -> Candidate:
-    """A tool as it is searched: by its own name, by what it declares (its server
-    or its API, its tags, its title) and by its description."""
+    """A tool as it is searched: by its own name, by what it declares (its server,
+    its API or its pack, its tags, its title) and by its description."""
     manifest = tool.manifest or {}
     annotations = manifest.get("annotations")
     declared = [
-        manifest.get("server") or manifest.get("spec"),
+        # The pack counts as the prompt lists it: «agency» is `teams.list` too.
+        manifest.get("server") or manifest.get("spec") or tool.namespace,
         annotations.get("title") if isinstance(annotations, dict) else None,
         *(manifest.get("tags") or ()),
     ]
