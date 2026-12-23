@@ -94,72 +94,68 @@ Never overload `use`, `login`, `logout`, `enable`, `disable`, `activate`, or `de
 
 ```text
 rinari
-├── setup
-├── help
-├── version
-├── doctor
-├── status
-├── init
-│
+├── engine
+├── desktop
+├── code
+├── trace
+├── flow
 ├── chat
+├── resume
+├── update
 ├── ask
 ├── plan
 ├── agent
 ├── review
 ├── run
-├── resume
 ├── stop
 ├── verify
-│
-├── provider
-├── providers
-├── model
-├── models
-│
-├── config
-├── profiles
-├── bundles
-├── project
-├── trust
-│
-├── session
-├── tasks
-├── context
-├── memory
 ├── artifacts
-├── checkpoint
-├── undo
-│
-├── permissions
-├── approvals
-├── sandbox
+├── config
+├── context
+├── providers
+├── provider
+├── models
+├── model
+├── vision
+├── session
+├── trust
+├── index
+├── tasks
+├── memory
 ├── network
-├── secrets
-│
-├── tools
-├── skills
-├── agents
+├── undo
 ├── plugins
 ├── mcp
 ├── api
 ├── hooks
-│
-├── trace
+├── skills
+├── schedule
+├── agents
+├── profiles
+├── bundles
+├── project
+├── checkpoint
+├── permissions
+├── approvals
+├── sandbox
+├── secrets
+├── tools
 ├── logs
-├── eval
 ├── metrics
-│
 ├── cache
-├── index
-│
+├── version
+├── status
+├── doctor
+├── setup
+├── init
+├── completion
+├── help
 ├── export
 ├── import
-├── update
-├── completion
-└── dev
+└── eval
 ```
 
-Not every command needs to ship in the first release. The command namespace should still be reserved coherently from the beginning.
+These are the commands there are.
 
 ---
 
@@ -251,58 +247,20 @@ rinari run "fix the failing auth tests"
 
 # 4. Global Flags
 
-Common flags:
+The flags of `rinari` itself, written before the command:
 
 ```text
 -h, --help
 -V, --version
 
 --json
--q, --quiet
--v, --verbose
---debug
-
 --config <path>
---profile <name>
---provider <alias>
---model <alias-or-provider-model-id>
-
---cwd <path>
---project <path-or-id>
-
---session <id>
---new-session
-
---mode <ask|plan|agent|review|full-access>
-
---sandbox <profile>
---approval-policy <name>
-
---offline
---no-network
-
---non-interactive
--y, --yes
---dry-run
-
---timeout <duration>
---max-cost <amount>
---max-turns <n>
-
---no-color
---color <auto|always|never>
+--no-banner
 --no-progress
 ```
 
-Important rule:
-
-```text
---provider
---model
---profile
-```
-
-are temporary invocation/session overrides unless an explicit configuration command persists them.
+Each command has its own options; `rinari <command> --help` lists them. There is no flag that
+changes the provider, the model or the profile for one invocation: they are what is selected.
 
 Permanent provider selection:
 
@@ -349,11 +307,11 @@ Active default:
   openai-personal
 
 Command:
-  rinari --provider anthropic-work "review this PR"
+  rinari provider use anthropic-work
 
 Result:
-  this invocation uses anthropic-work
-  active default remains openai-personal
+  anthropic-work is the active default
+  openai-personal stays saved
   no provider configuration is removed
 ```
 
@@ -388,15 +346,13 @@ Current scope (v0.1): the wizard implements steps 3-5 (provider type/alias,
 endpoint for custom, authentication via api key / env var / none) plus the
 first model, all fully usable in combination with the one-shot flags. Identity,
 language, profile, network, telemetry and completion steps are later onboarding
-phases; the `--minimal` and `--reset` variants are not implemented yet.
+phases.
 
 Useful variants:
 
 ```bash
-rinari setup --minimal
 rinari setup --provider openai
 rinari setup --non-interactive
-rinari setup --reset
 ```
 
 Running setup again must not erase configuration.
@@ -413,8 +369,6 @@ Existing Rinari configuration found.
   Re-run diagnostics
   Cancel
 ```
-
-Only `--reset` may intentionally rebuild setup state, and it must preview what will be affected.
 
 ---
 
@@ -498,14 +452,10 @@ language tooling
 Variants:
 
 ```bash
-rinari doctor --fix
-rinari doctor --provider anthropic-work
-rinari doctor --project .
 rinari doctor --json
-rinari doctor --verbose
 ```
 
-`--fix` may repair safe local issues, but must not silently rotate credentials, delete state, trust projects, or widen permissions.
+`doctor` only reports: it changes nothing.
 
 ---
 
@@ -566,7 +516,6 @@ Unknown/provider-unavailable values render as `—`; never fabricate them.
 
 ```bash
 rinari status --compact
-rinari status --verbose
 rinari status --json
 ```
 
@@ -593,9 +542,6 @@ RINARI.md
 Options:
 
 ```bash
-rinari init --minimal
-rinari init --detect
-rinari init --template typescript
 rinari init --force
 ```
 
@@ -757,15 +703,10 @@ Read-only review by default.
 
 ```bash
 rinari review
-rinari review --base main
-rinari review --pr 412
+rinari review "the changes against main"
 ```
 
-Optional explicit mutation:
-
-```bash
-rinari review --fix
-```
+What to review is said in words; to change something, ask for it with `agent` or `run`.
 
 ---
 
@@ -775,7 +716,7 @@ Generic task command, especially useful for automation.
 
 ```bash
 rinari run "fix issue #123"
-rinari run "review this branch" --json --non-interactive
+rinari --json run "review this branch"
 ```
 
 ---
@@ -1686,8 +1627,6 @@ providers show
 providers test
 providers rename
 providers discover
-providers import
-providers export
 providers remove
 ```
 
@@ -1932,8 +1871,6 @@ Optional:
 
 ```bash
 rinari providers remove anthropic-work --keep-credentials
-rinari providers remove anthropic-work --revoke
-rinari providers remove anthropic-work --dry-run
 ```
 
 ---
@@ -2060,10 +1997,8 @@ models available
 models refresh
 models add
 models alias
-models rename
 models show
 models test
-models capabilities
 models remove
 ```
 
@@ -2089,7 +2024,6 @@ Options:
 
 ```bash
 rinari models list --provider anthropic-work
-rinari models list --saved
 rinari models list --json
 ```
 
@@ -2459,7 +2393,7 @@ Example:
 rinari providers add custom \
   --name lmstudio \
   --protocol openai-compatible \
-  --base-url http://localhost:1234/v1
+  --endpoint http://localhost:1234/v1
 ```
 
 ---
@@ -2514,12 +2448,9 @@ config list
 config get
 config set
 config unset
-config edit
 config path
 config validate
 config migrate
-config diff
-config reset
 ```
 
 Examples:
@@ -2528,15 +2459,10 @@ Examples:
 rinari config get agents.max_total
 rinari config set agents.max_total 12
 rinari config unset context.compact_at_percent
-rinari config edit --global
-rinari config edit --project
 rinari config validate
-rinari config diff
 ```
 
 `config set` validates schema before persistence.
-
-`config reset` is explicit and should support `--dry-run`.
 
 ---
 
@@ -2609,7 +2535,7 @@ made here when its window regains focus.
 ```text
 bundles list
 bundles activate <id>
-bundles create <id> --name NAME [--description D] [--soul ID] [--mode MODE]
+bundles create --name NAME [--id ID] [--description D] [--soul ID]
                [--agent NAME=MODEL[,FALLBACK]]... [--activate]
 bundles move-project <project-id | path> <id>
 bundles move-session <session> <id> [--with-project]
@@ -2626,7 +2552,7 @@ bundles move-session <session> <id> [--with-project]
   taking it out of the project first is done in the app.
 
 ```bash
-rinari bundles create trabajo --name "Trabajo" --agent explore=fast --activate
+rinari bundles create --id trabajo --name "Trabajo" --agent explore=fast --activate
 rinari bundles move-project ~/code/tienda trabajo
 rinari bundles list
 ```
@@ -2643,8 +2569,6 @@ project list
 project add
 project remove
 project instructions
-project config
-project index
 project doctor
 ```
 
@@ -2664,7 +2588,7 @@ start in (none: Proyecto/workspace). A conversation keeps the mode it has;
 asking for one when creating it wins over the default.
 
 What Rinari keeps of a project is found from any folder of it: `tasks`, `verify`,
-`agents`, `cache`, `index`, `flow` and `plugins --source project` work on the project
+`agents`, `cache`, `index`, `flow` and `plugins install --source project` work on the project
 the current folder is in, as a session started there does, and `--project <folder>`
 names one the same way in `tasks`, `agents`, `memory`, `artifacts`, `context retrieve`,
 `trace` and `flow`. A folder of no project stands for itself.
@@ -2872,15 +2796,11 @@ Example (`tasks list`):
 # 32. `context`
 
 ```text
-context status
-context inspect
-context search
 context retrieve
 context pins
 context pin
 context unpin
 context compact
-context export
 ```
 
 Expose model-visible context structure, not private chain-of-thought.
@@ -2908,19 +2828,15 @@ memory show
 memory add
 memory edit
 memory forget
-memory clear
-memory export
-memory import
-memory doctor
 ```
 
 Scopes:
 
 ```bash
-rinari memory list --user
-rinari memory list --project
-rinari memory list --episodic
-rinari memory list --pattern
+rinari memory list --scope user
+rinari memory list --scope project
+rinari memory list --scope episodic
+rinari memory list --scope pattern
 ```
 
 Deletion always requires explicit scope.
@@ -3094,7 +3010,7 @@ sandbox exec
 Example:
 
 ```bash
-rinari sandbox test --write /tmp/example
+rinari sandbox test /tmp/example --mode write
 ```
 
 Reports hypothetical allow/prompt/deny without performing the action.
@@ -3152,7 +3068,7 @@ secrets scopes
 secrets cleanup
 ```
 
-Do not expose a plaintext-oriented `secrets show` command.
+No command shows the value of a secret.
 
 `secrets cleanup` reads the OS vault and classifies each entry as live (bound
 to a provider that still exists), retained (kept on purpose through
@@ -3182,9 +3098,6 @@ scopes: provider:anthropic-work
 tools list
 tools search
 tools show
-tools load
-tools unload
-tools test
 tools doctor
 tools permissions
 ```
@@ -3194,7 +3107,6 @@ Examples:
 ```bash
 rinari tools search postgres
 rinari tools show shell.exec
-rinari tools load github
 ```
 
 Show:
@@ -3319,8 +3231,8 @@ agents validate
 Examples:
 
 ```bash
-rinari agents run reviewer --task "review auth changes"
-rinari agents run explore --task "map payment flow"
+rinari agents run reviewer "review auth changes"
+rinari agents run explore "map payment flow"
 ```
 
 Direct agent execution is primarily for debugging/power users; the coordinator may spawn them automatically.
@@ -3440,7 +3352,7 @@ api test
 Example:
 
 ```bash
-rinari api add ./openapi.yaml --name internal-api
+rinari api add internal-api ./openapi.yaml
 ```
 
 Generated operations become typed tools subject to normal policy.
@@ -3475,11 +3387,8 @@ rinari trace ses_123
 Options:
 
 ```bash
-rinari trace ses_123 --tools
-rinari trace ses_123 --agents
-rinari trace ses_123 --approvals
-rinari trace ses_123 --validation
-rinari trace ses_123 --prompts
+rinari trace ses_123 --type <event type>   # repeatable
+rinari trace ses_123 --limit 50
 rinari trace ses_123 --json
 ```
 
@@ -3533,9 +3442,8 @@ logs clear
 Examples:
 
 ```bash
-rinari logs tail --runtime
-rinari logs tail --mcp github
-rinari logs tail --session ses_123
+rinari logs tail ses_123
+rinari logs tail ses_123 -n 50
 ```
 
 ---
@@ -3560,7 +3468,7 @@ rinari eval run coding
 rinari eval run soul
 rinari eval run safety
 rinari eval compare run_123 run_124
-rinari eval run coding --model opus
+rinari eval run coding --fail-fast
 ```
 
 ---
@@ -3581,8 +3489,8 @@ metrics success
 Examples:
 
 ```bash
-rinari metrics models --last 30d
-rinari metrics cost --project .
+rinari metrics models --session ses_123
+rinari metrics cost
 ```
 
 ---
@@ -3592,16 +3500,10 @@ rinari metrics cost --project .
 ```text
 cache status
 cache stats
+cache build
+cache update
+cache rebuild
 cache clear
-cache prune
-```
-
-Scopes:
-
-```bash
-rinari cache clear --web
-rinari cache clear --repository-index
-rinari cache clear --model-metadata
 ```
 
 Cache and memory are distinct concepts.
@@ -3655,7 +3557,6 @@ Secret references may optionally be exported, never secret values unless a separ
 ```bash
 rinari import config ./config.bundle
 rinari import session ./session.json
-rinari import skill ./fix-ci
 ```
 
 Validate:
@@ -3896,14 +3797,13 @@ model = "opus"
 Set via:
 
 ```bash
-rinari config set --project model.provider anthropic-work
-rinari config set --project model.model opus
+rinari model use opus
 ```
 
-User can still temporarily override:
+Changing it again is another selection:
 
 ```bash
-rinari --provider openai-personal --model gpt-main
+rinari model use gpt-main
 ```
 
 No registry data is changed.
@@ -3929,7 +3829,7 @@ mode = "review"
 Run:
 
 ```bash
-rinari --profile deep-review
+rinari profiles use deep-review
 ```
 
 Underlying records remain unchanged.
@@ -3939,12 +3839,7 @@ Underlying records remain unchanged.
 # 66. CI / Non-Interactive Usage
 
 ```bash
-rinari run "review this change" \
-  --non-interactive \
-  --provider ci-provider \
-  --model reviewer \
-  --profile read-only \
-  --json
+rinari --json run "review this change"
 ```
 
 Non-interactive commands must never hang waiting for a TTY selection.
@@ -3979,12 +3874,10 @@ completion       Completion Gate
 
 ```text
 --no-banner   suppress Rinari startup ASCII/card
---plain       disable color/cursor animation/live rail; retain readable text
---compact     request dense layouts
---no-color    disable ANSI colors
+--no-progress hide live tool progress lines
 ```
 
-`--json` and `--json-stream` imply no banner and no ANSI.
+`--json` implies no banner and no ANSI. `status --compact` asks for the short layout.
 
 ## `/usage` and `/tokens`
 
@@ -4138,8 +4031,8 @@ chat) that did not end in an answer; one that was cancelled ends in `130`.
 Reasonable:
 
 ```bash
-rinari init --yes
-rinari cache clear --web --yes
+rinari skills install ./fix-ci --yes
+rinari logs clear ses_123 --yes
 ```
 
 It must not universally bypass critical runtime policy for actions such as:
@@ -4158,10 +4051,8 @@ critical remote mutation
 Support wherever useful:
 
 ```bash
-rinari providers remove old-provider --dry-run
-rinari config reset --project --dry-run
+rinari config migrate --dry-run
 rinari checkpoint restore chk_123 --dry-run
-rinari plugins install foo --dry-run
 ```
 
 Dry run must show intended state changes without applying them.
@@ -4343,87 +4234,6 @@ ConfigChanged
 
 ---
 
-# 77. `dev`
-
-Developer namespace for harness development.
-
-```text
-dev prompt
-dev system-stack
-dev tool-call
-dev policy
-dev events
-dev db
-dev migrate
-dev fixtures
-dev benchmark
-```
-
----
-
-## `dev system-stack`
-
-```bash
-rinari dev system-stack
-```
-
-Shows prompt segment metadata:
-
-```text
-01 constitution          trusted         stable
-02 runtime-policy        trusted         session
-03 soul                  trusted         stable
-04 user-preferences      trusted         session
-05 project-instructions  scoped-trusted  session
-06 skill:fix-ci          scoped-trusted  session
-07 task-state            trusted         turn
-08 environment           trusted         session
-09 environment-current   trusted         turn
-```
-
-`turn` segments are not part of the system prompt: they close each request
-after the history, so the cached prefix survives a changed task graph or
-repository scan.
-
-Optional rendering:
-
-```bash
-rinari dev system-stack --render
-```
-
-Secrets remain redacted.
-
----
-
-## `dev policy`
-
-```bash
-rinari dev policy explain \
-  --tool shell.exec \
-  --args '{"command":"git push origin main"}'
-```
-
-Expected:
-
-```text
-risk: high
-side effect: remote-reversible
-decision: prompt
-matched rule: git.remote.push
-```
-
----
-
-## `dev events`
-
-```bash
-rinari dev events --session ses_123
-```
-
-Useful for replay, state reconstruction, eval generation, and debugging.
-
----
-
 # 78. First-Run UX
 
 Interactive:
@@ -4481,10 +4291,6 @@ rinari providers add custom --name local-ollama
 # choose defaults
 rinari provider use openai-personal
 rinari model use gpt-main
-
-# temporary alternate provider/model
-rinari --provider anthropic-work --model opus \
-  review "inspect this refactor"
 
 # persistent switch later
 rinari provider use anthropic-work
@@ -4797,114 +4603,109 @@ doctor
 
 ```text
 rinari
-│
-├── setup
-├── help
-├── version
-├── doctor
-├── status
-├── init
-│
+├── engine
+├── desktop
+├── code
+├── trace
+├── flow
+├── chat
+├── resume
+├── update
 ├── ask
 ├── plan
 ├── agent
 ├── review
 ├── run
-├── resume
 ├── stop
 ├── verify
-│
-├── provider
-│   ├── current
+├── artifacts
+│   ├── list
 │   ├── show
-│   └── use
-│
+│   ├── open
+│   ├── search
+│   ├── export
+│   ├── remove
+│   └── gc
+├── config
+│   ├── path
+│   ├── list
+│   ├── get
+│   ├── set
+│   ├── unset
+│   ├── validate
+│   └── migrate
+├── context
+│   ├── pins
+│   ├── pin
+│   ├── unpin
+│   ├── retrieve
+│   ├── compact
+│   └── settings
 ├── providers
 │   ├── list
 │   ├── add
 │   ├── login
 │   ├── logout
+│   ├── disable
+│   ├── enable
 │   ├── auth
 │   ├── show
 │   ├── test
 │   ├── rename
 │   ├── discover
-│   ├── import
-│   ├── export
 │   └── remove
-│
+├── provider
+│   ├── current
+│   ├── show
+│   └── use
+├── models
+│   ├── list
+│   ├── available
+│   ├── pick
+│   ├── refresh
+│   ├── add
+│   ├── alias
+│   ├── show
+│   ├── test
+│   └── remove
 ├── model
 │   ├── current
 │   ├── show
 │   ├── use
 │   └── reset
-│
-├── models
-│   ├── list
-│   ├── available
-│   ├── refresh
-│   ├── add
-│   ├── alias
-│   ├── rename
+├── vision
 │   ├── show
-│   ├── test
-│   ├── capabilities
-│   └── remove
-│
-├── config
-│   ├── list
-│   ├── get
 │   ├── set
-│   ├── unset
-│   ├── edit
-│   ├── path
-│   ├── validate
-│   ├── migrate
-│   ├── diff
-│   └── reset
-│
-├── profiles
+│   ├── capability
+│   └── execution
+├── session
+│   ├── new
 │   ├── list
 │   ├── show
-│   ├── create
-│   ├── clone
-│   ├── edit
-│   ├── use
-│   └── remove
-│
-├── project
+│   ├── fork
 │   ├── current
-│   ├── info
-│   ├── root
-│   ├── list
-│   ├── add
-│   ├── remove
-│   ├── instructions
-│   ├── config
-│   ├── index
-│   └── doctor
-│
+│   ├── rename
+│   ├── pin
+│   ├── unpin
+│   ├── stop
+│   ├── cancel
+│   ├── archive
+│   ├── delete
+│   ├── export
+│   └── import
 ├── trust
 │   ├── status
 │   ├── list
 │   ├── add
 │   └── remove
-│
-├── session
-│   ├── current
-│   ├── list
-│   ├── show
-│   ├── new
-│   ├── resume
-│   ├── rename
-│   ├── fork
-│   ├── stop
-│   ├── cancel
-│   ├── archive
-│   ├── export
-│   ├── import
-│   └── delete
-│
+├── index
+│   ├── status
+│   ├── build
+│   ├── update
+│   ├── rebuild
+│   ├── clear
+│   ├── search
+│   └── doctor
 ├── tasks
 │   ├── list
 │   ├── show
@@ -4914,119 +4715,27 @@ rinari
 │   ├── cancel
 │   ├── retry
 │   └── blockers
-│
-├── context
-│   ├── status
-│   ├── inspect
-│   ├── search
-│   ├── retrieve
-│   ├── pins
-│   ├── pin
-│   ├── unpin
-│   ├── compact
-│   └── export
-│
 ├── memory
 │   ├── list
 │   ├── search
 │   ├── show
 │   ├── add
 │   ├── edit
-│   ├── forget
-│   ├── clear
-│   ├── export
-│   ├── import
-│   └── doctor
-│
-├── artifacts
-│   ├── list
-│   ├── show
-│   ├── open
-│   ├── search
-│   ├── export
-│   ├── remove
-│   └── gc
-│
-├── checkpoint
-│   ├── create
-│   ├── list
-│   ├── show
-│   ├── restore
-│   └── remove
-│
-├── undo
-│
-├── permissions
-│   ├── show
-│   ├── explain
-│   ├── check
-│   ├── grants
-│   └── revoke
-│
-├── approvals
-│   ├── list
-│   ├── show
-│   ├── revoke
-│   ├── clear
-│   └── history
-│
-├── sandbox
-│   ├── status
-│   ├── profiles
-│   ├── show
-│   ├── test
-│   └── exec
-│
+│   └── forget
 ├── network
 │   ├── status
 │   ├── test
 │   ├── rules
 │   ├── allow
 │   ├── deny
+│   ├── remove
 │   └── history
-│
-├── secrets
-│   ├── list
-│   ├── add
-│   ├── remove
-│   ├── rotate
-│   ├── test
-│   └── scopes
-│
-├── tools
-│   ├── list
-│   ├── search
-│   ├── show
-│   ├── load
-│   ├── unload
-│   ├── test
-│   ├── doctor
-│   └── permissions
-│
-├── skills
-│   ├── list
-│   ├── search
-│   ├── show
-│   ├── activate
-│   ├── deactivate
-│   ├── install
-│   ├── remove
-│   ├── update
-│   ├── validate
-│   ├── test
+├── undo
 │   ├── create
-│   └── path
-│
-├── agents
 │   ├── list
-│   ├── available
-│   ├── show
-│   ├── run
-│   ├── stop
-│   ├── logs
-│   ├── create
-│   └── validate
-│
+│   ├── preview
+│   ├── restore
+│   └── remove
 ├── plugins
 │   ├── list
 │   ├── search
@@ -5038,7 +4747,6 @@ rinari
 │   ├── remove
 │   ├── permissions
 │   └── doctor
-│
 ├── mcp
 │   ├── list
 │   ├── add
@@ -5046,6 +4754,8 @@ rinari
 │   ├── enable
 │   ├── disable
 │   ├── show
+│   ├── login
+│   ├── logout
 │   ├── connect
 │   ├── disconnect
 │   ├── tools
@@ -5053,7 +4763,6 @@ rinari
 │   ├── prompts
 │   ├── test
 │   └── logs
-│
 ├── api
 │   ├── list
 │   ├── add
@@ -5064,7 +4773,6 @@ rinari
 │   ├── tools
 │   ├── refresh
 │   └── test
-│
 ├── hooks
 │   ├── list
 │   ├── show
@@ -5072,27 +4780,112 @@ rinari
 │   ├── disable
 │   ├── test
 │   └── doctor
-│
-├── trace
-│
-├── logs
-│   ├── tail
+├── skills
+│   ├── list
+│   ├── search
 │   ├── show
+│   ├── activate
+│   ├── deactivate
+│   ├── install
+│   ├── update
+│   ├── import
+│   ├── enable
+│   ├── disable
+│   ├── remove
+│   ├── pending
+│   ├── approve
+│   ├── reject
+│   ├── revert
+│   ├── validate
+│   ├── test
+│   ├── create
+│   └── path
+├── schedule
+│   ├── list
+│   ├── add
+│   ├── enable
+│   ├── disable
+│   ├── remove
+│   └── runs
+├── agents
+│   ├── list
+│   ├── available
+│   ├── show
+│   ├── validate
+│   ├── create
+│   ├── run
+│   ├── stop
+│   └── logs
+├── profiles
+│   ├── list
+│   ├── show
+│   ├── create
+│   ├── clone
+│   ├── edit
+│   ├── use
+│   └── remove
+├── bundles
+│   ├── list
+│   ├── activate
+│   ├── create
+│   ├── move-project
+│   └── move-session
+├── project
+│   ├── current
+│   ├── root
+│   ├── info
+│   ├── list
+│   ├── add
+│   ├── permission
+│   ├── remove
+│   ├── instructions
+│   └── doctor
+├── checkpoint
+│   ├── create
+│   ├── list
+│   ├── show
+│   ├── restore
+│   └── remove
+├── permissions
+│   ├── show
+│   ├── explain
+│   ├── check
+│   ├── grants
+│   └── revoke
+├── approvals
+│   ├── list
+│   ├── show
+│   ├── revoke
+│   ├── clear
+│   └── history
+├── sandbox
+│   ├── status
+│   ├── profiles
+│   ├── show
+│   ├── test
+│   └── exec
+├── secrets
+│   ├── list
+│   ├── add
+│   ├── remove
+│   ├── rotate
+│   ├── scopes
+│   ├── test
+│   └── cleanup
+├── tools
+│   ├── list
+│   ├── search
+│   ├── show
+│   ├── permissions
+│   └── doctor
+├── logs
+│   ├── show
+│   ├── tail
 │   ├── search
 │   ├── export
 │   └── clear
-│
-├── eval
-│   ├── list
-│   ├── run
-│   ├── show
-│   ├── compare
-│   ├── report
-│   ├── create
-│   ├── validate
-│   └── history
-│
 ├── metrics
+│   ├── all
 │   ├── sessions
 │   ├── models
 │   ├── tools
@@ -5101,37 +4894,37 @@ rinari
 │   ├── cost
 │   ├── latency
 │   └── success
-│
 ├── cache
 │   ├── status
 │   ├── stats
-│   ├── clear
-│   └── prune
-│
-├── index
-│   ├── status
 │   ├── build
 │   ├── update
 │   ├── rebuild
-│   ├── clear
-│   ├── search
-│   └── doctor
-│
-├── export
-├── import
-├── update
+│   └── clear
+├── version
+├── status
+├── doctor
+├── setup
+├── init
 ├── completion
-│
-└── dev
-    ├── prompt
-    ├── system-stack
-    ├── tool-call
-    ├── policy
-    ├── events
-    ├── db
-    ├── migrate
-    ├── fixtures
-    └── benchmark
+├── help
+├── export
+│   ├── session
+│   ├── config
+│   ├── skills
+│   └── profile
+├── import
+│   ├── session
+│   └── config
+└── eval
+    ├── list
+    ├── show
+    ├── run
+    ├── report
+    ├── compare
+    ├── history
+    ├── create
+    └── validate
 ```
 
 ---
@@ -5216,9 +5009,6 @@ SAVE
 
 SELECT
   use
-
-TEMPORARY OVERRIDE
-  --provider / --model / --profile / --mode
 
 CONNECT
   login / connect
