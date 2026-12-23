@@ -5601,7 +5601,7 @@
         },
         "reason": {
           "type": "string",
-          "description": "Why. yes: responded, accepted, listed, replied, called. no: no_credential, unlisted, refused (it answers without the tool), empty (nothing came back with the tool), not_called, garbled (a call that cannot be read). unknown: not_told, public_list (anybody gets the list), partial_list, cut (it ran out of room). not_tried: not_needed, asked_to_wait (its provider asked for a wait that is not over), would_be_charged, documented_names (the provider gives no list), provider_off, stopped_here (nothing was sent), not_reached, not_signed_in, no_answer. Or the kind of the failure, as in modelCheck, or NO_LIST."
+          "description": "Why. yes: responded, accepted, listed, replied, called. no: no_credential, unlisted, refused (it answers without the tool), empty (nothing came back with the tool), not_called, garbled (a call that cannot be read). unknown: not_told, public_list (anybody gets the list), partial_list, cut (it ran out of room). not_tried: not_needed, would_be_charged, documented_names (the provider gives no list), provider_off, stopped_here (nothing was sent), not_reached, not_signed_in, no_answer. Or the kind of the failure, as in modelCheck, or NO_LIST."
         }
       }
     },

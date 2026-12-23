@@ -7,8 +7,11 @@ so that they do not multiply each other. The router counts every request where
 it goes out: when none is left, whoever asks again gets the last failure back.
 
 `HOLDS` is what this process knows of the waits that providers asked for. A call
-that comes meanwhile does not ask: it fails the same way, with what is left of
-the wait, and those who waited go one after another instead of all at once.
+that comes meanwhile waits for what is left of it instead of asking, and those
+who waited go one after another instead of all at once. It only makes a call
+wait, never fail: one that cannot wait that long asks (`insists`), since a limit
+can be lifted before its time and only the provider knows. If it answers, the
+wait is over for everybody.
 """
 
 from __future__ import annotations
@@ -61,6 +64,8 @@ class Allowance:
         self.attempt = 1
         self.asked = 0
         self.waited_s = 0.0
+        #: It asks even while a wait that another call was told is not over.
+        self.insists = False
 
     def cost(self, seconds: float) -> int:
         return max(1, math.ceil(seconds / self.wait_s))
@@ -88,6 +93,7 @@ class Allowance:
         self.requests = max(self.requests, _requests(FALLBACK_ATTEMPTS))
         self.failure = None
         self.attempt = 1
+        self.insists = False
 
 
 def may_ask_again(request: Any, failure: Exception) -> bool:
@@ -138,8 +144,13 @@ class Holds:
             }
             failure.spread_s = hold.turn()
 
+    def over(self, key: Hashable) -> None:
+        """It answered before its time: whoever waits for that may ask."""
+        with self._lock:
+            self._held.pop(key, None)
+
     def refusal(self, key: Hashable, model: str | None) -> ProviderError | None:
-        """The failure of a call that would come before its time, None once it may ask."""
+        """What stops a call that would come before its time, None once it may ask."""
         with self._lock:
             hold = self._held.get(key)
             left = hold.until - self.clock() if hold is not None else 0.0

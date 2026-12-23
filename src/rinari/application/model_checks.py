@@ -24,6 +24,7 @@ from rinari.application.model_selection import outputs
 from rinari.models.types import ChatMessage, ModelRequest, StopReason, ToolSchema, answered
 from rinari.providers.adapters.base import ESTIMATED
 from rinari.providers.errors import ProviderErrorCode, failure_kind
+from rinari.providers.patience import Allowance
 from rinari.providers.registry import adapter_for
 from rinari.shared.errors import (
     AuthenticationRequiredError,
@@ -245,7 +246,10 @@ class ModelTest:
             tools=tools,
             max_tokens=ROOM,
             session_id=self._session_id,
+            allowance=Allowance(),
         )
+        # Somebody wants to know now, whatever wait another call was told.
+        request.allowance.insists = True
         started = time.monotonic()
         response = router.invoke(self._provider, self._model.id, request)
         return response, time.monotonic() - started
@@ -326,7 +330,6 @@ class ModelTest:
             isinstance(exc, (ProviderModelError, NetworkError))
             and details.get("credential") is None
             and not self._off
-            and not details.get("held")
         )
         if self._off:
             checks = _checks("provider_off")
@@ -335,8 +338,6 @@ class ModelTest:
             checks = _checks("not_signed_in", signed_in=Check(NO, "no_credential"))
         elif isinstance(exc, AuthenticationRequiredError):
             checks = _checks("not_signed_in", signed_in=Check(NO, kind))
-        elif details.get("held"):
-            checks = _checks("asked_to_wait")
         elif not sent:
             checks = _checks("stopped_here")
         elif kind == ProviderErrorCode.AUTH:

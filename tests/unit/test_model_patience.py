@@ -28,6 +28,7 @@ from rinari.providers.errors import (
 from rinari.runtime import agent
 from rinari.runtime.agent import AgentLoop
 from rinari.runtime.budget import BudgetMeter, TurnBudgetLimits
+from rinari.runtime.cancellation import CancellationToken
 from rinari.runtime.model_caller import SessionModelGateway
 from rinari.shared.clock import iso_utc
 from tests.unit import test_agent_loop as loops
@@ -230,32 +231,78 @@ def test_what_one_call_was_told_holds_for_the_others_until_it_is_over(
     catalog._provider(services, "second", secret="sk-second-not-real")
     services.models.add("second", "mx-a", "mx-a")
     lists.says = _wait(600, 429)
-    with pytest.raises(ProviderError) as first:
+    with pytest.raises(ProviderError):
         _ask(services)
-    kept = _saved(services)["mx-a"]
-    lists.calls.clear()
     lists.says = _said("OK")
-    waits.go_by(100)
-
-    with pytest.raises(ProviderError) as held:
-        _ask(services)
-    assert lists.calls == [] and waits == []
-    assert held.value.error_code is ProviderErrorCode.RATE_LIMIT and held.value.retry_after == 500
-    assert held.value.details["held"] is True
-    assert held.value.details["retry_at"] == first.value.details["retry_at"]
-    # Nothing was learned of the model, and a test of it says that it was not made.
-    assert _saved(services)["mx-a"] == kept
-    test = services.models.test(kept.id)
-    assert checks._told(test.found)["answered"] == "not_tried: asked_to_wait"
-    assert not test.ok and lists.calls == []
 
     # Another model has a limit of its own, and so has another account.
     assert _ask(services, "mx-b").content == _ask(services, provider="second").content == "OK"
+    assert waits == []
     lists.calls.clear()
-    waits.go_by(490)
-    # What is left fits now, and it goes a little after the one that was told first.
+    waits.go_by(560)
+    # What is left of it is waited for, and a little more than by who was told first.
     assert _ask(services).content == "OK"
-    assert len(waits) == 1 and 10 < waits[0] < 10 + patience.SPREAD_S and len(lists.calls) == 1
+    assert len(waits) == 1 and 40 < waits[0] < 40 + patience.SPREAD_S and len(lists.calls) == 1
+
+
+def test_the_wait_of_another_call_never_ends_one_without_asking(services, lists, waits) -> None:
+    """A limit can be lifted before its time: whoever pays for more expects it to work."""
+    lists.says = _wait(600, 429)
+    with pytest.raises(ProviderError):
+        _ask(services)
+    lists.calls.clear()
+    lists.says = _wait(300, 429)
+    with pytest.raises(ProviderError) as again:
+        _ask(services)
+    # Too long to wait for, so one request finds out, and its answer is the one told.
+    assert len(lists.calls) == 1 and waits == []
+    assert again.value.details["retry_at"] == iso_utc(services.ctx.clock.now() + 300)
+    assert "held" not in again.value.details
+
+    lists.says = _said("OK")
+    waits.go_by(270)
+    # The newest word is the one that holds: 30 seconds are left of it, not 330.
+    assert _ask(services).content == "OK" and 30 <= waits.pop() < 30 + patience.SPREAD_S
+
+
+def test_once_it_answers_nobody_waits_any_more(env, services, lists, waits) -> None:
+    lists.says = _wait(3600, 429)
+    with pytest.raises(ProviderError):
+        _ask(services)
+    lists.calls.clear()
+    lists.says = lambda asked: _streamed("Done.") if asked.get("stream") else _said("OK")
+    turn, activity = _turn(env, services)
+    assert turn().content == "Done."
+    assert len(lists.calls) == 1 and _told(activity, "model.retrying") == []
+    waits.go_by(3590)
+    assert _ask(services).content == "OK" and waits == []
+
+
+def test_a_test_of_a_model_does_not_wait_for_what_another_call_was_told(
+    services, lists, waits
+) -> None:
+    lists.says = _wait(600, 429)
+    with pytest.raises(ProviderError):
+        _ask(services)
+    waits.go_by(580)
+    lists.says = _said("OK")
+    assert services.models.test("mx-a").ok and waits == []
+
+
+def test_a_call_that_was_cancelled_while_it_waited_does_not_ask_again(
+    services, lists, waits, monkeypatch
+) -> None:
+    cancellation = CancellationToken()
+
+    def cancelled_meanwhile(seconds: float) -> None:
+        waits.go_by(seconds)
+        cancellation.cancel()
+
+    monkeypatch.setitem(invoke_with_retry.__kwdefaults__, "sleep", cancelled_meanwhile)
+    lists.says = _wait(20)
+    with pytest.raises(ProviderError):
+        _ask(services, cancellation=cancellation)
+    assert len(lists.calls) == 1
 
 
 def test_a_new_key_is_not_held_by_what_the_other_was_told(services, lists, waits) -> None:
@@ -442,8 +489,10 @@ def test_the_event_of_a_failure_leaves_out_the_error_of_the_provider_whole(env) 
         scripted=[], streaming=True, failures=[classify_stream_error(said, model="mx-a")]
     )
     loop, activity = loops._activity_loop(env, model)
-    with pytest.raises(ProviderError):
+    with pytest.raises(ProviderError) as raised:
         loop.turn(env["ctx"], "hello", on_delta=lambda _t: None)
     (failed,) = _told(activity, "model.failed")
     assert failed["error"]["details"]["provider_error_type"] == "invalid_request_error"
     assert "bad value" in failed["error"]["message"] and "my own words" not in json.dumps(failed)
+    # Nor what the turn itself says of it.
+    assert "my own words" not in json.dumps(raised.value.details)

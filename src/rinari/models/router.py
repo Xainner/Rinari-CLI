@@ -695,6 +695,8 @@ class ModelRouter:
         It is kept for the model and not for the whole account: most providers
         limit each model apart, and the fallback may be another one of the same
         account. One that shares the limit finds out with its own first call.
+        `held` in the details says that a call was not made for that. It is for
+        whoever retries, who waits or, when it cannot, insists.
         """
         catalog = getattr(self._models, "catalog", None)
         key = (
@@ -704,24 +706,30 @@ class ModelRouter:
             catalog.generation(provider.id) if catalog is not None else None,
             request.model,
         )
-        held = HOLDS.refusal(key, request.model)
+        allowance = request.allowance
+        held = None if allowance.insists else HOLDS.refusal(key, request.model)
         if held is not None:
             self._say_when(held)
             raise held
-        allowance = request.allowance
         if not allowance.take():
             raise allowance.failure
         allowance.failure = None
         try:
-            return call()
+            response = call()
         except (ProviderModelError, NetworkError) as exc:
             allowance.failure = exc
             exc.details.setdefault("transport", transport)
             if getattr(exc, "retry_after", None):
                 if exc.retryable:
+                    if allowance.insists:
+                        # Its newest word, longer or shorter than the one before.
+                        HOLDS.over(key)
                     HOLDS.learn(key, exc)
                 self._say_when(exc)
             raise
+        if allowance.insists:
+            HOLDS.over(key)
+        return response
 
     def _say_when(self, failure: ProviderError) -> None:
         """When the provider may be asked again, for whoever shows the failure."""
@@ -994,6 +1002,7 @@ class ModelRouter:
                 ),
                 attempts=1 if any(message.images for message in request.messages) else 3,
                 allowance=request.allowance,
+                cancellation=request.cancellation,
             ),
         )
         return self._scope_response(response, provider, request.model)

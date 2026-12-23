@@ -689,7 +689,8 @@ def classify_stream_error(raw: Any, *, model: str | None = None) -> ProviderErro
     key or a missing model is final, as when it comes before the stream. Taken
     for a cut stream it was asked again three times and then given, with the
     whole conversation, to the fallback provider. What says none of that stays
-    a cut stream. `details.provider_error` keeps the original object.
+    a cut stream. Its words are in the message, as those of an HTTP error: the
+    whole object is not kept, since it may quote what it was sent.
     """
     if isinstance(raw, dict):
         source = raw
@@ -729,7 +730,6 @@ def classify_stream_error(raw: Any, *, model: str | None = None) -> ProviderErro
         if result.details.get("refused") == "route":
             # The answer had started: what is not there is something else it asked for.
             result.details["refused"], result.hint = "request", None
-    result.details["provider_error"] = raw
     if error_type:
         result.details["provider_error_type"] = error_type
     if error_code:
@@ -759,12 +759,14 @@ def invoke_with_retry(
     max_delay_s: float = 30.0,
     sleep: Callable[[float], None] = time.sleep,
     allowance: Any = None,
+    cancellation: Any = None,
 ) -> T:
     """Run a model call, retrying transient provider failures with backoff.
 
     A wait that the provider asks for is respected whole, and counts as the
     several it takes the place of: one that does not fit ends the call instead
-    of asking too soon. `allowance` is that of the whole answer.
+    of asking too soon. `allowance` is that of the whole answer. Once cancelled,
+    nobody waits for the answer and it is not asked for again.
     """
     delay = base_delay_s
     waits = max(1, attempts) - 1
@@ -772,13 +774,19 @@ def invoke_with_retry(
         try:
             return fn()
         except ProviderError as exc:
-            if not exc.retryable or exc.error_code not in RETRYABLE_MODEL_CODES:
-                raise
             wait = exc.retry_after if exc.retry_after is not None else delay
-            waits -= max(1, math.ceil(wait / max_delay_s))
-            if waits < 0 or not (allowance is None or allowance.fits(wait)):
+            cost = max(1, math.ceil(wait / max_delay_s))
+            again = exc.retryable and exc.error_code in RETRYABLE_MODEL_CODES
+            if not again or cost > waits or not (allowance is None or allowance.fits(wait)):
+                if exc.details.get("held") and not allowance.insists:
+                    # Told to another call, and too long to wait for here: it asks.
+                    allowance.insists = True
+                    continue
                 raise
+            waits -= cost
             if allowance is not None:
                 allowance.spend(wait)
             sleep(wait + exc.spread_s)
+            if getattr(cancellation, "cancelled", False):
+                raise
             delay = min(delay * 2.0, max_delay_s)

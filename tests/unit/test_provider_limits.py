@@ -158,10 +158,7 @@ def test_stream_errors_use_the_same_taxonomy_and_the_providers_words() -> None:
     )
     assert timeout.error_code == ProviderErrorCode.SERVER_ERROR
     assert timeout.message == "Provider reported a stream failure: upstream service timeout"
-    assert timeout.details["provider_error"] == {
-        "type": "server_error",
-        "message": "upstream service timeout",
-    }
+    assert timeout.details["provider_error_type"] == "server_error"
     quota = classify_stream_error({"code": "insufficient_quota", "message": "No credits"})
     assert quota.error_code == ProviderErrorCode.QUOTA_EXHAUSTED
     overloaded = classify_stream_error({"type": "overloaded_error", "message": "Overloaded"})

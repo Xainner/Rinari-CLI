@@ -62,7 +62,7 @@ class ModelRecord:
     check_at: str | None = None
     check_error: str | None = None
     answered_at: str | None = None
-    #: What the last test found, thing by thing (`application.model_test`): what
+    #: What the last test found, thing by thing (`application.model_checks`): what
     #: was seen, apart from what the provider announces of it.
     last_test: dict[str, Any] | None = None
 

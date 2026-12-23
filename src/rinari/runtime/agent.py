@@ -793,11 +793,7 @@ class AgentLoop:
                 }
                 details = getattr(exc, "details", None)
                 if isinstance(details, dict):
-                    # Not the error of the provider whole: it may quote what it was
-                    # sent. Its words are in the message, cut and without keys.
-                    error["details"] = {
-                        name: value for name, value in details.items() if name != "provider_error"
-                    }
+                    error["details"] = dict(details)
                 self._emit_activity(
                     "model.failed",
                     {
@@ -2028,15 +2024,18 @@ class AgentLoop:
                 delay = asked or _spread(
                     MODEL_RETRY_DELAYS_S[min(allowance.attempt, len(MODEL_RETRY_DELAYS_S)) - 1]
                 )
-                # A call that was not made, for a wait another one was told, is no
-                # model call of the budget.
+                waits = (
+                    reason is not None
+                    and not (once and allowance.attempt > 1)
+                    and allowance.fits(delay)
+                )
+                # It was not made, for a wait that another call was told: that is no
+                # model call of the budget, and nothing ends by it without asking.
                 held = bool((getattr(exc, "details", None) or {}).get("held"))
-                if (
-                    reason is None
-                    or (once and allowance.attempt > 1)
-                    or not allowance.fits(delay)
-                    or not (held or _reserve_retry(budget))
-                ):
+                if held and not waits and not allowance.insists:
+                    allowance.insists = True
+                    continue
+                if not waits or not (held or _reserve_retry(budget)):
                     moved = (
                         self._switch_to_fallback(
                             ctx, fallback_reason, str(exc), request, cancel, model_call_id, tried

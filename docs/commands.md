@@ -2514,10 +2514,12 @@ at once. `details.retry_at` of the error says from when the provider may be
 asked again (UTC).
 
 What one call was told holds for the others of the same Engine that use that
-model with that account. They do not ask before the time either (`details.held`:
-this call was not made, and it is no model call of the budget), and then go one
-after another, half a second apart. Another model, or the same one with another
-account, key or address, is not held.
+model with that account: they wait for what is left of it instead of asking, which
+is no model call of the budget, and then go one after another, half a second
+apart. Another model, or the same one with another account, key or address, does
+not wait. Nothing ends without asking, though: a limit can be lifted before its
+time. A call for which that wait is too long asks once, and so does
+`rinari models test`, at once. If the provider answers, nobody waits any more.
 
 All that asks again for one answer draws from one allowance, so that it does not
 multiply: the retries, a renewed sign-in, a request without what the provider

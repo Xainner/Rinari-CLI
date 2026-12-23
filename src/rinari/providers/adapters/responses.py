@@ -452,7 +452,6 @@ def _response_from_responses(data: Any, url: str) -> ModelResponse:
             "kind": "RESPONSE_" + status.upper(),
             "response_id": data.get("id"),
             "partial_text": "".join(content_parts),
-            "provider_error": data.get("error"),
             "partial": bool(content_parts),
         }
         if status == "failed" and data.get("error"):
@@ -545,7 +544,6 @@ class _ResponsesStreamAccumulator:
             error.details.update(
                 {
                     "kind": "RESPONSE_FAILED",
-                    "provider_error": said.get("message"),
                     "partial_text": "".join(self._text_parts),
                     "response_id": self.response_id,
                     "partial": bool(self._text_parts),

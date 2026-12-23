@@ -649,8 +649,7 @@ CAPABILITIES: dict[str, bool] = {
     # what its provider refused, the `request` (for what it says), the `route` (nothing
     # answers at that address; provider_error_code is MODEL_NOT_FOUND there too) or the
     # `model` (it does not have it, by its own words: model_missing). `retry_at`: from
-    # when it may be asked again, as it said (UTC). `held`: it was not asked, because
-    # another call of this Engine had been told to wait. model.fallback with `skipped`,
+    # when it may be asked again, as it said (UTC). model.fallback with `skipped`,
     # `skipped_model` and `skip_reason`: the fallback cannot go on with this turn, and
     # `to_model` is the model that stays. And how each attempt went, in model.retrying
     # (wait_source, transport, duration_ms), model.fallback (attempts, waited_s, and those
