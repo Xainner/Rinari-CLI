@@ -97,6 +97,19 @@ def test_what_was_stored_with_an_old_name_opens_and_means_the_same(
     assert server._services.sessions.show(child).permission_profile == means
 
 
+@pytest.mark.parametrize("name", ["safe", "trusted"])
+def test_a_project_whose_default_is_an_old_name_still_opens(server, tmp_path, name) -> None:
+    (tmp_path / "site").mkdir()
+    project = ask(server, "project.add", path=str(tmp_path / "site"))["project"]
+    services = server._services
+    record = services.ctx.project_repo.get(project["id"])
+    record.metadata["permission_profile"] = name
+    services.ctx.project_repo.update(record)
+    session = ask(server, "session.create", project_id=project["id"])["session"]
+    # Not a default there is: the usual one, as before.
+    assert session["permission_profile"] == "workspace"
+
+
 @pytest.mark.parametrize(("name", "means"), [("safe", "read-only"), ("trusted", "workspace")])
 def test_agents_and_tasks_with_an_old_name_still_run(
     server, tmp_path, monkeypatch, name, means
