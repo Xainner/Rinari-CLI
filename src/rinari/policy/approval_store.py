@@ -47,6 +47,8 @@ class ApprovalStore:
                 "session_id": grant.session_id,
                 "project_id": grant.project_id,
                 "granted_at": grant.granted_at,
+                # Without it, a grant of one rule came back for the whole capability.
+                "rule_id": grant.rule_id,
             }
             for key, grant in grants.items()
         }
@@ -71,6 +73,7 @@ def _grant_from_dict(value: dict[str, Any]) -> ApprovalGrant | None:
             session_id=value.get("session_id"),
             project_id=value.get("project_id"),
             granted_at=value.get("granted_at", ""),
+            rule_id=value.get("rule_id"),
         )
     except (KeyError, ValueError):
         return None

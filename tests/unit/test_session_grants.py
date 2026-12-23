@@ -30,7 +30,7 @@ from rinari.models.types import (
     StopReason,
     ToolCall,
 )
-from rinari.policy.approval_store import ProjectGrantStore
+from rinari.policy.approval_store import ApprovalStore, ProjectGrantStore
 from rinari.policy.approvals import ApprovalEngine, ApprovalGrant, ApprovalRequest, GrantScope
 from rinari.policy.engine import PermissionProfile, PolicyEngine
 from rinari.policy.network import NetworkPolicy
@@ -369,6 +369,19 @@ def test_a_call_judged_before_it_was_taken_back_is_judged_again(tmp_path) -> Non
     result = runtime.execute("fs.write", arguments, ctx, prepared=second)
     assert not result.ok and [r.rule_id for r in asked] == ["write_outside_root"]
     assert not (out / "b").exists()
+
+
+def test_a_grant_of_one_rule_kept_in_a_file_comes_back_for_that_rule(tmp_path) -> None:
+    store = ApprovalStore(tmp_path / "approval_grants.json")
+    kept = replace(_grant("s1", None), scope=GrantScope.PERSISTENT)
+    store.save({"s1:-": kept})
+    assert store.load()["s1:-"].rule_id == "network_send"
+
+    # One written before has none, and opens as it did.
+    old = json.loads(store.path.read_text(encoding="utf-8"))
+    del old["s1:-"]["rule_id"]
+    store.path.write_text(json.dumps(old), encoding="utf-8")
+    assert store.load()["s1:-"].rule_id is None
 
 
 @pytest.mark.parametrize(
