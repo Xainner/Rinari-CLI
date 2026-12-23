@@ -283,3 +283,8 @@ def test_a_hook_that_fails(work, tmp_path, ends, code) -> None:
     _user_hooks([{**hook, "capabilities": ["shell.exec"]}])
     exits, data = _exits("hooks", "test", "PreToolUse")
     assert (exits, [outcome["ok"] for outcome in data["outcomes"]]) == (code, [code == 0])
+
+
+def test_validating_a_skill_that_is_not_there(work) -> None:
+    result = _terminal("skills", "validate", "nobody")
+    assert result.exit_code == 1 and "skill not found: nobody" in result.stderr

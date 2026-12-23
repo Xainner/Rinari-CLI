@@ -403,7 +403,10 @@ def skills_validate_cmd(
 ) -> None:
     """Static validation: schema + required tools exist (no execution)."""
     with services(ctx) as s:
-        report = s.skills.validate(name, working_project(s))
+        try:
+            report = s.skills.validate(name, working_project(s))
+        except SkillError as exc:
+            _fail(exc)
         ok = all(entry["ok"] for entry in report)
         if is_json(ctx):
             emit_json(success_envelope("skills.validate", {"ok": ok, "report": report}))
