@@ -125,13 +125,25 @@ _ACTS_ON_THE_PAGE = frozenset(
         "Input.insertText",
         "Page.navigate",
         "DOM.setFileInputFiles",
+        "Target.createTarget",
+        "Target.closeTarget",
+        "Network.setCookie",
+        "Emulation.setDeviceMetricsOverride",
+        "Emulation.clearDeviceMetricsOverride",
+        "Browser.setDownloadBehavior",
     }
 )
+#: `page_input` operations that change the page through the code they run.
+_ACTING_INPUTS = frozenset({"fill", "select", "check"})
 _ANSWER_LOST = frozenset({"CDP_TIMEOUT", "CDP_DISCONNECTED"})
 
 
-def _cdp_to_browser(exc: CdpError) -> BrowserError:
-    return BrowserError(_CDP_TO_BROWSER[exc.code], exc.message, retryable=exc.retryable)
+def _cdp_to_browser(exc: CdpError, method: str = "", *, acts: bool = False) -> BrowserError:
+    """`acts` is for a call whose method reads or writes depending on what it runs."""
+    failure = BrowserError(_CDP_TO_BROWSER[exc.code], exc.message, retryable=exc.retryable)
+    # The request left and its answer did not come back: it may be done.
+    failure.uncertain = (acts or method in _ACTS_ON_THE_PAGE) and exc.code in _ANSWER_LOST
+    return failure
 
 
 @dataclass(frozen=True, slots=True)
@@ -710,7 +722,10 @@ class BrowserManager:
         if self._backend is not None:
             return dict(self._backend.new_page(url))
         session = self._require_session()
-        result = session.send("Target.createTarget", {"url": url})
+        try:
+            result = session.send("Target.createTarget", {"url": url})
+        except CdpError as exc:
+            raise _cdp_to_browser(exc, "Target.createTarget") from exc
         return {"target_id": result["targetId"], "url": url}
 
     def set_viewport(
@@ -748,7 +763,10 @@ class BrowserManager:
                 self._attached.pop(target_id, None)
                 return result
             session = self._require_session()
-            session.send("Target.closeTarget", {"targetId": target_id})
+            try:
+                session.send("Target.closeTarget", {"targetId": target_id})
+            except CdpError as exc:
+                raise _cdp_to_browser(exc, "Target.closeTarget") from exc
             self._attached.pop(target_id, None)
             return {"closed": target_id}
 
@@ -763,6 +781,7 @@ class BrowserManager:
         domain: str | None = None,
         timeout_s: float | None = None,
         cancelled: Callable[[], bool] | None = None,
+        acts: bool = False,
     ) -> dict[str, Any]:
         self._raise_if_cancelled(cancelled)
         self._revive()
@@ -780,10 +799,7 @@ class BrowserManager:
         try:
             return session.send(method, params, session_id=session_id, timeout_s=timeout_s)
         except CdpError as exc:
-            failure = _cdp_to_browser(exc)
-            # The request left and its answer did not come back: it may be done.
-            failure.uncertain = method in _ACTS_ON_THE_PAGE and exc.code in _ANSWER_LOST
-            raise failure from exc
+            raise _cdp_to_browser(exc, method, acts=acts) from exc
 
     def evaluate(
         self,
@@ -793,6 +809,7 @@ class BrowserManager:
         await_promise: bool = False,
         max_chars: int = 8000,
         cancelled: Callable[[], bool] | None = None,
+        acts: bool = False,
     ) -> dict[str, Any]:
         with self._mutation("browser.evaluate", cancelled):
             self._raise_if_cancelled(cancelled)
@@ -806,6 +823,7 @@ class BrowserManager:
                 domain="Runtime",
                 timeout_s=10.0,
                 cancelled=cancelled,
+                acts=acts,
             )
             value = _returned(result)
             out: dict[str, Any] = {"value": value}
@@ -990,7 +1008,11 @@ class BrowserManager:
         try:
             return _returned(
                 self.call(
-                    target_id, "Runtime.callFunctionOn", {"objectId": object_id, **run}, **rest
+                    target_id,
+                    "Runtime.callFunctionOn",
+                    {"objectId": object_id, **run},
+                    acts=op in _ACTING_INPUTS,
+                    **rest,
                 )
             )
         finally:
@@ -1014,7 +1036,9 @@ class BrowserManager:
                 raise BrowserError("INVALID_ARGUMENT", "Provide a selector")
             spec = None if selector is None else {"selector": selector}
             expression = input_expression(op, spec, arg)
-            value = self.evaluate(target_id, expression, cancelled=cancelled).get("value")
+            value = self.evaluate(
+                target_id, expression, cancelled=cancelled, acts=op in _ACTING_INPUTS
+            ).get("value")
         if not isinstance(value, dict):
             return {"value": value}
         if value.get("refused"):
@@ -1301,13 +1325,16 @@ class BrowserManager:
                 raise BrowserError("TARGET_NOT_FOUND", "file input not found for the selector")
             try:
                 session.send("DOM.enable", {}, session_id=session_id)
+            except CdpError as exc:
+                raise _cdp_to_browser(exc) from exc
+            try:
                 session.send(
                     "DOM.setFileInputFiles",
                     {"files": [str(Path(file_path).resolve())], "objectId": object_id},
                     session_id=session_id,
                 )
             except CdpError as exc:
-                raise _cdp_to_browser(exc) from exc
+                raise _cdp_to_browser(exc, "DOM.setFileInputFiles") from exc
             return {"selector": selector, "file": str(file_path)}
 
     def begin_download(self, download_dir: Path) -> Path:
@@ -1323,10 +1350,13 @@ class BrowserManager:
                 )
             else:
                 session = self._require_session()
-                session.send(
-                    "Browser.setDownloadBehavior",
-                    {"behavior": "allow", "downloadPath": str(target), "eventsEnabled": True},
-                )
+                try:
+                    session.send(
+                        "Browser.setDownloadBehavior",
+                        {"behavior": "allow", "downloadPath": str(target), "eventsEnabled": True},
+                    )
+                except CdpError as exc:
+                    raise _cdp_to_browser(exc, "Browser.setDownloadBehavior") from exc
             # La línea base se toma **una sola vez** por directorio. Volver a
             # tomarla en cada llamada rompía justo el reintento que esta misma
             # herramienta recomienda: se habilita, se pulsa el enlace, y la segunda
@@ -1513,7 +1543,7 @@ class BrowserManager:
             try:
                 session.send("Network.setCookie", params, session_id=session_id)
             except CdpError as exc:
-                raise _cdp_to_browser(exc) from exc
+                raise _cdp_to_browser(exc, "Network.setCookie") from exc
             return {"set": name}  # the value never comes back out
 
 

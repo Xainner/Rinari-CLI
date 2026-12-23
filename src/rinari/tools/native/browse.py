@@ -697,6 +697,7 @@ def browser_evaluate(input: dict, ctx: ToolContext) -> ToolResult:
                 await_promise=bool(input.get("await_promise")),
                 max_chars=int(input.get("max_chars") or 8000),
                 cancelled=_cancelled_fn(ctx),
+                acts=True,
             )
         except BrowserError as exc:
             # The page's code may have run before the answer was lost.
