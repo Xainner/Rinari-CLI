@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import re
 import threading
 import time
 from types import SimpleNamespace
@@ -298,8 +299,16 @@ def test_an_unconfirmed_delivery_says_what_to_look_at(tool, granted, look) -> No
     assert "it may have arrived" in result.error.message and look in result.error.message
 
 
-@pytest.mark.parametrize("granted", [True, False])
-def test_the_prompt_names_the_delivery_query_only_where_it_can_be_asked(granted) -> None:
-    host = SimpleNamespace(capabilities=("channel.reply", *["channel.delivery_get"] * granted))
-    line = agent_runtime._unconfirmed_delivery_line(host)
-    assert ("channel.delivery_get" in line) is granted and "before" in line
+@pytest.mark.parametrize(
+    "granted",
+    [
+        ("channel.reply",),
+        ("channel.send_attachment",),
+        ("channel.poll", "channel.react"),
+        ("channel.reply", "channel.send_attachment", "channel.delivery_get"),
+    ],
+)
+def test_the_prompt_names_only_the_chat_tools_that_can_be_used(granted) -> None:
+    said = agent_runtime._channel_policy(SimpleNamespace(capabilities=granted))
+    assert set(re.findall(r"channel\.\w+", said)) - {"channel.info"} == set(granted)
+    assert "before" in agent_runtime._unconfirmed_delivery_line(None)

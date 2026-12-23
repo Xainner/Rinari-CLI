@@ -284,6 +284,32 @@ def _runtime_facts(services: ServiceContainer, record: SessionRecord) -> dict[st
     return facts
 
 
+def _channel_policy(channel_host) -> str:
+    """How to work in the owner's chat, with the tools that its binding grants."""
+    granted = set(getattr(channel_host, "capabilities", None) or ())
+    says = ["Originating owner conversation has channel tools discoverable via capability.search."]
+    if "channel.send_attachment" in granted:
+        says.append(
+            "To deliver an existing file, locate it using available tools, import it with "
+            "artifact.import, then call channel.send_attachment with the returned URI. "
+            "Do not inspect visual content just to send a file, and never regenerate to "
+            "repair a delivery."
+        )
+    says.append(_unconfirmed_delivery_line(channel_host))
+    says.append(
+        "Receiving an image permits conversation about it, not unrequested video generation. "
+        "Original attachment URIs may be used as references; ask when the intended image is "
+        "ambiguous. Narrate meaningful progress naturally. The host delivers the final answer"
+        + ("; do not duplicate it with channel.reply." if "channel.reply" in granted else ".")
+    )
+    if "channel.send_attachment" in granted:
+        says.append(
+            "When the owner sent a voice note, you may answer with one: audio.speak, then "
+            "channel.send_attachment with voice=true; keep code, links and lists in text."
+        )
+    return " ".join(says) + _native_channel_line(channel_host)
+
+
 def _native_channel_line(channel_host) -> str:
     """One line on the chat's native tools when the binding grants them (on demand)."""
     granted = set(getattr(channel_host, "capabilities", None) or ())
@@ -1993,19 +2019,9 @@ def build_agent_session(
     if channel_host is not None:
         context.assembler_base = replace(
             context.assembler_base,
-            runtime_policy=context.assembler_base.runtime_policy + "\n"
-            "Originating owner conversation has channel tools discoverable via capability.search. "
-            "To deliver an existing file, locate it using available tools, import it with "
-            "artifact.import, then call channel.send_attachment with the returned URI. "
-            "Do not inspect visual content just to send a file, and never regenerate to "
-            "repair a delivery. " + _unconfirmed_delivery_line(channel_host) + " Receiving an "
-            "image permits conversation about it, not unrequested video generation. Original "
-            "attachment "
-            "URIs may be used as references; ask when the intended image is ambiguous. "
-            "Narrate meaningful progress naturally. The host delivers the final answer; "
-            "do not duplicate it with channel.reply. When the owner sent a voice note, you "
-            "may answer with one: audio.speak, then channel.send_attachment with voice=true; "
-            "keep code, links and lists in text." + _native_channel_line(channel_host),
+            runtime_policy=context.assembler_base.runtime_policy
+            + "\n"
+            + _channel_policy(channel_host),
         )
     services.context.restore_compact_state(context)
     preparing("context")
