@@ -1062,6 +1062,7 @@ class EngineServer:
         self._desktop.close()
         self._pty.shutdown()
         self._turns.close()
+        self._dispatcher.close()
 
     # -- engine ----------------------------------------------------------
 

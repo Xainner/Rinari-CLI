@@ -138,7 +138,7 @@ def test_workspace_search_and_text_attachment_reach_model(server, tmp_path, monk
 
 
 def _collect_until(server, session_id, timeout=30.0):
-    terminal = {"turn.completed", "turn.cancelled", "turn.failed"}
+    terminal = {"turn.completed", "turn.cancelled", "turn.failed", "turn.stopped"}
     seen: list = []
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -2761,7 +2761,9 @@ def test_a_waiting_approval_the_new_permissions_refuse_is_withdrawn(
             )
         )["ok"]
         resolved = _wait_event(server, sid, "approval.resolved")["payload"]
-        _collect_until(server, sid)  # the turn goes on, and ends by itself
+        deadline = time.time() + 30
+        while server.has_active_turns() and time.time() < deadline:
+            time.sleep(0.02)  # the turn goes on, and ends by itself
     finally:
         server.handle_line(_req("live-w-x", "session.turn.cancel", {"session_id": sid}))
     assert resolved["approval_id"] == asked["approval_id"]
