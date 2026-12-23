@@ -6,6 +6,7 @@ on or on one system; contracts must hold for those too.
 
 from __future__ import annotations
 
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -32,7 +33,7 @@ class _Host:
 
 def every_tool() -> ToolRegistry:
     registry = builtin_catalog()
-    store = SimpleNamespace(_ctx=SimpleNamespace(layout=SimpleNamespace(root=Path("."))))
+    store = SimpleNamespace(_ctx=SimpleNamespace(layout=SimpleNamespace(root=Path(tempfile.mkdtemp()))))
     host = _Host()
     extra = [
         *job_watch_tools(host),
