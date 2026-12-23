@@ -2122,6 +2122,13 @@ remote operation keeps `ssh.inspect` core, since it is its only tool.
   - The best match is what the guidance names first, tool or skill. A service the
     owner chose goes before both when it matches two words of the query that say
     something and nothing else names a word it lacks (review 2026-12, A5).
+  - The answer is as long as the request needs. Nothing but exact names, or a best
+    match that nothing rivals (the next one scores under 0.6 of it): one full card
+    (schema and exact `tool.call`), and one line with the names of what matches
+    less. Otherwise short rows (name, first sentence, `in_list`, and what a call
+    would meet only when there is something to say), with full cards for up to
+    three rivals while they are short; an exact name brings any other's. A `limit`
+    over 10 lists everything that matches.
   - Names and descriptions are mostly in English. When the best match covers less
     than half of a query and no candidate has the rest, the answer says so and
     asks for the search again in English.
@@ -2260,7 +2267,7 @@ CLI inspection and Engine `tool.list` share the 106 built-in definitions. Inspec
 does not imply a tool has its required session host, platform support or credentials.
 Dynamic integrations are still loaded when constructing the session registry.
 
-`capability.search` gives the schema and the exact `tool.call` of what it finds
+`capability.search` gives the schema and the exact `tool.call` of the best match
 outside the list. No-match searches return no fabricated fallback tool. Optional integration loading
 failures leave a source diagnostic instead of silently disappearing.
 

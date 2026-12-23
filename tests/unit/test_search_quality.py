@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -773,7 +774,9 @@ def _among_three(data: dict, right: set[str]) -> bool:
 
 def _calls_to_act(data: dict, right: set[str]) -> int:
     """Searches or activations still needed before the right one can be used."""
-    best = 2  # not there: another search, and then its card
+    # Not there: another search, and then its card. Named: the search of its name.
+    named = any(name in re.findall(r"[\w.]*\w", data["guidance"]) for name in right)
+    best = 1 if named else 2
     for row in data["results"]:
         if row["name"] in right:
             best = min(best, 0 if row.get("in_list") or "how_to_call" in row else 1)
@@ -821,15 +824,15 @@ HALVES = {"tune": TASKS[::2], "held": TASKS[1::2]}
 # something that cannot run suggested, the mean bytes of an answer, and how many
 # more calls it takes on average before the right one can be used.
 REACHED = {
-    ("tune", "en"): (0.91, 0.97, 1, 7_200, 0.03),
-    ("tune", "es"): (0.40, 0.54, 1, 4_200, 0.71),
-    ("tune", "de"): (0.34, 0.46, 1, 3_500, 0.91),
-    ("held", "en"): (0.80, 0.94, 2, 7_000, 0.06),
-    ("held", "es"): (0.46, 0.60, 3, 4_100, 0.66),
-    ("held", "de"): (0.31, 0.51, 2, 3_700, 0.91),
+    ("tune", "en"): (0.91, 0.97, 1, 1_100, 0.03),
+    ("tune", "es"): (0.40, 0.54, 1, 2_000, 0.75),
+    ("tune", "de"): (0.34, 0.46, 1, 1_750, 0.95),
+    ("held", "en"): (0.80, 0.94, 2, 1_550, 0.09),
+    ("held", "es"): (0.46, 0.60, 3, 2_250, 0.66),
+    ("held", "de"): (0.31, 0.51, 2, 1_750, 0.95),
 }
 # The same for the exact name of a tool, over every registered one.
-EXACT_BYTES = 5_700
+EXACT_BYTES = 950
 
 
 @pytest.mark.parametrize(("half", "language"), REACHED)
@@ -853,3 +856,82 @@ def test_the_exact_name_of_any_tool_finds_it_first(world) -> None:
         assert data["results"][0]["name"] == name
         sizes.append(len(json.dumps(data, ensure_ascii=False).encode()))
     assert sum(sizes) / len(sizes) <= EXACT_BYTES
+
+
+# ---------------------------------------------------------------------------
+# How much an answer carries: one full card when the request asks for one thing.
+# Every search came with ten long rows, three schemas and five skills, whatever
+# was asked: an exact name cost 5,600 bytes.
+# ---------------------------------------------------------------------------
+
+
+def _with_card(data: dict) -> list[str]:
+    return [row["name"] for row in data["results"] if "how_to_call" in row]
+
+
+def test_an_exact_name_brings_its_card_and_nothing_else(world) -> None:
+    data = world.search("browser.open")
+    (row,) = data["results"]
+    assert row["how_to_call"]["parameters"] == world.registry.get("browser.open").input_schema
+    assert row["how_to_call"]["call"]["arguments"]["name"] == "browser.open"
+    assert row["available"] is True and data["skills"] == []
+    assert "in words to see others" in data["guidance"]
+    # One in the list has its schema there already.
+    listed = world.search("fs.read")
+    assert [r["name"] for r in listed["results"]] == ["fs.read"] and not _with_card(listed)
+    assert "fs.read, in your list: call it directly." in listed["guidance"]
+    # Several names, a card for each.
+    several = world.search("git.log, browser.click, web.download")
+    assert [row["name"] for row in several["results"]] == [
+        "git.log",
+        "browser.click",
+        "web.download",
+    ]
+
+
+def test_a_request_for_one_thing_brings_one_card_and_names_the_rest(world) -> None:
+    wanted = full_name("office:create_invoice")
+    data = world.search("create an invoice for a customer")
+    assert [row["name"] for row in data["results"]] == _with_card(data) == [wanted]
+    assert f"Best match: {wanted}. Run it through tool.call" in data["guidance"]
+    others = data["guidance"].split("Also match, less: ")[1]
+    assert others.count("mcp.Back_Office.") == 3 and "limit 20" in others
+    # And the way to see them works: they come short, the one card stays.
+    wide = world.search("create an invoice for a customer", limit=20)
+    assert len(wide["results"]) == 20 and _with_card(wide) == [wanted]
+    # The default given by hand is no request for more.
+    assert len(world.search("create an invoice for a customer", limit=10)["results"]) == 1
+
+
+def test_an_ambiguous_request_brings_short_rows_and_a_card_for_the_nearest(world) -> None:
+    both = world.search("ssh")
+    assert _with_card(both) == ["ssh.inspect", "ssh.run"]
+    many = world.search("invoice")
+    cards = _with_card(many)
+    assert len(many["results"]) > len(cards) >= 1 and len(cards) <= 3
+    assert "gives it when you search its exact name" in many["guidance"]
+    short = [row for row in many["results"] if "how_to_call" not in row]
+    # What a call would meet is said when it says something.
+    for row in short:
+        extra = {"available", "reason", "requires"} if "asked before" in str(row) else set()
+        assert set(row) == {"name", "description", "in_list"} | extra, row
+    assert max(len(json.dumps(row).encode()) for row in short if len(row) == 3) < 260
+
+
+def test_the_cards_of_an_answer_have_a_size(world) -> None:
+    """Three long schemas were most of an answer: after enough of them the rest
+    come short, and the first always comes whole."""
+    big = {f"field_{i}": {"type": "string", "description": "x" * 60} for i in range(40)}
+    world.registry.register_all(
+        [
+            replace(
+                world.registry.get("browser.click"),
+                name=f"zeta.quark_{name}",
+                description="Turn the quark.",
+                input_schema={"type": "object", "properties": big},
+            )
+            for name in ("one", "two", "three")
+        ]
+    )
+    data = world.search("quark")
+    assert len(data["results"]) == 3 and _with_card(data) == ["zeta.quark_one"]

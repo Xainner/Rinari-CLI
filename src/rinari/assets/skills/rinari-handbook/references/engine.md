@@ -32,7 +32,7 @@
 - Compaction runs automatically at the threshold (percent of usable input, default 80-90%) and aims at about 60% of it, or at 75% of the threshold if that is lower. It keeps the goal, constraints, decisions and open work, and checks its summary against recorded tasks and validations.
 
 ## Tools
-- The tool list is decided at the first request of a conversation and stays the same until another model or a compaction. It holds the core tools, `capability.search` and `tool.call`. On-demand ones (browser, MCP, OpenAPI, plugins, `rinari.*`, `documents.*`, `lsp.*`, `pty.*`, `context.*`, `ssh.*`, `artifact.metadata`/`artifact.export`) run through `tool.call`: `capability.search` (or `capability.activate` with exact names) returns their schema and the exact call.
+- The tool list is decided at the first request of a conversation and stays the same until another model or a compaction. It holds the core tools, `capability.search` and `tool.call`. On-demand ones (browser, MCP, OpenAPI, plugins, `rinari.*`, `documents.*`, `lsp.*`, `pty.*`, `context.*`, `ssh.*`, `artifact.metadata`/`artifact.export`) run through `tool.call`: `capability.search` (the best match, or any by its exact name) and `capability.activate` (exact names) return their schema and the exact call.
 - Every call goes through policy: reading harness state is always allowed; writes, shell and network follow the permission profile and may ask for approval.
 - Large results spill to artifacts; read them with `artifact.read`. Command output above `context.artifact_output_threshold_kb` (16 KiB) arrives as head + tail with the artifact pointer.
 
