@@ -20,14 +20,17 @@ jobs:
       - run: uv run ruff check .
       - run: uv run ruff format --check .
 
-  # The runners differ: the same suite takes 11 minutes in one and more than 24
-  # in another. The limit is for a run that hangs, not for a slow machine.
+  # The suite runs in two halves at once: the unit tests up to l, and from m on
+  # with the rest. A new test file falls in one of them by its name.
+  # The runners differ: the same tests take twice as long in some of them. The
+  # limit is for a run that hangs, not for a slow machine.
   test-linux:
     runs-on: ubuntu-latest
-    timeout-minutes: 50
+    timeout-minutes: 30
     strategy:
       matrix:
         python-version: ["3.11", "3.12"]
+        half: ["a-l", "m-z"]
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
@@ -35,11 +38,20 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - run: uv sync --frozen
-      - run: uv run pytest tests/unit tests/integration tests/e2e -q
+      - if: matrix.half == 'a-l'
+        run: uv run pytest tests/unit --ignore-glob 'tests/unit/test_[m-z]*' -q
+      - if: matrix.half == 'm-z'
+        run: uv run pytest tests/unit/test_[m-z]*.py tests/integration tests/e2e -q
 
   test-windows:
     runs-on: windows-latest
-    timeout-minutes: 100
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        half: ["a-l", "m-z"]
+    defaults:
+      run:
+        shell: bash # it expands test_[m-z]*, PowerShell does not
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
@@ -48,10 +60,14 @@ jobs:
           python-version: "3.11"
       - run: uv sync --frozen
       - run: uv run ruff check .
-      - run: uv run pytest tests/unit tests/e2e -q
+      - if: matrix.half == 'a-l'
+        run: uv run pytest tests/unit --ignore-glob 'tests/unit/test_[m-z]*' -q
+      - if: matrix.half == 'm-z'
+        run: uv run pytest tests/unit/test_[m-z]*.py tests/e2e -q
       # Rinari's hands on a real window (tests/lab): UI Automation, captures,
       # and the real mouse and keyboard on a desktop nobody else is using.
-      - run: uv run pytest tests/lab -q
+      - if: matrix.half == 'a-l'
+        run: uv run pytest tests/lab -q
         env:
           RINARI_DESKTOP_LAB: "1"
           RINARI_DESKTOP_LAB_INPUT: "1"
