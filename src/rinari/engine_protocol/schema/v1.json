@@ -3723,7 +3723,7 @@
               "type": "null"
             }
           ],
-          "description": "null: this computer's identity could not be read."
+          "description": "null: no single computer can be said (rule shell_remote covers any machine its commands reach), or this one's identity could not be read."
         },
         "lasts": {
           "type": "string",

@@ -225,6 +225,20 @@ def test_the_list_says_what_where_since_when_and_from_whom(server, tmp_path, mon
     assert copy["granted_at"] == hers["granted_at"]
 
 
+def test_a_grant_for_commands_on_other_machines_does_not_say_it_acts_on_this_one(
+    server, tmp_path
+) -> None:
+    sid = chat(server, tmp_path)
+    kept = server.turns.grants.for_session(sid)
+    for rule in ("shell_remote", "shell_external_mutation"):
+        kept.append(_grant(sid, None, capability="shell.exec", rule_id=rule))
+    remote, here = grants(server, sid)
+    assert remote["machine"] is None and remote["covers"]["kind"] == "any"
+    assert here["machine"] == {
+        key: ask(server, "environment.get")["environment"][key] for key in ("id", "name")
+    }
+
+
 def test_all_of_them_go_at_once_and_stay_gone_after_a_restart(server, tmp_path) -> None:
     sid = chat(server, tmp_path)
     db = server._services.ctx.db

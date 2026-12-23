@@ -887,8 +887,9 @@ has now.
 What a conversation was allowed («in this conversation») can be seen and taken
 back (`session_grants_v1`): `session.grants.list {ref}` returns, for each one,
 its `capability` and `rule_id`, what it `covers` (`kind` any, next, paths,
-command, app, host, tool or exact, with its `values`), the `machine` it acts on,
-when it was granted, its `source` (`owner`, `parent`: a copy of what the
+command, app, host, tool or exact, with its `values`), the `machine` it acts on
+(null for `shell_remote`, which covers any machine its commands reach), when it
+was granted, its `source` (`owner`, `parent`: a copy of what the
 conversation that opened this one had, `schedule`: approved with the task, or
 `unknown` for some from before) and `children`: whether a conversation opened
 from this one starts with a copy, and the `copies` there are now.

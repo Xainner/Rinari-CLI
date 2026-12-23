@@ -25,7 +25,9 @@ def session_grants(ctx: Any, record: Any, machine: dict[str, Any] | None) -> lis
                 "capability": grant.capability,
                 "rule_id": grant.rule_id,
                 "covers": coverage(grant.capability, grant.rule_id, grant.target),
-                "machine": machine,
+                # A command that reaches another machine acts there, and this
+                # covers whichever it reaches: no single one can be said.
+                "machine": None if grant.rule_id == "shell_remote" else machine,
                 "lasts": "conversation",
                 "granted_at": grant.granted_at,
                 "source": _source(ctx, record, grant),
