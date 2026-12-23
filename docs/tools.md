@@ -2109,8 +2109,14 @@ remote operation keeps `ssh.inspect` core, since it is its only tool.
   DOM last), and the skills with them. `skills.list` and `rinari skills
   search` order skills with the same score (`rinari.search_score`):
   - Words are compared whole, without case or accents, give or take a short
-    ending (`scheduled`/`schedule`, `imagen`/`image`); a word that nothing
-    carries is read as one that is nearly the same.
+    ending (`scheduled`/`schedule`, `imagen`/`image`). In a script without
+    capitals, which may write several words together (Chinese, Japanese, Thai...),
+    a word is also looked for inside those runs.
+  - A word that nothing says is read as the nearest one: nearly the same, or with
+    the same four or five first letters and another ending, which are as often
+    different words (`delegate`/`delete`) as forms of one. What it finds is shown,
+    never as said: the answer names the word, says «Closest match» and lists what
+    matches the rest.
   - A name, and what a tool or a skill declares (its server, API or pack, its tags
     or title, its triggers), weighs more than the description, and the first
     sentence of a description more than the rest.
@@ -2143,7 +2149,8 @@ remote operation keeps `ssh.inspect` core, since it is its only tool.
   - A query that names a connector looks only inside it: by what its tools are called
     by (`mcp.Back_Office`), or by its name however it is written, unless others say
     that word too (with a connector called Browser, «browser» is still the browser).
-    What a word says is then measured among its tools. When nothing in it matches,
+    What a word says is then measured among its tools, but one that is common
+    everywhere («the») stays so. When nothing in it matches,
     the answer says so and shows what it has, or what matches elsewhere if that
     covers most of the request (`rinari.connector_search`).
   - The name alone gives all it has. A large one comes by families: a word of its

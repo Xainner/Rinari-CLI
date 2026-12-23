@@ -298,8 +298,11 @@ def _near(word: str, vocabulary: Iterable[str]) -> str | None:
     return next(iter(difflib.get_close_matches(word, sorted(same), n=1, cutoff=_NEAR)), None)
 
 
-def rank(query: str, candidates: Sequence[Candidate]) -> Ranking:
-    """The candidates that carry some word of `query`, the best answer first."""
+def rank(
+    query: str, candidates: Sequence[Candidate], common: Collection[str] = frozenset()
+) -> Ranking:
+    """The candidates that carry some word of `query`, the best answer first. `common`
+    are words that say nothing among more than these few («the»)."""
     readings = [_read(c.name, c.declared, c.text) for c in candidates]
     vocabulary = {word for reading in readings for word in reading.weights}
     said = _as_written(query, vocabulary)
@@ -323,7 +326,7 @@ def rank(query: str, candidates: Sequence[Candidate]) -> Ranking:
     only_glue = all(is_glue(word) for word in asked)
     total = len(candidates)
     weights: dict[str, float] = {}
-    common = {word for word in asked if is_glue(word) and not only_glue}
+    common = {word for word in asked if word in common or (is_glue(word) and not only_glue)}
     for word in asked:
         carriers = sum(1 for r in readings if any(form in r.weights for form in forms[word]))
         weights[word] = math.log((total + 1) / (carriers + 0.5)) if carriers else 0.0

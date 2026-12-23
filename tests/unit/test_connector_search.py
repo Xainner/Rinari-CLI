@@ -108,6 +108,17 @@ def test_every_tool_of_a_large_connector_is_reached_from_its_name(tmp_path, seed
     assert max(len(json.dumps(data).encode()) for data in answers.values()) < 5_000
 
 
+def test_a_word_that_says_nothing_anywhere_says_nothing_in_a_connector(tmp_path) -> None:
+    """Few of its tools say «the», so it was told as what the best one lacks."""
+    tools = ["send_message", "list_channels", "list_people", "add_reaction"]
+    talk = Conversation(tmp_path, Lantern=tools)
+    data = talk.search("send the message in lantern")
+    assert data["guidance"].startswith("Best match: mcp.Lantern.send_message.")
+    data = talk.search("send the invoice in lantern")
+    assert "Closest match: mcp.Lantern.send_message, which says nothing of" in data["guidance"]
+    assert "«invoice»" in data["guidance"] and "«the»" not in data["guidance"]
+
+
 def test_a_large_connector_is_shown_by_families_with_how_many_there_are(tmp_path) -> None:
     # Eleven things: each verb is in more names than an answer lists.
     things = ["parcel", "driver", "route", "refund", "label", "pallet", "truck", "claim"]

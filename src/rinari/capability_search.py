@@ -206,21 +206,20 @@ def _find(
         texts |= {key: _said_by(row) for key, row in procedures.items()}
         asked = asked_of(query, tools, texts)
 
-    def ranked(said: str, among: Callable[[str], bool]) -> Ranking:
+    def ranked(said: str, among: Callable[[str], bool], common=frozenset()) -> Ranking:
         found = [_candidate(tool) for name, tool in tools.items() if among(name)]
         for key, row in procedures.items():
             if among(key):
                 found.append(replace(skill_candidate(row), key=key))
-        return rank(said, found)
+        return rank(said, found, common)
 
-    if asked is None:
-        ranking = ranked(query, lambda _key: True)
-    else:
+    ranking = ranked(query, lambda _key: True)
+    if asked is not None:
         # Inside the connectors it names: their tools, any it writes whole, and the
         # skills that name them too. What a word says is measured among these.
         inside = {*asked.tools, *named}
         inside |= {key for key in procedures if says_name(asked, texts[key])}
-        ranking = ranked(asked.rest or query, inside.__contains__)
+        ranking = ranked(asked.rest or query, inside.__contains__, ranking.common)
         if asked.rest and not ranking.matches and not asked.by_group:
             # Nothing in them says it, and something else says most of it: the name was
             # only a word of the request («a screenshot of the home page»).
