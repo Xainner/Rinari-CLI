@@ -15,6 +15,7 @@ from rinari.browser import manager as browser_manager
 from rinari.browser import profiles
 from rinari.browser.manager import BrowserManager
 from rinari.engine_protocol.server import EngineServer
+from rinari.sessions.turn_lock import SessionTurnLock
 from rinari.shared.paths import ENV_HOME
 
 
@@ -80,7 +81,24 @@ def test_closing_the_browser_removes_its_profile(launched) -> None:
     profile = manager.profile_dir
     assert (profile / "Cookies").exists()
     manager.close()
-    assert not profile.exists() and not profile.parent.exists()
+    assert not profile.exists() and _is_gone(profile.parent)
+
+
+def test_a_sweep_that_looks_while_it_closes_does_not_leave_the_profile(launched, tmp_path) -> None:
+    manager = launched()
+    profile, lease = manager.profile_dir, manager._lease
+    give_up, looking = lease.__exit__, SessionTurnLock(lease.path, "another start")
+
+    def given_up(*reason) -> None:
+        give_up(*reason)
+        looking.__enter__()  # It probes each lease, and this one is free now.
+
+    lease.__exit__ = given_up
+    manager.close()
+    assert not profile.exists()
+    looking.__exit__(None, None, None)
+    profiles.sweep(tmp_path)  # And what that look kept from going, the lease, goes later.
+    assert _is_gone(profile.parent)
 
 
 def test_a_relaunch_after_a_crash_keeps_the_profile(launched) -> None:

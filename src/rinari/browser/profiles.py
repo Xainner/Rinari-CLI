@@ -37,30 +37,46 @@ def lease(profile: Path) -> SessionTurnLock:
 
 
 def release(held: SessionTurnLock) -> None:
-    """Give up the lease and remove the profile, or as much of it as can go now."""
+    """Remove the profile, or as much of it as can go now, and give up the lease.
+
+    In that order: a sweep looking at it in between would have it for a moment,
+    and the profile would stay until the next start.
+    """
     profile = held.path.with_suffix("")
+    gone = _is_throwaway(profile) and _remove(profile)
     held.__exit__(None, None, None)
-    discard(profile)
+    if gone:
+        _forget(profile)
 
 
 def discard(profile: Path) -> None:
     """Remove a throwaway profile nobody is using."""
     lock = _lease_path(profile)
-    if not _THROWAWAY.fullmatch(profile.name) or profile.parent.name == EXTERNAL:
-        return
-    if is_held(lock, profile.name):
+    if not _is_throwaway(profile) or is_held(lock, profile.name):
         return
     try:
         with SessionTurnLock(lock, profile.name):
-            if _browser_holds(profile):
-                return
-            gone = not remove(profile).left
+            gone = _remove(profile)
     except (ConflictError, OSError):
         return
     if gone:
-        discard_lock(lock, profile.name)
-        with contextlib.suppress(OSError):
-            profile.parent.rmdir()  # Only when it was the last one.
+        _forget(profile)
+
+
+def _is_throwaway(profile: Path) -> bool:
+    return bool(_THROWAWAY.fullmatch(profile.name)) and profile.parent.name != EXTERNAL
+
+
+def _remove(profile: Path) -> bool:
+    """Whether all of it is gone."""
+    return not _browser_holds(profile) and not remove(profile).left
+
+
+def _forget(profile: Path) -> None:
+    """The lease file of one that is gone, and its folder when it was the last."""
+    discard_lock(_lease_path(profile), profile.name)
+    with contextlib.suppress(OSError):
+        profile.parent.rmdir()
 
 
 def sweep(home_root: str | Path) -> None:
@@ -78,9 +94,16 @@ def sweep(home_root: str | Path) -> None:
             if session.name == EXTERNAL or not is_folder(info):
                 continue
             with contextlib.suppress(OSError):
-                for profile, found in inside(session):
+                for entry, found in inside(session):
+                    profile = entry.with_suffix("")
                     if is_folder(found):
-                        discard(profile)
+                        discard(entry)
+                    elif (
+                        _is_throwaway(profile)
+                        and entry == _lease_path(profile)
+                        and not profile.exists()
+                    ):
+                        _forget(profile)
 
 
 def sweep_in_background(home_root: str | Path) -> None:
