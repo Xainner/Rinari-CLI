@@ -319,10 +319,10 @@ def test_what_interrupts_without_an_order_and_quiet_hours(server) -> None:
             },
         )
     )
-    _emit(server, "channel.requested", {"channel": "telegram", "summary": "a message"})
+    _emit(server, "repo.pr.failed", {"message": "no remote"})
     autonomy.tick(now)
-    channel = next(i for i in _inbox(server) if i["event"] == "channel.requested")
-    assert channel["attention"] == "later"
+    failed = next(i for i in _inbox(server) if i["event"] == "repo.pr.failed")
+    assert failed["attention"] == "later"
     assert len(seen) == 1
 
 
@@ -792,3 +792,26 @@ def test_an_agents_direct_chat_is_no_news_of_hers_unless_she_was_asked(server) -
     _emit(server, "turn.failed", {"session_id": direct, "error": {"message": "boom"}})
     autonomy.tick()
     assert direct in {item["session_id"] for item in _inbox(server)}
+
+
+@pytest.mark.parametrize(
+    ("tool", "kind"),
+    [
+        ("owner.deliver", "hand something to the owner"),
+        ("environment.errand", "another of the owner's computers"),
+        ("message.send", "run a tool"),
+    ],
+)
+def test_a_request_to_an_app_is_not_told_as_a_message_that_came_in(server, tool, kind) -> None:
+    _presence(server)
+    chat = _chat(server)
+    starts = _record_starts(server)
+    _order(server, text="Tell me about requests", categories=["channel", "system"])
+    payload = {"session_id": chat, "binding_id": "b1", "tool": tool, "arguments": {}}
+    _emit(server, "channel.requested", payload)
+    server._turns.autonomy.tick()
+
+    item = next(i for i in _inbox(server) if i["event"] == "channel.requested")
+    assert (item["category"], item["detail"]) == ("system", tool)
+    _wait(lambda: starts, tick=server._turns.autonomy.tick)
+    assert kind in starts[0]["message"] and "no message came in" in starts[0]["message"]

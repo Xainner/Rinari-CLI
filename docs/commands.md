@@ -5681,10 +5681,12 @@ standing order of the owner's asks for it. Without an order she never acts.
     is the same event however the run ended, so the item carries it as
     `outcome` (`completed | failed | blocked | cancelled | skipped`), and its
     `detail` is why it ended so before what its answer says;
-  - `channel`: `channel.requested`;
+  - `channel`: nothing for now. `channel.requested` is the Engine asking an app
+    to run a tool, not a message that came in: it is kept as `system`, logged,
+    with the tool in `detail`;
   - `repo`: `repo.pr.created`, `repo.pr.failed`, `repo.status.updated`;
   - `agency`: `agency.chain.stopped`;
-  - `system`: `mcp.status.changed` (only `error` or `reauth_required`),
+  - `system`: `channel.requested`, `mcp.status.changed` (only `error` or `reauth_required`),
     `model.failed`, `model.fallback`, `provider.usage.updated`;
   - `proposals`: `memory.candidate.created`, `skill.proposed`,
     `followup.suggested`.
@@ -5709,7 +5711,7 @@ standing order of the owner's asks for it. Without an order she never acts.
   minute is one row (`repeats`), and runs that ended differently are not the
   same. Rows live 30 days.
 - **Attention without an order.** These interrupt the owner (`now`):
-  `repo.pr.failed`, `schedule.run.needs_you` and `channel.requested`. A
+  `repo.pr.failed` and `schedule.run.needs_you`. A
   failed turn, a chat waiting, an Agency chain that stopped, a connector down
   and a failed model are kept for later (`later`). The rest is only logged
   (`log`). During `quiet_hours`, `now` becomes `later`. A `now` goes out as

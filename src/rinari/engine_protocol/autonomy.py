@@ -106,7 +106,8 @@ CATALOG: dict[str, tuple[str, str, bool]] = {
     "question.requested": ("chat_waiting", "later", False),
     "schedule.run.completed": ("schedule", "log", False),
     "schedule.run.needs_you": ("schedule", "now", False),
-    "channel.requested": ("channel", "now", False),
+    # The Engine asking a host to run a tool: no message came in.
+    "channel.requested": ("system", "log", False),
     "repo.pr.created": ("repo", "log", False),
     "repo.pr.failed": ("repo", "now", False),
     "repo.status.updated": ("repo", "log", True),
@@ -377,6 +378,8 @@ class Autonomy:
                 if isinstance(value, str) and value.strip():
                     detail = value
                     break
+        if name == "channel.requested":
+            detail = str(payload.get("tool") or "")
         if not detail and isinstance(payload.get("approval"), dict):
             approval = payload["approval"]
             detail = str(approval.get("summary") or approval.get("tool") or "")
@@ -1339,7 +1342,20 @@ def _names(order: dict[str, Any], row: dict[str, Any]) -> bool:
     return all(_fold(word) in haystack for word in order["words"])
 
 
+def _request_kind(tool: str) -> str:
+    """What a `channel.requested` of that tool asks for."""
+    if tool == "owner.deliver":
+        what = "to hand something to the owner"
+    elif tool.startswith("environment."):
+        what = "for work on another of the owner's computers"
+    else:
+        what = "to run a tool for it"
+    return f"a chat asked an app of the owner's {what}; no message came in"
+
+
 def _meaning(row: dict[str, Any]) -> str:
+    if row["event"] == "channel.requested":
+        return _request_kind(row["detail"])
     ended = RUN_ENDED.get(_outcome(row))
     if ended:
         return f"a scheduled task, and {ended}"
@@ -1348,6 +1364,8 @@ def _meaning(row: dict[str, Any]) -> str:
 
 def _event_line(row: dict[str, Any]) -> str:
     parts = [f"- {row['event']}"]
+    if row["event"] == "channel.requested":
+        parts.append(f"({_request_kind(row['detail'] or '')})")
     ended = RUN_ENDED.get(_outcome(row))
     if ended:
         parts.append(f"({ended})")
