@@ -98,6 +98,17 @@ def project_folder(s: ServiceContainer, named: str | Path | None = None) -> Path
     return s.projects.folders.root_of(named or Path.cwd())
 
 
+def working_project(s: ServiceContainer) -> Path | None:
+    """`project_folder` of the current folder, or None when it is of no project: then
+    nothing that belongs to a project (skills, hooks, servers) applies here."""
+    from rinari.projects.detector import detect_project
+
+    folder = project_folder(s)
+    if s.projects.folders.owner_of(folder) is not None:
+        return folder
+    return folder if detect_project(Path.cwd(), Path.home()).project_root else None
+
+
 def known_project(s: ServiceContainer, named: str | Path | None = None) -> str:
     """The id of the project that folder, or the current one, is in."""
     folder = project_folder(s, named)

@@ -12,7 +12,7 @@ from pathlib import Path
 
 import typer
 
-from rinari.cli.deps import is_json, services, with_error_handling
+from rinari.cli.deps import is_json, services, with_error_handling, working_project
 from rinari.cli.output import emit_json, success_envelope
 from rinari.shared.errors import InvalidUsageError, RinariError
 from rinari.skills.manifest import SkillError
@@ -20,12 +20,6 @@ from rinari.skills.manifest import SkillError
 app = typer.Typer(
     help="Manage skills (SKILL.md catalog + session activation).", no_args_is_help=True
 )
-
-
-def _project() -> Path | None:
-    from rinari.projects.detector import detect_project
-
-    return detect_project(Path.cwd(), Path.home()).project_root
 
 
 def _target_session(s, ref: str | None):
@@ -54,7 +48,7 @@ def skills_list(
 ) -> None:
     """List available skills (project overrides user, user overrides packaged)."""
     with services(ctx) as s:
-        rows = s.skills.summaries(_project(), session=_last_session(s))
+        rows = s.skills.summaries(working_project(s), session=_last_session(s))
         if is_json(ctx):
             emit_json(success_envelope("skills.list", {"skills": rows}))
             return
@@ -77,7 +71,7 @@ def skills_list(
 def skills_search_cmd(ctx: typer.Context, query: str = typer.Argument(...)) -> None:
     """Search skills by name, description, or trigger text."""
     with services(ctx) as s:
-        rows = s.skills.search(query, _project())
+        rows = s.skills.search(query, working_project(s))
         if is_json(ctx):
             emit_json(success_envelope("skills.search", {"query": query, "skills": rows}))
             return
@@ -94,7 +88,7 @@ def skills_show_cmd(ctx: typer.Context, name: str = typer.Argument(...)) -> None
     """Show one skill's full manifest and procedure (lazy load)."""
     with services(ctx) as s:
         try:
-            m = s.skills.show(name, _project())
+            m = s.skills.show(name, working_project(s))
         except SkillError as exc:
             _fail(exc)
         if is_json(ctx):
@@ -139,7 +133,7 @@ def skills_activate_cmd(
     with services(ctx) as s:
         try:
             target = _target_session(s, session)
-            m = s.skills.activate(name, target.id, _project())
+            m = s.skills.activate(name, target.id, working_project(s))
         except SkillError as exc:
             _fail(exc)
         if is_json(ctx):
@@ -164,7 +158,7 @@ def skills_deactivate_cmd(
     with services(ctx) as s:
         try:
             target = _target_session(s, session)
-            removed = s.skills.deactivate(name, target.id, _project())
+            removed = s.skills.deactivate(name, target.id, working_project(s))
         except SkillError as exc:
             _fail(exc)
         if is_json(ctx):
@@ -315,7 +309,7 @@ def skills_disable_cmd(ctx: typer.Context, name: str = typer.Argument(...)) -> N
 def _toggle(ctx: typer.Context, name: str, enabled: bool) -> None:
     with services(ctx) as s:
         try:
-            entry = s.skills.set_enabled(name, enabled, _project())
+            entry = s.skills.set_enabled(name, enabled, working_project(s))
         except SkillError as exc:
             _fail(exc)
         if is_json(ctx):
@@ -409,7 +403,7 @@ def skills_validate_cmd(
 ) -> None:
     """Static validation: schema + required tools exist (no execution)."""
     with services(ctx) as s:
-        report = s.skills.validate(name, _project())
+        report = s.skills.validate(name, working_project(s))
         ok = all(entry["ok"] for entry in report)
         if is_json(ctx):
             emit_json(success_envelope("skills.validate", {"ok": ok, "report": report}))
@@ -433,7 +427,7 @@ def skills_validate_cmd(
 def skills_test_cmd(ctx: typer.Context, name: str = typer.Argument(...)) -> None:
     """Dry-run one skill: parse + validate (deterministic; no model, no tools)."""
     with services(ctx) as s:
-        data = s.skills.test(name, _project())
+        data = s.skills.test(name, working_project(s))
         if is_json(ctx):
             emit_json(success_envelope("skills.test", data))
         elif data["ok"]:
@@ -470,7 +464,7 @@ def skills_path_cmd(ctx: typer.Context, name: str = typer.Argument(...)) -> None
     """Print the resolved SKILL.md path (project > user > packaged)."""
     with services(ctx) as s:
         try:
-            m = s.skills.get(name, _project())
+            m = s.skills.get(name, working_project(s))
         except SkillError as exc:
             _fail(exc)
         if is_json(ctx):

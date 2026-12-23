@@ -3374,7 +3374,10 @@ mcp login
 mcp logout
 ```
 
-Project-local MCP definitions require project trust.
+Project-local MCP definitions require project trust. `mcp add --scope project` ties the
+server to the project of the folder it is run in (registered, or with `.git`), and that project
+alone is offered it. One saved by an older version without its folder is offered nowhere;
+`mcp list` and `mcp show` say so, and adding it again from the folder (or removing it) fixes it.
 
 Transports: `stdio` (a command) and `http` (Streamable HTTP; MCP 2025-06-18,
 following the server down to 2025-03-26 or 2024-11-05):

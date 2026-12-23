@@ -12,8 +12,9 @@ from typing import Any
 
 import typer
 
-from rinari.cli.deps import is_json, services, with_error_handling
+from rinari.cli.deps import is_json, project_folder, services, with_error_handling, working_project
 from rinari.cli.output import emit_json, success_envelope
+from rinari.mcp.service import unbound, unbound_message
 from rinari.shared.errors import (
     AuthenticationRequiredError,
     CancelledError,
@@ -22,12 +23,6 @@ from rinari.shared.errors import (
 )
 
 app = typer.Typer(help="Manage MCP servers (stdio and remote HTTP).", no_args_is_help=True)
-
-
-def _project() -> Path | None:
-    from rinari.projects.detector import detect_project
-
-    return detect_project(Path.cwd(), Path.home()).project_root
 
 
 def _safe_row(services_ctx, row: dict) -> dict:
@@ -63,6 +58,9 @@ def mcp_list(ctx: typer.Context) -> None:
                 f"{row['name']:<18} {row['scope']:<8} {row['transport']:<8} "
                 f"{'yes' if row['enabled'] else 'no':<8} {target}"
             )
+        for row in rows:
+            if unbound(row):
+                typer.echo(f"warning: {unbound_message(row['name'])}")
 
 
 @app.command("add")
@@ -188,13 +186,10 @@ def mcp_add(
                 auth["client_metadata_url"] = client_metadata_url
     elif bearer or bearer_env or header or secret_header or use_oauth:
         raise InvalidUsageError("--bearer/--header/--secret-header/--oauth apply to --url servers")
-    project = _project() if scope == "project" else None
     with services(ctx) as s:
-        if (
-            scope == "project"
-            and project is not None
-            and s.trust.status(project).state != "trusted"
-        ):
+        # The server is this folder's project's: saved without it, it is nobody's.
+        project = project_folder(s) if scope == "project" else None
+        if project is not None and s.trust.status(project).state != "trusted":
             typer.echo(f"warning: {project} is not trusted; the server will stay inert")
         try:
             row = s.mcp.add(
@@ -206,6 +201,7 @@ def mcp_add(
                 auth=auth,
                 headers=headers or None,
                 timeout_s=timeout,
+                project_root=project,
             )
         except ValueError as exc:
             raise InvalidUsageError(str(exc)) from exc
@@ -296,6 +292,8 @@ def mcp_show(ctx: typer.Context, name: str = typer.Argument(...)) -> None:
             typer.echo(f"env:       {e['name']}={source}")
         for warning in view["warnings"]:
             typer.echo(f"warning:   {warning}")
+        if unbound(row):
+            typer.echo(f"warning:   {unbound_message(row['name'])}")
 
 
 def _show_oauth(s, row: dict, auth: dict) -> None:
@@ -421,7 +419,7 @@ def mcp_logout(ctx: typer.Context, name: str = typer.Argument(...)) -> None:
 def mcp_connect(ctx: typer.Context, name: str = typer.Argument(...)) -> None:
     """Connect to the server (initialize handshake) and report serverInfo."""
     with services(ctx) as s:
-        data = s.mcp.connect(name, _project())
+        data = s.mcp.connect(name, working_project(s))
         if is_json(ctx):
             emit_json(success_envelope("mcp.connect", data))
             return
@@ -446,7 +444,7 @@ def mcp_disconnect(ctx: typer.Context, name: str = typer.Argument(...)) -> None:
 def mcp_tools(ctx: typer.Context, name: str = typer.Argument(...)) -> None:
     """List the tools the server exposes (connected, normalized)."""
     with services(ctx) as s:
-        rows = s.mcp.tools(name, _project())
+        rows = s.mcp.tools(name, working_project(s))
         if is_json(ctx):
             emit_json(
                 success_envelope(
@@ -475,7 +473,7 @@ def mcp_tools(ctx: typer.Context, name: str = typer.Argument(...)) -> None:
 def mcp_resources(ctx: typer.Context, name: str = typer.Argument(...)) -> None:
     """List resources the server exposes."""
     with services(ctx) as s:
-        client = s.mcp.client(name, _project())
+        client = s.mcp.client(name, working_project(s))
         rows = client.list_resources()
         if is_json(ctx):
             emit_json(success_envelope("mcp.resources", {"name": name, "resources": rows}))
@@ -489,7 +487,7 @@ def mcp_resources(ctx: typer.Context, name: str = typer.Argument(...)) -> None:
 def mcp_prompts(ctx: typer.Context, name: str = typer.Argument(...)) -> None:
     """List prompts the server exposes."""
     with services(ctx) as s:
-        client = s.mcp.client(name, _project())
+        client = s.mcp.client(name, working_project(s))
         rows = client.list_prompts()
         if is_json(ctx):
             emit_json(success_envelope("mcp.prompts", {"name": name, "prompts": rows}))
@@ -503,7 +501,7 @@ def mcp_prompts(ctx: typer.Context, name: str = typer.Argument(...)) -> None:
 def mcp_test(ctx: typer.Context, name: str = typer.Argument(...)) -> None:
     """Connect and count tools (health check)."""
     with services(ctx) as s:
-        data = s.mcp.test(name, _project())
+        data = s.mcp.test(name, working_project(s))
         if is_json(ctx):
             emit_json(success_envelope("mcp.test", data))
         elif data.get("ok"):

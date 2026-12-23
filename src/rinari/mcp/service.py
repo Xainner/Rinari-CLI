@@ -111,6 +111,23 @@ STATUS_CONNECTED = "connected"
 STATUS_REAUTH = "reauth_required"
 STATUS_ERROR = "error"
 STATUS_DISABLED = "disabled"
+# A project server saved without its folder: whose it is cannot be told.
+UNBOUND_CODE = "MCP_PROJECT_UNKNOWN"
+UNBOUND_HINT = "project_unknown"
+
+
+def unbound(row: Mapping[str, Any]) -> bool:
+    return row.get("scope") == "project" and not row.get("project_root")
+
+
+def unbound_message(name: str) -> str:
+    return (
+        f"server {name} was saved without its project's folder, so it is offered nowhere. "
+        f"Add it again from that folder (`rinari mcp add {name} --scope project ...`), "
+        f"or remove it (`rinari mcp remove {name} --scope project`)."
+    )
+
+
 STATUSES = (
     STATUS_IDLE,
     STATUS_CONNECTING,
@@ -547,10 +564,10 @@ class McpService:
     def _visible(self, scope: str | None, project: Path | None, root: str = "") -> bool:
         if scope != "project":
             return True
-        if project is None:
+        if project is None or not root:
             return False
         key = canonical_root(project)
-        if root and key != root:
+        if key != root:
             return False
         trusted = self._trust_seen.get(key)
         if trusted is None:  # no entry point checked it: here, and not kept
@@ -773,6 +790,24 @@ class McpService:
                 view = self._state_view(_ServerState(status=STATUS_DISABLED))
                 view["connection"]["changed_at"] = state.changed_at if state else None
                 return view
+            if unbound(row):
+                view = self._state_view(_ServerState(status=STATUS_ERROR))
+                view["connection"].update(
+                    code=UNBOUND_CODE,
+                    hint=UNBOUND_HINT,
+                    message=unbound_message(str(row.get("name"))),
+                    changed_at=None,
+                )
+                return view
+            if unbound(row):
+                view = self._state_view(_ServerState(status=STATUS_ERROR))
+                view["connection"].update(
+                    code=UNBOUND_CODE,
+                    hint=UNBOUND_HINT,
+                    message=unbound_message(str(row.get("name"))),
+                    changed_at=None,
+                )
+                return view
             return self._state_view(state if state is not None else _ServerState())
 
     # -- connecting ----------------------------------------------------------
@@ -816,6 +851,8 @@ class McpService:
             raise McpError(
                 "MCP_NOT_CONNECTED", f"server {name} is disabled", hint="server_disabled"
             )
+        if unbound(row):
+            raise McpError("MCP_NOT_CONNECTED", unbound_message(name), hint=UNBOUND_HINT)
         if not self._trusted(row, project):
             raise McpError(
                 "MCP_NOT_CONNECTED",
@@ -1601,6 +1638,9 @@ class McpService:
                     "MCP_NOT_FOUND", f"unknown MCP server: {name}", hint="server_not_registered"
                 ),
             )
+        if unbound(row):
+            refused = McpError("MCP_NOT_CONNECTED", unbound_message(name), hint=UNBOUND_HINT)
+            return _failure(name, row.get("transport"), refused)
         if not self._trusted(row, project):
             return _failure(
                 name,
