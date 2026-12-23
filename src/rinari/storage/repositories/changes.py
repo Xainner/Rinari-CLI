@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable
 from typing import Any
+
+#: Of a turn that did not end: what its tools changed so far.
+OPEN = "open"
 
 
 class TurnChangeRepository:
@@ -11,6 +15,18 @@ class TurnChangeRepository:
         self._db = db
 
     def insert(self, changeset: dict[str, Any], files: list[dict[str, Any]]) -> None:
+        """The changes of a turn, in the place of what was kept of it as it ran."""
+        with self._db.transaction():
+            self._db.execute(
+                "DELETE FROM turn_changed_files WHERE changeset_id = ?", (changeset["id"],)
+            )
+            self.keep(changeset, files)
+
+    def keep(
+        self, changeset: dict[str, Any], files: list[dict[str, Any]], undone: Iterable[str] = ()
+    ) -> None:
+        """Add those files to the changes of a turn, or put each in the place of what was
+        said of it; `undone`: the ones that are again as they were before it."""
         with self._db.transaction():
             self._db.execute(
                 """
@@ -19,6 +35,11 @@ class TurnChangeRepository:
                   completed_at, additions, deletions, undoable,
                   attribution_complete, warnings_json, status
                 ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(id) DO UPDATE SET
+                  roots_json = excluded.roots_json, completed_at = excluded.completed_at,
+                  additions = excluded.additions, deletions = excluded.deletions,
+                  undoable = excluded.undoable, warnings_json = excluded.warnings_json,
+                  attribution_complete = excluded.attribution_complete, status = excluded.status
                 """,
                 (
                     changeset["id"],
@@ -36,10 +57,15 @@ class TurnChangeRepository:
                     changeset["status"],
                 ),
             )
+            for path in undone:
+                self._db.execute(
+                    "DELETE FROM turn_changed_files WHERE changeset_id = ? AND absolute_path = ?",
+                    (changeset["id"], path),
+                )
             for row in files:
                 self._db.execute(
                     """
-                    INSERT INTO turn_changed_files (
+                    INSERT OR REPLACE INTO turn_changed_files (
                       changeset_id, path, absolute_path, previous_path, kind,
                       additions, deletions, before_exists, after_exists,
                       before_hash, after_hash, before_size, after_size, ownership,

@@ -7,9 +7,10 @@ from pathlib import Path
 from typing import Any
 
 from rinari.changes.blobs import ChangeBlobStore
-from rinari.changes.tracker import capture, public_file
+from rinari.changes.tracker import capture, coalesce_renames, public_file, totals
 from rinari.shared.clock import now_iso
 from rinari.shared.errors import InvalidUsageError
+from rinari.storage.repositories.changes import OPEN
 
 
 class TurnChangeService:
@@ -22,11 +23,35 @@ class TurnChangeService:
 
         return TurnChangeTracker(services, record, turn_id, worktree=worktree)
 
-    def get(self, turn_id: str) -> dict[str, Any]:
+    def close_cut(self, turn_id: str, *, in_a_tool: bool) -> dict[str, Any] | None:
+        """The changes of a turn that was cut, as its end would have left them.
+
+        `in_a_tool`: while one ran, and what that one had done nobody saw.
+        """
+        kept = self.ctx.turn_change_repo.get_by_turn(turn_id)
+        if kept is None or kept["status"] != OPEN:
+            return None
+        files = coalesce_renames(kept["files"])
+        complete = kept["attribution_complete"] and not in_a_tool
+        warning = "The turn was cut while a tool ran: what that one changed may be missing."
+        changeset = {
+            **kept,
+            "attribution_complete": complete,
+            "warnings": kept["warnings"] + ([warning] if in_a_tool else []),
+            "status": "active",
+            **totals(files, complete),
+        }
+        self.ctx.turn_change_repo.insert(changeset, files)
+        return self._public({**changeset, "files": files})
+
+    def _of_turn(self, turn_id: str) -> dict[str, Any]:
         row = self.ctx.turn_change_repo.get_by_turn(turn_id)
-        if row is None:
+        if row is None or row["status"] == OPEN:
             raise InvalidUsageError(f"Turn ChangeSet not found: {turn_id}")
-        return self._public(row)
+        return row
+
+    def get(self, turn_id: str) -> dict[str, Any]:
+        return self._public(self._of_turn(turn_id))
 
     def review(self, turn_id: str, path: str | None = None) -> dict[str, Any]:
         changeset = self.get(turn_id)
@@ -38,9 +63,7 @@ class TurnChangeService:
         return {"changeset_id": changeset["id"], "turn_id": turn_id, "files": files}
 
     def preview(self, turn_id: str, paths: list[str] | None = None) -> dict[str, Any]:
-        changeset = self.ctx.turn_change_repo.get_by_turn(turn_id)
-        if changeset is None:
-            raise InvalidUsageError(f"Turn ChangeSet not found: {turn_id}")
+        changeset = self._of_turn(turn_id)
         selected = self._selected(changeset["files"], paths)
         operations: list[dict[str, Any]] = []
         conflicts: list[dict[str, Any]] = []
@@ -57,9 +80,7 @@ class TurnChangeService:
     def undo(
         self, turn_id: str, paths: list[str] | None = None, *, apply_safe_only: bool = False
     ) -> dict[str, Any]:
-        changeset = self.ctx.turn_change_repo.get_by_turn(turn_id)
-        if changeset is None:
-            raise InvalidUsageError(f"Turn ChangeSet not found: {turn_id}")
+        changeset = self._of_turn(turn_id)
         preview = self.preview(turn_id, paths)
         if preview["conflicts"] and not apply_safe_only:
             return self._audit(

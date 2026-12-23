@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from rinari.application.provider_service import AddProviderInput
 from rinari.application.services import build_services
+from rinari.engine_protocol import orphans
 from rinari.engine_protocol.server import EngineServer
 from rinari.policy.engine import PermissionProfile
-from rinari.storage.records import SessionRecord
+from rinari.shared.errors import InvalidUsageError
+from rinari.storage.records import SessionEventRecord, SessionRecord
 
 
 @pytest.fixture
@@ -172,6 +175,128 @@ def test_shell_rename_is_one_change_and_can_be_reversed(changes_runtime) -> None
     assert result["status"] == "undone"
     assert source.read_text(encoding="utf-8") == "same content\n"
     assert not target.exists()
+
+
+def _cut(services, record, turn_id: str, *more: str) -> list[tuple[str, dict]]:
+    """The Engine went down in that turn; what the next one says of it."""
+    for kind in ("turn.started", *more):
+        payload = {"turn_id": turn_id, "tool_call_id": "c1", "tool": "shell.exec"}
+        event = SessionEventRecord(
+            id=services.ctx.ids.new("evt"),
+            session_id=record.id,
+            seq=0,
+            type=kind,
+            payload=payload,
+            created_at="2026-01-01T00:00:00Z",
+            turn_id=turn_id,
+        )
+        services.ctx.event_repo.insert(event)
+    said: list[tuple[str, dict]] = []
+    closed = orphans.reconcile(
+        services, is_live=lambda _: False, emit=lambda name, payload: said.append((name, payload))
+    )
+    assert closed == [turn_id]
+    return said
+
+
+def test_what_a_turn_had_changed_is_there_after_a_cut(changes_runtime) -> None:
+    services, record, context, workspace = changes_runtime
+    kept, made, again = (workspace / name for name in ("kept.txt", "made.txt", "again.txt"))
+    kept.write_text("one\n", encoding="utf-8")
+    again.write_text("same\n", encoding="utf-8")
+    tracker = services.changes.begin(services, record, "turn_cut")
+
+    def leaves(tool, path, text, **arguments) -> None:
+        seen = tracker.before_tool(tool, arguments or {"path": str(path)}, context)
+        path.write_text(text, encoding="utf-8")
+        tracker.after_tool(seen)
+
+    leaves("fs.write", kept, "two\n")
+    leaves("shell.exec", made, "new\n", command="touch made.txt")
+    leaves("fs.write", again, "other\n")
+    leaves("fs.write", again, "same\n")
+    # While it runs there is no list of it to review, or to undo.
+    for ask in (services.changes.get, services.changes.undo):
+        with pytest.raises(InvalidUsageError, match="not found"):
+            ask("turn_cut")
+
+    changed, failed = _cut(services, record, "turn_cut")
+    assert (changed[0], failed[0]) == ("turn.changes.completed", "turn.failed")
+    assert (changed[1]["additions"], changed[1]["deletions"]) == (2, 1)
+    assert not changed[1]["warnings"] or "cut" not in changed[1]["warnings"][-1]
+    files = {row["absolute_path"]: row for row in services.changes.review("turn_cut")["files"]}
+    assert {path: row["kind"] for path, row in files.items()} == {
+        str(kept): "modified",
+        str(made): "created",
+    }
+    assert "+two" in files[str(kept)]["diff"] and "+new" in files[str(made)]["diff"]
+    assert services.changes.undo("turn_cut")["status"] == "undone"
+    assert kept.read_text(encoding="utf-8") == "one\n" and not made.exists()
+
+
+def test_a_cut_while_a_tool_ran_says_that_something_may_be_missing(changes_runtime) -> None:
+    services, record, context, workspace = changes_runtime
+    tracker = services.changes.begin(services, record, "turn_cut")
+    seen = tracker.before_tool("fs.write", {"path": "a.txt"}, context)
+    (workspace / "a.txt").write_text("a", encoding="utf-8")
+    tracker.after_tool(seen)
+    cancelled, changed, _ = _cut(services, record, "turn_cut", "tool.requested")
+    assert (cancelled[0], changed[0]) == ("tool.cancelled", "turn.changes.completed")
+    assert changed[1]["attribution_complete"] is False and changed[1]["undoable"] is False
+    assert "may be missing" in changed[1]["warnings"][-1]
+    # One that changed nothing has nothing to say.
+    assert [name for name, _ in _cut(services, record, "turn_idle")] == ["turn.failed"]
+
+
+def test_a_file_that_is_not_compared_says_no_numbers(changes_runtime, monkeypatch) -> None:
+    services, record, context, workspace = changes_runtime
+    data, large, small = (workspace / name for name in ("data.json", "large.txt", "small.txt"))
+    lines = [f'  "key_{n % 300}": true,' for n in range(30_000)]
+    data.write_text("\n".join(lines), encoding="utf-8")
+    monkeypatch.setattr("rinari.changes.tracker.MAX_SNAPSHOT_BYTES", 2 * data.stat().st_size)
+    large.write_text("x\n" * data.stat().st_size, encoding="utf-8")
+    small.write_text("one\n", encoding="utf-8")
+    tracker = services.changes.begin(services, record, "turn_data")
+    seen = tracker.before_tool("shell.exec", {"command": "touch data.json"}, context)
+    here_and_there = [f"{line} " if n % 100 == 0 else line for n, line in enumerate(lines)]
+    data.write_text("\n".join(here_and_there), encoding="utf-8")
+    large.write_text("y\n", encoding="utf-8")
+    small.write_text("two\n", encoding="utf-8")
+    tracker.after_tool(seen)
+
+    changeset = tracker.finalize()
+    assert changeset is not None
+    said = {row["path"]: (row["additions"], row["deletions"]) for row in changeset["files"]}
+    assert {Path(path).name: counts for path, counts in said.items()} == {
+        "data.json": (None, None),
+        "large.txt": (None, None),
+        "small.txt": (1, 1),
+    }
+    assert (changeset["additions"], changeset["deletions"]) == (1, 1)
+    undone = services.changes.undo("turn_data", apply_safe_only=True)
+    assert {Path(path).name for path in undone["applied"]} == {"data.json", "small.txt"}
+    assert data.read_text(encoding="utf-8") == "\n".join(lines)
+
+
+def test_a_turn_that_ends_has_one_list(changes_runtime) -> None:
+    services, record, context, workspace = changes_runtime
+    before, after = workspace / "before.txt", workspace / "after.txt"
+    before.write_text("same\n", encoding="utf-8")
+    tracker = services.changes.begin(services, record, "turn_moved")
+    seen = tracker.before_tool("shell.exec", {"command": "mv before.txt after.txt"}, context)
+    before.rename(after)
+    tracker.after_tool(seen)
+    [running] = services.ctx.turn_change_repo.list_by_session(record.id)
+    assert (running["status"], len(running["files"])) == ("open", 2)
+    changeset = tracker.finalize()
+    assert changeset is not None
+    [ended] = services.ctx.turn_change_repo.list_by_session(record.id)
+    assert (ended["id"], ended["status"]) == (running["id"], "active")
+    assert (
+        [row["kind"] for row in ended["files"]]
+        == ["renamed"]
+        == [row["kind"] for row in changeset["files"]]
+    )
 
 
 def test_protocol_reads_changes_and_timeline_keeps_it_nonterminal(changes_runtime) -> None:

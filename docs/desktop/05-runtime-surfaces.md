@@ -90,7 +90,11 @@ surface: writes stay engine-side.
    `error.code = "ENGINE_EXITED"`, `retryable: true` and
    `details.reason = "engine_exited"`, and closes its open activities
    with the usual events (`tool.cancelled`, `model.failed`,
-   `agent.failed`, `vision.failed`). Idempotent; a turn live in this
+   `agent.failed`, `vision.failed`). Before it, `turn.changes.completed`
+   with the files that its tools had changed, which are stored as each
+   tool leaves them. An Engine that closes in order ends its turns
+   itself, with `turn.cancelled` and `reason` `engine_exited`; without
+   `reason`, somebody stopped the turn. Idempotent; a turn live in this
    engine, or in a session whose turn lock another process holds, is
    never touched (`engine_protocol/orphans.py`).
 3. **Busy truth**: while the engine owns an active turn for a session,

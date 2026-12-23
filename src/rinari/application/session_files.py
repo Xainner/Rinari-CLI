@@ -336,9 +336,9 @@ class SessionFiles:
         root = (self._home / "change-blobs").resolve()
         for start in range(0, len(digests), 500):
             batch = digests[start : start + 500]
-            # Under the write lock: a turn that ends now either has its changes in
+            # Under the write lock: a tool that ends now either has its changes in
             # before this looks, or finds after it that its copy is gone and makes
-            # it again (`TurnChangeTracker.finalize`).
+            # it again (`TurnChangeTracker.after_tool`).
             with self._ctx.db.transaction() as db:
                 rows = db.query(
                     "SELECT DISTINCT before_blob_ref AS copy FROM turn_changed_files "

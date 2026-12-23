@@ -123,11 +123,12 @@ def _closing_payload(event_name: str, last: dict[str, Any]) -> dict[str, Any]:
     return {**{k: last[k] for k in keep if k in last}, "error": MESSAGE}
 
 
-def _close_turn(ctx: Any, sid: str, turn_id: str) -> list[tuple[str, dict[str, Any]]]:
+def _close_turn(services: Any, sid: str, turn_id: str) -> list[tuple[str, dict[str, Any]]]:
+    ctx = services.ctx
     rows = [
         row
-        for row in ctx.event_repo.list(sid)
-        if row.turn_id == turn_id and not row.type.startswith("usage.")
+        for row in ctx.event_repo.list(sid, turn_id=turn_id)
+        if not row.type.startswith("usage.")
     ]
     if any(row.type in TERMINAL_TURN_EVENTS for row in rows):
         return []
@@ -144,10 +145,10 @@ def _close_turn(ctx: Any, sid: str, turn_id: str) -> list[tuple[str, dict[str, A
             "details": {"reason": REASON, "recoverable": True, "reconciled": True},
         }
     }
-    writes = [
-        *((name, _closing_payload(name, last)) for name, last in _open_activities(rows)),
-        ("turn.failed", failed),
-    ]
+    writes = [(name, _closing_payload(name, last)) for name, last in _open_activities(rows)]
+    in_a_tool = any(name == "tool.cancelled" for name, _ in writes)
+    changes = services.changes.close_cut(turn_id, in_a_tool=in_a_tool)
+    writes += [*([("turn.changes.completed", changes)] if changes else []), ("turn.failed", failed)]
     records = []
     for offset, (name, body) in enumerate(writes):
         payload = {
@@ -201,7 +202,7 @@ def reconcile(
         # BEGIN IMMEDIATE takes the write lock across processes: the re-check
         # and the writes are atomic, so a repeated call writes nothing.
         with ctx.db.transaction():
-            records = _close_turn(ctx, sid, turn_id)
+            records = _close_turn(services, sid, turn_id)
         if not records:
             continue
         reconciled.append(turn_id)

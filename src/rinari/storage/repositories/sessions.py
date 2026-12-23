@@ -456,8 +456,9 @@ class SessionEventRepository:
         after_seq: int | None = None,
         limit: int | None = None,
         types: Sequence[str] | None = None,
+        turn_id: str | None = None,
     ) -> list[SessionEventRecord]:
-        """Eventos de una sesión, opcionalmente sólo de ciertos tipos.
+        """Eventos de una sesión, opcionalmente sólo de ciertos tipos o de un turno.
 
         `types` existe para las proyecciones: cargar el historial entero para
         quedarse con seis tipos de evento hace que el coste crezca con toda la
@@ -473,7 +474,11 @@ class SessionEventRepository:
             marcas = ", ".join("?" for _ in types)
             sql += f" AND type IN ({marcas})"
             params.extend(types)
-        sql += " ORDER BY seq ASC"
+        if turn_id is not None:
+            sql += " AND turn_id = ?"
+            params.append(turn_id)
+        # `+`: the turn's events are looked for by their turn, not in the order of all.
+        sql += " ORDER BY +seq ASC" if turn_id is not None else " ORDER BY seq ASC"
         if limit is not None:
             sql += " LIMIT ?"
             params.append(limit)
@@ -486,6 +491,19 @@ class SessionEventRepository:
             (session_id, kind),
         )
         return int(row["n"]) if row else 0
+
+    def first_of(self, session_id: str, turn_id: str) -> SessionEventRecord | None:
+        """The first event of a turn; one of an old Engine names it only in what it says."""
+        said = "turn_id IS NULL AND json_extract(payload_json, '$.turn_id') = ?"
+        for named in ("turn_id = ?", said):
+            row = self._db.query_one(
+                f"SELECT * FROM session_events WHERE session_id = ? AND {named} "
+                "ORDER BY +seq LIMIT 1",
+                (session_id, turn_id),
+            )
+            if row is not None:
+                return _event_to_record(row)
+        return None
 
     def stored(self, session_id: str, turn_id: str, types: Sequence[str]) -> list[Any]:
         """The rows, as they are, of the events of those types that name the turn."""

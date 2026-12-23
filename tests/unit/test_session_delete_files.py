@@ -284,22 +284,24 @@ def test_a_copy_that_two_conversations_need_stays_until_the_last(
     assert not copy.exists()
 
 
-def test_a_turn_that_ends_during_the_deletion_keeps_its_copy(
+def test_a_turn_that_writes_during_the_deletion_keeps_its_copy(
     services, server, tmp_path, monkeypatch
 ) -> None:
-    """Both had the same copy, and the deletion looked before this turn's change was in."""
+    """Both had the same copy, and the deletion looked before this turn's change was in.
+
+    What a tool changes is in as soon as it ends (`TurnChangeTracker.after_tool`)."""
     (gone, _), (other, _) = _chat(server), _chat(server)
     copy = _change(services, gone, tmp_path / "one.md", "the same words")
     repo = services.ctx.turn_change_repo
-    real = repo.insert
+    real = repo.keep
 
-    def after_the_deletion(changeset, files):
-        monkeypatch.setattr(repo, "insert", real)
+    def after_the_deletion(changeset, files, undone):
+        monkeypatch.setattr(repo, "keep", real)
         services.sessions.delete(gone)
         assert not copy.exists()
-        real(changeset, files)
+        real(changeset, files, undone)
 
-    monkeypatch.setattr(repo, "insert", after_the_deletion)
+    monkeypatch.setattr(repo, "keep", after_the_deletion)
     _change(services, other, tmp_path / "two.md", "the same words")
 
     assert copy.read_text(encoding="utf-8") == "the same words"
