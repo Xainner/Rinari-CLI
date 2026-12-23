@@ -1082,8 +1082,9 @@ and after external content a send to an internet host still asks.
 A turn started with a command keeps it on the owner message:
 `origin = {kind: "user", command, command_kind: "command" | "skill"}`, so a
 client shows a chip instead of the raw `/name`. `capability.search` also
-returns matching skills (`skills[]`) and tells the model to activate the first
-one; skill validation checks required tools against every built-in tool
+returns matching skills (`skills[]`), scored with the tools, and tells the model
+to activate the first one when it answers the request better than any tool that
+matches; skill validation checks required tools against every built-in tool
 (`rinari.*`, `skills.*`…), not only the native ones, and skips MCP/plugin tools.
 Steering (`turn_steering_v1`):
 `session.turn.steer {session_id, message}` puts a message into the running

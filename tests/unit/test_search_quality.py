@@ -821,12 +821,12 @@ HALVES = {"tune": TASKS[::2], "held": TASKS[1::2]}
 # something that cannot run suggested, the mean bytes of an answer, and how many
 # more calls it takes on average before the right one can be used.
 REACHED = {
-    ("tune", "en"): (0.54, 1.00, 7, 7_300, 0.00),
-    ("tune", "es"): (0.29, 0.46, 0, 3_600, 0.94),
-    ("tune", "de"): (0.29, 0.43, 2, 3_300, 0.97),
-    ("held", "en"): (0.51, 0.94, 6, 6_800, 0.00),
-    ("held", "es"): (0.34, 0.37, 1, 3_700, 1.03),
-    ("held", "de"): (0.34, 0.49, 0, 3_400, 0.97),
+    ("tune", "en"): (0.91, 0.97, 1, 7_200, 0.03),
+    ("tune", "es"): (0.40, 0.54, 1, 4_200, 0.71),
+    ("tune", "de"): (0.34, 0.46, 1, 3_500, 0.91),
+    ("held", "en"): (0.80, 0.94, 2, 7_000, 0.06),
+    ("held", "es"): (0.46, 0.60, 3, 4_100, 0.66),
+    ("held", "de"): (0.31, 0.51, 2, 3_700, 0.91),
 }
 # The same for the exact name of a tool, over every registered one.
 EXACT_BYTES = 5_700

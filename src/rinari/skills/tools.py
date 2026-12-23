@@ -13,6 +13,7 @@ import contextlib
 from dataclasses import dataclass
 from pathlib import Path
 
+from rinari.search_score import IN_ENGLISH
 from rinari.skills.manifest import SkillError
 from rinari.skills.service import quotes_owner
 
@@ -138,7 +139,10 @@ def skill_tools(host: SkillToolHost):
         pins = getattr(ctx, "skill_pins", None)
         active = service.active_names(_sid(ctx)) if pins is None else frozenset(pins)
         rows = [{**row, "active": row["name"] in active} for row in rows]
-        return ToolResult(ok=True, data={"skills": rows}, origin="skills")
+        data: dict[str, object] = {"skills": rows}
+        if query and not rows:
+            data["note"] = f"No skill matched. {IN_ENGLISH}"
+        return ToolResult(ok=True, data=data, origin="skills")
 
     def show(arguments, ctx):
         name = str((arguments or {}).get("name") or "")

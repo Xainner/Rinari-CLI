@@ -1,0 +1,174 @@
+"""One score for the three searches: tools, skills and `skills.list` (plan 0.4.6)."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+
+from rinari.application.services import build_services
+from rinari.capability_search import capability_search_tool, search_capabilities
+from rinari.openapi.spec import Operation, SpecDocument
+from rinari.openapi.tools import spec_tool_definitions
+from rinari.search_score import Candidate, rank
+from rinari.skills.tools import SkillToolHost, skill_tools
+from rinari.tools.definition import ToolDefinition
+from rinari.tools.registry import ToolRegistry
+
+
+def _tool(name: str, description: str = "", **manifest) -> ToolDefinition:
+    return ToolDefinition(
+        name=name, description=description, input_schema={"type": "object"}, manifest=manifest
+    )
+
+
+def _registry(*tools: ToolDefinition) -> ToolRegistry:
+    registry = ToolRegistry()
+    registry.register_all(list(tools))
+    return registry
+
+
+def _names(registry: ToolRegistry, query: str) -> list[str]:
+    return [row["name"] for row in search_capabilities(registry, query)]
+
+
+def _search(registry: ToolRegistry, query: str, skills=(), **arguments) -> dict:
+    tool = capability_search_tool(registry, skills=lambda: list(skills))
+    return tool.handler({"query": query, **arguments}, SimpleNamespace(exposure=None)).data
+
+
+@pytest.fixture
+def services(app_ctx, tmp_path):
+    return build_services(app_ctx, user_home=tmp_path)
+
+
+@pytest.mark.parametrize("query", ["fill in a pdf form", "Presentación", "review the changes"])
+def test_the_three_searches_order_the_skills_the_same(services, query) -> None:
+    by_service = [row["name"] for row in services.skills.search(query)]
+    listed = next(
+        tool for tool in skill_tools(SkillToolHost(services.skills)) if tool.name == "skills.list"
+    )
+    by_tool = listed.handler({"query": query}, SimpleNamespace(session_id="s")).data["skills"]
+    by_search = _search(ToolRegistry(), query, services.skills.summaries())["skills"]
+    assert by_service and [row["name"] for row in by_tool] == by_service
+    assert [row["name"] for row in by_search] == by_service[: len(by_search)]
+
+
+def test_the_skills_are_found_by_whole_words(services) -> None:
+    """It counted pieces: «to» was in every description, inside «tool» too."""
+    assert services.skills.search("oo") == []
+    folded = [row["name"] for row in services.skills.search("PRESENTATION")]
+    assert folded and folded == [r["name"] for r in services.skills.search("presentátion")]
+
+
+def test_a_common_word_is_told_by_how_many_carry_it_in_any_language() -> None:
+    """No list of words: here every description opens with one nobody ever listed."""
+    names = ["amo", "belu", "cirta", "dovi", "ezzo", "fami"]
+    found = rank(
+        "zul cirta",
+        [Candidate(name, f"x.{name}", (), f"Zul {name} zul nerta.") for name in names],
+    )
+    assert found.matches[0].key == "cirta"
+    assert found.common == {"zul"}
+    # Alone it is still what was asked for.
+    assert len(rank("zul", [Candidate("one", "x.one", (), "Zul one.")]).matches) == 1
+
+
+def test_what_a_tool_or_a_skill_declares_weighs_more_than_its_description() -> None:
+    operation = {"method": "get", "path": "/x", "description": "Get the state of one."}
+    operations = (
+        Operation(operation_id="readOne", tags=("shipments",), **operation),
+        Operation(operation_id="readTwo", tags=("returns",), **operation),
+    )
+    spec = SpecDocument("https://example.com", "Shop", {}, (), operations)
+    talks = _tool("notes.write", "Write a note about shipments, returns and the like.")
+    registry = _registry(talks, *spec_tool_definitions("shop", spec))
+    assert _names(registry, "shipments")[0] == "api.shop.readOne"
+    assert _names(registry, "returns")[0] == "api.shop.readTwo"
+    skills = [
+        {"name": "one", "description": "Talks about invoices.", "triggers": []},
+        {"name": "two", "description": "Something else.", "triggers": ["invoices"]},
+    ]
+    assert [row["name"] for row in _search(registry, "invoices", skills)["skills"]] == [
+        "two",
+        "one",
+    ]
+
+
+def test_a_trigger_of_several_words_counts_when_all_of_it_is_said() -> None:
+    skills = [
+        {"name": "deck", "description": "Slides.", "triggers": ["write a summary"]},
+        {"name": "brief", "description": "Make a summary of a text.", "triggers": []},
+    ]
+    said = _search(ToolRegistry(), "write a short summary", skills)["skills"]
+    assert said[0]["name"] == "deck"
+    # One word of it is no more than a word of a text.
+    assert _search(ToolRegistry(), "summary", skills)["skills"][0]["name"] == "brief"
+
+
+def test_a_name_finds_its_tool_in_any_spelling() -> None:
+    order = _tool(
+        "mcp.Back_Office.get_order",
+        "Get one.",
+        source="mcp",
+        server="Back Office",
+        raw_name="get_order",
+    )
+    more = _tool(
+        "mcp.Back_Office.get_order_lines",
+        "Get one order with get_order and then its lines.",
+        source="mcp",
+        server="Back Office",
+        raw_name="get_order_lines",
+    )
+    registry = _registry(
+        more, order, _tool("browser.open", "Open."), _tool("browser.click", "Click.")
+    )
+    for written in (
+        "mcp.Back_Office.get_order",
+        "mcp_back_office_get_order",
+        "`mcp.Back_Office.get_order`",
+        "get_order",
+        "get_order of the back office lines",
+    ):
+        assert _names(registry, written)[0] == "mcp.Back_Office.get_order", written
+    assert _names(registry, "+browser.open +browser.click")[:2] == ["browser.open", "browser.click"]
+
+
+def test_a_skill_goes_first_only_when_it_answers_better_than_the_tools() -> None:
+    """A word in common put a skill before the tool that does it in half of the
+    English requests of the labelled set."""
+    registry = _registry(
+        _tool("text.compare", "Compare two text files and show what changed."),
+        _tool("text.count", "Count the words of a text."),
+    )
+    skills = [{"name": "letters", "description": "Write a letter from a text.", "triggers": []}]
+    tool_first = _search(registry, "compare two text files", skills)
+    assert "Best match: text.compare." in tool_first["guidance"]
+    assert "A skill covers this" not in tool_first["guidance"]
+    assert [row["name"] for row in tool_first["skills"]] == ["letters"]
+    skill_first = _search(registry, "write a letter", skills)
+    assert skill_first["guidance"].startswith("A skill covers this: activate 'letters'")
+
+
+def test_a_request_in_another_language_is_told_to_search_in_english(services) -> None:
+    registry = _registry(
+        _tool("web.download", "Download a file from a URL."), _tool("web.open", "Open a page.")
+    )
+    nothing = _search(registry, "enviar correo")
+    assert nothing["results"] == [] and nothing["matched"] is False
+    assert "search again in English" in nothing["guidance"]
+    # One shared word is not an answer: what is missing is named.
+    partly = _search(registry, "descargar archivo url")
+    assert partly["results"] and "«descargar», «archivo»" in partly["guidance"]
+    assert "search again in English" in partly["guidance"]
+    assert "Closest match: web.download." in partly["guidance"]
+    # Said only when it is so.
+    assert "English" not in _search(registry, "download a file")["guidance"]
+    listed = next(
+        tool for tool in skill_tools(SkillToolHost(services.skills)) if tool.name == "skills.list"
+    )
+    ctx = SimpleNamespace(session_id="s")
+    data = listed.handler({"query": "zzz kipalor"}, ctx).data
+    assert data["skills"] == [] and "search again in English" in data["note"]
+    assert "note" not in listed.handler({}, ctx).data

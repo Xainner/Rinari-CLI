@@ -85,7 +85,7 @@ FIELDS = {
     "context.pin": "source:s ref:s label:s",
     "context.unpin": "source:s ref:s unpinned:b",
     "context.list_pins": "count:i pins:a",
-    "skills.list": "skills:a",
+    "skills.list": "skills:a note:s?",
     "skills.show": (
         "name:s version:s body:s required_tools:a optional_tools:a references:a? "
         "format:s? folder:s?"

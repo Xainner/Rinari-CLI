@@ -29,6 +29,7 @@ import tempfile
 from pathlib import Path
 
 from rinari.application.context import AppContext
+from rinari.search_score import rank, skill_candidate
 from rinari.shared.clock import now_iso
 from rinari.skills import requirements as skill_requirements
 from rinari.skills.install import (
@@ -222,16 +223,10 @@ class SkillService:
         return out
 
     def search(self, query: str, project: Path | None = None) -> list[dict]:
-        terms = [t for t in query.lower().split() if t]
-        rows = self.summaries(project)
-        scored = []
-        for row in rows:
-            haystack = f"{row['name']} {row['description']} {' '.join(row['triggers'])}".lower()
-            score = sum(haystack.count(t) for t in terms)
-            if score > 0:
-                scored.append((score, row))
-        scored.sort(key=lambda pair: (-pair[0], pair[1]["name"]))
-        return [row for _, row in scored]
+        """The skills that match, best first, scored as `capability.search` does."""
+        rows = {row["name"]: row for row in self.summaries(project)}
+        found = rank(query, [skill_candidate(row) for row in rows.values()])
+        return [rows[match.key] for match in found.matches]
 
     def load(self, name: str, project: Path | None = None) -> str:
         """Lazy full-body load (the payload an activation injects)."""
