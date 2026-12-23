@@ -321,6 +321,7 @@ def test_changed_files_leave_out_writes_that_failed():
         door("w5", "fs.delete", json.dumps({"path": "old.txt"})),
         door("w6", "fs.rename", {"path": "a.txt"}),
         call("w7", "fs.write", {"path": "src/interrupted.py"}),
+        call("w8", "fs.patch", {"files": [{"path": "src/a.py"}, {"path": "src/kept.py"}]}),
     ]
     history = [
         ChatMessage.user("Set up the build"),
@@ -331,10 +332,16 @@ def test_changed_files_leave_out_writes_that_failed():
         tool_message(calls[3], "tool.call", ToolResult(True, data={"path": "build/out"})),
         tool_message(calls[4], "tool.call", ToolResult(True, data={"deleted": "old.txt"})),
         tool_message(calls[5], "tool.call", failed),
+        tool_message(calls[7], "fs.patch", ToolResult(True, data={"files": []})),
     ]
-    # The last call never got a result: the restored history marks it unknown.
+    # One call never got a result: the restored history marks it unknown.
     history = complete_tool_pairs(history)
-    assert extract_from_history(history).changed_files == ("src/kept.py", "build/out", "old.txt")
+    assert extract_from_history(history).changed_files == (
+        "src/kept.py",
+        "build/out",
+        "old.txt",
+        "src/a.py",
+    )
 
 
 # -- 4. a corrected value replaces the old one -------------------------------------

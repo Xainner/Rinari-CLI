@@ -21,6 +21,7 @@ from rinari.cli import agent_runtime
 from rinari.context.resume_view import MAX_CHARS, PAUSE_S, render, resume_view
 from rinari.engine_protocol import orphans
 from rinari.models.types import ModelResponse, ToolCall
+from rinari.policy.engine import PermissionProfile
 from rinari.projects.branch_tracking import BranchTracker
 from rinari.sessions.turn_lock import SessionTurnLock, lock_path
 from tests.unit.test_engine_turns import (  # noqa: F401 - fixtures
@@ -236,6 +237,60 @@ def test_one_that_ended_with_a_call_of_unknown_result_is_told(services, sid) -> 
     assert (view["ended"], view["reasons"]) == ("cancelled", ["unknown_results"])
     assert [row["tool_call_id"] for row in view["unknown"]] == ["c1"]
     assert "Done: nothing has its result stored, to be checked." in render(view)
+
+
+def test_one_that_somebody_stopped_is_not_taken_up_unasked(services, sid) -> None:
+    _cut_off(services, sid, "turn_c", "c1")
+    _event(services, sid, "turn_c", "turn.cancelled")
+    note = render(_view(services, sid))
+    assert note.startswith("The work before this turn was stopped on request: turn_c (")
+    assert "only if the user asks for that above" in note and "to go on with" not in note
+
+
+def test_an_engine_that_closes_leaves_work_that_was_cut(services, sid) -> None:
+    """Nobody stopped it: the app was closed, or its server started again."""
+    asked = {"id": "c1", "name": "fs.read", "arguments": {"path": "a.txt"}}
+    _event(services, sid, "turn_c", "turn.started")
+    _say(services, sid, "turn_c", "user", "look at all of them", origin={"kind": "user"})
+    _say(services, sid, "turn_c", "assistant", "", tool_calls=[asked])
+    _say(services, sid, "turn_c", "tool", '{"ok": true}', tool_call_id="c1", name="fs.read")
+    _event(services, sid, "turn_c", "turn.cancelled", reason="engine_exited")
+    view = _view(services, sid)
+    assert (view["ended"], view["reasons"], view["unknown"]) == ("cut", ["cut"], [])
+    assert "turn_c was cut before it ended" in render(view)
+
+
+def test_what_a_command_changed_before_the_cut_is_named(services, sid, work) -> None:
+    record = services.sessions.show(sid)
+    _event(services, sid, "turn_c", "turn.started")
+    _say(services, sid, "turn_c", "user", "format it", origin={"kind": "user"})
+    tracker = services.changes.begin(services, record, "turn_c")
+    context = SimpleNamespace(
+        cwd=work,
+        kind="CHAT",
+        project_root=None,
+        profile=PermissionProfile.FULL_ACCESS,
+        user_home=work.parent,
+        worktree=None,
+        private_roots=(),
+    )
+    seen = tracker.before_tool("shell.exec", {"command": "touch made.txt"}, context)
+    (work / "made.txt").write_text("x", encoding="utf-8")
+    tracker.after_tool(seen)
+    door = {"name": "shell.exec", "arguments": {"argv": ["touch", "made.txt"]}}
+    _call(services, sid, "turn_c", "c1", "tool.call", '{"ok": true}', **door)
+    _call(services, sid, "turn_c", "c2", "tool.call", None, **door)
+    orphans.reconcile(services, is_live=lambda turn: False)
+    (work / "made.txt").write_text("y", encoding="utf-8")
+
+    view = _view(services, sid)
+    changed, ran = view["done"]
+    assert [Path(path).name for path in changed["files"]] == ["made.txt"]
+    # A call is named by the tool that it ran, not by the door it went through.
+    assert [(row["tool"], row["target"]) for row in (ran, *view["unknown"])] == [
+        ("shell.exec", "touch made.txt")
+    ] * 2
+    assert [row["code"] for row in view["changes"]] == ["file_changed"]
 
 
 def test_a_turn_of_the_terminal_that_was_cut_is_told(services, sid) -> None:

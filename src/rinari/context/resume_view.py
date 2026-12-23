@@ -19,6 +19,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from rinari.context.compact_state import as_called, changed_paths
 from rinari.runtime.durable_history import StoredResults
 from rinari.sessions.turn_lock import is_held, lock_path
 from rinari.shared.copies import work_tree
@@ -137,13 +138,14 @@ def _last_turn(ctx, session_id: str, running: str | None) -> tuple[str | None, d
 
 
 def _ended(ctx, session_id: str, turn_id: str, partial: bool = False) -> str:
-    """How a turn ended. `cut`: the process went down in it, or nothing says that it ended,
-    and its answer is not there. `partial`: look also whether an answer was left half way."""
+    """How a turn ended. `cut`: the Engine closed or went down in it, or nothing says that it
+    ended, and its answer is not there. `partial`: look also whether an answer was left half
+    way."""
     ends = ctx.event_repo.stored(session_id, turn_id, ("turn.started", *_ENDS))
     if ends:
-        end = _ENDS.get(ends[-1]["type"])
-        error = (_object(ends[-1]["payload_json"]).get("error") or {}) if end == "failed" else {}
-        details = (error.get("details") or {}) if isinstance(error, dict) else {}
+        end, said = _ENDS.get(ends[-1]["type"]), _object(ends[-1]["payload_json"])
+        error = said.get("error") if end == "failed" else None
+        details = (error.get("details") or {}) if isinstance(error, dict) else said
         if end is not None and details.get("reason") != "engine_exited":
             return end
     last = ctx.message_repo.shape(session_id, turn_id)[-1:]
@@ -231,13 +233,13 @@ def _calls(
             call["end"] = _end(stored.get((call["message_id"], call["tool_call_id"])))
         waiting = {}
         for wire in (row.tool_calls or ()) if row is not None else ():
-            arguments = _object(wire.get("arguments"))
+            tool, arguments = as_called(str(wire.get("name")), _object(wire.get("arguments")))
             call = {
                 "turn_id": turn_id,
                 "message_id": row.id,
                 "tool_call_id": str(wire.get("id")),
-                "tool": str(wire.get("name")),
-                "paths": _written(str(wire.get("name")), arguments),
+                "tool": tool,
+                "paths": changed_paths(tool, arguments) if tool in _WRITES else [],
                 "arguments": arguments,
                 "end": None,
                 "at": None,
@@ -252,14 +254,6 @@ def _end(said: str | None) -> str | None:
     if said is None or envelope.get("outcome") == "unknown":
         return None
     return "failed" if envelope.get("ok") is False else "ok"
-
-
-def _written(tool: str, arguments: dict[str, Any]) -> list[str]:
-    if tool not in _WRITES:
-        return []
-    named = arguments.get("files") if isinstance(arguments.get("files"), list) else [arguments]
-    paths = [row.get("path") for row in named if isinstance(row, dict)]
-    return [path for path in paths if isinstance(path, str) and path]
 
 
 def _named(call: dict[str, Any]) -> dict[str, Any]:
@@ -278,8 +272,8 @@ def _named(call: dict[str, Any]) -> dict[str, Any]:
 def _files_left(
     ctx, record: SessionRecord, turn_id: str, calls: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
-    """The files the conversation changed as each was left, the last ones first. A turn that
-    was cut has no list of its own, only the calls that say they wrote."""
+    """The files the conversation changed as each was left, the last ones first. A turn of the
+    terminal has no list of its own, only the calls that say they wrote."""
     left = ctx.turn_change_repo.left_by(record.id, MAX_FILES * 3)
     if all(row["turn_id"] != turn_id for row in left):
         wrote = [
@@ -442,6 +436,11 @@ def render(view: dict[str, Any]) -> str:
         f"Work was left in the middle before this turn: {what}. This is what is stored of it, "
         "to go on with the same work. What the user asks above wins over it, and it wins over "
         "an older summary."
+        if view["ended"] != "cancelled"
+        # Whoever stopped it did not ask for it to go on.
+        else f"The work before this turn was stopped on request: {turn} ({at} UTC). Go on with "
+        "it only if the user asks for that above. This is what is stored of it, and it wins "
+        "over an older summary."
     ]
     requests = view["requests"]
     room = 700 // max(1, len(requests)) - 45

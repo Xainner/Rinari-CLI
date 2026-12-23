@@ -5528,13 +5528,15 @@ asked, what was done and has its result, the calls whose end is not known, what 
 since, the next step and what to check before repeating anything. It is built from what is
 stored and from the disk, without a model call, and only when:
 
-- the last turn was cut: its process went down, or nothing stored says that it ended (`cut`);
+- the last turn was cut: its Engine closed or went down in it, or nothing stored says that it
+  ended (`cut`);
 - it ended with a call whose result is not known (`unknown_results`);
 - or it is 4 hours old and left work: an open checklist, a pursued goal, or a turn that
   failed or was stopped by a limit (`long_pause`).
 
-A scheduled task's run neither gets it nor counts as the turn that was left. Any other turn
-sends what it sent before.
+A turn that somebody stopped (`ended` `cancelled`) is told as such: its work goes on only if
+the user asks for that. A scheduled task's run neither gets the note nor counts as the turn
+that was left. Any other turn sends what it sent before.
 
 `session.resume_view.get {session_id}` → `{view|null}` reads the same, and writes nothing;
 null when nothing was left or a turn runs now. `view`: `turn_id`, `ended` (`cut`, `failed`,
@@ -6788,7 +6790,7 @@ another PC. Conversations live in one; devices and chats are only windows.
   - The package is a zip with `package.json` (format `rinari.session`, version
     2, with its `key`: the environment, the conversation and its last
     message), `messages.jsonl` and `files/<namespace>/<name>`. Messages keep their
-    origin, attachments and display text. Grants, children, scheduled tasks
+    turns, origin, attachments and display text. Grants, children, scheduled tasks
     and events do not travel.
   - `session.import.check {project?, model?}` (the `project` and `model` of
     the check) creates nothing. It returns:
@@ -6802,8 +6804,9 @@ another PC. Conversations live in one; devices and chats are only windows.
   - `session.import {path, discard?}` makes the conversation and returns
     `{session, created, model, project}`. With `discard: true` the file at
     `path` is the caller's copy and is removed once imported.
-    - It gets new ids for the conversation and its messages, so going back to
-      where it started collides with nothing. The compacted summary covers
+    - It gets new ids for the conversation, its messages and their turns, so
+      going back to where it started collides with nothing, and a branch can
+      start from any of its answers. The compacted summary covers
       the same messages by their new ids. The files are copied under it and
       every `artifact://` naming them is rewritten.
     - A project conversation lands in the project of the same remote, at the

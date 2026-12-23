@@ -33,7 +33,7 @@ from rinari.application.session_service import (
 )
 from rinari.artifacts.voice_notes import has_voice_notes, listen_to_voice_notes
 from rinari.cli.agent_runtime import _persist_event, build_agent_session, run_turn
-from rinari.engine_protocol import errors, reading
+from rinari.engine_protocol import errors, orphans, reading
 from rinari.engine_protocol.channels import BoundChannel
 from rinari.engine_protocol.environments import with_via
 from rinari.engine_protocol.errors import EngineProtocolError
@@ -888,11 +888,8 @@ class TurnManager:
         payload: dict[str, Any],
     ) -> None:
         """Append post-turn lifecycle activity, such as a conservative undo."""
-        rows = self._services.ctx.event_repo.list(session_id)
-        activity_seq = 1 + max(
-            (int(row.activity_seq or 0) for row in rows if row.turn_id == turn_id),
-            default=0,
-        )
+        rows = self._services.ctx.event_repo.list(session_id, turn_id=turn_id)
+        activity_seq = 1 + max((int(row.activity_seq or 0) for row in rows), default=0)
         occurred_at = now_iso(self._services.ctx.clock)
         safe = {
             "session_id": session_id,
@@ -1505,6 +1502,10 @@ class TurnManager:
             "session_id": session_id,
         }
 
+    def _why_cancelled(self, turn: _ActiveTurn) -> dict[str, Any]:
+        """`reason`, when nobody stopped the turn: this Engine was closing."""
+        return {"reason": orphans.REASON} if turn.turn_id in self.cut else {}
+
     def cancel_all_turns(self) -> None:
         with self._lock:
             active = [turn for turn in self._turns.values() if not turn.done.is_set()]
@@ -1771,7 +1772,7 @@ class TurnManager:
             if result.kind == "cancelled":
                 self._cancel_running_activities(turn)
                 finalize_changes()
-                self._activity_cb(turn)("turn.cancelled", {})
+                self._activity_cb(turn)("turn.cancelled", self._why_cancelled(turn))
             elif result.stop_reason is not None:
                 finalize_changes()
                 self._activity_cb(turn)(
@@ -1797,7 +1798,7 @@ class TurnManager:
             self._note_external(turn)
             self._cancel_running_activities(turn)
             finalize_changes()
-            self._activity_cb(turn)("turn.cancelled", {})
+            self._activity_cb(turn)("turn.cancelled", self._why_cancelled(turn))
         except EngineProtocolError as err:
             self._note_external(turn)
             turn.goal_error = (err.code, err.message)

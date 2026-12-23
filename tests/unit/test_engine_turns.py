@@ -747,6 +747,26 @@ def test_second_start_while_running_is_rejected(server, tmp_path, monkeypatch) -
     assert events[-1]["event"] == "turn.completed"
 
 
+def test_an_engine_that_closes_says_that_nobody_stopped_the_turn(
+    server, tmp_path, monkeypatch
+) -> None:
+    session_id = _create_chat(server, tmp_path)
+    gate, abort = threading.Event(), threading.Event()
+    fake = FakeBlockingModel(scripted=[_answer()], gate=gate, abort=abort)
+    monkeypatch.setattr(agent_runtime, "_caller_for", lambda services, rec: fake)
+    started = server.handle_line(
+        _req("t1", "session.turn.start", {"session_id": session_id, "message": "slow"})
+    )
+    assert started is not None and started["ok"] is True
+    deadline = time.time() + 10
+    while not fake.requests and time.time() < deadline:
+        time.sleep(0.02)
+    threading.Timer(0.2, abort.set).start()
+    server._turns.close()
+    [ended] = server._services.ctx.event_repo.list(session_id, types=("turn.cancelled",))
+    assert ended.payload["reason"] == "engine_exited"
+
+
 def test_cancel_reports_requested_then_cancelled(server, tmp_path, monkeypatch) -> None:
     session_id = _create_chat(server, tmp_path)
     gate, abort = threading.Event(), threading.Event()
@@ -781,6 +801,7 @@ def test_cancel_reports_requested_then_cancelled(server, tmp_path, monkeypatch) 
     abort.set()
     assert time.monotonic() - terminal_started < 1
     assert events[-1]["event"] == "turn.cancelled"
+    assert "reason" not in events[-1]["payload"]
 
 
 def test_cancel_without_turn_is_an_error(server) -> None:
