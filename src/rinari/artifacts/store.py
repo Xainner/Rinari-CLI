@@ -18,6 +18,7 @@ import os
 import re
 import shutil
 import sys
+import time
 from dataclasses import dataclass
 from functools import cache
 from hashlib import sha256
@@ -43,6 +44,8 @@ DESCRIBED_IN = ("document_revisions", "document_datasets", "document_jobs")
 _SEGMENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 #: A folder of the store that is a conversation's, or one of its subagents'.
 _CONVERSATION = re.compile(r"ses_\w+(-\w+)*")
+#: How long a folder that no row speaks of may be one that is being made.
+_BEING_MADE_S = 3_600
 
 #: A whole output a tool saved (`ToolRuntime._spill`), as a history names it.
 _OUTPUT = re.compile(r"artifact://([\w-]+)/runtime/([\w-]+(?:\.\w+)*)")
@@ -473,7 +476,8 @@ class ArtifactStore:
 
         Conservative: a subagent's are its session's, and stay while it exists;
         project/permanent retention always survives. A file open in another
-        program stays, with its row, for the next time.
+        program stays, with its row, for the next time. So does a new folder of
+        which nothing says whose it was: a branch gets its files before its row.
         """
         db, root, total = self._ctx.db, self._root(), Removal()
 
@@ -483,9 +487,10 @@ class ArtifactStore:
                 return False
             return self._ctx.session_repo.conversation_of(ref) is None
 
-        stay = set()
+        stay, named = set(), set()
         for row in db.query("SELECT * FROM artifacts"):
             record = _record_from_row(row)
+            named.add(record.session_ref)
             if record.retention == RETENTION_SESSION and gone(record.session_ref):
                 done = remove(self._storage_path(record.storage_path))
                 if not done.left:
@@ -502,6 +507,7 @@ class ArtifactStore:
         stay |= named_outputs(db)
         for table in DESCRIBED_IN:
             for row in db.query(f"SELECT DISTINCT session_id AS ref FROM {table}"):
+                named.add(row["ref"])
                 if gone(row["ref"]):
                     db.execute(f"DELETE FROM {table} WHERE session_id = ?", (row["ref"],))
 
@@ -509,6 +515,9 @@ class ArtifactStore:
             return not is_folder(info) and Path(path).relative_to(root).as_posix() in stay
 
         for folder, info in inside(root):
+            known = session_id is not None or folder.name in named
+            if not known and time.time() - info.st_mtime < _BEING_MADE_S:
+                continue
             if is_folder(info) and _CONVERSATION.fullmatch(folder.name) and gone(folder.name):
                 total.add(remove(folder, keep=stays))
         return total
