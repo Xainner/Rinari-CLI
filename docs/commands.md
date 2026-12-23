@@ -6519,7 +6519,12 @@ another PC. Conversations live in one; devices and chats are only windows.
   announces every conversation, whoever created it (`session_created_v1`).
   `session.list` rows carry `running` and `waiting {approvals, questions}`, and
   the list pages with `cursor` / `next_cursor` and filters with
-  `changed_since` (`session_list_status_v1`).
+  `changed_since` (`session_list_status_v1`). `query` (up to 500 characters,
+  `session_list_query_v1`) keeps the conversations whose title, project or folder has
+  all of its words, in any order and whatever their accents and case, with the same
+  filters and cursor. A folder counts by its own name, not by those above it, and one
+  that the Engine made for a chat does not count; what the messages say is never
+  searched.
 - **Unread** (`session_read_v1`, E5): «no leído» lives in the Engine, so a
   result read in one window is read in all of them. Each conversation has
   `result_seq`, the `seq` of the event that ended its last turn with a result,

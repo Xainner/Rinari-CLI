@@ -1247,7 +1247,15 @@ class EngineServer:
         changed_since = params.get("changed_since")
         if changed_since is not None and (not isinstance(changed_since, str) or not changed_since):
             raise EngineProtocolError(INVALID_PARAMS, "Param 'changed_since' must be a string.")
+        query = params.get("query")
+        if query is not None and (not isinstance(query, str) or len(query) > 500):
+            raise EngineProtocolError(
+                INVALID_PARAMS, "Param 'query' must be a string of up to 500 characters."
+            )
         before = _decode_list_cursor(params.get("cursor"))
+        # Left out by the database: a page of closed ones alone would look like there
+        # is nothing.
+        shows_all = params.get("include_closed", False) or state is not None
         records = self._services.sessions.list(
             kind=kind,
             project_id=project_id,
@@ -1260,13 +1268,10 @@ class EngineServer:
             exclude_lineage=presence.LINEAGE_PRESENCE,
             changed_since=changed_since,
             before=before,
+            exclude_states=() if shows_all else (SESSION_STATE_CLOSED, SESSION_STATE_ARCHIVED),
+            query=query,
         )
-        # The next page starts after the last row read, kept or not.
         next_cursor = _encode_list_cursor(records[-1]) if len(records) == limit else None
-        if not params.get("include_closed", False) and state is None:
-            records = [
-                r for r in records if r.state not in {SESSION_STATE_CLOSED, SESSION_STATE_ARCHIVED}
-            ]
         running = self._turns.running_sessions()
         waiting = self._turns.waiting_counts()
         return {

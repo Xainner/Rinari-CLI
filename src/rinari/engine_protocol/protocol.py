@@ -443,6 +443,9 @@ CAPABILITIES: dict[str, bool] = {
     # session.list: each session's `running` and `waiting` {approvals,
     # questions}, `cursor` / `next_cursor` pages and `changed_since`.
     "session_list_status_v1": True,
+    # session.list {query}: those whose title, project or folder has its words, in any
+    # order, whatever their accents and case; never what their messages say.
+    "session_list_query_v1": True,
     # approval.list {session_id?}: the approvals waiting now with their card;
     # approval.requested carries requested_at / expires_at (an hour, like a
     # question); an answer after one closed gets the decision that won.

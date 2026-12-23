@@ -10,6 +10,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+from rinari.storage.words import folder_name, says
+
 
 class Database:
     """Thin wrapper over sqlite3 with autocommit off for explicit TX control.
@@ -28,6 +30,8 @@ class Database:
         # skip BEGIN IMMEDIATE (which would overlap two transactions).
         self._tx_depth_local = threading.local()
         self._set_pragmas()
+        self._conn.create_function("says", -1, says, deterministic=True)
+        self._conn.create_function("folder_name", 1, folder_name, deterministic=True)
 
     def _set_pragmas(self) -> None:
         with self._lock:

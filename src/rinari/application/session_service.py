@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 import re
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass
 from functools import cached_property
@@ -826,6 +826,8 @@ class SessionService:
         exclude_lineage: str | None = None,
         changed_since: str | None = None,
         before: tuple[str, str] | None = None,
+        exclude_states: Sequence[str] = (),
+        query: str | None = None,
     ) -> list[SessionRecord]:
         records = self._ctx.session_repo.list(
             kind=kind,
@@ -838,6 +840,8 @@ class SessionService:
             exclude_lineage=exclude_lineage,
             changed_since=changed_since,
             before=before,
+            exclude_states=exclude_states,
+            query=query,
         )
         # Older Windows transports decoded UTF-8 titles with the ANSI locale.
         # Repair only the known generated title; never guess at user-authored text.

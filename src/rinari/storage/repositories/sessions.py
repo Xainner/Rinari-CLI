@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from collections.abc import Sequence
 from dataclasses import replace
-from typing import Any
+from typing import Any, NamedTuple
 
 from rinari.shared.git_names import unquoted
 from rinari.storage.db import Database
@@ -13,6 +13,7 @@ from rinari.storage.records import (
     SessionRecord,
     WorktreeBaselineRecord,
 )
+from rinari.storage.words import fold
 
 #: What `update_fields` may write, and how: the columns a turn, a compaction
 #: or a skill changes while the owner may change others (title, mode,
@@ -172,9 +173,12 @@ class SessionRepository:
         exclude_lineage: str | None = None,
         changed_since: str | None = None,
         before: tuple[str, str] | None = None,
+        exclude_states: Sequence[str] = (),
+        query: str | None = None,
     ) -> list[SessionRecord]:
         """Newest activity first. `before` = (last_active_at, id) of the last row of
-        the previous page; `changed_since` keeps what changed after that moment."""
+        the previous page; `changed_since` keeps what changed after that moment;
+        `query`, those whose title, project or folder has all of its words."""
         sql = "SELECT * FROM sessions WHERE 1=1"
         params: list[object] = []
         if changed_since is not None:
@@ -204,6 +208,15 @@ class SessionRepository:
         if state is not None:
             sql += " AND state = ?"
             params.append(state)
+        if exclude_states:
+            sql += f" AND state NOT IN ({', '.join('?' for _ in exclude_states)})"
+            params.extend(exclude_states)
+        if words := fold(query or "").strip():
+            sql += (
+                " AND says(?, title, (SELECT name FROM projects WHERE id = sessions.project_id), "
+                "folder_name(project_root_snapshot), folder_name(current_cwd))"
+            )
+            params.append(words)
         sql += " ORDER BY last_active_at DESC, id DESC"
         if limit is not None:
             sql += " LIMIT ?"
@@ -529,6 +542,14 @@ def _event_to_record(row: dict) -> SessionEventRecord:
     )
 
 
+class MessageOutline(NamedTuple):
+    id: str
+    seq: int
+    role: str
+    turn_id: str | None
+    origin: dict[str, Any] | None
+
+
 class SessionMessageRepository:
     def __init__(self, db: Database) -> None:
         self._db = db
@@ -613,7 +634,7 @@ class SessionMessageRepository:
         )
         return [_message_to_record(r) for r in rows]
 
-    def outline(self, session_id: str) -> list[SessionMessageRecord]:
+    def outline(self, session_id: str) -> list[MessageOutline]:
         """Every message, but only who sent it and in which turn."""
         rows = self._db.query(
             "SELECT id, seq, role, turn_id, CASE WHEN role = 'user' "
@@ -621,18 +642,7 @@ class SessionMessageRepository:
             "FROM session_messages WHERE session_id = ? ORDER BY seq ASC",
             (session_id,),
         )
-        return [
-            SessionMessageRecord(
-                id=row["id"],
-                session_id=session_id,
-                seq=row["seq"],
-                role=row["role"],
-                content=None,
-                turn_id=row["turn_id"],
-                origin={"kind": row["kind"]} if row["kind"] else None,
-            )
-            for row in rows
-        ]
+        return [MessageOutline(*row[:4], {"kind": row[4]} if row[4] else None) for row in rows]
 
     def list_for_turns(
         self, session_id: str, turn_ids: Sequence[str]
