@@ -264,7 +264,9 @@ def _complete(way: tuple[str, ...], arguments: dict) -> bool:
             rows = rows if isinstance(rows, list) else []
             found = any(isinstance(row, dict) and row.get(child) for row in rows)
         else:
-            found = arguments.get(name) not in (None, "", [], False)
+            value = arguments.get(name)
+            # A coordinate of 0 came; an empty text did not.
+            found = value is not None and value is not False and value not in ("", [])
         if not found:
             return False
     return True
