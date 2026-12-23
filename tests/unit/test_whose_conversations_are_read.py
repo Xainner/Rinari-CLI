@@ -20,6 +20,7 @@ from rinari.application.introspection import Introspection
 from rinari.engine_protocol.owner_context import context_note
 from rinari.shared.clock import now_iso
 from rinari.storage.records import SessionEventRecord
+from rinari.tools.native.context import context_pin
 from rinari.tools.native.rinari_state import RinariStateHost, rinari_state_tools
 from tests.unit.test_agency_teams import (  # noqa: F401  (fixtures)
     _agent,
@@ -199,3 +200,22 @@ def test_the_open_chat_of_an_agent_is_not_offered_to_read(server, services, hous
     assert "ask the owner" in note
     of_the_owner = context_note(services, server._turns, presence, {"session_id": house.boat})
     assert "read it with rinari.session" in of_the_owner
+
+
+def test_a_conversation_pins_only_its_artifacts_and_its_mothers(server, services) -> None:
+    chat = lambda: _ok(_call(server, "session.create", {"chat": True}))["session"]["id"]  # noqa: E731
+    mother, other, child = chat(), chat(), chat()
+    services.ctx.session_repo.set_lineage(child, mother, "child", None)
+    branch = services.sessions.fork(mother).session.id
+    helper = agent_session(mother, "agt_001")
+
+    def pins(who: str, whose: str) -> str:
+        ctx = types.SimpleNamespace(context_retrieval=services.retrieval, session_id=who)
+        result = context_pin({"source": "artifact", "ref": f"artifact://{whose}/notes/plan"}, ctx)
+        return "pinned" if result.ok else result.error.code.value
+
+    for who, whose in ((mother, mother), (mother, helper), (helper, mother), (child, mother)):
+        assert pins(who, whose) == "pinned", (who, whose)
+    for who, whose in ((other, mother), (mother, child), (branch, mother), (other, helper)):
+        assert pins(who, whose) == "PERMISSION_DENIED", (who, whose)
+    assert services.retrieval.list_pins(other) == []
