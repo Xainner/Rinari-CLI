@@ -44,7 +44,11 @@ from rinari.shared.errors import (
 )
 from rinari.shared.redaction import Redactor, redact_value
 from rinari.tools.definition import (
+    SIDE_EFFECT_COMMUNICATION,
+    SIDE_EFFECT_FINANCIAL,
     SIDE_EFFECT_NONE,
+    SIDE_EFFECT_REMOTE_DESTRUCTIVE,
+    SIDE_EFFECT_REMOTE_REVERSIBLE,
     ArtifactRef,
     ToolContext,
     ToolDefinition,
@@ -448,6 +452,15 @@ def _naming_ways(tool: ToolDefinition, arguments: dict, result: ToolResult) -> T
 
 
 _ABOUT_ARGUMENTS = (ToolErrorCode.INVALID_ARGUMENT, ToolErrorCode.NOT_FOUND)
+#: What a call with these effects does, it does outside this computer.
+_OUTSIDE_EFFECTS = frozenset(
+    {
+        SIDE_EFFECT_COMMUNICATION,
+        SIDE_EFFECT_FINANCIAL,
+        SIDE_EFFECT_REMOTE_REVERSIBLE,
+        SIDE_EFFECT_REMOTE_DESTRUCTIVE,
+    }
+)
 
 
 class ToolRuntime:
@@ -728,6 +741,22 @@ class ToolRuntime:
         errors = validate_against(tool.input_schema, arguments)
         if errors:
             return self._error(ctx, ToolErrorCode.INVALID_ARGUMENT, "; ".join(errors[:5]))
+        # An example copied as it is reaches a person or another machine. Only
+        # there: `<path>` or `<text>` are real things to look for in a page.
+        if tool.side_effects in _OUTSIDE_EFFECTS:
+            from rinari.tools.door import copied_blanks
+
+            if blanks := copied_blanks(arguments):
+                return self._error(
+                    ctx,
+                    ToolErrorCode.INVALID_ARGUMENT,
+                    "Nothing was done. "
+                    + "; ".join(
+                        f"'{name}' is still the example's blank <{name}>: write the {name} itself"
+                        for name in dict.fromkeys(blanks)
+                    )
+                    + ".",
+                )
 
         try:
             actions = tool.classify_actions(arguments)

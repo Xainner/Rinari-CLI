@@ -203,6 +203,15 @@ def _blank(key: str, kind: str, node: dict[str, Any]) -> str:
     return f"<{key}: {kind}{bound}>"
 
 
+def copied_blanks(value: Any, key: str = "") -> list[str]:
+    """The arguments whose text is their own blank, `<text>` for `text`."""
+    if isinstance(value, dict):
+        return [name for k, item in value.items() for name in copied_blanks(item, k)]
+    if isinstance(value, list):
+        return [name for item in value for name in copied_blanks(item, key)]
+    return [key] if key and value == _blank(key, "string", {}) else []
+
+
 def _value(schema: Any, root: dict[str, Any], key: str, depth: int = 0) -> Any:
     """A literal where the schema allows only one, else a blank of its type."""
     node = _form(schema, root)
