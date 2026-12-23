@@ -3802,8 +3802,17 @@ metrics agents
 metrics cost
 metrics latency
 metrics success
+metrics approvals
 metrics schedules
 ```
+
+`approvals` is how often Rinari asked and how much of it could have been spared,
+in all and by the code of the rule that asked: `requested`; `per_turn` (`average`,
+and `most` in one turn, unknown in the terminal); `repeated`, asked again in the
+same conversation for what allowing it there would have covered; `reused`, a
+permission given before answered; and `late`, answers that came when the approval
+was closed, by reason (`answered`, `timeout`, `turn_cancelled`,
+`permission_changed`, `engine_restarted`). No command, path, address or text.
 
 `schedules` is of the last runs of each scheduled task, by its id: how they ended,
 the delay they really began with, missed times, overlaps, how long they took and

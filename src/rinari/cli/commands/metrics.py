@@ -10,6 +10,7 @@ from datetime import datetime
 import typer
 
 from rinari.cli.deps import is_json, services, with_error_handling
+from rinari.policy.approvals import REUSED
 from rinari.runtime import tool_events
 from rinari.verify.gate import OUTCOME_DONE
 
@@ -153,16 +154,69 @@ def _turn_metrics(events):
 
 
 def _approval_metrics(events):
-    requested = approved = denied = 0
+    """How often the person was asked, and how much of it could have been spared.
+
+    By the code of the rule that asked and in counts only: what was asked is
+    compared here and never leaves.
+    """
+    requested = approved = denied = turns = 0
+    by_turn: dict[str, int] = {}
+    late: dict[str, int] = {}
+    rules: dict[str, dict[str, int]] = {}
+    seen: set[tuple] = set()
+
+    def count(payload: dict, what: str) -> None:
+        # Kept before the rule was: its capability is the code there is.
+        rule = payload.get("rule_id") or payload.get("capability") or "unknown"
+        row = rules.setdefault(rule, {"requested": 0, "repeated": 0, "reused": 0, "late": 0})
+        row[what] += 1
+
     for e in events:
+        payload = e.payload or {}
         # An app's card, or the terminal's question.
         if e.type in ("approval.requested", "PermissionRequest"):
             requested += 1
+            count(payload, "requested")
+            if e.turn_id:
+                by_turn[e.turn_id] = by_turn.get(e.turn_id, 0) + 1
+            # `grant_target` is what allowing it for the conversation covers, so
+            # one yes there would have spared the next of the same.
+            asked = (
+                e.session_id,
+                payload.get("rule_id"),
+                payload.get("capability"),
+                payload.get("grant_target") or payload.get("target"),
+            )
+            if asked in seen:
+                count(payload, "repeated")
+            seen.add(asked)
         elif e.type == "ToolApproved":
             approved += 1
+            # Before `reused` was kept, only its text said so.
+            if payload.get("reused") or payload.get("reason") == REUSED:
+                count(payload, "reused")
         elif e.type == "ApprovalDenied":
             denied += 1
-    return {"requested": requested, "approved": approved, "denied": denied}
+        elif e.type == "ApprovalAnsweredLate":
+            count(payload, "late")
+            reason = payload.get("reason") or "unknown"
+            late[reason] = late.get(reason, 0) + 1
+        elif e.type == "AgentTurnCompleted":
+            turns += 1
+    return {
+        "requested": requested,
+        "approved": approved,
+        "denied": denied,
+        "per_turn": {
+            "average": round(requested / turns, 2) if turns else None,
+            # The terminal does not say in which turn it asked.
+            "most": max(by_turn.values()) if by_turn else None,
+        },
+        "repeated": sum(row["repeated"] for row in rules.values()),
+        "reused": sum(row["reused"] for row in rules.values()),
+        "late": {"total": sum(late.values()), "by_reason": late},
+        "by_rule": dict(sorted(rules.items())),
+    }
 
 
 def _completion_metrics(events):
@@ -408,6 +462,26 @@ def metrics_cost(
         typer.echo("cost:    unknown (no reliable pricing data)")
 
 
+@app.command("approvals")
+@with_error_handling("metrics.approvals")
+def metrics_approvals(
+    ctx: typer.Context,
+    session: str = typer.Option(None, "--session", help="Restrict to one session."),
+) -> None:
+    """How often Rinari asked, per turn and by rule: repeated, reused, answered late."""
+    with services(ctx) as s:
+        data = _approval_metrics(_select(s, session))
+    _emit(ctx, "metrics.approvals", data)
+    if not is_json(ctx):
+        typer.echo(
+            f"approvals: requested={data['requested']}  "
+            f"approved={data['approved']}  denied={data['denied']}"
+        )
+        _print_approval_friction(data)
+        for rule, row in data["by_rule"].items():
+            typer.echo(f"  {rule}: " + "  ".join(f"{key}={n}" for key, n in row.items()))
+
+
 @app.command("schedules")
 @with_error_handling("metrics.schedules")
 def metrics_schedules(ctx: typer.Context) -> None:
@@ -487,6 +561,14 @@ def metrics_success(
         )
 
 
+def _print_approval_friction(data: dict) -> None:
+    turn = {key: "unknown" if value is None else value for key, value in data["per_turn"].items()}
+    typer.echo(
+        f"  per turn avg={turn['average']} most={turn['most']}  repeated={data['repeated']}  "
+        f"reused={data['reused']}  answered late={data['late']['total']}"
+    )
+
+
 def _print_all(data: dict) -> None:
     sess = data["sessions"]
     typer.echo(f"scope: {data['scope']}")
@@ -507,6 +589,7 @@ def _print_all(data: dict) -> None:
         f"approvals: requested={appr['requested']}  "
         f"approved={appr['approved']}  denied={appr['denied']}"
     )
+    _print_approval_friction(appr)
     comp = data["completion"]
     typer.echo(f"completion: {comp['evaluations']} evaluations  outcomes={comp['outcomes']}")
     skills = data["skills"]

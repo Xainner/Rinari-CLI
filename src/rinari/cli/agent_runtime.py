@@ -2381,7 +2381,12 @@ def _build_tools(
         # What `approval.requested` is in an app: `rinari approvals history` and
         # `rinari metrics` read it.
         with contextlib.suppress(Exception):
-            _persist_event(services, record.id, "PermissionRequest", asked)
+            _persist_event(
+                services,
+                record.id,
+                "PermissionRequest",
+                {**asked, "rule_id": getattr(request, "rule_id", None)},
+            )
         from rinari.cli.render import ask_approval  # Only the terminal asks (#91).
 
         return ask_approval(request)

@@ -32,7 +32,7 @@ from rinari.application.session_service import (
     profile_for_session,
 )
 from rinari.artifacts.voice_notes import has_voice_notes, listen_to_voice_notes
-from rinari.cli.agent_runtime import build_agent_session, run_turn
+from rinari.cli.agent_runtime import _persist_event, build_agent_session, run_turn
 from rinari.engine_protocol import errors, reading
 from rinari.engine_protocol.channels import BoundChannel
 from rinari.engine_protocol.environments import with_via
@@ -237,11 +237,6 @@ class _ActiveTurn:
     )
 
 
-def _decided_by(pending: _PendingApproval) -> str:
-    """Who closed an approval that has a decision, for a button pressed after."""
-    return "answered" if pending.withdrawn is None else "permission_changed"
-
-
 @dataclass
 class _PendingApproval:
     approval_id: str
@@ -265,6 +260,22 @@ class _PendingApproval:
     # What «allow for this conversation» binds to (approvals.session_binding)
     # when narrower than the rule; «allow for this task» keeps the same.
     binding: str | None = None
+
+    def ending(self, expired: str | None = None) -> dict[str, Any]:
+        """How it closed, for a button pressed after. `expired`: why, when nobody decided."""
+        decided_by = "answered" if self.withdrawn is None else "permission_changed"
+        return {
+            "status": "expired" if expired else "resolved",
+            # An expired or abandoned approval was answered «no».
+            "decision": "deny" if expired else self.decision or "deny",
+            "reason": expired or decided_by,
+            # The codes a late answer is counted by, not what was asked.
+            "asked": {
+                "session_id": self.session_id,
+                "capability": self.capability,
+                "rule_id": self.rule_id,
+            },
+        }
 
 
 # Events whose text is the owner's, not the model's or a tool's.
@@ -3622,12 +3633,7 @@ class TurnManager:
         finally:
             with self._lock:
                 self._approvals.pop(approval_id, None)
-                self._closed_approvals[approval_id] = {
-                    "status": "expired" if expired else "resolved",
-                    # An expired or abandoned approval was answered «no».
-                    "decision": "deny" if expired else pending.decision or "deny",
-                    "reason": expired or _decided_by(pending),
-                }
+                self._closed_approvals[approval_id] = pending.ending(expired)
                 if len(self._closed_approvals) > 200:
                     self._closed_approvals.pop(next(iter(self._closed_approvals)))
         if pending.decision is None:
@@ -3767,11 +3773,7 @@ class TurnManager:
                         "decision": decision,
                         "applied": True,
                     }
-                closed = {
-                    "status": "resolved",
-                    "decision": pending.decision,
-                    "reason": _decided_by(pending),
-                }
+                closed = pending.ending()
             else:
                 closed = self._closed_approvals.get(approval_id)
         closed = closed or self._approval_on_record(approval_id)
@@ -3779,6 +3781,7 @@ class TurnManager:
             raise EngineProtocolError(
                 errors.APPROVAL_NOT_FOUND, f"Unknown approval: {approval_id}."
             )
+        self._count_late(closed)
         # First answer wins: a later window learns what was decided, and why its
         # button did nothing.
         return {
@@ -3802,11 +3805,34 @@ class TurnManager:
         if not rows:
             return None
         kind, payload = rows[-1]["type"], json.loads(rows[-1]["payload_json"])
+        asked = json.loads(rows[0]["payload_json"])
         if kind == "approval.resolved":
             reason = payload.get("reason") or "answered"
-            return {"status": "resolved", "decision": payload["decision"], "reason": reason}
+            decision = payload["decision"]
+            return {"status": "resolved", "decision": decision, "reason": reason, "asked": asked}
         reason = payload.get("reason") if kind == "approval.expired" else "engine_restarted"
-        return {"status": "expired", "decision": "deny", "reason": reason or "timeout"}
+        return {
+            "status": "expired",
+            "decision": "deny",
+            "reason": reason or "timeout",
+            "asked": asked,
+        }
+
+    def _count_late(self, closed: dict[str, Any]) -> None:
+        """Keep that an answer came late, for `rinari metrics`: its codes, not what
+        was asked. A conversation that is gone counts nothing."""
+        asked = closed["asked"]
+        with self._lock, contextlib.suppress(Exception):
+            _persist_event(
+                self._services,
+                str(asked["session_id"]),
+                "ApprovalAnsweredLate",
+                {
+                    "capability": asked["capability"],
+                    "rule_id": asked.get("rule_id"),
+                    "reason": closed["reason"],
+                },
+            )
 
     # -- the owner's own chat (owner_delivery_v1) ---------------------------------
 

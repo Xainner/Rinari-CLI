@@ -23,7 +23,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from rinari.policy.approvals import ApprovalEngine, ApprovalRequest
+from rinari.policy.approvals import REUSED, ApprovalEngine, ApprovalRequest
 from rinari.policy.engine import (
     CAPABILITY_NETWORK,
     CAPABILITY_SHELL,
@@ -1248,8 +1248,10 @@ class ToolRuntime:
             {
                 "tool": tool.name,
                 "capability": decision.capability,
+                "rule_id": decision.rule_id,
                 "reason": outcome.reason,
                 "scope": outcome.grant.scope.value if outcome.grant else None,
+                **({"reused": True} if outcome.reason == REUSED else {}),
                 **({"expired": True} if outcome.expired else {}),
                 **({"paused": True} if outcome.paused else {}),
             },

@@ -31,6 +31,10 @@ PATH_BOUND = frozenset({"write_outside_root", "shell_external_mutation", "shell_
 _EXACT = "exact|"
 
 
+#: The reason of an outcome nobody was asked for: a permission given before.
+REUSED = "covered by existing grant"
+
+
 class GrantScope(StrEnum):
     ONCE = "once"
     SESSION = "session"
@@ -143,7 +147,7 @@ class ApprovalEngine:
     def check(self, request: ApprovalRequest) -> ApprovalOutcome:
         grant = self._find_grant(request) if request.reusable else None
         if grant is not None:
-            outcome = ApprovalOutcome(granted=True, grant=grant, reason="covered by existing grant")
+            outcome = ApprovalOutcome(granted=True, grant=grant, reason=REUSED)
             self._record(outcome)
             return outcome
         answer = (self._prompt(request) if self._prompt is not None else "n").strip().lower()
