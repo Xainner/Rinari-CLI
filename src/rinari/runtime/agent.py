@@ -2015,12 +2015,12 @@ class AgentLoop:
                     or getattr(turn_state, "default_left_list", False),
                 )
                 # Nothing to wait for when it is out of quota: the fallback goes now (#80).
-                reason = _transient_failure(exc)
-                if reason is not None and not _streams(self._provider) and _router_retried(exc):
-                    # A non-streaming call was already retried by the router.
+                reason, asked = _transient_failure(exc), _wait_asked(exc)
+                if not asked and not _streams(self._provider) and _router_retried(exc):
+                    # A non-streaming call was already retried by the router, which
+                    # waits less than a turn when it is asked to.
                     reason = None
                 once = reason == "TIMEOUT"
-                asked = _wait_asked(exc)
                 delay = asked or _spread(
                     MODEL_RETRY_DELAYS_S[min(allowance.attempt, len(MODEL_RETRY_DELAYS_S)) - 1]
                 )
@@ -2030,9 +2030,9 @@ class AgentLoop:
                     and allowance.fits(delay)
                 )
                 # It was not made, for a wait that another call was told: that is no
-                # model call of the budget, and nothing ends by it without asking.
+                # model call of the budget, and only a short one is waited for.
                 held = bool((getattr(exc, "details", None) or {}).get("held"))
-                if held and not waits and not allowance.insists:
+                if held and not allowance.insists and not (waits and allowance.cost(delay) == 1):
                     allowance.insists = True
                     continue
                 if not waits or not (held or _reserve_retry(budget)):

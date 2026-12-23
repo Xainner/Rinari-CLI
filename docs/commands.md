@@ -2503,7 +2503,8 @@ text the failed attempt streamed. Tools are never
 replayed: the call is retried before any tool runs on its answer. Each retry
 counts as a model call. These settings do not change non-streaming call
 deadlines; non-streaming calls keep the router's own retries (three attempts
-that wait up to a minute in all).
+that wait up to a minute in all), and a turn goes on after them only when the
+provider asked for a wait.
 
 When the provider says how long to wait (`Retry-After`, whatever the status that
 brings it), that wait is taken whole and nothing is asked before. A long one
@@ -2511,15 +2512,17 @@ counts as several of the six, one per minute. One that does not fit in those
 left, or in the time left of the turn, is not started: the turn goes on with the
 fallback model, when there is one and the failure is one it covers, or it ends
 at once. `details.retry_at` of the error says from when the provider may be
-asked again (UTC).
+asked again (UTC). One that makes no sense as a wait (over 31 days, or no number)
+counts as none.
 
 What one call was told holds for the others of the same Engine that use that
-model with that account: they wait for what is left of it instead of asking, which
-is no model call of the budget, and then go one after another, half a second
-apart. Another model, or the same one with another account, key or address, does
-not wait. Nothing ends without asking, though: a limit can be lifted before its
-time. A call for which that wait is too long asks once, and so does
-`rinari models test`, at once. If the provider answers, nobody waits any more.
+model with that account when it is short: up to a minute in a turn, half of it in
+the calls of the background. They wait for what is left of it instead of asking,
+which is no model call of the budget, and then go one after another, half a second
+apart. When more is left they ask, and so does `rinari models test`, at once: a
+limit can be lifted before its time, and nobody waits minutes for what was not
+said to them. Another model, or the same one with another account, key or
+address, does not wait. If the provider answers, nobody waits any more.
 
 All that asks again for one answer draws from one allowance, so that it does not
 multiply: the retries, a renewed sign-in, a request without what the provider

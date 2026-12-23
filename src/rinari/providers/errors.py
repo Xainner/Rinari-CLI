@@ -768,8 +768,9 @@ def invoke_with_retry(
 
     A wait that the provider asks for is respected whole, and counts as the
     several it takes the place of: one that does not fit ends the call instead
-    of asking too soon. `allowance` is that of the whole answer. Once cancelled,
-    nobody waits for the answer and it is not asked for again.
+    of asking too soon. One that another call was told (`held`) is respected only
+    when it is short (see patience.py). `allowance` is that of the whole answer. Once
+    cancelled, nobody waits for the answer and it is not asked for again.
     """
     delay = base_delay_s
     waits = max(1, attempts) - 1
@@ -780,11 +781,11 @@ def invoke_with_retry(
             wait = exc.retry_after if exc.retry_after is not None else delay
             cost = max(1, math.ceil(wait / max_delay_s))
             again = exc.retryable and exc.error_code in RETRYABLE_MODEL_CODES
-            if not again or cost > waits or not (allowance is None or allowance.fits(wait)):
-                if exc.details.get("held") and not allowance.insists:
-                    # Told to another call, and too long to wait for here: it asks.
-                    allowance.insists = True
-                    continue
+            fits = cost <= waits and (allowance is None or allowance.fits(wait))
+            if exc.details.get("held") and not allowance.insists and not (fits and cost == 1):
+                allowance.insists = True
+                continue
+            if not again or not fits:
                 raise
             waits -= cost
             if allowance is not None:

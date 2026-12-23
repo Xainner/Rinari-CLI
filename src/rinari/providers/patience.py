@@ -7,11 +7,12 @@ so that they do not multiply each other. The router counts every request where
 it goes out: when none is left, whoever asks again gets the last failure back.
 
 `HOLDS` is what this process knows of the waits that providers asked for. A call
-that comes meanwhile waits for what is left of it instead of asking, and those
-who waited go one after another instead of all at once. It only makes a call
-wait, never fail: one that cannot wait that long asks (`insists`), since a limit
-can be lifted before its time and only the provider knows. If it answers, the
-wait is over for everybody.
+that comes meanwhile waits for what is left of it when that is short (one wait of
+its own), and those who waited go one after another instead of all at once. For a
+longer one it asks (`insists`): what another call was told may not hold for it, a
+limit can be lifted before its time, and only the provider knows. So it never makes
+a call fail, nor keeps somebody minutes without asking. If it answers, the wait is
+over for everybody.
 """
 
 from __future__ import annotations

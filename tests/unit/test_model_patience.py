@@ -94,10 +94,12 @@ def _ask(services, name: str = "mx-a", provider: str = "main", **request) -> Mod
     return caller.invoke(ModelRequest(model="", messages=messages, **request))
 
 
-def _turn(env, services, name: str = "mx-a", fallback: str | None = None, **more):
+def _turn(
+    env, services, name: str = "mx-a", fallback: str | None = None, through=lambda c: c, **more
+):
     """One turn of the loop over the real router, and what it told."""
     saved = _saved(services)
-    gateway = SessionModelGateway(catalog._caller(services, saved[name]))
+    gateway = SessionModelGateway(through(catalog._caller(services, saved[name])))
     if fallback is not None:
         gateway.fallback_factory = lambda: catalog._caller(services, saved[fallback])
     activity: list = []
@@ -252,10 +254,10 @@ def test_what_one_call_was_told_holds_for_the_others_until_it_is_over(
     assert _ask(services, "mx-b").content == _ask(services, provider="second").content == "OK"
     assert waits == []
     lists.calls.clear()
-    waits.go_by(560)
+    waits.go_by(580)
     # What is left of it is waited for, and a little more than by who was told first.
     assert _ask(services).content == "OK"
-    assert len(waits) == 1 and 40 < waits[0] < 40 + patience.SPREAD_S and len(lists.calls) == 1
+    assert len(waits) == 1 and 20 < waits[0] < 20 + patience.SPREAD_S and len(lists.calls) == 1
 
 
 def test_the_wait_of_another_call_never_ends_one_without_asking(services, lists, waits) -> None:
@@ -276,6 +278,59 @@ def test_the_wait_of_another_call_never_ends_one_without_asking(services, lists,
     waits.go_by(270)
     # The newest word is the one that holds: 30 seconds are left of it, not 330.
     assert _ask(services).content == "OK" and 30 <= waits.pop() < 30 + patience.SPREAD_S
+
+
+def test_a_long_wait_of_another_call_is_asked_about(env, services, lists, waits) -> None:
+    """The title of a conversation was told to wait five minutes, and the next message
+    of its owner waited them before its first request: it fitted in its turn."""
+    lists.says = _wait(300, 429)
+    with pytest.raises(ProviderError):
+        _ask(services)
+    lists.calls.clear()
+    lists.says = _streamed("Done.")
+    turn, activity = _turn(env, services)
+    assert turn().content == "Done."
+    assert waits == [] and len(lists.calls) == 1 and _told(activity, "model.retrying") == []
+
+    # The same for a call with less patience than a turn.
+    lists.says = _wait(100, 429)
+    with pytest.raises(ProviderError):
+        _ask(services)
+    waits.go_by(55)
+    lists.says = _said("OK")
+    assert _ask(services).content == "OK" and waits == []
+
+
+def test_a_wait_told_to_a_call_without_streaming_is_taken_whole(
+    env, services, lists, waits
+) -> None:
+    """The router, which waits less, had already tried: the turn ended after one request."""
+
+    class Whole:
+        """The same model, whose answers come at once."""
+
+        def __init__(self, caller) -> None:
+            self.caller, self.model_id = caller, caller.model_id
+
+        def capabilities(self):
+            return replace(self.caller.capabilities(), streaming=False)
+
+        def invoke(self, request):
+            return self.caller.invoke(request)
+
+    lists.says = Answers(_wait(90, 429), _said("Done."))
+    turn, activity = _turn(env, services, through=Whole)
+    assert turn().content == "Done."
+    assert waits == [90.0] and len(lists.calls) == 2
+    assert [told["wait_source"] for told in _told(activity, "model.retrying")] == ["provider"]
+
+    # Without one, the router's attempts are all there are.
+    lists.calls.clear()
+    lists.says = httpx.Response(503, json={"error": {"message": "busy"}})
+    turn, activity = _turn(env, services, through=Whole)
+    with pytest.raises(ProviderError):
+        turn()
+    assert len(lists.calls) == 3 and _told(activity, "model.retrying") == []
 
 
 def test_once_it_answers_nobody_waits_any_more(env, services, lists, waits) -> None:
@@ -464,6 +519,7 @@ def test_a_wait_that_another_call_was_told_says_so(env, services, lists, waits) 
     lists.says = _wait(100)
     with pytest.raises(ProviderError):
         _ask(services)
+    waits.go_by(50)
     lists.says = _streamed("Done.")
     turn, activity = _turn(env, services)
     turn()
