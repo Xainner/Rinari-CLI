@@ -278,6 +278,32 @@ def test_a_file_that_is_not_compared_says_no_numbers(changes_runtime, monkeypatc
     assert data.read_text(encoding="utf-8") == "\n".join(lines)
 
 
+def test_a_file_put_back_as_it_was_leaves_no_copy(changes_runtime) -> None:
+    """No list names it, so nothing would remove it with its conversation."""
+    services, record, context, workspace = changes_runtime
+    private, other = workspace / "private.txt", workspace / "other.txt"
+    for path in (private, other):
+        path.write_text("private words\n", encoding="utf-8")
+    tracker = services.changes.begin(services, record, "turn_back")
+
+    def written(path, text: str) -> int:
+        seen = tracker.before_tool("fs.write", {"path": str(path)}, context)
+        path.write_text(text, encoding="utf-8")
+        tracker.after_tool(seen)
+        kept = (services.ctx.layout.root / "change-blobs").rglob("*")
+        return sum(copy.is_file() for copy in kept)
+
+    assert written(private, "x\n") == 1 == written(other, "y\n")
+    # The other file is still another, and its copy is the same one.
+    assert written(private, "private words\n") == 1
+    assert written(other, "private words\n") == 0
+    assert written(private, "z\n") == 1
+    changeset = tracker.finalize()
+    assert [row["absolute_path"] for row in changeset["files"]] == [str(private)]
+    services.changes.undo("turn_back")
+    assert private.read_text(encoding="utf-8") == "private words\n"
+
+
 def test_a_turn_that_ends_has_one_list(changes_runtime) -> None:
     services, record, context, workspace = changes_runtime
     before, after = workspace / "before.txt", workspace / "after.txt"

@@ -188,6 +188,9 @@ class TurnChangeTracker:
         undone = [key for key, row in files.items() if row is None]
         self.services.ctx.turn_change_repo.keep(self._changeset([], OPEN), rows, undone=undone)
         self._make_copies_again(rows)
+        # A file that is again as it was has no row: nothing would say whose its copy is.
+        if copies := {self.before[key].sha256 for key in undone} & self.snapshots.keys():
+            self.services.changes.blobs.drop_unnamed(self.services.ctx.db, sorted(copies))
 
     def live_files(self) -> list[dict[str, Any]]:
         """What this turn has changed so far, before `finalize()` records it.
