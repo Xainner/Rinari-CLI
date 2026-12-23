@@ -3666,7 +3666,7 @@
     },
     "permissionMachine": {
       "type": "object",
-      "description": "The computer that acts: `id` and `name` of the environment whose Engine runs the tool. `id` null: another machine that a command reaches from there (ssh), by the name the command gives it.",
+      "description": "The computer that acts: `id` and `name` of the environment whose Engine runs the call, also when what it runs connects to other machines (`approvalOperation.reaches`).",
       "required": [
         "id",
         "name"
@@ -3723,7 +3723,7 @@
               "type": "null"
             }
           ],
-          "description": "null: no single computer can be said (rule shell_remote covers any machine its commands reach), or this one's identity could not be read."
+          "description": "The environment that runs what the grant allows (of rule shell_remote too, whose commands reach other machines). null: its identity could not be read."
         },
         "lasts": {
           "type": "string",
@@ -3880,7 +3880,7 @@
         },
         "resource": {
           "type": "object",
-          "description": "What it touches. `kind` says what `values` are: paths, command (run in `folder`), host (`address` and `method` of the request), page (its address; empty when the browser could not say which one; `title`, the `element` as the call names it, the `script` it would run, the local `files` it would upload), app (`control`: what it presses or writes in; empty when the app is not known), tool (a connector's), service (what it creates and its cost) or unknown.",
+          "description": "What it touches. `kind` says what `values` are: paths, command (run in `folder`; none for the tool that runs it wholly on another machine), host (`address` and `method` of the request), page (its address; empty when the browser could not say which one; `title`, the `element` as the call names it, the `script` it would run, the local `files` it would upload), app (`control`: what it presses or writes in; empty when the app is not known), tool (a connector's), service (what it creates and its cost) or unknown.",
           "required": [
             "kind",
             "values"
@@ -3946,7 +3946,14 @@
               "type": "null"
             }
           ],
-          "description": "null: this computer's identity could not be read."
+          "description": "The environment that runs the call. null: its identity could not be read."
+        },
+        "reaches": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The other machines the command connects to, by the name it gives them (`?`: one that cannot be read). Absent when it connects to none."
         },
         "durations": {
           "type": "array",

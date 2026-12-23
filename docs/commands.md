@@ -887,8 +887,8 @@ has now.
 What a conversation was allowed («in this conversation») can be seen and taken
 back (`session_grants_v1`): `session.grants.list {ref}` returns, for each one,
 its `capability` and `rule_id`, what it `covers` (`kind` any, next, paths,
-command, app, host, tool or exact, with its `values`), the `machine` it acts on
-(null for `shell_remote`, which covers any machine its commands reach), when it
+command, app, host, tool or exact, with its `values`), the `machine` that runs it
+(this environment, also for `shell_remote`, whose commands reach others), when it
 was granted, its `source` (`owner`, `parent`: a copy of what the
 conversation that opened this one had, `schedule`: approved with the task, or
 `unknown` for some from before) and `children`: whether a conversation opened
@@ -6554,8 +6554,10 @@ another PC. Conversations live in one; devices and chats are only windows.
     `element`, the `script` it would run and the `files` it would upload; `app`
     with the `control` it presses or writes in; `tool` of a connector; `service`;
     `unknown`.
-  - `machine {id, name}`: the environment that acts. `id: null` is another
-    machine a command reaches from there (`ssh host ...`).
+  - `machine {id, name}`: the environment that runs the call, always.
+  - `reaches`: the other machines a command connects to (`ssh host ...`, a copy
+    to or from one), by the name it gives them (`?`: one that cannot be read).
+    Absent when there is none. `ssh.run` has no `folder`.
   - `durations`: one for each answer offered, with how long it `lasts` (`once`,
     `conversation`, `project`, `tool_setting`), what it `covers` (the same as in
     `session.grants.list`: it is read from what the grant will be matched by) and

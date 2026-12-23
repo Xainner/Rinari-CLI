@@ -609,13 +609,14 @@ CAPABILITIES: dict[str, bool] = {
     # compaction that found the chosen summary model deleted and took it out.
     "compaction_model_missing_v1": True,
     # What a conversation was allowed («in this conversation»): session.grants.list
-    # {ref} (what each grant covers, on which machine, where it came from and which
+    # {ref} (what each grant covers, the machine that runs it, where it came from and which
     # conversations got a copy) and session.grants.revoke {ref, id | all: true}. It
     # holds before the next tool call, also in a running turn and in the copies, and
     # session.grants.changed {session_id, change: "revoked", ids} tells each of them.
     "session_grants_v1": True,
     # approval.requested and the cards of approval.list carry `operation`, read from
-    # the call that waits: action, resource, machine (the computer that acts) and
+    # the call that waits: action, resource, machine (the environment that runs the
+    # call), reaches (the other machines a command connects to, only then) and
     # durations (what each answer allows, for how long, and whether the conversations
     # opened from this one get it). The text fields stay as they were.
     "approval_operation_v1": True,

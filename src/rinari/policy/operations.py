@@ -18,7 +18,7 @@ from rinari.policy.approvals import (
     lasting_target,
     session_binding,
 )
-from rinari.policy.engine import remote_actions
+from rinari.policy.engine import REMOTE_SCRIPT, remote_actions
 
 
 def reaches_children(capability: str) -> bool:
@@ -72,12 +72,14 @@ def describe(
     page: Callable[[], dict[str, Any] | None] = lambda: None,
 ) -> dict[str, Any]:
     """What `request` asks for: the action, what it touches, the computer that
-    acts and what each answer allows. Read from the call that will run (its
+    acts, the other machines a command connects to (`reaches`, absent when it
+    connects to none) and what each answer allows. Read from the call that will run (its
     classified `action` and `arguments`), never from what the model says of it.
 
-    `machine` is None when it is the computer of this Engine: who knows its
-    name fills it in.
+    `machine` is the computer of this Engine, which runs every call, also one
+    that connects to others: who knows its name fills it in.
     """
+    reaches = _reaches(action, request)
     return {
         "action": {
             "tool": tool,
@@ -87,7 +89,8 @@ def describe(
             **_declared(request),
         },
         "resource": _resource(action, request, arguments, folder, files, page),
-        "machine": _remote_machine(action, request),
+        "machine": None,
+        **({"reaches": reaches} if reaches else {}),
         "durations": [_duration(request, choice) for choice in request.choices if choice != "deny"],
     }
 
@@ -106,7 +109,9 @@ def _resource(action, request, arguments, folder, files, page) -> dict[str, Any]
     if capability in ("fs.read", "fs.write", "git.local"):
         return {"kind": "paths", "values": shown}
     if capability == "shell.exec":
-        return {"kind": "command", "values": shown, "folder": folder}
+        # What runs wholly over there (`ssh.run`) has no folder of this computer.
+        here = {} if getattr(action, "shell", None) == REMOTE_SCRIPT else {"folder": folder}
+        return {"kind": "command", "values": shown, **here}
     if capability == "network.outbound":
         address, method = str(action.target or ""), arguments.get("method")
         return {
@@ -142,17 +147,13 @@ def _resource(action, request, arguments, folder, files, page) -> dict[str, Any]
     return {"kind": "unknown", "values": shown}
 
 
-def _remote_machine(action: Any, request: ApprovalRequest) -> dict[str, Any] | None:
-    """The machine a command runs on when it is reached from here (`ssh host ...`):
-    not one of the environments that Rinari lives in, so it has no id."""
+def _reaches(action: Any, request: ApprovalRequest) -> list[str]:
+    """The other machines a command connects to (`ssh host ...`, a copy to or
+    from one), by the name it gives them; `?` for one it does not let read."""
     if request.capability != "shell.exec":
-        return None
-    hosts = [
-        each.host
-        for each in remote_actions(action.command or "", getattr(action, "shell", None))
-        if each.kind == "exec"
-    ]
-    return {"id": None, "name": ", ".join(dict.fromkeys(hosts))} if hosts else None
+        return []
+    found = remote_actions(action.command or "", getattr(action, "shell", None))
+    return list(dict.fromkeys(each.host for each in found))
 
 
 def _duration(request: ApprovalRequest, choice: str) -> dict[str, Any]:

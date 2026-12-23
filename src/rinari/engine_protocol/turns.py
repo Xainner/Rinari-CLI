@@ -3485,7 +3485,7 @@ class TurnManager:
         except Exception:  # the card still says what it says without it
             logger.exception("an approval could not say its operation")
             return {}
-        if operation["machine"] is None and self.here is not None:
+        if self.here is not None:
             operation["machine"] = self.here()
         return {"operation": redact_value(operation)}
 

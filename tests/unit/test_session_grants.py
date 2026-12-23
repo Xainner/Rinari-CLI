@@ -228,7 +228,7 @@ def test_the_list_says_what_where_since_when_and_from_whom(server, tmp_path, mon
     assert copy["granted_at"] == hers["granted_at"]
 
 
-def test_a_grant_for_commands_on_other_machines_does_not_say_it_acts_on_this_one(
+def test_every_grant_acts_on_this_computer_also_one_for_commands_on_others(
     server, tmp_path
 ) -> None:
     sid = chat(server, tmp_path)
@@ -236,10 +236,10 @@ def test_a_grant_for_commands_on_other_machines_does_not_say_it_acts_on_this_one
     for rule in ("shell_remote", "shell_external_mutation"):
         kept.append(_grant(sid, None, capability="shell.exec", rule_id=rule))
     remote, here = grants(server, sid)
-    assert remote["machine"] is None and remote["covers"]["kind"] == "any"
-    assert here["machine"] == {
-        key: ask(server, "environment.get")["environment"][key] for key in ("id", "name")
-    }
+    this = {key: ask(server, "environment.get")["environment"][key] for key in ("id", "name")}
+    # `shell_remote` says by its rule that it reaches others: here is what runs it.
+    assert remote["machine"] == here["machine"] == this
+    assert remote["covers"]["kind"] == "any"
 
 
 def test_all_of_them_go_at_once_and_stay_gone_after_a_restart(server, tmp_path) -> None:

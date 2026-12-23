@@ -13,9 +13,10 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
+from rinari.models.types import ModelResponse, ToolCall
 from rinari.policy.approval_store import ProjectGrantStore
 from rinari.policy.approvals import ApprovalEngine, ApprovalRequest
-from rinari.policy.engine import PermissionProfile, PolicyEngine
+from rinari.policy.engine import REMOTE_SCRIPT, PermissionProfile, PolicyEngine
 from rinari.policy.mcp_tools import McpToolFacts
 from rinari.policy.network import NetworkPolicy
 from rinari.policy.operations import coverage
@@ -213,15 +214,57 @@ def test_a_command_says_the_folder_it_runs_in(tmp_path) -> None:
     assert owner.card(*calls["push"])["resource"]["folder"] == str(owner.ctx.cwd)
 
 
-def test_a_command_that_runs_on_another_machine_says_which(tmp_path) -> None:
-    owner = _Owner(tmp_path)
-    there = owner.card(*_calls(tmp_path)["remote"])
-    assert there["machine"] == {"id": None, "name": "demo"}
-    # Copying files to it runs here.
-    copies = owner.card("shell.exec", {"command": "scp notes.txt demo:/srv/"})
-    assert copies["machine"] is None and copies["resource"]["values"] == [
-        "scp notes.txt demo:/srv/"
-    ]
+def _over_there() -> ToolDefinition:
+    """What `ssh.run` is judged by: its script, on the machine it goes to."""
+    return ToolDefinition(
+        name="remote.script",
+        description="",
+        input_schema={"type": "object", "properties": {}},
+        classify=lambda _args: ClassifiedAction(
+            "shell.exec", "ssh demo 'systemctl restart web", shell=REMOTE_SCRIPT
+        ),
+        handler=lambda _args, _ctx: ToolResult(ok=True),
+    )
+
+
+@pytest.mark.parametrize(
+    ("command", "reaches"),
+    [
+        ("ssh demo 'systemctl restart web'", ["demo"]),
+        ("ssh demo uptime && rm -rf build", ["demo"]),
+        ("ssh demo uptime && ssh lan uptime", ["demo", "lan"]),
+        ("scp notes.txt demo:/srv/", ["demo"]),
+    ],
+)
+def test_a_command_says_the_other_machines_it_reaches(tmp_path, command, reaches) -> None:
+    """It runs here all the same: part of it may delete here."""
+    card = _Owner(tmp_path).card("shell.exec", {"command": command})
+    assert card["reaches"] == reaches
+    assert card["machine"] is None  # whoever publishes it names this computer
+    assert card["resource"]["folder"]
+
+
+def test_what_runs_wholly_over_there_has_no_folder_of_this_computer(tmp_path) -> None:
+    card = _Owner(tmp_path, _over_there()).card("remote.script", {})
+    assert card["reaches"] == ["demo"] and "folder" not in card["resource"]
+
+
+def test_a_command_that_stays_here_reaches_nothing(tmp_path) -> None:
+    assert "reaches" not in _Owner(tmp_path).card(*_calls(tmp_path)["command"])
+
+
+def test_the_published_card_names_this_computer_as_the_one_that_acts(
+    server, tmp_path, monkeypatch
+) -> None:
+    sid = chat(server, tmp_path)
+    command = ModelResponse(
+        content="",
+        tool_calls=(ToolCall("c1", "shell.exec", {"command": "ssh demo.example.com uptime"}),),
+    )
+    (card,) = play(server, monkeypatch, sid, Scripted(command), "deny")
+    here = ask(server, "environment.get")["environment"]
+    assert card["operation"]["machine"] == {"id": here["id"], "name": here["name"]}
+    assert card["operation"]["reaches"] == ["demo.example.com"]
 
 
 def test_a_request_says_its_address_and_that_it_sends(tmp_path) -> None:
