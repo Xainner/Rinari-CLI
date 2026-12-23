@@ -144,7 +144,7 @@ def test_a_run_that_got_worse(work, then, code) -> None:
 def test_a_diagnosis_with_a_failure(work, monkeypatch, git, code) -> None:
     from rinari.cli.commands import system
 
-    monkeypatch.setattr(system.shutil, "which", lambda _name: git)
+    monkeypatch.setattr(system.shutil, "which", lambda _name, **_path: git)
     exits, data = _exits("doctor")
     assert (exits, data["failed"]) == (code, code)
 
