@@ -325,7 +325,9 @@ CAPABILITIES: dict[str, bool] = {
     # errand of a run carries production_run_id and flow_step; office notices
     # {kind: flow, state: started | step | done, flow, step?, run_id}); and
     # agency.team.overview {team_id}: members, routines, flows and runs, the
-    # board's counts, recent activity and spend today and over 7 days.
+    # board's counts, recent activity and spend today and over 7 days. A routine's
+    # `last` is its newest run: status, `reason` (string or null, the run's own:
+    # why it ended so, «not delivered: …» too), finished_at, summary, session_id.
     # Since 0.4.6 a run keeps the flow as it was when it started (its name,
     # steps, doers and approvals: editing or re-saving the flow reaches only
     # later runs), and a step saved with no approval is the chief's to approve.

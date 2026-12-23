@@ -145,6 +145,8 @@ class TeamWork:
                     "last": (
                         {
                             "status": last.get("status"),
+                            # «completed» with a reason is a result that reached nobody.
+                            "reason": last.get("reason"),
                             "finished_at": last.get("finished_at"),
                             "summary": (last.get("summary") or "")[:600],
                             "session_id": last.get("session_id"),
