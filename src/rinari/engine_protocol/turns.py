@@ -260,6 +260,11 @@ class _PendingApproval:
     # What «allow for this conversation» binds to (approvals.session_binding)
     # when narrower than the rule; «allow for this task» keeps the same.
     binding: str | None = None
+    # The token of the turn that waits: once it is cancelled, no answer counts.
+    token: Any = None
+    # Why it closed with nobody deciding (timeout, turn_cancelled). Set under
+    # the service's lock, as `decision` is: one of the two, never both.
+    lapsed: str | None = None
 
     def ending(self, expired: str | None = None) -> dict[str, Any]:
         """How it closed, for a button pressed after. `expired`: why, when nobody decided."""
@@ -3524,6 +3529,7 @@ class TurnManager:
             choices=request.choices,
             rule_id=request.rule_id,
             reusable=request.reusable,
+            token=token,
             recheck=getattr(request, "recheck", None),
             binding=(session_binding(request) if request.binding_mode != "exact" else None),
         )
@@ -3584,8 +3590,14 @@ class TurnManager:
         try:
             while not pending.decided.wait(APPROVAL_POLL_S):
                 if token is not None and getattr(token, "cancelled", False):
+                    if not self._lapse(pending, "turn_cancelled"):
+                        break  # answered first: the runtime sees the stop
                     raise CancelledError("Approval abandoned: turn was cancelled.")
                 if time.time() >= deadline:
+                    # Closed before anything is stored: an answer that lands
+                    # from here on reads that it did not count.
+                    if not self._lapse(pending, "timeout"):
+                        break
                     expired = "timeout"
                     # approval_pause_v1: the turn stops there, to go on when
                     # the owner continues.
@@ -3652,6 +3664,15 @@ class TurnManager:
                 )
             )
         return _DECISION_TO_ANSWER[pending.decision]
+
+    def _lapse(self, pending: _PendingApproval, reason: str) -> bool:
+        """Close one that nobody decided. False: an answer got in first, and it
+        is the one that counts."""
+        with self._lock:
+            if pending.decided.is_set():
+                return False
+            pending.lapsed = reason
+            return True
 
     def pending_grant(
         self, session_id: str, capability: str, target: str | None, approval_id: str | None = None
@@ -3731,6 +3752,7 @@ class TurnManager:
                 for item in self._approvals.values()
                 if item.session_id == session_id
                 and item.recheck is not None
+                and item.lapsed is None
                 and not item.decided.is_set()
             ]
         withdrawn: list[str] = []
@@ -3742,7 +3764,7 @@ class TurnManager:
             if not refused:
                 continue
             with self._lock:
-                if item.decided.is_set():
+                if item.decided.is_set() or item.lapsed is not None:
                     continue
                 item.withdrawn = refused
                 item.decision = "deny"
@@ -3765,6 +3787,10 @@ class TurnManager:
                         f"Decision {decision!r} is not available for this approval.",
                     )
                 if not pending.decided.is_set():
+                    # A stop that the waiting turn has not noticed yet.
+                    if getattr(pending.token, "cancelled", False):
+                        pending.lapsed = "turn_cancelled"
+                if not pending.decided.is_set() and pending.lapsed is None:
                     pending.decision = decision
                     pending.decided.set()
                     return {
@@ -3773,7 +3799,7 @@ class TurnManager:
                         "decision": decision,
                         "applied": True,
                     }
-                closed = pending.ending()
+                closed = pending.ending(pending.lapsed)
             else:
                 closed = self._closed_approvals.get(approval_id)
         closed = closed or self._approval_on_record(approval_id)

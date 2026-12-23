@@ -289,3 +289,53 @@ def test_a_button_of_an_engine_that_ended_reads_as_late(
         another.close()
     ask(server, "session.turn.cancel", session_id=sid)
     until(server, sid, *ENDINGS)
+
+
+@pytest.mark.parametrize(("closes", "reason"), [("nobody", "timeout"), ("stop", "turn_cancelled")])
+def test_an_answer_that_lands_while_it_closes_did_not_count(
+    server, tmp_path, monkeypatch, closes, reason
+) -> None:
+    """Never «applied» for a call that does not run."""
+    sid, replies = chat(server, tmp_path), []
+    if closes == "nobody":
+        monkeypatch.setattr(turns_module, "APPROVAL_TIMEOUT_S", 0.3)
+    stored = server.turns._activity_cb
+
+    def answering(turn):
+        inner = stored(turn)
+
+        def emit(name, payload):
+            if name == "approval.expired" and not replies:
+                card = payload["approval_id"]
+                replies.append(
+                    ask(server, "approval.resolve", approval_id=card, decision="allow_once")
+                )
+            return inner(name, payload)
+
+        return emit
+
+    monkeypatch.setattr(server.turns, "_activity_cb", answering)
+    waiting(server, monkeypatch, sid, tmp_path / "a")
+    if closes == "stop":
+        ask(server, "session.turn.cancel", session_id=sid)
+    until(server, sid, *ENDINGS)
+
+    (late,) = replies
+    assert (late["applied"], late["decision"], late["reason"]) == (False, "deny", reason)
+    assert not (tmp_path / "a").exists()
+
+
+def test_an_answer_after_a_stop_the_turn_has_not_seen_did_not_count(
+    server, tmp_path, monkeypatch
+) -> None:
+    sid = chat(server, tmp_path)
+    # The waiting turn looks for a stop only now and then.
+    monkeypatch.setattr(turns_module, "APPROVAL_POLL_S", 1.0)
+    card = waiting(server, monkeypatch, sid, tmp_path / "a")["approval_id"]
+    ask(server, "session.turn.cancel", session_id=sid)
+
+    late = ask(server, "approval.resolve", approval_id=card, decision="allow_once")
+
+    until(server, sid, *ENDINGS)
+    assert (late["applied"], late["reason"]) == (False, "turn_cancelled")
+    assert not (tmp_path / "a").exists()
