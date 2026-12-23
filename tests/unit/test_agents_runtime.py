@@ -1034,6 +1034,9 @@ def test_cli_session_wires_agent_tools_end_to_end(app_ctx, git_repo, monkeypatch
     session = build_agent_session(s, record, interactive=False, user_home=user_home)
     try:
         assert session.orchestrator is not None
+        # Its browser's profiles go in Rinari's home, not under the person's
+        # folder: that is where deleting the conversation looks for them.
+        assert session.context.tool_ctx.browser.profile_dir.is_relative_to(s.ctx.home)
         result = run_turn(session, "fix the util")
         assert result.kind == "answer"
         assert result.content == "done with help"

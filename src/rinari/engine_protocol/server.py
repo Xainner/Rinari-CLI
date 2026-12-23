@@ -986,9 +986,7 @@ class EngineServer:
         # Files of deleted conversations that another program had open then.
         self._services.sessions.files.sweep_in_background()
         # Browser profiles of a process that was killed.
-        threading.Thread(
-            target=profiles.sweep, args=(self._services.ctx.home,), daemon=True
-        ).start()
+        profiles.sweep_in_background(self._services.ctx.home)
         # Copies of artifacts that were opened outside and nobody can show now.
         threading.Thread(target=self._sweep_open_copies, daemon=True).start()
 

@@ -1662,7 +1662,7 @@ def _build_browser_manager(session_id: str, home: Path):
     try:
         from rinari.browser import BrowserManager
 
-        return BrowserManager(session_id=session_id, home_root=home / ".rinari")
+        return BrowserManager(session_id=session_id, home_root=home)
     except Exception:
         return None
 
@@ -1795,7 +1795,7 @@ def build_agent_session(
         project_trusted=_project_trusted(services, root),
         network=NetworkGuard(network_policy),
         credentials=services.credentials,
-        browser=_build_browser_manager(record.id, home),
+        browser=_build_browser_manager(record.id, services.ctx.home),
         mcp=services.mcp,
         exposure=_exposure_for(services, record, root),
         channel_host=channel_host,

@@ -16,6 +16,7 @@ import contextlib
 import os
 import re
 import socket
+import threading
 from pathlib import Path
 
 from rinari.sessions.turn_lock import SessionTurnLock, discard_lock, is_held
@@ -80,6 +81,10 @@ def sweep(home_root: str | Path) -> None:
                 for profile, found in inside(session):
                     if is_folder(found):
                         discard(profile)
+
+
+def sweep_in_background(home_root: str | Path) -> None:
+    threading.Thread(target=sweep, args=(home_root,), daemon=True).start()
 
 
 def _browser_holds(profile: Path) -> bool:

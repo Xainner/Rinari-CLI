@@ -799,15 +799,6 @@ class McpService:
                     changed_at=None,
                 )
                 return view
-            if unbound(row):
-                view = self._state_view(_ServerState(status=STATUS_ERROR))
-                view["connection"].update(
-                    code=UNBOUND_CODE,
-                    hint=UNBOUND_HINT,
-                    message=unbound_message(str(row.get("name"))),
-                    changed_at=None,
-                )
-                return view
             return self._state_view(state if state is not None else _ServerState())
 
     # -- connecting ----------------------------------------------------------

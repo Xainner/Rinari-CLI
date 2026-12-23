@@ -211,6 +211,10 @@ class BrowserManager:
         return session is not None and not session.closed and session.fatal is None
 
     @property
+    def home_root(self) -> Path:
+        return self._home_root
+
+    @property
     def profile_dir(self) -> Path:
         if self._external_profile is not None:
             return self._external_profile
@@ -422,8 +426,9 @@ class BrowserManager:
         port = port or _pick_free_port()
         profile = self.profile_dir
         if self._external_profile is None and self._lease is None:
-            profiles.sweep(self._home_root)
             self._lease = profiles.lease(profile)
+            # Years of launches may have left hundreds: this one does not wait.
+            profiles.sweep_in_background(self._home_root)
         profile.mkdir(parents=True, exist_ok=True)
         argv = [
             cmd,

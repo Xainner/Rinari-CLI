@@ -67,6 +67,14 @@ def _held_by_a_browser(profile: Path):
     return None
 
 
+def _is_gone(path: Path) -> bool:
+    """It is cleaned in the background: nobody waits for it but this."""
+    deadline = time.monotonic() + 10
+    while path.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return not path.exists()
+
+
 def test_closing_the_browser_removes_its_profile(launched) -> None:
     manager = launched()
     profile = manager.profile_dir
@@ -87,8 +95,9 @@ def test_the_next_launch_removes_what_a_killed_process_left(launched, tmp_path) 
     left = _left_behind(tmp_path, "ses_gone", "a" * 32)
     other = launched("ses_other")  # One in use, by a living manager.
     manager = launched()
-    assert not left.parent.exists()
+    assert _is_gone(left.parent)
     assert (other.profile_dir / "Cookies").exists()
+    assert (manager.profile_dir / "Cookies").exists()
     other.close()
     manager.close()
 
@@ -133,10 +142,7 @@ def test_the_engine_removes_them_when_it_starts(tmp_path, monkeypatch) -> None:
     try:
         left = _left_behind(ctx.home, "ses_a", "e" * 32)
         engine.start_background()
-        deadline = time.monotonic() + 10
-        while left.exists() and time.monotonic() < deadline:
-            time.sleep(0.05)
-        assert not left.exists()
+        assert _is_gone(left)
     finally:
         engine.close()
         ctx.close()

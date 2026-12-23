@@ -5,6 +5,7 @@ from pathlib import Path
 from rinari.agents.definition import AgentDefinition
 from rinari.agents.orchestrator import SubagentRunSpec
 from rinari.agents.runtime import SubagentRuntimeConfig, make_subagent_runner
+from rinari.browser import BrowserManager
 from rinari.policy.approvals import ApprovalEngine
 from rinari.policy.engine import PermissionProfile, PolicyEngine
 from rinari.policy.sandbox import FilesystemSandbox, ProcessLimits
@@ -30,6 +31,7 @@ def test_child_spills_large_output_to_portable_isolated_path(tmp_path: Path):
         profile=PermissionProfile.WORKSPACE,
         limits=ProcessLimits(),
         sandbox=FilesystemSandbox(tmp_path, (tmp_path,)),
+        browser=BrowserManager(session_id="ses_parent", home_root=tmp_path / "rinari"),
     )
     policy = PolicyEngine()
     runner = make_subagent_runner(
@@ -64,6 +66,8 @@ def test_child_spills_large_output_to_portable_isolated_path(tmp_path: Path):
             assert target.read_text(encoding="utf-8") == payload
             assert ref.uri == f"artifact://{child.session_id}/runtime/{ref.name}"
             refs.append(ref.uri)
+            # Its browser's profile goes where its mother's does.
+            assert child.browser.profile_dir.is_relative_to(tmp_path / "rinari")
         finally:
             child.browser.close()
     assert refs[0] != refs[1]
