@@ -282,10 +282,7 @@ class StreamableHttpTransport(McpTransport):
             raise TransportError("TRANSPORT_IO", "invalid outgoing frame", sent=False) from exc
         expected = sent.get("id") if isinstance(sent, dict) else None
         method = sent.get("method") if isinstance(sent, dict) else None
-        if cancellation is None:
-            message = self._post_authorized(payload, expected, timeout_s)
-        else:
-            message = self._send_cancellable(payload, expected, timeout_s, cancellation)
+        message = self._send_waiting(payload, expected, timeout_s, cancellation)
         if method == "initialize" and isinstance(message.result, dict):
             version = message.result.get("protocolVersion")
             if isinstance(version, str) and version:
@@ -299,14 +296,16 @@ class StreamableHttpTransport(McpTransport):
                 self._protocol_version = version
         return message
 
-    def _send_cancellable(
+    def _send_waiting(
         self, payload: str, expected: Any, timeout_s: float, cancellation: Any
     ) -> McpMessage:
         """The request on a worker thread; this thread waits for it in slices.
 
         On cancel it stops waiting at once: the response in flight is closed
         from the token's callback (and again here, for a token without
-        callbacks), and whatever the worker gets later is dropped.
+        callbacks), and whatever the worker gets later is dropped. The same
+        when the connection is closed (turned off, reconnected): on Linux and
+        macOS closing the client does not wake a read that waits for an answer.
         """
         inflight = _InFlight()
         outcome: queue.Queue = queue.Queue(maxsize=1)
@@ -330,6 +329,12 @@ class StreamableHttpTransport(McpTransport):
                     if is_cancelled(cancellation):
                         inflight.abort()
                         raise cancelled_error() from None
+                    if self._closed:
+                        inflight.abort()
+                        raise TransportError(
+                            "TRANSPORT_IO",
+                            "the connection was closed before the server answered",
+                        ) from None
                     continue
                 if not ok and inflight.aborted:
                     # The stream failed because the cancel closed it.
