@@ -301,9 +301,17 @@ def model_metadata(provider, model_id):
     return metadata
 
 
+def tools_seen(model) -> dict:
+    """What the last test of a model found of its tools: `result` and `reason`."""
+    return ((getattr(model, "last_test", None) or {}).get("checks") or {}).get("tools") or {}
+
+
 def effective_metadata(provider, model):
+    """What is known of a model: the public catalog, what its provider announces, what
+    a test saw it do and what the owner declared, each one before those it follows."""
     return {
         **model_metadata(provider, model.provider_model_id),
         **(model.settings or {}).get("discovered_capabilities", {}),
+        **({"tool_calls": True} if tools_seen(model).get("result") == "yes" else {}),
         **(model.capabilities or {}),
     }

@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from rinari.providers.adapters.base import ESTIMATED
-from rinari.providers.metadata import effective_metadata
+from rinari.providers.metadata import effective_metadata, tools_seen
 from rinari.shared.errors import ModelNotListedError, ProviderDisabledError
 from rinari.storage.records import ModelRecord, ProviderRecord
 
@@ -210,12 +210,13 @@ def uses(
 
 
 def _calls_tools(model: ModelRecord, facts: dict[str, Any]) -> bool | None:
-    """What a test saw goes before what is announced. That it did not call the
-    one it was offered settles nothing: the server took it."""
-    seen = ((model.last_test or {}).get("checks") or {}).get("tools") or {}
-    if seen.get("result") == "yes":
-        return True
-    return False if seen.get("reason") == "refused" else _flag(facts.get("tool_calls"))
+    """A test whose request was refused for its tools rules it out, unless the owner
+    says that it has them. That it did not call the one it was offered settles
+    nothing: the server took it."""
+    declared = _flag((model.capabilities or {}).get("tool_calls"))
+    if declared is None and tools_seen(model).get("reason") == "refused":
+        return False
+    return _flag(facts.get("tool_calls"))
 
 
 def _flag(value: Any) -> bool | None:

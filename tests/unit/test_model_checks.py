@@ -7,6 +7,7 @@ was never asked for can be checked too.
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 
 import httpx
 import pytest
@@ -400,3 +401,42 @@ def test_what_a_test_saw_of_the_tools_decides_if_it_may_go_on_with_a_turn(
         lists.says = says
         services.models.test("mx-b")
         assert agent_runtime._fallback_caller(services, record).calls_tools is calls
+
+
+@pytest.mark.parametrize("declared", [None, False], ids=["", "its owner says it has none"])
+def test_a_model_that_called_a_tool_in_its_test_gets_them(services, lists, declared) -> None:
+    """Its list says that it has none: it was a fallback and an agent, and was sent none."""
+    from rinari.application.model_selection import FALLBACK, SUBAGENT, uses
+
+    model = services.models.add("main", "mx-a", "mx-a")
+    settings = {**(model.settings or {}), "discovered_capabilities": {"tool_calls": False}}
+    capabilities = None if declared is None else {"tool_calls": declared}
+    services.ctx.model_repo.update(replace(model, settings=settings, capabilities=capabilities))
+
+    def able() -> tuple:
+        saved = catalog._saved(services)["mx-a"]
+        served = uses(services.providers.get("main"), saved)
+        return (
+            catalog._caller(services, saved).capabilities().tool_calls,
+            served[FALLBACK],
+            served[SUBAGENT],
+        )
+
+    assert able() == (False,) * 3
+    lists.says = _calls_the_tool()
+    services.models.test("mx-a")
+    assert able() == (declared is None,) * 3
+
+
+def test_the_word_of_its_owner_goes_before_a_refusal(services, lists) -> None:
+    from rinari.application.model_selection import FALLBACK, uses
+
+    model = services.models.add("main", "mx-a", "mx-a")
+    lists.says = _without_tools(_refused(400, "no tools here"))
+    services.models.test("mx-a")
+    for declared in (None, True):
+        saved = replace(
+            catalog._saved(services)["mx-a"],
+            capabilities=None if declared is None else {"tool_calls": declared},
+        )
+        assert uses(services.providers.get(model.provider_id), saved)[FALLBACK] is bool(declared)
