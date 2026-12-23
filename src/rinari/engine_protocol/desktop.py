@@ -378,11 +378,19 @@ class DesktopWorkspace:
             # Replay historical workspace transitions for paths relative to an
             # old turn. Exact external provenance can still stand on its own.
             root = Path(record.created_cwd)
+            # A turn of the terminal, or one that came from another computer, has no
+            # events that name it: its messages say when it was.
+            said = self.services.ctx.message_repo.list_for_turns(record.id, [turn_id])
+            turn_found = bool(said)
             for row in self.services.ctx.event_repo.list(record.id):
-                if row.type == "SessionPromotedToProject" and row.payload.get("project_root"):
-                    root = Path(row.payload["project_root"])
+                moved_to = None
+                if row.type == "SessionPromotedToProject":
+                    moved_to = row.payload.get("project_root")
                 if row.type == "session.moved":
-                    root = Path(row.payload["cwd"])
+                    moved_to = row.payload["cwd"]
+                if moved_to and said and row.created_at > said[0].created_at:
+                    break
+                root = Path(moved_to or root)
                 if row.type == EVENT_SESSION_FORKED:
                     # The turns that a branch copied have no events in it: this one
                     # says where each of them worked.

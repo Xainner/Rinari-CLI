@@ -13,7 +13,7 @@ from rinari.application.services import build_services
 from rinari.engine_protocol.desktop import PREVIEW_LIMIT, FileWatchRegistry, _fingerprint
 from rinari.engine_protocol.errors import EngineProtocolError
 from rinari.engine_protocol.server import EngineServer
-from rinari.storage.records import SessionRecord
+from rinari.storage.records import SessionEventRecord, SessionMessageRecord, SessionRecord
 
 
 @pytest.fixture
@@ -131,6 +131,48 @@ def test_workspace_file_read_preserves_workspace_behavior(desktop_runtime) -> No
     assert result["ok"] is True
     assert result["result"]["content"] == "inside\n"
     assert result["result"]["provenance"] == "workspace"
+
+
+def test_a_file_opens_from_a_turn_that_left_no_events(desktop_runtime) -> None:
+    """One of the terminal, or that came from another computer: only its messages name it."""
+    services, server, primary, other, workspace, tmp_path = desktop_runtime
+    later = tmp_path / "later"
+    later.mkdir()
+    for folder in (workspace, later):
+        (folder / "notes.txt").write_text(folder.name, encoding="utf-8")
+
+    def say(session_id: str, turn_id: str, at: str) -> None:
+        message = SessionMessageRecord(
+            id=services.ctx.ids.new("msg"),
+            session_id=session_id,
+            seq=0,
+            role="assistant",
+            content="It is in `notes.txt`.",
+            created_at=at,
+            turn_id=turn_id,
+        )
+        services.ctx.message_repo.append_many(session_id, [message])
+
+    say(primary.id, "turn_before", "2026-01-01T00:00:00Z")
+    moved = SessionEventRecord(
+        id=services.ctx.ids.new("evt"),
+        session_id=primary.id,
+        seq=0,
+        type="session.moved",
+        payload={"cwd": str(later)},
+        created_at="2026-01-02T00:00:00Z",
+    )
+    services.ctx.event_repo.insert(moved)
+    say(primary.id, "turn_after", "2026-01-03T00:00:00Z")
+    say(other.id, "turn_of_another", "2026-01-01T00:00:00Z")
+
+    def read(turn_id: str) -> dict:
+        wanted = {"session_id": primary.id, "turn_id": turn_id, "path": "notes.txt"}
+        return _request(server, "workspace.file.read", wanted)
+
+    assert read("turn_before")["result"]["content"] == "workspace"
+    assert read("turn_after")["result"]["content"] == "later"
+    assert "Unknown turn" in read("turn_of_another")["error"]["message"]
 
 
 def test_exact_external_changeset_authorizes_current_sensitive_content(desktop_runtime) -> None:
