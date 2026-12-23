@@ -1112,7 +1112,7 @@ def filesystem_tools() -> list[ToolDefinition]:
         ToolDefinition(
             name="fs.diff",
             always_loaded=False,
-            description="Unified diff between two text files.",
+            description="Compare two text files: their unified diff.",
             input_schema={
                 "type": "object",
                 "properties": {

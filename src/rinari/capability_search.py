@@ -28,10 +28,10 @@ from rinari.search_score import (
     Candidate,
     Match,
     Ranking,
-    alike,
     fold,
     in_english,
     rank,
+    says,
     skill_candidate,
     words,
 )
@@ -664,6 +664,7 @@ def _answer(found: _Found, here: _Here, limit: int) -> _Answer:
     alone = alone and found.ranking.share(best.found) >= _MOST
     missed = found.ranking.misses(best.found) if lead is not None else frozenset()
     alone = alone and not missed
+    missed -= found.ranking.guessed  # Nothing here says those.
     floor = 0.0 if everything else best.score * (_RIVAL if alone else _NEAR)
 
     def shown(item: dict, able: list[dict]) -> bool:
@@ -834,7 +835,7 @@ def capability_search_tool(registry: ToolRegistry, skills=None) -> ToolDefinitio
 
         def asked_for(name: str) -> bool:
             parts = words(name)
-            return any(alike(word, part) for word in said for part in [*parts, "".join(parts)])
+            return any(says(part, word) for word in said for part in [*parts, "".join(parts)])
 
         guidance = " ".join([_guidance(found, answer), *turned_off(registry, asked_for)])
         return ToolResult(

@@ -17,7 +17,7 @@ from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from rinari.search_score import COMMON, MIN_TEXT_CHARS, alike, fold, words
+from rinari.search_score import COMMON, alike, fold, head, is_glue, says, words
 
 # A listing goes on from the last name it gave: `mcp.Shop after:refund`. By name and
 # not by page, so what connects or leaves in between skips nothing.
@@ -174,7 +174,7 @@ def asked_of(query: str, tools: Mapping[str, Any], texts: Mapping[str, str]) -> 
 def _glue(word: str, texts: Collection[str]) -> bool:
     """Whether a word asks for nothing: «the notebook» only names it."""
     say = sum(1 for text in texts if word in _words_of(text))
-    return len(word) < MIN_TEXT_CHARS or say > len(texts) * COMMON
+    return is_glue(word) or say > len(texts) * COMMON
 
 
 @dataclass(frozen=True, slots=True)
@@ -199,15 +199,15 @@ def families(names: Mapping[str, str], most: int) -> tuple[list[Family], list[st
     heads: dict[str, list[str]] = {}
     for name, parts in said.items():
         for index, word in enumerate(parts):
-            if len(word) < MIN_TEXT_CHARS:
+            if is_glue(word):
                 continue
             if word not in carriers:
-                heads.setdefault(word[:MIN_TEXT_CHARS], []).append(word)
+                heads.setdefault(head(word), []).append(word)
             carriers.setdefault(word, set()).add(name)
             place[word] = min(place.get(word, index), index)
     # As the search counts them: «invoice» finds `list_invoices` too.
     whole = {
-        word: set().union(*(carriers[w] for w in heads[word[:MIN_TEXT_CHARS]] if alike(word, w)))
+        word: set().union(*(carriers[w] for w in heads[head(word)] if says(w, word)))
         for word in carriers
     }
     whole = {word: group for word, group in whole.items() if len(group) <= most}
@@ -231,7 +231,7 @@ def most_telling(family: Family, among: Iterable[str]) -> list[str]:
             count[word] = count.get(word, 0) + 1
 
     def rarity(name: str) -> int:
-        besides = [count.get(w, 0) for w in words(name) if not alike(w, family.word)]
+        besides = [count.get(w, 0) for w in words(name) if not says(w, family.word)]
         return min(besides, default=0)
 
     return sorted(family.names, key=lambda name: (rarity(name), name))

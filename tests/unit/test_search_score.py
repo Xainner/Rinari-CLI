@@ -201,6 +201,87 @@ def test_glue_that_nothing_carries_is_not_another_language() -> None:
         assert said.startswith("Best match: schedule.propose") and "English" not in said
 
 
+def test_a_word_read_as_another_is_never_taken_for_said() -> None:
+    """«delegate a task» was answered «Best match: delete_task», with nothing said of
+    how it was read, nor of the other tools about tasks."""
+    registry = _registry(
+        _tool("delete_task", "Delete a task for good."),
+        _tool("list_tasks", "List the tasks."),
+        _tool("assign_task", "Give a task to a person."),
+    )
+    data = _search(registry, "delegate a task")
+    assert "Best match" not in data["guidance"] and "«delegate»" in data["guidance"]
+    assert {row["name"] for row in data["results"]} == set(registry.names())
+    # Nor is a typo, which leads to the right one all the same.
+    data = _search(registry, "delette a task")
+    assert "«delette»" in data["guidance"] and "Closest match: delete_task" in data["guidance"]
+
+
+def test_a_word_is_read_as_another_only_when_nothing_says_it() -> None:
+    remove, shell = "remove_host", "open_shell"
+    registry = _registry(
+        _tool(remove, "Remove a host for good."), _tool(shell, "Open a shell on a remote host.")
+    )
+    data = _search(registry, "remote host")
+    assert "Best match: open_shell" in data["guidance"]
+    found = rank("remote", [Candidate(name, name) for name in (remove, "remote_shell")])
+    assert [match.key for match in found.matches] == ["remote_shell"] and not found.guessed
+
+
+@pytest.mark.parametrize(
+    ("query", "name"),
+    [("company", "list_companies"), ("schedule", "scheduling"), ("read", "reading_list")],
+)
+def test_the_forms_of_a_word_are_the_word(query, name) -> None:
+    data = _search(_registry(_tool(name), _tool("other_thing", "Another.")), query)
+    assert data["guidance"].startswith(f"Best match: {name}. ")
+
+
+# Scripts that write words together, or join what others put apart.
+UNCASED = [
+    {
+        "name": "convert",
+        "description": "将文档转换为PDF格式。",
+        "triggers": ["转换文档"],
+    },
+    {"name": "weekly", "description": "根据会议记录撰写周报。", "triggers": []},
+    {"name": "minutes", "description": "会議の議事録を作成します。", "triggers": ["議事録"]},
+    {"name": "bill", "description": "สร้างใบแจ้งหนี้จากข้อมูลลูกค้า", "triggers": []},
+    {"name": "sum-up", "description": "회의록을 작성하고 요약합니다", "triggers": []},
+    {"name": "folder", "description": "يحفظ الملفات في المجلد", "triggers": []},
+    {"name": "notes", "description": "Write the release notes of a version.", "triggers": []},
+]
+
+
+@pytest.mark.parametrize(
+    ("query", "name"),
+    [
+        ("转换", "convert"),
+        ("PDF", "convert"),
+        ("pdf 文档", "convert"),
+        ("周报", "weekly"),
+        ("議事録", "minutes"),
+        ("会議", "minutes"),
+        ("ใบแจ้งหนี้", "bill"),
+        ("회의록", "sum-up"),
+        ("مجلد", "folder"),
+    ],
+)
+def test_a_word_is_found_inside_a_text_of_a_script_without_capitals(query, name) -> None:
+    """Such a text was one word or a few long ones, and only all of it matched."""
+    found = _search(ToolRegistry(), query, UNCASED)
+    assert found["skills"][0]["name"] == name
+    assert f"A skill covers this: activate '{name}'" in found["guidance"]
+
+
+def test_a_part_of_what_was_asked_in_such_a_script_is_the_closest() -> None:
+    [skill] = _search(ToolRegistry(), "整理会议的議事録", UNCASED)["skills"]
+    assert skill["name"] == "minutes"
+    # Never a letter or two of a script that writes a word with several.
+    assert not _search(ToolRegistry(), "ال", UNCASED)["skills"]
+    assert not _search(ToolRegistry(), "ease", UNCASED)["skills"]
+
+
 def test_a_pack_is_found_by_its_name() -> None:
     """The prompt lists the tools on demand by their packs, and tells Presencia to
     search «agency» for the owner's teams: `agent.*` came first."""

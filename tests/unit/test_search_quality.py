@@ -843,7 +843,9 @@ REACHED = {
     ("held", "en"): (0.83, 0.91, 0, 1_550, 0.12),
     # A connector named in a language its tools do not speak is answered with its
     # families: before, the right one was at times in the first rows of its alphabet.
-    ("held", "es"): (0.49, 0.57, 0, 1_800, 0.72),
+    # And one request went first (0.49) by words that only look like the ones it has:
+    # that is a guess now, and it does not count for more than what is said.
+    ("held", "es"): (0.46, 0.57, 0, 1_800, 0.74),
     ("held", "de"): (0.37, 0.46, 0, 1_500, 1.03),
 }
 # The same for the exact name of a tool, over every registered one.
