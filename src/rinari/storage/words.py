@@ -13,15 +13,25 @@ from functools import lru_cache
 #: name says nothing of it, and all of them would be found by «chat».
 _MADE = re.compile(r"(chat|ses)_[0-9A-Z]{26}")
 
+#: Letters that Unicode does not take apart, by the names it gives them: ł is «L WITH
+#: STROKE», the i without a dot «DOTLESS I» and œ «LIGATURE OE».
+_WHOLE = re.compile(r"LATIN SMALL (?:LETTER|LIGATURE) (?:DOTLESS )?([A-Z]{1,2})(?: WITH .+)?")
+
+
+@lru_cache(maxsize=4096)
+def _plain(letter: str) -> str:
+    named = _WHOLE.fullmatch(unicodedata.name(letter, ""))
+    return named[1].lower() if named else letter
+
 
 # Who types a search asks for the same names at each letter.
 @lru_cache(maxsize=32768)
 def fold(text: str) -> str:
     """The text without its case and its accents, in any language."""
-    text = text.casefold()
     if text.isascii():
-        return text
-    return "".join(c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c))
+        return text.casefold()
+    letters = (c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c))
+    return "".join(map(_plain, "".join(letters).casefold()))
 
 
 def says(words: str, *names: str | None) -> bool:
