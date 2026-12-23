@@ -47,6 +47,7 @@ from rinari.engine_protocol.errors import (
     EngineProtocolError,
 )
 from rinari.engine_protocol.messages import event
+from rinari.policy.engine import normalize_profile
 from rinari.shared.errors import NotFoundError
 
 if TYPE_CHECKING:
@@ -386,7 +387,7 @@ class AgencyTeams:
         """
         params: dict[str, Any] = {
             "title": f"{agent['name']} · {team['name']}",
-            "permission_profile": agent["permission_profile"],
+            "permission_profile": normalize_profile(agent["permission_profile"]).value,
             "rinari_profile_id": team["rinari_profile_id"],
         }
         project = self._team_project(team)

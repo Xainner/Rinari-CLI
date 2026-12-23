@@ -49,6 +49,7 @@ from rinari.engine_protocol.errands import (
 )
 from rinari.engine_protocol.errors import INVALID_PARAMS, EngineProtocolError
 from rinari.engine_protocol.messages import event
+from rinari.policy.engine import normalize_profile
 
 logger = logging.getLogger(__name__)
 
@@ -177,7 +178,7 @@ class DirectUse:
         with contextlib.suppress(Exception):
             asking = services.sessions.show(turn.session_id)
             title = asking.title
-            profile = asking.permission_profile
+            profile = normalize_profile(asking.permission_profile).value
         source: dict[str, Any] = {"session_id": turn.session_id}
         if title:
             source["title"] = title
@@ -542,22 +543,9 @@ class DirectUse:
 
     def _follow_profile(self, session_id: str, profile: str) -> None:
         """The asking conversation changed its profile: this one follows, and says so."""
-        services = self._services
         with contextlib.suppress(Exception):
-            record = services.sessions.set_permission(session_id, profile)
-            from rinari.engine_protocol.snapshots import session_to_dict
-
-            view = session_to_dict(record)
-            self._turns.emit_external(
-                event(
-                    "session.permission.changed",
-                    {
-                        "session_id": record.id,
-                        "permission_profile": view["permission_profile"],
-                        "effective_permission_profile": view["effective_permission_profile"],
-                    },
-                )
-            )
+            record = self._services.sessions.set_permission(session_id, profile)
+            self._turns.permissions_changed(record)
 
     @staticmethod
     def spec(turn: Any) -> dict[str, Any] | None:

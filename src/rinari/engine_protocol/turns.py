@@ -42,7 +42,7 @@ from rinari.engine_protocol.operations import OperationStore
 from rinari.engine_protocol.token_usage import TurnTokenTracker
 from rinari.models.types import ChatMessage
 from rinari.policy.approvals import ApprovalRequest, session_binding
-from rinari.policy.engine import PermissionProfile
+from rinari.policy.engine import PermissionProfile, normalize_profile
 from rinari.shared.clock import now_iso
 from rinari.shared.errors import CancelledError, RinariError
 from rinari.shared.redaction import redact_value
@@ -235,6 +235,11 @@ class _ActiveTurn:
             "context_pressure": None,
         }
     )
+
+
+def _decided_by(pending: _PendingApproval) -> str:
+    """Who closed an approval that has a decision, for a button pressed after."""
+    return "answered" if pending.withdrawn is None else "permission_changed"
 
 
 @dataclass
@@ -1333,9 +1338,7 @@ class TurnManager:
         mode = effects.get("mode")
         if mode and mode != record.mode:
             record = self._services.sessions.set_mode(record.id, mode)
-            self.emit_external(
-                event("session.mode.changed", {"session_id": record.id, "mode": record.mode})
-            )
+            self.mode_changed(record)
         return self._services.sessions.show(record.id)
 
     def start_operation(
@@ -3566,13 +3569,13 @@ class TurnManager:
                 )
             )
         deadline = time.time() + APPROVAL_TIMEOUT_S
-        expired = False
+        expired: str | None = None  # why it closed with no decision
         try:
             while not pending.decided.wait(APPROVAL_POLL_S):
                 if token is not None and getattr(token, "cancelled", False):
                     raise CancelledError("Approval abandoned: turn was cancelled.")
                 if time.time() >= deadline:
-                    expired = True
+                    expired = "timeout"
                     # approval_pause_v1: the turn stops there, to go on when
                     # the owner continues.
                     paused = bool(request.pauses is not None and request.pauses())
@@ -3597,7 +3600,7 @@ class TurnManager:
                     # M-11: nobody answered; the runtime tells the model so, not «denied».
                     return "paused" if paused else "expired"
         except CancelledError:
-            expired = True
+            expired = "turn_cancelled"
             if turn is not None:
                 self._activity_cb(turn)(
                     "approval.expired",
@@ -3623,6 +3626,7 @@ class TurnManager:
                     "status": "expired" if expired else "resolved",
                     # An expired or abandoned approval was answered «no».
                     "decision": "deny" if expired else pending.decision or "deny",
+                    "reason": expired or _decided_by(pending),
                 }
                 if len(self._closed_approvals) > 200:
                     self._closed_approvals.pop(next(iter(self._closed_approvals)))
@@ -3658,6 +3662,58 @@ class TurnManager:
                     continue
                 return item.rule_id, item.binding
         return None
+
+    def permissions_in_force(self, record: Any) -> dict[str, Any]:
+        """permission_state_v1: what the conversation may do, why it is less than
+        what was chosen, and from when that holds.
+
+        `applies`: `now` (nothing runs in it), `next_tool` (the turn that runs
+        judges its next call with it) or `next_turn` (that turn only reads,
+        whatever the conversation says, until it ends)."""
+        chosen = normalize_profile(record.permission_profile)
+        effective = profile_for_session(record)
+        with self._lock:
+            running = [
+                turn
+                for turn in self._turns.values()
+                if turn.session_id == record.id and not turn.done.is_set()
+            ]
+        applies = "next_tool" if running else "now"
+        if any(turn.read_only for turn in running):
+            applies = "next_turn"
+        return {
+            "profile": chosen.value,
+            "effective": effective.value,
+            "restricted_by": "mode" if effective is not chosen else None,
+            "applies": applies,
+        }
+
+    def permissions_changed(self, record: Any) -> dict[str, Any]:
+        """Tell every window the profile a conversation has now."""
+        permissions = self.permissions_in_force(record)
+        self.emit_external(
+            event(
+                "session.permission.changed",
+                {
+                    "session_id": record.id,
+                    "permission_profile": permissions["profile"],
+                    "effective_permission_profile": permissions["effective"],
+                    "permissions": permissions,
+                },
+            )
+        )
+        return permissions
+
+    def mode_changed(self, record: Any) -> dict[str, Any]:
+        """The same for its mode: PLAN and REVIEW only read."""
+        permissions = self.permissions_in_force(record)
+        self.emit_external(
+            event(
+                "session.mode.changed",
+                {"session_id": record.id, "mode": record.mode, "permissions": permissions},
+            )
+        )
+        return permissions
 
     def withdraw_unfit_approvals(self, session_id: str) -> list[str]:
         """After the session's permissions (or mode) changed: deny each approval
@@ -3696,32 +3752,61 @@ class TurnManager:
             )
         with self._lock:
             pending = self._approvals.get(approval_id)
-            if pending is None:
-                closed = self._closed_approvals.get(approval_id)
-                if closed is not None:
-                    # First answer wins: a later window learns what was decided.
+            if pending is not None:
+                if decision not in pending.choices:
+                    raise EngineProtocolError(
+                        errors.INVALID_PARAMS,
+                        f"Decision {decision!r} is not available for this approval.",
+                    )
+                if not pending.decided.is_set():
+                    pending.decision = decision
+                    pending.decided.set()
                     return {
-                        "status": closed["status"],
+                        "status": "resolved",
                         "approval_id": approval_id,
-                        "decision": closed["decision"],
+                        "decision": decision,
+                        "applied": True,
                     }
-                raise EngineProtocolError(
-                    errors.APPROVAL_NOT_FOUND, f"Unknown approval: {approval_id}."
-                )
-            if decision not in pending.choices:
-                raise EngineProtocolError(
-                    errors.INVALID_PARAMS,
-                    f"Decision {decision!r} is not available for this approval.",
-                )
-            if pending.decided.is_set():
-                return {
+                closed = {
                     "status": "resolved",
-                    "approval_id": approval_id,
                     "decision": pending.decision,
+                    "reason": _decided_by(pending),
                 }
-            pending.decision = decision
-            pending.decided.set()
-        return {"status": "resolved", "approval_id": approval_id, "decision": decision}
+            else:
+                closed = self._closed_approvals.get(approval_id)
+        closed = closed or self._approval_on_record(approval_id)
+        if closed is None:
+            raise EngineProtocolError(
+                errors.APPROVAL_NOT_FOUND, f"Unknown approval: {approval_id}."
+            )
+        # First answer wins: a later window learns what was decided, and why its
+        # button did nothing.
+        return {
+            "status": closed["status"],
+            "approval_id": approval_id,
+            "decision": closed["decision"],
+            "applied": False,
+            "reason": closed["reason"],
+        }
+
+    def _approval_on_record(self, approval_id: str) -> dict[str, Any] | None:
+        """How one that this process does not know ended, by what its conversation
+        kept: a button may be pressed days later, with another Engine running.
+        One that was only asked was still waiting when its Engine ended."""
+        rows = self._services.ctx.db.query(
+            "SELECT type, payload_json FROM session_events WHERE type IN "
+            "('approval.requested', 'approval.resolved', 'approval.expired') "
+            "AND json_extract(payload_json, '$.approval_id') = ? ORDER BY seq",
+            (approval_id,),
+        )
+        if not rows:
+            return None
+        kind, payload = rows[-1]["type"], json.loads(rows[-1]["payload_json"])
+        if kind == "approval.resolved":
+            reason = payload.get("reason") or "answered"
+            return {"status": "resolved", "decision": payload["decision"], "reason": reason}
+        reason = payload.get("reason") if kind == "approval.expired" else "engine_restarted"
+        return {"status": "expired", "decision": "deny", "reason": reason or "timeout"}
 
     # -- the owner's own chat (owner_delivery_v1) ---------------------------------
 

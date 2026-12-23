@@ -619,6 +619,16 @@ CAPABILITIES: dict[str, bool] = {
     # durations (what each answer allows, for how long, and whether the conversations
     # opened from this one get it). The text fields stay as they were.
     "approval_operation_v1": True,
+    # session.permission.get/set, session.mode.set and their events carry
+    # `permissions`: profile (the one chosen), effective (the one in force),
+    # restricted_by ("mode" in PLAN and REVIEW) and applies (now, next_tool of the
+    # turn that runs, or next_turn). session.create refuses an unknown profile with
+    # the valid names, like session.permission.set.
+    "permission_state_v1": True,
+    # approval.resolve says whether this answer was the one that counted: `applied`,
+    # and when it was not the `reason` (answered, timeout, turn_cancelled,
+    # permission_changed, engine_restarted), also for one of an Engine that ended.
+    "approval_late_v1": True,
 }
 
 

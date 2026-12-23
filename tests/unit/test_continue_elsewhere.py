@@ -271,6 +271,18 @@ def test_it_goes_on_in_its_profile_when_that_profile_is_there(engines):
     assert there["rinari_profile_id"] == services.rinari_profiles.active_id()
 
 
+def test_its_permissions_go_with_it_also_when_stored_with_a_former_name(engines):
+    pc, pc_services, pc_ctx = engines("PC de casa")
+    server, _services, _ctx = engines("Servidor")
+    sid, _ = _conversation(pc, pc_services, pc_ctx)
+    pc_ctx.db.execute("UPDATE sessions SET permission_profile = 'safe' WHERE id = ?", (sid,))
+    check = _ok(pc, "session.export", {"session_id": sid, "check": True})["check"]
+    assert check["travels"]["permission_profile"] == "read-only"
+    package = _ok(pc, "session.export", {"session_id": sid})["package"]
+    made = _ok(server, "session.import", {"path": package["path"]})["session"]
+    assert made["permission_profile"] == "read-only"
+
+
 def test_the_same_provider_and_account_keeps_the_model_and_its_state(engines):
     pc, pc_services, pc_ctx = engines("PC de casa", account="owner@example.test")
     server, services, ctx = engines("Servidor", account="owner@example.test")

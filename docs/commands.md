@@ -872,6 +872,18 @@ permissions changed. One they would allow, or still ask for, keeps waiting.
 An approved call is judged again with the permissions as they are when the
 answer comes: if they changed after it was judged (even before its card was
 shown) and now refuse it, it does not run and the model reads the same text.
+`permissions` (`permission_state_v1`) says what is in force: `profile` (the one
+chosen), `effective`, `restricted_by` (`mode` when PLAN or REVIEW make it less,
+else null) and `applies`: `now`, `next_tool` (the turn that runs judges its next
+call with it) or `next_turn` (that turn only reads until it ends, like `/init`).
+It comes with `session.permission.get`, `session.permission.set` and
+`session.mode.set`, and in `session.permission.changed` and
+`session.mode.changed`. `session.create` refuses a profile it does not know with
+the valid names (`INVALID_USAGE`), like `session.permission.set`, and creates
+nothing; with none given (or `""`) it takes the project's or Proyecto. What is
+already stored with a name that no longer exists still opens and means the same
+(`safe` is read-only, any other is Proyecto), and is published with the name it
+has now.
 What a conversation was allowed («in this conversation») can be seen and taken
 back (`session_grants_v1`): `session.grants.list {ref}` returns, for each one,
 its `capability` and `rule_id`, what it `covers` (`kind` any, next, paths,
@@ -6513,6 +6525,12 @@ another PC. Conversations live in one; devices and chats are only windows.
   `approval.list {session_id?}` returns the ones waiting now with the same
   card. The first answer wins: an `approval.resolve` that arrives after the
   approval closed returns the decision that was taken (`deny` when it expired).
+  With `approval_late_v1` it also says whether this answer was the one that
+  counted (`applied`) and, when it was not, the `reason`: `answered` (already, in
+  another window or device), `timeout`, `turn_cancelled`, `permission_changed`, or
+  `engine_restarted`, for one that still waited when its Engine ended. An Engine
+  that started since reads it from the conversation, so a button kept for days
+  says what became of it; an id that never was is still `APPROVAL_NOT_FOUND`.
 - **What an approval authorises** (`approval_operation_v1`): `approval.requested`
   and the cards of `approval.list` carry `operation`, read from the call that
   will run and never from what the model says of it, for a client to say it in

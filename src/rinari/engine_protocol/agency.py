@@ -20,6 +20,7 @@ from rinari.application.session_files import total_files
 from rinari.engine_protocol.errors import INVALID_PARAMS, EngineProtocolError
 from rinari.engine_protocol.messages import event
 from rinari.engine_protocol.snapshots import session_to_dict
+from rinari.policy.engine import normalize_profile
 from rinari.shared.errors import NotFoundError
 
 if TYPE_CHECKING:
@@ -177,7 +178,7 @@ class AgencyMethods:
             {
                 "chat": True,
                 "title": agent["name"],
-                "permission_profile": agent["permission_profile"],
+                "permission_profile": normalize_profile(agent["permission_profile"]).value,
                 "rinari_profile_id": agent["rinari_profile_id"],
             }
         )

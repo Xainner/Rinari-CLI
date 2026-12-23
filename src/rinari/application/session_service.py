@@ -22,7 +22,7 @@ from rinari.application.project_service import ProjectService, default_permissio
 from rinari.application.provider_service import ProviderService
 from rinari.application.reconcile import Finding, ResumeReconciler, trust_warning
 from rinari.context.compact_state import remap_compact_state
-from rinari.policy.engine import PermissionProfile, normalize_profile
+from rinari.policy.engine import PermissionProfile, named_profile, normalize_profile
 from rinari.presence import is_presence
 from rinari.projects.detector import ProjectDetection, detect_project
 from rinari.sessions.turn_lock import (
@@ -160,6 +160,18 @@ def _inside_folder(path: str | None, root: Path) -> bool:
     except (OSError, RuntimeError, ValueError):
         return False
     return resolved == root or root in resolved.parents
+
+
+def chosen_profile(name: str) -> str:
+    """The profile someone asks for by name. An unknown one is refused: taken as
+    another, a conversation would have permissions nobody chose. (What is already
+    stored goes through `normalize_profile`, which refuses nothing.)"""
+    profile = named_profile(name)
+    if profile is None:
+        raise InvalidUsageError(
+            f"Unknown permission profile: {name!r}. Valid profiles: {', '.join(PermissionProfile)}."
+        )
+    return profile.value
 
 
 def profile_for_session(record: SessionRecord) -> PermissionProfile:
@@ -1203,12 +1215,7 @@ class SessionService:
 
     def set_permission(self, ref: str, profile: str) -> SessionRecord:
         record = self._resolve(ref)
-        if profile not in {item.value for item in PermissionProfile}:
-            raise InvalidUsageError(
-                f"Unknown permission profile: {profile!r}. "
-                "Valid profiles: read-only, workspace, full-access."
-            )
-        normalized = normalize_profile(profile).value
+        normalized = chosen_profile(profile)
         if record.permission_profile != normalized:
             record.permission_profile = normalized
             record.updated_at = self._now()

@@ -39,6 +39,7 @@ from rinari.engine_protocol.errors import INVALID_PARAMS, TURN_RUNNING, EnginePr
 from rinari.engine_protocol.errors import PRESENCE_OFF as PRESENCE_OFF_CODE
 from rinari.engine_protocol.messages import event
 from rinari.policy.approvals import ApprovalGrant, GrantScope
+from rinari.policy.engine import normalize_profile
 from rinari.policy.session_grants import SCHEDULE
 from rinari.schedule import record as records
 from rinari.schedule.record import NOT_DELIVERED, POSTED
@@ -994,7 +995,7 @@ class ScheduleRunner:
                 "mode": task["mode"],
                 # None: the project's default mode decides (P-5).
                 **(
-                    {"permission_profile": task["permission_profile"]}
+                    {"permission_profile": normalize_profile(task["permission_profile"]).value}
                     if task.get("permission_profile")
                     else {}
                 ),
@@ -1011,7 +1012,9 @@ class ScheduleRunner:
             if team_id and self._services.ctx.team_repo.get(team_id) is not None:
                 self._services.ctx.team_repo.set_session_team(session_id, team_id)
             if not task.get("permission_profile"):
-                self._services.sessions.set_permission(session_id, agent["permission_profile"])
+                self._services.sessions.set_permission(
+                    session_id, normalize_profile(agent["permission_profile"]).value
+                )
         # A scheduled run has no mother conversation; its brief is the task (#40).
         self._services.ctx.session_repo.set_lineage(
             session_id,

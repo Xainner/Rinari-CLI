@@ -58,6 +58,7 @@ from rinari.context.compact_state import remap_compact_state
 from rinari.engine_protocol import presence_travel
 from rinari.engine_protocol.errors import INVALID_PARAMS, TURN_RUNNING, EngineProtocolError
 from rinari.engine_protocol.snapshots import session_to_dict
+from rinari.policy.engine import normalize_profile
 from rinari.shared.clock import iso_utc, now_iso
 from rinari.shared.copies import work_tree
 from rinari.shared.errors import NotFoundError
@@ -264,7 +265,7 @@ class Elsewhere:
                 "compacted": bool(record.compact_state),
                 "checklist": checklist is not None and checklist.state != "cleared",
                 "mode": record.mode,
-                "permission_profile": record.permission_profile,
+                "permission_profile": normalize_profile(record.permission_profile).value,
                 # Her orders, inbox, «Hice sola», replies, diary and the memory
                 # (living on the server, piece 5).
                 "presence": (
@@ -361,7 +362,9 @@ class Elsewhere:
                 "kind": record.kind,
                 "title": record.title,
                 "mode": record.mode,
-                "permission_profile": record.permission_profile,
+                # By the name it has now: the other one ignores a name it does not
+                # know, and the conversation would go on there with more than it had.
+                "permission_profile": normalize_profile(record.permission_profile).value,
                 # G-2: it goes on in the same profile there, when that one exists.
                 "rinari_profile_id": record.rinari_profile_id,
                 "compact_state": record.compact_state,

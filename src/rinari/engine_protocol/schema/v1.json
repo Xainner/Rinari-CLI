@@ -50,6 +50,8 @@
     "sessionGrant",
     "approvalDuration",
     "approvalOperation",
+    "permissionState",
+    "approvalAnswer",
     "scheduleStats",
     "browserTarget",
     "browserContext",
@@ -3952,6 +3954,99 @@
           "items": {
             "$ref": "#/$defs/approvalDuration"
           }
+        }
+      }
+    },
+    "permissionState": {
+      "type": "object",
+      "description": "`permissions` of session.permission.get, session.permission.set, session.mode.set, session.permission.changed and session.mode.changed (permission_state_v1): what the conversation may do.",
+      "required": [
+        "profile",
+        "effective",
+        "restricted_by",
+        "applies"
+      ],
+      "properties": {
+        "profile": {
+          "type": "string",
+          "enum": [
+            "read-only",
+            "workspace",
+            "full-access"
+          ],
+          "description": "The one chosen."
+        },
+        "effective": {
+          "type": "string",
+          "enum": [
+            "read-only",
+            "workspace",
+            "full-access"
+          ],
+          "description": "The one in force."
+        },
+        "restricted_by": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "mode",
+            null
+          ],
+          "description": "Why it is less than the one chosen: PLAN and REVIEW only read."
+        },
+        "applies": {
+          "type": "string",
+          "enum": [
+            "now",
+            "next_tool",
+            "next_turn"
+          ],
+          "description": "now: nothing runs in it. next_tool: the turn that runs judges its next call with it. next_turn: that turn only reads until it ends, whatever the conversation says."
+        }
+      }
+    },
+    "approvalAnswer": {
+      "type": "object",
+      "description": "approval.resolve. `decision` is the one that was taken, which may be another window's. With approval_late_v1, `applied` says whether this answer was the one that counted, and `reason` why it was not.",
+      "required": [
+        "status",
+        "approval_id",
+        "decision"
+      ],
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": [
+            "resolved",
+            "expired"
+          ]
+        },
+        "approval_id": {
+          "type": "string"
+        },
+        "decision": {
+          "type": "string",
+          "enum": [
+            "deny",
+            "allow_once",
+            "allow_session",
+            "allow_project"
+          ]
+        },
+        "applied": {
+          "type": "boolean"
+        },
+        "reason": {
+          "type": "string",
+          "enum": [
+            "answered",
+            "timeout",
+            "turn_cancelled",
+            "permission_changed",
+            "engine_restarted"
+          ]
         }
       }
     },

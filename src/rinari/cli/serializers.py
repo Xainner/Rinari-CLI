@@ -14,6 +14,7 @@ from rinari.application.model_selection import (
     described,
     selectable,
 )
+from rinari.policy.engine import normalize_profile
 from rinari.providers.adapters.base import DiscoveredModel
 from rinari.shared.copies import work_tree
 from rinari.storage.records import ModelRecord, ProviderRecord, SessionRecord
@@ -147,6 +148,7 @@ def provider_models_dict(ctx: Any, record: ProviderRecord) -> dict[str, Any]:
 
 def session_dict(record: SessionRecord) -> dict[str, Any]:
     work_root = work_tree(record.project_root_snapshot, record.current_cwd)
+    saved = normalize_profile(record.permission_profile).value
     return {
         "id": record.id,
         "kind": record.kind,
@@ -160,10 +162,11 @@ def session_dict(record: SessionRecord) -> dict[str, Any]:
         "provider_id": record.provider_id,
         "model_id": record.model_id,
         "profile": record.profile_id,
-        "permission_profile": record.permission_profile,
-        "read_permission_profile": record.permission_profile,
+        # By the names there are now: an old one that is still stored works as one of them.
+        "permission_profile": saved,
+        "read_permission_profile": saved,
         "effective_permission_profile": (
-            "read-only" if record.mode in ("plan", "review") else record.permission_profile
+            "read-only" if record.mode in ("plan", "review") else saved
         ),
         "mode": record.mode,
         "state": record.state,

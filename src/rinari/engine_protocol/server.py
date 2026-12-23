@@ -29,6 +29,7 @@ from rinari.application.session_service import (
     EVENT_SESSION_FORKED,
     SESSION_STATE_ARCHIVED,
     SESSION_STATE_CLOSED,
+    chosen_profile,
 )
 from rinari.browser import profiles
 from rinari.cli.serializers import list_update_dict, model_dict, provider_models_dict
@@ -1478,6 +1479,8 @@ class EngineServer:
                 INVALID_PARAMS,
                 "Mode and permission_profile must be strings.",
             )
+        if permission_profile:
+            permission_profile = chosen_profile(permission_profile)
         if chat and params.get("cwd") is None:
             cwd = self._services.ctx.home / "workspaces" / self._services.ctx.ids.new("chat")
             cwd.mkdir(parents=True, exist_ok=True)
@@ -2374,17 +2377,19 @@ class EngineServer:
         if not isinstance(mode, str) or not mode:
             raise EngineProtocolError(INVALID_PARAMS, "Param 'mode' must be a non-empty string.")
         record = self._services.sessions.set_mode(ref, mode)
-        self._turns.emit_external(
-            event("session.mode.changed", {"session_id": record.id, "mode": record.mode})
-        )
+        permissions = self._turns.mode_changed(record)
         self._turns.withdraw_unfit_approvals(record.id)
-        return {"session": session_to_dict(record)}
+        return {"session": session_to_dict(record), "permissions": permissions}
 
     def _session_permission_get(self, params: dict[str, Any]) -> dict[str, Any]:
         ref = params.get("ref")
         if not isinstance(ref, str) or not ref:
             raise EngineProtocolError(INVALID_PARAMS, "Param 'ref' must be a non-empty string.")
-        return {"session": session_to_dict(self._services.sessions.show(ref))}
+        record = self._services.sessions.show(ref)
+        return {
+            "session": session_to_dict(record),
+            "permissions": self._turns.permissions_in_force(record),
+        }
 
     # -- follow-up suggestions ---------------------------------------------------
 
@@ -2732,21 +2737,11 @@ class EngineServer:
                 "Params 'ref' and 'permission_profile' are required.",
             )
         record = self._services.sessions.set_permission(ref, profile)
-        view = session_to_dict(record)
-        self._turns.emit_external(
-            event(
-                "session.permission.changed",
-                {
-                    "session_id": record.id,
-                    "permission_profile": view["permission_profile"],
-                    "effective_permission_profile": view["effective_permission_profile"],
-                },
-            )
-        )
+        permissions = self._turns.permissions_changed(record)
         # A running turn already judges its next call with these permissions;
         # an approval still waiting that they refuse is withdrawn.
         self._turns.withdraw_unfit_approvals(record.id)
-        return {"session": view}
+        return {"session": session_to_dict(record), "permissions": permissions}
 
     # -- flow (project_flow_v1) ----------------------------------------------------
 
