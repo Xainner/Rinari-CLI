@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import difflib
 import json
+import logging
 from typing import Any
 
 from rinari.models.types import ToolCall
@@ -76,12 +77,20 @@ def door_tool() -> ToolDefinition:
     )
 
 
+_LOG = logging.getLogger(__name__)
+
 # How far into a schema a template goes: a `$ref` that points back to itself
 # would otherwise never end.
 _MAX_DEPTH = 6
 # Choices longer than this are not repeated in the blank: the schema beside it
 # has them.
 _MAX_CHOICES = 60
+# A list that demands more elements than this is one blank: repeating the
+# element 1,536 times says nothing more and fills the history.
+_MAX_SHOWN = 4
+# Objects that hold each other eight ways multiply into megabytes; past this an
+# example shows nothing and the schema beside it is the help.
+_MAX_EXAMPLE = 8_000
 _COMBINATORS = ("allOf", "anyOf", "oneOf")
 
 
@@ -96,8 +105,15 @@ def _deref(node: Any, root: dict[str, Any]) -> dict[str, Any]:
         target: Any = root
         for part in ref[2:].split("/"):
             part = part.replace("~1", "/").replace("~0", "~")
-            target = target.get(part) if isinstance(target, dict) else None
-        node = {**(target or {}), **{k: v for k, v in node.items() if k != "$ref"}}
+            if isinstance(target, dict):
+                target = target.get(part)
+            elif isinstance(target, list) and part.isdecimal() and int(part) < len(target):
+                target = target[int(part)]
+            else:
+                target = None
+        # `true`, a list or nothing says nothing about the value: any will do.
+        target = target if isinstance(target, dict) else {}
+        node = {**target, **{k: v for k, v in node.items() if k != "$ref"}}
     return {}
 
 
@@ -219,6 +235,10 @@ def _value(schema: Any, root: dict[str, Any], key: str, depth: int = 0) -> Any:
             # say what goes in it.
             least = node.get("minItems")
             count = max(1, least) if isinstance(least, int) else 1
+            if count > _MAX_SHOWN:
+                items = _form(node.get("items"), root).get("type")
+                of = f" of {items}" if isinstance(items, str) else ""
+                return f"<{key}: array{of}, at least {count}>"
             return [_value(node.get("items"), root, key, depth + 1) for _ in range(count)]
     return _blank(key, str(kind), node)
 
@@ -284,13 +304,27 @@ def exact_call(tool: ToolDefinition) -> dict[str, Any]:
     return {"name": tool.name, "arguments": _arguments_of(tool)}
 
 
+def _example_of(tool: ToolDefinition) -> dict[str, Any] | None:
+    """The example of `tool`, or None: a schema written by somebody else must
+    never take the card, or the whole search, down with it."""
+    try:
+        example = _arguments_of(tool)
+        size = len(json.dumps(example, ensure_ascii=False))
+        return example if size <= _MAX_EXAMPLE else None
+    except Exception:
+        _LOG.warning("no example for %s", tool.name, exc_info=True)
+        return None
+
+
 def how_to_call(tool: ToolDefinition) -> dict[str, Any]:
     """Schema and exact call of one tool outside the list: deterministic, no ids."""
+    example = _example_of(tool)
+    call = {"tool": DOOR_TOOL, "arguments": {"name": tool.name, "arguments": example}}
     return {
         "name": tool.name,
         "description": tool.description,
         "parameters": tool.input_schema,
-        "call": {"tool": DOOR_TOOL, "arguments": exact_call(tool)},
+        **({} if example is None else {"call": call}),
         **({"other_ways": [_named(way) for way in tool.ways[1:]]} if len(tool.ways) > 1 else {}),
     }
 
@@ -299,7 +333,8 @@ def door_text(tools: list[ToolDefinition]) -> str:
     """The same block for the same tools, every time: it lives in the history."""
     blocks = []
     for tool in tools:
-        example = json.dumps(_arguments_of(tool), ensure_ascii=False)
+        arguments = _example_of(tool)
+        example = "" if arguments is None else json.dumps(arguments, ensure_ascii=False)
         schema = json.dumps(tool.input_schema or {}, ensure_ascii=False, sort_keys=True)
         fill = " (fill each <...>)" if '"<' in example else ""
         others = "; ".join(_named(way) for way in tool.ways[1:])
@@ -308,7 +343,8 @@ def door_text(tools: list[ToolDefinition]) -> str:
         # In words, not as call syntax a model could copy into its text (C1, C2).
         blocks.append(
             f"- {tool.name}: {tool.description}\n  parameters: {schema}\n"
-            f"  run it with {DOOR_TOOL}: name {tool.name}, arguments{fill} {example}"
+            f"  run it with {DOOR_TOOL}: name {tool.name}"
+            + (f", arguments{fill} {example}" if example else "")
         )
     return "\n".join(blocks)
 
@@ -432,13 +468,13 @@ def _carries_call(inner: dict[str, Any], registry) -> bool:
 
 def _required_met(schema: dict[str, Any], keys: set[str]) -> bool:
     """Whether `keys` hold every key the schema requires, alternatives included."""
-    if not set(schema.get("required") or ()) <= keys:
+    if not set(_required(schema)) <= keys:
         return False
     for keyword in ("oneOf", "anyOf", "allOf"):
         clauses = [c for c in schema.get(keyword) or () if isinstance(c, dict)]
         if not clauses:
             continue
-        met = sum(set(c.get("required") or ()) <= keys for c in clauses)
+        met = sum(set(_required(c)) <= keys for c in clauses)
         if keyword == "allOf" and met != len(clauses):
             return False
         if keyword == "anyOf" and met == 0:

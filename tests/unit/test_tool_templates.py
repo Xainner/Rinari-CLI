@@ -15,9 +15,10 @@ from rinari.agents.tools import agent_tools
 from rinari.mcp.resources import resource_tools
 from rinari.schedule.tools import schedule_tools
 from rinari.skills.tools import skill_tools
+from rinari.tools import door
 from rinari.tools.catalog import builtin_catalog
 from rinari.tools.definition import ToolDefinition
-from rinari.tools.door import door_text, door_tool, exact_call
+from rinari.tools.door import door_text, door_tool, exact_call, how_to_call
 from rinari.tools.native.artifact_import import artifact_import_tools
 from rinari.tools.native.audio import speak_tools
 from rinari.tools.native.autonomy import autonomy_tools
@@ -90,7 +91,10 @@ def _samples(node: dict) -> list:
     number = node.get("minimum", 1)
     text = "x" * max(1, node.get("minLength", 1))
     samples = {"string": text, "integer": number, "number": number, "boolean": True}
-    return [samples.get(kind, [] if kind == "array" else {})]
+    if kind == "array":
+        # A list too long to show is one blank for the whole list.
+        return [_samples(node.get("items", {}))[:1] * node.get("minItems", 0)]
+    return [samples.get(kind, {})]
 
 
 def _filled(value, schemas: list[dict]):
@@ -263,6 +267,52 @@ _TEXT = {"type": "string"}
 )
 def test_a_template_for_each_kind_of_construction(schema, expected) -> None:
     assert _arguments(schema) == expected
+
+
+def test_a_long_list_is_one_blank_and_a_short_one_is_shown() -> None:
+    vector = {"type": "array", "items": {"type": "number"}, "minItems": 1536}
+    four = {"type": "array", "items": _TEXT, "minItems": 4}
+    schema = _object(["vector", "four"], vector=vector, four=four)
+    assert _arguments(schema) == {
+        "vector": "<vector: array of number, at least 1536>",
+        "four": ["<four>"] * 4,
+    }
+    filled = _filled(_arguments(schema), [schema])
+    assert not validate_against(schema, filled)
+
+
+@pytest.mark.parametrize(
+    "target",
+    [True, False, [{"type": "integer"}], "text", 3, None],
+)
+def test_a_reference_to_something_that_is_no_schema_still_gives_a_card(target) -> None:
+    schema = _object(["payload"], payload={"$ref": "#/$defs/P"}) | {"$defs": {"P": target}}
+    assert _arguments(schema) == {"payload": "<payload>"}
+
+
+def test_a_reference_that_goes_through_a_list_resolves() -> None:
+    first = {"anyOf": [_object(["k"], k={"type": "integer"}), {"type": "null"}]}
+    schema = _object(["b"], a=first, b={"$ref": "#/properties/a/anyOf/0"})
+    assert _arguments(schema) == {"b": {"k": "<k: integer>"}}
+
+
+def test_a_card_whose_example_cannot_be_built_goes_out_without_it(monkeypatch) -> None:
+    def broken(tool):
+        raise TypeError("odd schema")
+
+    monkeypatch.setattr(door, "_arguments_of", broken)
+    tool = ToolDefinition(name="a.b", description="", input_schema=_object(["q"], q=_TEXT))
+    assert "call" not in how_to_call(tool)
+    assert door_text([tool]).endswith("run it with tool.call: name a.b")
+
+
+def test_an_example_that_multiplies_into_megabytes_is_left_out() -> None:
+    keys = [f"k{i}" for i in range(8)]
+    node = _object(keys, **{key: {"$ref": "#/$defs/n"} for key in keys})
+    schema = _object(["f"], f={"$ref": "#/$defs/n"}) | {"$defs": {"n": node}}
+    tool = ToolDefinition(name="a.b", description="", input_schema=schema)
+    assert "call" not in how_to_call(tool)
+    assert len(door_text([tool])) < 4_000
 
 
 def test_a_schema_that_refers_to_itself_still_ends() -> None:
