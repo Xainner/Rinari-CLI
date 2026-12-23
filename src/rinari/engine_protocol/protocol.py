@@ -479,6 +479,9 @@ CAPABILITIES: dict[str, bool] = {
     # reads what it had. Every change: session.unread.changed {items:
     # [{session_id, read_seq, result_seq, unread}]}, for every window.
     "session_read_v1": True,
+    # session.history: a page is of the messages that can be shown, whatever was
+    # forgotten between them, and `visible_total` says how many those are.
+    "session_history_visible_v1": True,
     # A deleted conversation leaves no file that nobody can reach. session.delete
     # and conversation.delete say in `files` how many went (`removed`), how many
     # could not go now and go later (`pending`: one open in a program), and where

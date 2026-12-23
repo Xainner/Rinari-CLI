@@ -1956,6 +1956,16 @@ class MemoryService:
         kept = visible_messages(records, suppressed)
         return kept, len(records) - len(kept)
 
+    def shown_rows(self, session_id: str) -> dict[int, bool] | None:
+        """Whether each row of a conversation (its `seq`) is left by `redact_history`,
+        without reading what they say. None when nothing of it was forgotten."""
+        forgotten = self.repo.suppressed_message_ids(session_id)
+        if not forgotten:
+            return None
+        rows = self._ctx.message_repo.outline(session_id)
+        kept = {row.seq for row in visible_messages(rows, forgotten)}
+        return {row.seq: row.seq in kept for row in rows}
+
     def without_forgotten(
         self, session_id: str, records: list, events: list = (), title: str | None = None
     ) -> Readable:

@@ -603,16 +603,36 @@ class SessionMessageRepository:
         rows = self._db.query(sql, params)
         return [_message_to_record(r) for r in reversed(rows)]
 
-    def last_sent_before(self, session_id: str, seq: int) -> SessionMessageRecord | None:
-        """The latest message someone sent before `seq` (not a harness note): what
-        opened the turn of a row that has no turn id (an imported one)."""
-        row = self._db.query_one(
-            "SELECT * FROM session_messages WHERE session_id = ? AND seq < ? AND role = 'user' "
-            "AND COALESCE(json_extract(origin_json, '$.kind'), '') != 'harness' "
-            "ORDER BY seq DESC LIMIT 1",
-            (session_id, seq),
+    def rows(self, session_id: str, seqs: Sequence[int]) -> list[SessionMessageRecord]:
+        """These messages of a conversation, oldest first."""
+        marks = ", ".join("?" for _ in seqs)
+        rows = self._db.query(
+            f"SELECT * FROM session_messages WHERE session_id = ? AND seq IN ({marks}) "
+            "ORDER BY seq ASC",
+            (session_id, *seqs),
         )
-        return _message_to_record(row) if row else None
+        return [_message_to_record(r) for r in rows]
+
+    def outline(self, session_id: str) -> list[SessionMessageRecord]:
+        """Every message, but only who sent it and in which turn."""
+        rows = self._db.query(
+            "SELECT id, seq, role, turn_id, CASE WHEN role = 'user' "
+            "THEN json_extract(origin_json, '$.kind') END AS kind "
+            "FROM session_messages WHERE session_id = ? ORDER BY seq ASC",
+            (session_id,),
+        )
+        return [
+            SessionMessageRecord(
+                id=row["id"],
+                session_id=session_id,
+                seq=row["seq"],
+                role=row["role"],
+                content=None,
+                turn_id=row["turn_id"],
+                origin={"kind": row["kind"]} if row["kind"] else None,
+            )
+            for row in rows
+        ]
 
     def list_for_turns(
         self, session_id: str, turn_ids: Sequence[str]

@@ -858,6 +858,11 @@ Slice 4a adds `session.history` (`ref`, `limit` 1..500 default 200):
 persisted conversation rows (`seq`, `role`, `content`, `tool_calls`),
 tail window with `total`/`has_more`. Protocol turns persist through the
 same `run_turn` path as the terminal, so history covers desktop turns.
+`before_seq` asks for the page before that row: `next_before_seq` gives it while
+`has_more`, also when the page was cut by its bytes. Pages are of the messages
+that can be shown: those of a forgotten turn between them do not count for
+`limit`, `redacted` says how many the page passed over and `visible_total` how
+many of `total` can be shown (`session_history_visible_v1`).
 Slice 5a adds `session.mode.set` (`ref`, `mode` plan/build/review):
 PLAN/REVIEW turns run under a READ_ONLY policy profile, BUILD under
 WORKSPACE; legacy modes keep workspace behavior. Emits

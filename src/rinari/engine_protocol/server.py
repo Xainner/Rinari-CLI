@@ -11,6 +11,7 @@ import base64
 import contextlib
 import json
 import logging
+import math
 import secrets
 import threading
 import time
@@ -64,7 +65,6 @@ from rinari.engine_protocol.snapshots import (
 )
 from rinari.engine_protocol.turns import TurnManager
 from rinari.engine_protocol.workspace import InvalidGitError, git_diff, git_files
-from rinari.memory.forgotten import starts_turn
 from rinari.models.router import ModelRouter
 from rinari.projects.detector import is_home_root
 from rinari.projects.git_head import HEADS
@@ -1548,34 +1548,34 @@ class EngineServer:
         # Only the page is read (#70): a long conversation no longer costs its
         # whole history on every open.
         total = repo.count(record.id)
-        window = repo.page(record.id, limit, before_seq)
-        # The page may start inside a turn whose user message was forgotten:
-        # that turn's first rows come along so the redaction sees them.
-        lead = []
-        if window and not starts_turn(window[0]):
-            if window[0].turn_id:
-                lead = [
-                    row
-                    for row in repo.list_for_turns(record.id, [window[0].turn_id])
-                    if row.seq < window[0].seq
-                ]
-            elif opener := repo.last_sent_before(record.id, window[0].seq):
-                lead = [opener]
-        kept, redacted = self._services.memory.redact_history([*lead, *window])
-        first = window[0].seq if window else None
-        kept = [row for row in kept if first is None or row.seq >= first]
+        shown = self._services.memory.shown_rows(record.id)
+        if shown is None:
+            seqs, rows = [], repo.page(record.id, limit, before_seq)
+        else:
+            # A page is of what can be shown: one of forgotten rows alone said that
+            # there was nothing before them.
+            seqs = [s for s, kept in shown.items() if kept and s < (before_seq or math.inf)]
+            rows = repo.rows(record.id, seqs[-limit:])
         # A page is bounded by bytes too: a few huge tool outputs must not
         # produce a line the desktop drops, taking the whole connection with it.
-        messages = newest_within([message_to_dict(item) for item in kept])
+        messages = newest_within([message_to_dict(item) for item in rows])
         oldest = messages[0]["seq"] if messages else None
-        has_more = bool(oldest) and repo.page(record.id, 1, oldest) != []
+        if shown is None:
+            has_more = bool(oldest) and repo.page(record.id, 1, oldest) != []
+        else:
+            has_more = bool(oldest) and seqs[0] < oldest
         return {
             "session_id": record.id,
             "messages": messages,
             "total": total,
+            "visible_total": total if shown is None else sum(shown.values()),
             "has_more": has_more,
             "next_before_seq": oldest if has_more else None,
-            "redacted": redacted,
+            # Those forgotten among the rows that this page goes through.
+            "redacted": sum(
+                not kept and (oldest if has_more else 0) < seq < (before_seq or math.inf)
+                for seq, kept in (shown or {}).items()
+            ),
         }
 
     # -- personal memory --------------------------------------------------
