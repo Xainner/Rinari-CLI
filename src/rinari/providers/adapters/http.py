@@ -17,6 +17,10 @@ from rinari.shared.errors import NetworkError, ProviderModelError
 # Model generation can run for minutes; the client default (10s) only fits
 # discovery/health probes.
 MODEL_CALL_TIMEOUT = 600.0
+#: Every other request (lists, health). Passing `None` to httpx would turn the
+#: client's own limit off, and a server that accepts and never answers would
+#: hold whoever waits for it for good.
+REQUEST_TIMEOUT_S = 20.0
 # Streaming calls need a much shorter inactivity bound. A healthy long-running
 # response may keep streaming for minutes, but waiting ten minutes for the first
 # byte makes a dead provider look like a permanently thinking model.
@@ -92,6 +96,8 @@ def send_request(
     json_body: dict | None = None,
     timeout: float | None = None,
 ) -> httpx.Response:
+    if timeout is None:
+        timeout = REQUEST_TIMEOUT_S
     try:
         return client.request(method, url, headers=headers, json=json_body, timeout=timeout)
     except httpx.TimeoutException as exc:

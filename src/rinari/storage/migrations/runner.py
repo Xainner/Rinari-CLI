@@ -27,7 +27,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from rinari.shared.clock import Clock, iso_utc
-from rinari.shared.errors import ConfigurationError
+from rinari.shared.errors import ConfigurationError, LockTimeoutError
+from rinari.shared.locking import file_lock
 from rinari.storage.db import Database
 
 _MIGRATION_FILE = re.compile(r"^(\d{4})_[A-Za-z0-9_]+\.sql$")
@@ -48,6 +49,11 @@ _STAMP = "%Y%m%d-%H%M%S"
 #: copy instead of making another: a slow migration once left 30 full copies
 #: in half an hour (27-oct).
 REUSE_BACKUP_WITHIN_S = 24 * 3600.0
+#: Beside the database, held while it is migrated. The system frees it when its
+#: process dies, so only one that is still at work makes the next one wait: for
+#: long, because what it waits for is the schema it needs.
+MIGRATION_LOCK = "migrations.lock"
+MIGRATION_LOCK_TIMEOUT_S = 600.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,7 +97,6 @@ class MigrationRunner:
         self._backup_root = backup_root
         self._backup_extra = tuple(backup_extra)
         self.last_backup: Path | None = None
-        self._ensure_table()
 
     def _ensure_table(self) -> None:
         self._db.execute(
@@ -105,10 +110,11 @@ class MigrationRunner:
         )
 
     def current_version(self) -> int:
-        row = self._db.query_one("SELECT COALESCE(MAX(version), 0) AS v FROM schema_migrations")
-        return int(row["v"]) if row else 0
+        return max(self._recorded(), default=0)
 
     def _recorded(self) -> dict[int, str]:
+        if not self._db.query("SELECT 1 FROM sqlite_master WHERE name = 'schema_migrations'"):
+            return {}
         rows = self._db.query("SELECT version, name FROM schema_migrations")
         return {int(row["version"]): str(row["name"]) for row in rows}
 
@@ -133,8 +139,28 @@ class MigrationRunner:
                 )
 
     def migrate(self) -> list[int]:
-        """Apply pending migrations; returns the versions applied in this run."""
+        """Apply pending migrations; returns the versions applied in this run.
+
+        One process at a time: two that open a home at the same moment (the app
+        and a command in a terminal, right after an update) applied the same
+        ones, or copied the database into the same backup. The one that waited
+        reads what is recorded again and finds it done.
+        """
         migrations = discover_migrations(self._directory)
+        if {m.version: m.name for m in migrations}.items() <= self._recorded().items():
+            return []
+        lock = self._db.path.with_name(MIGRATION_LOCK)
+        try:
+            with file_lock(lock, timeout=MIGRATION_LOCK_TIMEOUT_S):
+                self._ensure_table()
+                return self._apply(migrations)
+        except LockTimeoutError as exc:
+            raise LockTimeoutError(
+                f"Another Rinari process is still updating the data in {lock.parent}.",
+                hint="Try again when it finishes.",
+            ) from exc
+
+    def _apply(self, migrations: list[Migration]) -> list[int]:
         self._adopt_superseded(migrations)
         recorded = self._recorded()
         pending = [m for m in migrations if m.version not in recorded]

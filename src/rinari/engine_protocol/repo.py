@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import json
 import re
-import shutil
 import threading
 import time
 from pathlib import Path
@@ -22,6 +21,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 from rinari.engine_protocol.workspace import git_files
 from rinari.projects._git_process import run_git, run_process
+from rinari.shared.programs import find_program
 
 GH_TIMEOUT_S = 10.0
 REMOTE_TTL_S = 60.0
@@ -146,7 +146,7 @@ def forget_remote(key: tuple[str, str]) -> None:
 
 def gh_state(cwd: Path) -> str:
     """`missing`, `unauthenticated` or `ready`."""
-    executable = shutil.which("gh")
+    executable = find_program("gh")
     if executable is None:
         return "missing"
     result = run_process(
@@ -179,7 +179,7 @@ def checks_of(rollup: Any) -> str | None:
 
 
 def _pull_requests(root: Path, branch: str) -> list[dict[str, Any]]:
-    executable = shutil.which("gh")
+    executable = find_program("gh")
     if executable is None or not branch:
         return []
     result = run_process(
@@ -256,7 +256,7 @@ def pr_create(status: dict[str, Any], title: str, base: str, body: str) -> dict[
     check_pr(status, base)
     root = Path(status["root"])
     gh = gh_state(root)
-    executable = shutil.which("gh")
+    executable = find_program("gh")
     if gh != "ready" or executable is None:
         raise RepoError("GH_NOT_READY", "The GitHub CLI is not installed or not signed in.", gh=gh)
     upstream = str(status["upstream"])

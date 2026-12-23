@@ -89,6 +89,15 @@ class SessionRepository:
         row = self._db.query_one("SELECT * FROM sessions WHERE id = ?", (session_id,))
         return _session_to_record(row) if row else None
 
+    def conversation_of(self, session_id: str) -> SessionRecord | None:
+        """The conversation of that id or, when it is a subagent's (it works by
+        `<session>-<agent>`), the one it works for. None once deleted."""
+        record = self.get(session_id)
+        while record is None and "-" in session_id:
+            session_id = session_id.rpartition("-")[0]
+            record = self.get(session_id)
+        return record
+
     def update(self, rec: SessionRecord) -> None:
         self._db.execute(
             """

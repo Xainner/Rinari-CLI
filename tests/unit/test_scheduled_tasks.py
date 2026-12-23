@@ -7,7 +7,7 @@ import json
 import threading
 import time
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 
 import pytest
 
@@ -21,6 +21,7 @@ from rinari.schedule.rules import (
     CATCH_UP_WINDOW_S,
     ScheduleError,
     describe,
+    last_due,
     next_run,
     parse_schedule,
 )
@@ -129,9 +130,9 @@ def test_the_service_validates_and_schedules(services) -> None:
         with pytest.raises(ScheduledTaskError):
             schedules.create(_task(**bad))
 
-    # Switching it off keeps the next run; back on, it counts from now.
+    # Off, it has no next run; back on, it counts from now.
     off = schedules.update(task["id"], {"enabled": False})
-    assert off["enabled"] is False and off["next_run_at"] == task["next_run_at"]
+    assert off["enabled"] is False and off["next_run_at"] is None
     grown = schedules.add_grant(task["id"], "fs.write", "notes.md")
     assert {"capability": "fs.write", "target": "notes.md"} in grown["grants"]
     assert schedules.add_grant(task["id"], "fs.write", "notes.md")["grants"] == grown["grants"]
@@ -406,7 +407,7 @@ def _fields(request) -> dict:
 
 def test_stale_and_overlapping_runs_are_skipped_and_restarts_recovered(server) -> None:
     repo = server._services.ctx.schedule_repo
-    task = _ok(_call(server, "schedule.create", {"task": _task(kind="reminder")}))["task"]
+    task = _ok(_call(server, "schedule.create", {"task": _task()}))["task"]
     # A run left open by a previous Engine process is closed on the first tick.
     repo.save_run("run_orphan", task_id=task["id"], status="running", started_at=1.0)
     stale = _due(server, task["id"]) + CATCH_UP_WINDOW_S + 60
@@ -414,6 +415,295 @@ def test_stale_and_overlapping_runs_are_skipped_and_restarts_recovered(server) -
     assert repo.run("run_orphan")["status"] == "failed"
     assert repo.run("run_orphan")["reason"] == "engine_restarted"
     assert repo.run(run_id)["status"] == "skipped" and repo.run(run_id)["reason"] == "missed"
+
+
+IMPOSSIBLE = {"kind": "cron", "expr": "0 9 31 2 *"}
+
+
+@pytest.mark.parametrize(
+    ("expr", "runs"),
+    [
+        ("0 9 31 2 *", False),
+        ("0 9 31 4,6,9,11 *", False),
+        ("0 9 30,31 2 *", False),
+        ("0 9 29 2 *", True),
+        ("0 9 31 2,3 *", True),
+        # A day of the month or a weekday: Mondays of February are enough.
+        ("0 9 31 2 1", True),
+        ("0 9 * 2 1", True),
+    ],
+)
+def test_a_cron_for_a_day_that_does_not_exist_is_refused(expr, runs) -> None:
+    schedule = {"kind": "cron", "expr": expr}
+    if runs:
+        assert next_run(parse_schedule(schedule), 1_700_000_000.0) is not None
+        return
+    with pytest.raises(ScheduleError, match=r"would never run: day 3\d does not exist in month"):
+        parse_schedule(schedule)
+    assert next_run(parse_schedule(schedule, stored=True), 1_700_000_000.0) is None
+
+
+def test_29_february_is_found_across_a_century_without_one() -> None:
+    after = datetime(2096, 3, 1).timestamp()
+    due = next_run(parse_schedule({"kind": "cron", "expr": "0 9 29 2 *"}), after)
+    assert due == datetime(2104, 2, 29, 9, 0).timestamp()
+
+
+def test_a_task_that_would_never_run_is_refused_when_created_or_edited(server) -> None:
+    """It was saved as on, without a next date, and nothing ever ran."""
+    refused = _call(server, "schedule.create", {"task": _task(schedule=IMPOSSIBLE)})
+    assert refused["ok"] is False
+    assert "day 31 does not exist in month 2" in refused["error"]["message"]
+    assert _ok(_call(server, "schedule.list"))["tasks"] == []
+    task = _ok(_call(server, "schedule.create", {"task": _task()}))["task"]
+    for patch in ({"schedule": IMPOSSIBLE}, {"schedule": IMPOSSIBLE, "enabled": False}):
+        edited = _call(server, "schedule.update", {"task_id": task["id"], "patch": patch})
+        assert edited["ok"] is False
+    [kept] = _ok(_call(server, "schedule.list"))["tasks"]
+    assert kept["schedule"] == task["schedule"] and kept["enabled"] and kept["next_run_at"]
+    assert kept["off_reason"] is None
+
+
+def test_a_saved_task_that_never_runs_shows_off_and_why(server) -> None:
+    from typer.testing import CliRunner
+
+    from rinari.cli.main import app as cli
+
+    repo = server._services.ctx.schedule_repo
+    task = _ok(_call(server, "schedule.create", {"task": _task()}))["task"]
+    # As an older version left it: on, with no date to run at.
+    repo.save(task["id"], {**task, "schedule": IMPOSSIBLE, "next_run_at": None})
+
+    def shown() -> tuple:
+        [item] = _ok(_call(server, "schedule.list"))["tasks"]
+        return item["name"], item["enabled"], item["next_run_at"], item["off_reason"]
+
+    assert shown() == ("Resumen diario", False, None, "never_runs")
+    on = _call(server, "schedule.update", {"task_id": task["id"], "patch": {"enabled": True}})
+    assert on["ok"] is False and "would never run" in on["error"]["message"]
+    terminal = CliRunner()
+    assert "[off: its schedule has no date]" in terminal.invoke(cli, ["schedule", "list"]).output
+    refused = terminal.invoke(cli, ["schedule", "enable", task["id"]])
+    assert refused.exit_code == 2 and "would never run" in refused.output
+    # It can still be renamed, and works again with a schedule that has dates.
+    _ok(_call(server, "schedule.update", {"task_id": task["id"], "patch": {"name": "Cierre"}}))
+    assert shown() == ("Cierre", False, None, "never_runs")
+    patch = {"schedule": {"kind": "daily", "time": "08:30"}, "enabled": True}
+    _ok(_call(server, "schedule.update", {"task_id": task["id"], "patch": patch}))
+    assert shown()[1] is True and shown()[3] is None
+
+
+def test_an_off_task_says_whether_it_was_paused_or_its_time_passed(server) -> None:
+    paused = _ok(_call(server, "schedule.create", {"task": _task(enabled=False)}))["task"]
+    assert (paused["enabled"], paused["off_reason"]) == (False, "paused")
+    once = {"kind": "once", "after": {"minutes": 5}}
+    task = _ok(_call(server, "schedule.create", {"task": _task(kind="reminder", schedule=once)}))[
+        "task"
+    ]
+    clock = server._services.ctx.clock
+    clock.advance(400)
+    server._schedule.tick(clock.current)
+    fired = next(t for t in _ok(_call(server, "schedule.list"))["tasks"] if t["id"] == task["id"])
+    assert (fired["enabled"], fired["off_reason"]) == (False, "time_passed")
+
+
+def test_an_interval_counts_from_its_planned_time_not_from_when_it_was_seen(server) -> None:
+    """Every check comes some seconds late: a task «every 30 minutes» drifted with each one."""
+    every = {"kind": "interval", "minutes": 30}
+    task = _ok(_call(server, "schedule.create", {"task": _task(kind="reminder", schedule=every)}))[
+        "task"
+    ]
+    planned = task["next_run_at"]
+    for turn, late in enumerate((4, 1, 5, 3)):
+        [run_id] = server._schedule.tick(planned + turn * 1800 + late)
+        run = server._services.ctx.schedule_repo.run(run_id)
+        assert run["scheduled_for"] == planned + turn * 1800
+    assert server._services.schedules.get(task["id"])["next_run_at"] == planned + 4 * 1800
+
+
+def test_after_a_long_gap_an_interval_runs_once_and_waits_for_its_next_time(server) -> None:
+    every = {"kind": "interval", "minutes": 30}
+    task = _ok(_call(server, "schedule.create", {"task": _task(kind="reminder", schedule=every)}))[
+        "task"
+    ]
+    planned = task["next_run_at"]
+    back = planned + 5 * 1800 + 60  # the machine slept through five of them
+    assert len(server._schedule.tick(back)) == 1
+    assert server._schedule.tick(back + 5) == []
+    assert server._services.schedules.get(task["id"])["next_run_at"] == planned + 6 * 1800
+    # Exactly on time, the next one is a whole interval away.
+    assert len(server._schedule.tick(planned + 6 * 1800)) == 1
+    assert server._services.schedules.get(task["id"])["next_run_at"] == planned + 7 * 1800
+
+
+@pytest.mark.parametrize("change", ["removed", "rescheduled"])
+def test_what_the_owner_does_to_a_task_as_it_fires_stays_done(server, monkeypatch, change) -> None:
+    """Moving it to its next time wrote the whole task back as it was read."""
+    task = _ok(_call(server, "schedule.create", {"task": _task(kind="reminder")}))["task"]
+    schedules = server._services.schedules
+    run = server._schedule._run
+    noon = {"kind": "daily", "time": "12:00"}
+
+    def at_that_moment(*args, **kwargs):
+        run_id = run(*args, **kwargs)
+        if change == "removed":
+            schedules.delete(task["id"])
+        else:
+            schedules.update(task["id"], {"schedule": noon, "name": "Mediodía"})
+        return run_id
+
+    monkeypatch.setattr(server._schedule, "_run", at_that_moment)
+    server._schedule.tick(_due(server, task["id"]))
+    if change == "removed":
+        assert schedules.list() == []
+        return
+    kept = schedules.get(task["id"])
+    assert (kept["name"], kept["schedule"]) == ("Mediodía", noon)
+    assert datetime.fromtimestamp(kept["next_run_at"]).strftime("%H:%M") == "12:00"
+
+
+@pytest.mark.parametrize("meanwhile", ["fires", "fires for the last time", "is paused"])
+def test_an_edit_puts_back_nothing_that_changed_while_it_was_checked(
+    server, monkeypatch, meanwhile
+) -> None:
+    """It wrote the whole task as it had read it: one that had just fired fired again."""
+    raw = _task(kind="reminder", schedule={"kind": "interval", "minutes": 30})
+    if meanwhile == "fires for the last time":
+        raw["schedule"] = {"kind": "once", "after": {"hours": 1}}
+    task = _ok(_call(server, "schedule.create", {"task": raw}))["task"]
+    schedules = server._services.schedules
+    due = _due(server, task["id"])
+    check = schedules._normalize
+
+    def at_that_moment(*args):
+        checked = check(*args)
+        if meanwhile == "is paused":
+            repo = server._services.ctx.schedule_repo
+            repo.set_enabled(task["id"], False, due, paused_by="office")
+        else:
+            server._schedule.tick(due)
+        return checked
+
+    monkeypatch.setattr(schedules, "_normalize", at_that_moment)
+    patch = {"task_id": task["id"], "patch": {"name": "Otro"}}
+    renamed = _ok(_call(server, "schedule.update", patch))["task"]
+    monkeypatch.undo()
+    assert (renamed["name"], renamed["enabled"]) == ("Otro", meanwhile == "fires")
+    assert renamed["paused_by"] == ("office" if meanwhile == "is paused" else None)
+    server._schedule.tick(due + 5)
+    ran = [run["status"] for run in schedules.runs(task["id"])]
+    assert ran == ([] if meanwhile == "is paused" else ["completed"])
+
+
+def test_in_an_hour_the_clock_repeats_a_cron_never_answers_a_time_that_passed(monkeypatch) -> None:
+    """Asked in the second 01:20 it said the first 01:30, and ran at every check."""
+    from rinari.schedule import rules
+
+    # A zone without its machine: UTC-4 until `back`, then UTC-5 (01:00 comes twice).
+    back = datetime(2026, 11, 1, 6, 0, tzinfo=UTC).timestamp()
+
+    def local(epoch: float) -> datetime:
+        hours, fold = (-4, 0) if epoch < back else (-5, int(epoch < back + 3600))
+        return datetime.fromtimestamp(epoch + hours * 3600, UTC).replace(tzinfo=None, fold=fold)
+
+    def epoch(moment: datetime) -> float:
+        at = moment.replace(tzinfo=UTC, fold=0).timestamp()
+        return at + 4 * 3600 if at + 4 * 3600 < back and not moment.fold else at + 5 * 3600
+
+    monkeypatch.setattr(rules, "_local", local)
+    monkeypatch.setattr(rules, "_epoch", epoch)
+    second = back + 20 * 60
+    assert local(second).strftime("%H:%M") == "01:20"
+    due = next_run(parse_schedule({"kind": "cron", "expr": "*/15 * * * *"}), second)
+    assert due is not None and due > second
+
+
+@pytest.mark.parametrize(
+    ("schedule", "gap_h"),
+    [
+        ({"kind": "interval", "minutes": 30}, 13),
+        ({"kind": "daily", "time": "08:30"}, 75),
+        ({"kind": "weekly", "days": [0, 3], "time": "08:30"}, 500),
+        ({"kind": "cron", "expr": "0 9 1 * *"}, 2000),
+        ({"kind": "cron", "expr": "* * * * *"}, 100),
+        # Thousands of times, none in the last days: found without walking them all.
+        ({"kind": "cron", "expr": "* * 1 * *"}, 700),
+    ],
+)
+def test_how_late_a_task_is_counts_from_the_last_time_it_was_due(schedule, gap_h) -> None:
+    parsed = parse_schedule(schedule)
+    planned = next_run(parsed, 1_700_000_000.0)
+    now = planned + gap_h * 3600 + 90
+    walked = planned
+    while (due := next_run(parsed, walked)) <= now:
+        walked = due
+    assert last_due(parsed, planned, now) == walked
+    assert last_due(parsed, planned, planned + 3) == planned
+
+
+def test_a_late_reminder_is_told_with_the_time_it_was_for(server) -> None:
+    """After half a day off it was skipped in silence, and a one-time one ended off."""
+    once = {"kind": "once", "after": {"minutes": 5}}
+    task = _ok(
+        _call(
+            server,
+            "schedule.create",
+            {"task": _task(kind="reminder", schedule=once, prompt="Llamar a Ana")},
+        )
+    )["task"]
+    due = task["next_run_at"]
+    [run_id] = server._schedule.tick(due + 20 * 3600)
+    run = server._services.ctx.schedule_repo.run(run_id)
+    said = f"[{datetime.fromtimestamp(due):%Y-%m-%d %H:%M}] Llamar a Ana"
+    assert (run["status"], run["summary"], run["problem"]) == ("completed", said, False)
+    [told] = _events(server, {"schedule.run.completed"}, lambda seen: seen)
+    assert told["payload"]["summary"] == said and told["payload"]["scheduled_for"] == due
+    # Some seconds late is on time: every check comes a little after.
+    daily = _ok(_call(server, "schedule.create", {"task": _task(kind="reminder", prompt="Agua")}))[
+        "task"
+    ]
+    [run_id] = server._schedule.tick(daily["next_run_at"] + 4)
+    assert server._services.ctx.schedule_repo.run(run_id)["summary"] == "Agua"
+
+
+@pytest.mark.parametrize("kind", ["agent", "command", "tool", "flow"])
+def test_work_too_late_to_run_is_skipped_and_told_as_a_problem(server, kind) -> None:
+    what = {
+        "agent": {},
+        "command": {"command": {"command": "echo tarde"}},
+        "tool": {"tool": {"server": "correo", "tool": "search"}},
+        "flow": {"flow": {"team_id": "team_1", "flow_id": "flow_1"}},
+    }[kind]
+    once = {"kind": "once", "after": {"minutes": 5}}
+    task = _ok(
+        _call(
+            server,
+            "schedule.create",
+            {"task": _task(kind=kind, schedule=once, notify="problems", **what)},
+        )
+    )["task"]
+    [run_id] = server._schedule.tick(task["next_run_at"] + CATCH_UP_WINDOW_S + 60)
+    run = server._services.ctx.schedule_repo.run(run_id)
+    assert (run["status"], run["reason"], run["problem"]) == ("skipped", "missed", True)
+    assert run["started_at"] is None
+    [told] = _events(server, {"schedule.run.completed"}, lambda seen: seen)
+    assert told["payload"]["problem"] is True and "quiet" not in told["payload"]
+    assert told["payload"]["scheduled_for"] == task["next_run_at"]
+
+
+def test_after_a_weekend_off_the_run_of_this_morning_still_runs(server, monkeypatch) -> None:
+    """Judged by Friday's, Monday's was «too late» an hour after its time."""
+    task = _ok(_call(server, "schedule.create", {"task": _task()}))["task"]
+    started = []
+    monkeypatch.setattr(
+        server._schedule, "_run", lambda task, **how: started.append(how) or "run_x"
+    )
+    today = task["next_run_at"] + 3 * 86400
+    server._schedule.tick(today + 3600)
+    [how] = started
+    assert (how["trigger"], how["scheduled_for"], how["late"]) == ("schedule", today, True)
+    assert how["missed"] == 3  # the days before, that this one run stands for
+    assert server._services.schedules.get(task["id"])["next_run_at"] == today + 86400
 
 
 def test_methods_validate_and_run_now(server) -> None:
@@ -630,6 +920,77 @@ def test_on_result_agent_hands_the_output_to_a_turn(server, tmp_path, monkeypatc
     assert payload["status"] == "completed" and payload.get("session_id")
     text = "\n".join(str(m.content) for m in seen[0].messages)
     assert "¿Salió bien?" in text and "exit code 0" in text and "42" in text
+
+
+@pytest.mark.parametrize("status", ["running", "needs_you"])
+def test_a_run_cut_by_a_restart_is_told_once(server, status) -> None:
+    """It ended failed in its history and nobody heard of it."""
+    task = _ok(_call(server, "schedule.create", {"task": _task(notify="problems")}))["task"]
+    repo = server._services.ctx.schedule_repo
+    repo.save_run("run_cut", task_id=task["id"], status=status, scheduled_for=5.0, started_at=5.0)
+    now = server._services.ctx.clock.now()
+
+    def restart() -> list[dict]:
+        server._schedule._recovered = False
+        assert server._schedule.tick(now) == []
+        ended = [e for e in server.drain_events() if e["event"] == "schedule.run.completed"]
+        return [e["payload"] for e in ended]
+
+    [told] = restart()
+    assert (told["run_id"], told["status"]) == ("run_cut", "failed")
+    assert told["reason"] == "engine_restarted" and told["problem"] is True
+    assert told["notify"] == "problems" and "quiet" not in told
+    run = repo.run("run_cut")
+    assert (run["status"], run["reason"], run["problem"]) == ("failed", "engine_restarted", True)
+    assert restart() == []
+
+
+def test_a_run_started_before_the_first_check_is_not_taken_for_a_cut_one(server, tmp_path) -> None:
+    import sys
+
+    hold = tmp_path / "sigue"
+    script = tmp_path / "espera.py"
+    script.write_text(
+        "import pathlib, time\n"
+        f"while not pathlib.Path({str(hold)!r}).exists():\n    time.sleep(0.02)\n",
+        encoding="utf-8",
+    )
+    task = _ok(
+        _call(
+            server,
+            "schedule.create",
+            {"task": _command_task(f'"{sys.executable}" "{script}"', cwd=str(tmp_path))},
+        )
+    )["task"]
+    run = _ok(_call(server, "schedule.run_now", {"task_id": task["id"]}))["run"]
+    try:
+        server._schedule.tick(server._services.ctx.clock.now())
+        assert server._services.ctx.schedule_repo.run(run["id"])["status"] == "running"
+    finally:
+        hold.write_text("", encoding="utf-8")
+    assert _finished(server, run["id"])["status"] == "completed"
+
+
+def test_a_run_that_ends_while_it_is_still_being_started_stays_ended(server, monkeypatch) -> None:
+    """A turn that fails as it starts ends its run on its own thread, while the one that
+    started it writes where it runs: that wrote the end over, and its task never ran again."""
+    repo = server._services.ctx.schedule_repo
+    repo.save_run("run_1", task_id="sch_1", status="running")
+    ends = threading.Thread(target=repo.save_run, args=("run_1",), kwargs={"status": "failed"})
+    read, me = repo._db.query_one, threading.current_thread()
+
+    def between(sql, params=()):
+        row = read(sql, params)
+        if threading.current_thread() is me and ends.ident is None:
+            ends.start()
+            ends.join(0.3)
+        return row
+
+    monkeypatch.setattr(repo._db, "query_one", between)
+    repo.save_run("run_1", session_id="ses_1", turn_id="turn_1")
+    ends.join(5)
+    run = repo.run("run_1")
+    assert (run["status"], run["session_id"], run["turn_id"]) == ("failed", "ses_1", "turn_1")
 
 
 def test_command_tasks_are_validated(server) -> None:

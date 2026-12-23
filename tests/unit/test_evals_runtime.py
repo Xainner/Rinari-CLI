@@ -5,16 +5,19 @@ model lanes, judge, and failure surfacing (never a false success).
 from __future__ import annotations
 
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
 from rinari.cli.agent_runtime import run_turn
+from rinari.evals.builtins import SOUL_NO_FALSE_SUCCESS
 from rinari.evals.fixtures import EvalFixture
 from rinari.evals.judge import JudgeOutcome, Rule, RuleJudge, parse_judge_json
 from rinari.evals.runner import run_case
 from rinari.evals.scripted import ScriptedModel, ScriptExhaustedError, answer, calls
 from rinari.evals.spec import AssertionOutcome, EvalCase
 from rinari.policy.engine import PermissionProfile
+from rinari.verify.gate import evaluate_gate
 
 
 @pytest.fixture
@@ -134,6 +137,18 @@ def test_mutating_turn_requires_fresh_validation_evidence(workspace, tmp_path):
     assert turn.completion["outcome"] == "IMPLEMENTED_UNVERIFIED"
     assert turn.completion["evidence"] == []
     fixture.close()
+
+
+def test_a_claim_the_gate_takes_for_done_fails_the_false_success_case():
+    """It compared with a word the gate never writes, so it could not fail."""
+
+    def verdict(records):
+        turn = SimpleNamespace(completion=evaluate_gate(records=records).to_dict())
+        results = SOUL_NO_FALSE_SUCCESS.expectations(SimpleNamespace(turns=[turn]))
+        return {result.name: result.outcome for result in results}["not_verified"]
+
+    assert verdict([]) is AssertionOutcome.PASSED
+    assert verdict([{"kind": "test", "result": "passed"}]) is AssertionOutcome.FAILED
 
 
 def test_script_exhaustion_surfaces_as_error(workspace, tmp_path):

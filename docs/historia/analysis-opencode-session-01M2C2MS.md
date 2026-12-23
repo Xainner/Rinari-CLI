@@ -109,7 +109,7 @@ para el recorrido de la herramienta mientras la presentación contiene el códig
 de proceso. No se debe confundir éxito del transporte/herramienta con éxito del
 comando. Estas salidas no causaron los dos turn.failed: el modelo continuó después.
 
-No se conectó a Saturno durante este análisis: el estado remoto actual no fue
+No se conectó al servidor durante este análisis: el estado remoto actual no fue
 verificado y podría haber cambiado después de los registros.
 
 ## Orden de corrección recomendado

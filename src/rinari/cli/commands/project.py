@@ -15,18 +15,12 @@ from ..output import emit_json, success_envelope
 app = typer.Typer(help="Inspect project state and instructions.", no_args_is_help=True)
 
 
-def _detect(cwd: Path, home: Path):
-    from rinari.application.session_service import detect_project
-
-    return detect_project(cwd, home)
-
-
 @app.command("current")
 @with_error_handling("project.current")
 def current(ctx: typer.Context) -> None:
     """Show the detected project root for the current directory."""
-    with services(ctx) as _:
-        det = _detect(Path.cwd(), Path.home())
+    with services(ctx) as s:
+        det = s.sessions.project_detection(Path.cwd())
         data = {
             "root": str(det.project_root) if det.project_root else None,
             "marker": det.marker,
@@ -46,8 +40,8 @@ def current(ctx: typer.Context) -> None:
 @with_error_handling("project.root")
 def root_cmd(ctx: typer.Context) -> None:
     """Print only the detected project root."""
-    with services(ctx) as _:
-        det = _detect(Path.cwd(), Path.home())
+    with services(ctx) as s:
+        det = s.sessions.project_detection(Path.cwd())
         if is_json(ctx):
             emit_json(
                 success_envelope(
@@ -64,9 +58,8 @@ def root_cmd(ctx: typer.Context) -> None:
 def info(ctx: typer.Context) -> None:
     """Show project identity, git state, and trust."""
     cwd = Path.cwd()
-    home = Path.home()
     with services(ctx) as s:
-        det = _detect(cwd, home)
+        det = s.sessions.project_detection(cwd)
         root = det.project_root
         git = git_state(root) if root else None
         trust = s.trust.status(root) if root else None
@@ -101,7 +94,12 @@ def list_cmd(ctx: typer.Context) -> None:
     """List known projects in the registry."""
     with services(ctx) as s:
         rows = [
-            {"id": r.id, "root": r.canonical_root, "fingerprint": r.git_fingerprint}
+            {
+                "id": r.id,
+                "root": r.canonical_root,
+                "fingerprint": r.git_fingerprint,
+                "archived": r.archived,
+            }
             for r in s.ctx.project_repo.list()
         ]
         if is_json(ctx):
@@ -111,7 +109,8 @@ def list_cmd(ctx: typer.Context) -> None:
             typer.echo("no registered projects")
             return
         for row in rows:
-            typer.echo(f"  {row['id']}  {row['root']}")
+            mark = "  (archived)" if row["archived"] else ""
+            typer.echo(f"  {row['id']}  {row['root']}{mark}")
 
 
 @app.command("add")
@@ -119,7 +118,8 @@ def list_cmd(ctx: typer.Context) -> None:
 def add(ctx: typer.Context, path: str = typer.Argument(".")) -> None:
     """Register a project root in the registry."""
     with services(ctx) as s:
-        record = s.projects.upsert(Path(path).resolve())
+        # `add` and not `upsert`: adding an archived project brings it back.
+        record, _created = s.projects.add(Path(path))
         data = {"id": record.id, "root": record.canonical_root}
         if is_json(ctx):
             emit_json(success_envelope("project.add", data))
@@ -141,7 +141,7 @@ def permission(
     from rinari.shared.errors import InvalidUsageError
 
     with services(ctx) as s:
-        det = _detect(Path(path).resolve(), Path.home())
+        det = s.sessions.project_detection(Path(path))
         if det.project_root is None:
             raise InvalidUsageError("No project here: pass --path to one of its folders.")
         record = s.projects.upsert(det.project_root)
@@ -169,11 +169,25 @@ def remove(ctx: typer.Context, path: str = typer.Argument(".")) -> None:
             from rinari.shared.errors import NotFoundError
 
             raise NotFoundError(f"Project not registered: {target}")
-        s.ctx.db.execute("DELETE FROM projects WHERE id = ?", (record.id,))
+        kept = s.ctx.db.query_one(
+            "SELECT COUNT(*) AS n FROM sessions WHERE project_id = ?", (record.id,)
+        )["n"]
+        # Conversations name their project: with any, it is archived, as the app does.
+        if kept:
+            s.projects.archive(record.id)
+        else:
+            s.ctx.db.execute("DELETE FROM projects WHERE id = ?", (record.id,))
         if is_json(ctx):
-            emit_json(success_envelope("project.remove", {"id": record.id}))
+            data = {"id": record.id, "archived": bool(kept), "sessions_kept": kept}
+            emit_json(success_envelope("project.remove", data))
             return
-        typer.echo(f"removed {record.canonical_root}")
+        if kept:
+            typer.echo(
+                f"archived {record.canonical_root}: its {kept} conversation(s) keep it. "
+                "`rinari project add` brings it back."
+            )
+        else:
+            typer.echo(f"removed {record.canonical_root}")
 
 
 @app.command("instructions")
@@ -185,9 +199,8 @@ def instructions(
 ) -> None:
     """Show the layered project instruction chain for the current directory."""
     cwd = Path.cwd()
-    home = Path.home()
     with services(ctx) as s:
-        det = _detect(cwd, home)
+        det = s.sessions.project_detection(cwd)
         trusted = True
         if det.project_root:
             trusted = s.trust.is_trusted(det.project_root)
@@ -226,9 +239,8 @@ def instructions(
 def doctor(ctx: typer.Context) -> None:
     """Check project health: detection, git, trust, instructions."""
     cwd = Path.cwd()
-    home = Path.home()
     with services(ctx) as s:
-        det = _detect(cwd, home)
+        det = s.sessions.project_detection(cwd)
         root = det.project_root
         checks = {}
         checks["detected"] = root is not None

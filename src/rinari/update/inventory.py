@@ -12,6 +12,8 @@ from importlib import metadata
 from pathlib import Path
 from typing import Literal
 
+from rinari.shared.programs import own_program
+
 INSTALL_MARKER = ".rinari-install.json"
 UNINSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\rinari-code"
 DESKTOP_EXECUTABLE = "rinari-agent.exe"
@@ -115,9 +117,10 @@ def _registry_install_dirs() -> list[tuple[Path, str | None]]:
 def _desktop_running() -> bool:
     if sys.platform != "win32":
         return False
+    only = f"IMAGENAME eq {DESKTOP_EXECUTABLE}"
     try:
         result = subprocess.run(
-            ["tasklist", "/FI", f"IMAGENAME eq {DESKTOP_EXECUTABLE}", "/FO", "CSV", "/NH"],
+            [own_program("tasklist"), "/FI", only, "/FO", "CSV", "/NH"],
             capture_output=True,
             timeout=10,
             creationflags=subprocess.CREATE_NO_WINDOW,

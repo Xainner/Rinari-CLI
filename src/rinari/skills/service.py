@@ -311,6 +311,10 @@ class SkillService:
             return ()
         return tuple(session.active_skills or ())
 
+    def active_names(self, session_id: str) -> frozenset[str]:
+        """The skills pinned on a conversation (none for one with no record)."""
+        return _session_active(self._ctx.session_repo.get(session_id) if session_id else None)
+
     def _session(self, session_id: str):
         rec = self._ctx.session_repo.get(session_id)
         if rec is None:
@@ -387,7 +391,7 @@ class SkillService:
     def validate(self, name: str | None = None, project: Path | None = None) -> list[dict]:
         known = self._known_tools()
         found = self.discover(project)
-        targets = [found[name]] if name else list(found.values())
+        targets = [self.get(name, project)] if name else list(found.values())
         report: list[dict] = []
         for m in targets:
             issues = validate_skill(m, known)

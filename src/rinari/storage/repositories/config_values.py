@@ -3,6 +3,10 @@ from collections.abc import Sequence
 
 from rinari.storage.db import Database
 from rinari.storage.records import ConfigValue
+from rinari.storage.repositories.model_catalog import catalog_changed
+
+#: The provider and the model in use: every list of models marks them.
+_SHOWN_WITH_MODELS = frozenset({"active_provider", "active_model"})
 
 
 class ConfigValueRepository:
@@ -26,6 +30,7 @@ class ConfigValueRepository:
         return json.loads(raw)
 
     def set(self, value: ConfigValue) -> None:
+        shown = value.key in _SHOWN_WITH_MODELS and self.get(value.key) != value.value
         self._db.execute(
             """
             INSERT INTO config_values (key, value, updated_at) VALUES (?, ?, ?)
@@ -35,12 +40,16 @@ class ConfigValueRepository:
             """,
             (value.key, value.value, value.updated_at),
         )
+        if shown:
+            catalog_changed(self._db)
 
     def set_json(self, key: str, obj: dict | list, updated_at: str) -> None:
         self.set(ConfigValue(key=key, value=json.dumps(obj, sort_keys=True), updated_at=updated_at))
 
     def delete(self, key: str) -> bool:
         cursor = self._db.execute("DELETE FROM config_values WHERE key = ?", (key,))
+        if cursor.rowcount > 0 and key in _SHOWN_WITH_MODELS:
+            catalog_changed(self._db)
         return cursor.rowcount > 0
 
     def all(self) -> dict[str, str]:

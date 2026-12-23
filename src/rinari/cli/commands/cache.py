@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import typer
 
-from rinari.cli.deps import is_json, services, with_error_handling
+from rinari.cli.deps import is_json, project_folder, services, with_error_handling
 
 from ..output import emit_json, success_envelope
 
@@ -18,7 +16,7 @@ app = typer.Typer(help="Repository index cache.", no_args_is_help=True)
 def status(ctx: typer.Context) -> None:
     """Show the repository index status for the current project."""
     with services(ctx) as s:
-        data = s.index.status(Path.cwd())
+        data = s.index.status(project_folder(s))
         if is_json(ctx):
             emit_json(success_envelope("cache.status", data))
             return
@@ -30,7 +28,7 @@ def status(ctx: typer.Context) -> None:
 def stats(ctx: typer.Context) -> None:
     """Show index statistics (files, size, freshness)."""
     with services(ctx) as s:
-        data = s.index.status(Path.cwd())
+        data = s.index.status(project_folder(s))
         if is_json(ctx):
             emit_json(success_envelope("cache.stats", data))
             return
@@ -53,7 +51,7 @@ def _print_status(data) -> None:
 def build(ctx: typer.Context) -> None:
     """Build the repository index for the current project."""
     with services(ctx) as s:
-        result = s.index.build(Path.cwd())
+        result = s.index.build(project_folder(s))
         if is_json(ctx):
             emit_json(success_envelope("cache.build", result))
             return
@@ -65,7 +63,7 @@ def build(ctx: typer.Context) -> None:
 def update(ctx: typer.Context) -> None:
     """Incrementally update the repository index."""
     with services(ctx) as s:
-        result = s.index.update(Path.cwd())
+        result = s.index.update(project_folder(s))
         if is_json(ctx):
             emit_json(success_envelope("cache.update", result))
             return
@@ -77,7 +75,7 @@ def update(ctx: typer.Context) -> None:
 def rebuild(ctx: typer.Context) -> None:
     """Rebuild the repository index from scratch."""
     with services(ctx) as s:
-        result = s.index.rebuild(Path.cwd())
+        result = s.index.rebuild(project_folder(s))
         if is_json(ctx):
             emit_json(success_envelope("cache.rebuild", result))
             return
@@ -89,7 +87,7 @@ def rebuild(ctx: typer.Context) -> None:
 def clear(ctx: typer.Context) -> None:
     """Clear the repository index for the current project."""
     with services(ctx) as s:
-        result = s.index.clear(Path.cwd())
+        result = s.index.clear(project_folder(s))
         if is_json(ctx):
             emit_json(success_envelope("cache.clear", {"cleared": bool(result)}))
             return

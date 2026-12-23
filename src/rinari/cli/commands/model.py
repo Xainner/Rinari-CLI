@@ -77,9 +77,9 @@ def model_show(ctx: typer.Context) -> None:
             raise NotFoundError(
                 "No active model", hint="Run `rinari model use <alias-or-id>` first."
             )
-        from rinari.cli.serializers import model_dict
+        from rinari.cli.serializers import model_views
 
-        data = model_dict(selection.model, provider_alias=selection.provider.alias, active=True)
+        (data,) = model_views(s, [selection.model])
         if is_json(ctx):
             emit_json(success_envelope("model.show", data))
             return

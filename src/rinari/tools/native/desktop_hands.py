@@ -27,6 +27,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from rinari.artifacts.names import own_file
 from rinari.desktop.backend import DesktopError, ScreenRect, WindowInfo
 from rinari.desktop.hands import (
     EFFECTS,
@@ -240,8 +241,7 @@ def _store_capture(ctx: Any, png: bytes, name: str) -> tuple[dict[str, Any], Any
     store = getattr(ctx, "artifact_store", None)
     if store is None:
         folder = Path(getattr(ctx, "artifact_root", None) or tempfile.gettempdir())
-        folder.mkdir(parents=True, exist_ok=True)
-        path = folder / name
+        path = own_file(folder, name)
         path.write_bytes(png)
         uri = f"file://{path}"
     else:

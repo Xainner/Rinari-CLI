@@ -14,13 +14,21 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from rinari.schedule import record as records
 from rinari.schedule.rules import (
     Schedule,
     ScheduleError,
     describe,
+    following,
+    last_due,
     next_run,
+    out_of_reach,
     parse_schedule,
     resolve_after,
+    time_zone,
+    times_before,
+    upcoming,
+    wall_clock,
 )
 
 KINDS = ("agent", "reminder", "command", "tool", "flow")
@@ -47,6 +55,8 @@ MAX_NAME = 80
 MAX_PROMPT = 8000
 MAX_GRANTS = 50
 MAX_SKILLS = 10
+#: How many of its next times a task is given with.
+NEXT_RUNS = 3
 RUN_STATUSES = (
     "queued",
     "running",
@@ -227,15 +237,21 @@ class ScheduleService:
         skill_exists: Callable[[str], bool] = lambda name: True,
         agent_exists: Callable[[str], bool] = lambda agent_id: True,
         session_exists: Callable[[str], bool] = lambda session_id: True,
+        project_name: Callable[[str], str | None] = lambda project_id: None,
+        flow_status: Callable[[str], str | None] = lambda flow_run_id: None,
+        check_model: Callable[[str], None] | None = None,
     ) -> None:
         self._repo = repo
         self._clock = clock
         self._ids = ids
         self._project_exists = project_exists
         self._model_exists = model_exists
+        self._check_model = check_model
         self._skill_exists = skill_exists
         self._agent_exists = agent_exists
         self._session_exists = session_exists
+        self._project_name = project_name
+        self._flow_status = flow_status
         # Set by the Engine server: a validated proposal becomes the
         # `schedule.proposed` event the desktop shows as a card.
         self.on_proposed: Callable[[dict[str, Any]], None] | None = None
@@ -267,7 +283,7 @@ class ScheduleService:
             # Relative to now only when the schedule itself is being set.
             if "schedule" in raw:
                 merged["schedule"] = resolve_after(raw["schedule"], self._clock.now())
-            schedule = parse_schedule(merged.get("schedule"))
+            schedule = parse_schedule(merged.get("schedule"), stored="schedule" not in raw)
         except ScheduleError as exc:
             raise ScheduledTaskError(str(exc)) from None
         prompt = merged.get("prompt") or ""
@@ -297,6 +313,8 @@ class ScheduleService:
         model = merged.get("model") or None
         if model is not None and (not isinstance(model, str) or not self._model_exists(model)):
             raise ScheduledTaskError(f"Unknown model: {model}")
+        if model is not None and model != (current or {}).get("model") and self._check_model:
+            self._check_model(model)
         skills = merged.get("skills") or []
         if not isinstance(skills, list) or len(skills) > MAX_SKILLS:
             raise ScheduledTaskError(f"Skills must be a list of up to {MAX_SKILLS} names.")
@@ -340,6 +358,16 @@ class ScheduleService:
         else:
             session_id = None
         deliver_to = self._delivery(agent_id, merged.get("deliver_to"))
+        # Only a turn reads: a reminder, or a command nobody looks into, goes on from nothing.
+        reads = kind == "agent" or (command or tool or {}).get("on_result") == "agent"
+        use_last_result = merged.get("use_last_result", False)
+        if not isinstance(use_last_result, bool):
+            raise ScheduledTaskError("'use_last_result' must be a boolean.")
+        if raw.get("use_last_result") and not reads:
+            raise ScheduledTaskError(
+                "Only a task that runs a turn (kind agent, or on_result agent) can use its "
+                "last result."
+            )
         return {
             "name": name.strip(),
             "kind": kind,
@@ -360,6 +388,7 @@ class ScheduleService:
             "session_id": session_id,
             "deliver_to": deliver_to,
             "notify": notify,
+            "use_last_result": use_last_result and reads,
             "enabled": enabled,
         }
 
@@ -421,13 +450,95 @@ class ScheduleService:
             and other.get("agent_id") == task.get("agent_id")
         ]
 
+    def project_name(self, project_id: str | None) -> str | None:
+        """The name of a task's project; None without one, or when it is gone."""
+        if not project_id or not self._project_exists(project_id):
+            return None
+        return self._project_name(project_id)
+
     def view(self, task: dict[str, Any]) -> dict[str, Any]:
-        schedule = parse_schedule(task["schedule"])
+        schedule = self._schedule(task)
+        # Without a next date it is off, whoever saved it: it cannot run by itself. And off,
+        # the date it was going to run is not its next one.
+        upcoming_at = task.get("next_run_at") if task["enabled"] else None
+        enabled = upcoming_at is not None
+        runs = {
+            "last_run": self._repo.last_run(task["id"]),
+            # Both may be far behind the last one: a run that waits for a permission is
+            # followed by a skip each time its task is due.
+            "active_run": self._repo.active_run(task["id"]),
+            "last_result_run": self._repo.last_result_run(task["id"]),
+        }
+        told = {run["id"]: run for run in self._runs(task, [run for run in runs.values() if run])}
         return {
             **task,
+            "enabled": enabled,
+            "off_reason": None if enabled else self._off_reason(schedule),
             "description": describe(schedule),
-            "last_run": self._repo.last_run(task["id"]),
+            "next_run_at": upcoming_at,
+            "next_runs": self._next_runs(schedule, upcoming_at),
+            "unseen_problems": self._repo.unseen(task["id"]),
+            **{name: told[run["id"]] if run else None for name, run in runs.items()},
         }
+
+    def _next_runs(self, schedule: Schedule, first: float | None) -> list[dict[str, Any]]:
+        if first is None:
+            return []
+        times = upcoming(schedule, first, self._clock.now(), NEXT_RUNS)
+        return [{"at": at, "local": wall_clock(at)} for at in times]
+
+    def time_zone(self) -> dict[str, str]:
+        """The one every schedule is in: this machine's."""
+        return time_zone(self._clock.now())
+
+    def preview(self, raw: Any) -> dict[str, Any]:
+        """When a schedule would run if it were saved now."""
+        now = self._clock.now()
+        try:
+            schedule = parse_schedule(resolve_after(raw, now))
+        except ScheduleError as exc:
+            raise ScheduledTaskError(str(exc)) from None
+        first = next_run(schedule, now)
+        self._refuse_never({"enabled": True, "schedule": schedule.to_dict(), "next_run_at": first})
+        return {
+            "schedule": schedule.to_dict(),
+            "description": describe(schedule),
+            "next_runs": self._next_runs(schedule, first),
+        }
+
+    def runs(self, task_id: str, limit: int = 50) -> list[dict[str, Any]]:
+        """A task's runs as clients read them, the newest first."""
+        return self._runs(self._repo.get(task_id), self._repo.runs(task_id, limit=limit))
+
+    def page(
+        self, task_id: str, limit: int, after: tuple[float, int] | None
+    ) -> tuple[list[dict[str, Any]], tuple[float, int] | None]:
+        """The same in parts: from `after` on, and where the next part begins."""
+        runs, following = self._repo.page(task_id, limit, after)
+        return self._runs(self._repo.get(task_id), runs), following
+
+    def stats(self, task_id: str | None = None) -> dict[str, Any]:
+        """How the last runs went (a task's, or every task's), in numbers."""
+        return self._repo.stats(task_id)
+
+    def run(self, run_id: str) -> dict[str, Any]:
+        run = self._repo.run(run_id)
+        if run is None:
+            raise KeyError(run_id)
+        return self._runs(self._repo.get(run["task_id"]), [run])[0]
+
+    def _runs(
+        self, task: dict[str, Any] | None, runs: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        sent = self._repo.deliveries_of([run["id"] for run in runs])
+        return [records.view(run, task, sent.get(run["id"], []), self._flow_status) for run in runs]
+
+    def _off_reason(self, schedule: Schedule) -> str:
+        """Why a task that is off does not run: no date matches its schedule, its only
+        time went by, or somebody switched it off (`paused_by` says who, if not the owner)."""
+        if next_run(schedule, self._clock.now()) is not None:
+            return "paused"
+        return "time_passed" if schedule.kind == "once" else "never_runs"
 
     def list(self) -> list[dict[str, Any]]:
         return [self.view(task) for task in self._repo.list()]
@@ -444,11 +555,14 @@ class ScheduleService:
         task_id = self._ids.new("sch")
         task.update(created_at=now, updated_at=now)
         task["next_run_at"] = self._first_run(task, now)
-        self._refuse_past(task)
+        self._refuse_never(task)
         return self.view(self._repo.save(task_id, task))
 
     def update(self, task_id: str, patch: dict[str, Any]) -> dict[str, Any]:
         current = self.get(task_id)
+        if current["next_run_at"] is None:
+            # Off, as it is shown: switching it on has to give it a date.
+            current = {**current, "enabled": False}
         task = self._normalize(patch, current)
         now = self._clock.now()
         task.update(created_at=current["created_at"], updated_at=now)
@@ -459,12 +573,19 @@ class ScheduleService:
         # missed while it was off are not caught up.
         task["next_run_at"] = self._first_run(task, now) if rescheduled else current["next_run_at"]
         if rescheduled:
-            self._refuse_past(task)
+            self._refuse_never(task)
         if "enabled" not in patch and not task["enabled"]:
             # Still off, and not by the owner's hand now: who paused it stays known
             # («Detener a todos» switches back on only what it switched off).
             task["paused_by"] = current.get("paused_by")
-        saved = self.view(self._repo.save(task_id, task))
+        keep: tuple[str, ...] = ()
+        if not rescheduled:
+            # It may be firing right now: the clock moves its date, and an edit about
+            # something else does not put back the one it read.
+            keep = ("next_run_at",)
+            if "enabled" not in patch:
+                keep += ("enabled", "paused_by")
+        saved = self.view(self._repo.save(task_id, task, keep))
         if "enabled" in patch and not saved["enabled"]:
             # Switched off is stopped: a run that waits for its conversation does
             # not start later. Also when it was already off (a one-time task
@@ -494,14 +615,17 @@ class ScheduleService:
         return self.update(task_id, {"grants": grants})
 
     @staticmethod
-    def _refuse_past(task: dict[str, Any]) -> None:
-        """A one-time task at a time that already passed would never run and stay on:
-        an agent did that to «stop» its rules (22-oct). Stopping is cancelling."""
-        if (
-            task.get("enabled")
-            and task["schedule"].get("kind") == "once"
-            and not task.get("next_run_at")
-        ):
+    def _refuse_never(task: dict[str, Any]) -> None:
+        """A task that is on has a next date. A one-time task at a time that already
+        passed would never run and stay on: an agent did that to «stop» its rules
+        (22-oct). Stopping is cancelling."""
+        if not task.get("enabled") or task.get("next_run_at") is not None:
+            return
+        try:
+            parse_schedule(task["schedule"])
+        except ScheduleError as exc:
+            raise ScheduledTaskError(f"{exc} Give it another schedule.") from None
+        if task["schedule"].get("kind") == "once":
             raise ScheduledTaskError(
                 "That time already passed, so it would never run. To stop a task, cancel it "
                 "(schedule.cancel) or switch it off; to run it once, give a time ahead or "
@@ -513,15 +637,34 @@ class ScheduleService:
 
     @staticmethod
     def _schedule(task: dict[str, Any]) -> Schedule:
-        return parse_schedule(task["schedule"])
+        return parse_schedule(task["schedule"], stored=True)
 
-    def advance(self, task: dict[str, Any], after: float) -> dict[str, Any]:
-        """Move a task past a run (done, skipped or started by hand)."""
-        upcoming = next_run(self._schedule(task), after)
-        fields = {**task, "next_run_at": upcoming, "updated_at": self._clock.now()}
-        if upcoming is None:
-            # A one-time task that ran is kept (with its history), switched off.
-            fields["enabled"] = False
-        fields.pop("description", None)
-        fields.pop("last_run", None)
-        return self._repo.save(task["id"], fields)
+    def rewind(self, now: float) -> None:
+        """Work out again the next time of a task left waiting for a date far ahead."""
+        for task in self._repo.list():
+            planned = task["next_run_at"]
+            if not task["enabled"] or planned is None:
+                continue
+            schedule = self._schedule(task)
+            if out_of_reach(schedule, planned, now):
+                self._repo.move_on(task["id"], planned, next_run(schedule, now), now)
+
+    def passed(self, task: dict[str, Any], until: float) -> int:
+        """How many of a due task's times nothing was open to run, before the one at `until`."""
+        return times_before(self._schedule(task), task["next_run_at"], until)
+
+    def last_due(self, task: dict[str, Any], now: float) -> float:
+        """The last time a due task had to run: how late it is counts from it."""
+        return last_due(self._schedule(task), task["next_run_at"], now)
+
+    def advance(self, task: dict[str, Any], after: float) -> dict[str, Any] | None:
+        """Move a task past the time it was due for (its run started or was skipped).
+
+        To the first time ahead: what a long gap missed does not pile up. A
+        one-time task is kept (with its history), switched off. Returns the task
+        as it is now, None when it was removed meanwhile.
+        """
+        planned = task["next_run_at"]
+        upcoming = following(self._schedule(task), planned, after)
+        self._repo.move_on(task["id"], planned, upcoming, self._clock.now())
+        return self._repo.get(task["id"])

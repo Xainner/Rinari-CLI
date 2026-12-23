@@ -28,7 +28,7 @@ import queue
 import threading
 import time
 import weakref
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -41,8 +41,15 @@ from rinari.trust import TrustService
 
 from . import oauth
 from . import permissions as tool_permissions
-from .adapter import mcp_tool_definitions, with_permissions
-from .client import TOOLS_LIST_CHANGED, McpClient, McpError, McpToolInfo
+from .adapter import (
+    apart,
+    left_out,
+    left_out_note,
+    mcp_tool_definitions,
+    server_groups,
+    with_permissions,
+)
+from .client import TOOLS_LIST_CHANGED, McpClient, McpError, McpToolInfo, missing_note
 from .config import (
     AUTH_BEARER,
     AUTH_OAUTH,
@@ -111,6 +118,23 @@ STATUS_CONNECTED = "connected"
 STATUS_REAUTH = "reauth_required"
 STATUS_ERROR = "error"
 STATUS_DISABLED = "disabled"
+# A project server saved without its folder: whose it is cannot be told.
+UNBOUND_CODE = "MCP_PROJECT_UNKNOWN"
+UNBOUND_HINT = "project_unknown"
+
+
+def unbound(row: Mapping[str, Any]) -> bool:
+    return row.get("scope") == "project" and not row.get("project_root")
+
+
+def unbound_message(name: str) -> str:
+    return (
+        f"server {name} was saved without its project's folder, so it is offered nowhere. "
+        f"Add it again from that folder (`rinari mcp add {name} --scope project ...`), "
+        f"or remove it (`rinari mcp remove {name} --scope project`)."
+    )
+
+
 STATUSES = (
     STATUS_IDLE,
     STATUS_CONNECTING,
@@ -133,6 +157,7 @@ _OWNER_ACTION_HINTS = frozenset(
         "not_an_mcp_endpoint",
         "legacy_sse_unsupported",
         "initialize_rejected",
+        UNBOUND_HINT,
     }
 )
 #: Growing wait between attempts at a failed server: 2, 4, 8… up to 5 min.
@@ -140,6 +165,12 @@ RETRY_BASE_S = 2.0
 RETRY_MAX_S = 300.0
 #: Timer retries before the Engine waits for a call or «Reconectar».
 MAX_AUTO_RETRIES = 6
+#: Tries at a list of tools that its connected server fails to give.
+MAX_LIST_TRIES = 3
+#: A list read longer ago than this is asked for again when a call is refused.
+LIST_IS_OLD_S = 60.0
+#: Conversations whose schemas are remembered, the last ones used.
+MAX_READERS = 256
 #: Margin over the server's timeouts when a call joins an attempt in flight.
 _JOIN_MARGIN_S = 5.0
 
@@ -151,6 +182,8 @@ class _ServerState:
     changed_at: str | None = None
     # ToolDefinitions of the last `tools/list`; kept while it reconnects.
     tools: list | None = None
+    # What that list was: `connection.catalog` of the views (`_read_tools`).
+    catalog: dict[str, Any] | None = None
     resources: bool = False
     scope: str = "global"
     # The project folder a project-scope server belongs to ("" = any trusted one).
@@ -158,6 +191,9 @@ class _ServerState:
     # Rinari Agency (connectors C8): "agent:ID" when the account belongs to an
     # agent, seen only by that agent's conversations ("" = everyone's).
     owner: str = ""
+    # The saved configuration it was last started with (`_saved_as`): another
+    # process may edit the row.
+    saved: str = ""
     project: Path | None = None
     # Failed attempts in a row, and when the next one may run (monotonic).
     attempts: int = 0
@@ -165,6 +201,13 @@ class _ServerState:
     timer: threading.Timer | None = None
     # Set when the attempt in flight ends; None when none runs.
     attempt: threading.Event | None = None
+    # The list of tools is read again while calls run: how many times it was
+    # asked for and the newest of them answered (an answer that comes after a
+    # newer one is dropped), and when that was (monotonic), None while it is
+    # being read.
+    lists_asked: int = 0
+    list_answered: int = 0
+    list_read_at: float | None = None
     # Bumped by disconnect/reconfigure: an older attempt's result is dropped.
     generation: int = 0
     # What the server says it is for (`serverInfo`, `instructions`) at its
@@ -175,7 +218,7 @@ class _ServerState:
 class _Follower:
     """A registry that receives the live servers' tools (a turn's runtime)."""
 
-    __slots__ = ("__weakref__", "agent", "allowed", "project", "registry")
+    __slots__ = ("__weakref__", "agent", "allowed", "given", "project", "registry")
 
     def __init__(
         self,
@@ -183,6 +226,7 @@ class _Follower:
         project: Path | None,
         allowed: frozenset[str] | None = None,
         agent: str | None = None,
+        given: dict[str, str] | None = None,
     ) -> None:
         self.registry = registry
         self.project = project
@@ -190,17 +234,26 @@ class _Follower:
         # (None = no agent, every visible server) and the agent's id.
         self.allowed = allowed
         self.agent = agent
+        # A sub-agent's copy of its parent's registry: the only tools it may
+        # have, each with its server.
+        self.given = given
 
 
-def _unavailable(name: str, state: _ServerState, now: float) -> McpError:
+def _unavailable(name: str, state: _ServerState, now: float, *, stopped: bool) -> McpError:
     """The stored failure, said without waiting for another timeout."""
     error = state.error
     wait = max(0, round((state.retry_at or now) - now))
     reason = error.message if error is not None else "not connected"
+    again = (
+        f"Rinari stopped trying to connect it after {state.attempts} attempts. The owner can "
+        "reconnect it in Settings → Connectors, and a call to one of its tools tries again "
+        f"after {wait}s"
+        if stopped
+        else f"it is retried in {wait}s or when the owner reconnects it"
+    )
     return McpError(
         error.code if error is not None else "MCP_NOT_CONNECTED",
-        f"MCP server {name} is unavailable ({reason}); it is retried in {wait}s "
-        "or when the owner reconnects it",
+        f"MCP server {name} is unavailable ({reason}); {again}",
         retryable=True,
         http_status=error.http_status if error is not None else None,
         hint=(error.hint or _HINTS.get(error.code)) if error is not None else None,
@@ -218,6 +271,14 @@ def _plain(exc: McpError, name: str) -> McpError:
         http_status=exc.http_status,
         hint=exc.hint,
     )
+
+
+def _with_resources(client: McpClient, name: str) -> McpClient:
+    if "resources" not in (client.capabilities or {}):
+        raise McpError(
+            "MCP_NOT_FOUND", f"server {name} does not offer resources", hint="no_resources"
+        )
+    return client
 
 
 def _about(client: McpClient) -> dict[str, str]:
@@ -269,6 +330,10 @@ class McpService:
         # (`_check_trust`: git runs) and read under it by `_visible`.
         self._trust_seen: dict[str, bool] = {}
         self._followers: weakref.WeakSet[_Follower] = weakref.WeakSet()
+        # Connections whose changed tools somebody is reading (`_read_changes`).
+        self._reading: set[McpClient] = set()
+        # What each conversation read of the tools (`schemas_read`), the last used last.
+        self._readers: dict[str, dict[str, tuple[str, str]]] = {}
         # Rinari Agency: (allowed connectors, agent id) of a conversation, set by
         # the services; None means no conversation is an agent's.
         self.scope_of: Any = None
@@ -458,7 +523,7 @@ class McpService:
             row = {**row, "owner": owner}
         if existing is not None:
             self._retire_refs(config_refs(stored_config(existing)) - config_refs(config))
-        self._restart(name)  # connects again with the new config
+        self._restart(name, _own_folder(row))  # connects again with the new config
         return row
 
     def _store_literals(self, server_id: str, draft: ServerDraft, created: list[str]) -> None:
@@ -504,29 +569,44 @@ class McpService:
                 self._states.pop(name, None)
         return removed
 
-    def enable(self, name: str, scope: str = "global") -> dict | None:
-        ok = self._ctx.mcp_server_repo.set_enabled(name, scope, True, _now(self._ctx))
-        if ok:
-            self._restart(name)
-        return self._ctx.mcp_server_repo.find(name, scope) if ok else None
+    def enable(self, name: str, scope: str = "global", project: Path | None = None) -> dict | None:
+        """Turn a server on. A project's connects for `project`, or for its own
+        folder; one tied to none waits for a conversation of a trusted project."""
+        if not self._ctx.mcp_server_repo.set_enabled(name, scope, True, _now(self._ctx)):
+            return None
+        row = self._ctx.mcp_server_repo.find(name, scope)
+        if row is not None:
+            self._restart(name, project or _own_folder(row))
+        return row
 
     def disable(self, name: str, scope: str = "global") -> dict | None:
-        ok = self._ctx.mcp_server_repo.set_enabled(name, scope, False, _now(self._ctx))
-        row = self._ctx.mcp_server_repo.find(name, scope)
-        if ok and row is not None:
-            self.disconnect(name)
-            with self._lock:
-                state = self._states.get(name)
-                if state is not None:
-                    self._set(name, state, STATUS_DISABLED, None)
-            self._flush()
-        return row if ok else None
+        """Turn a server off, in every conversation that uses it."""
+        if not self._ctx.mcp_server_repo.set_enabled(name, scope, False, _now(self._ctx)):
+            return None
+        self._switch_off(name)
+        return self._ctx.mcp_server_repo.find(name, scope)
+
+    def _switch_off(self, name: str) -> None:
+        """Its connection closes and its tools leave the conversations that have them."""
+        self.disconnect(name)
+        with self._lock:
+            state = self._states.get(name)
+            if state is not None:
+                self._set(name, state, STATUS_DISABLED, None)
+        self._flush()
 
     def list(self, scope: str | None = None) -> list[dict]:
         return self._ctx.mcp_server_repo.list(scope)
 
-    def show(self, name: str, scope: str = "global") -> dict | None:
-        return self._ctx.mcp_server_repo.find(name, scope)
+    def show(
+        self, name: str, scope: str = "global", project: str | Path | None = None
+    ) -> dict | None:
+        """A saved server; with `project`, a project's only when that folder has it."""
+        row = self._ctx.mcp_server_repo.find(name, scope)
+        root = row.get("project_root") if row is not None and scope == "project" else None
+        if project and root and root != canonical_root(project):
+            return None
+        return row
 
     def view(self, row: Mapping[str, Any]) -> dict[str, Any]:
         """Presentation-safe configuration and connection state (no secret values)."""
@@ -547,10 +627,10 @@ class McpService:
     def _visible(self, scope: str | None, project: Path | None, root: str = "") -> bool:
         if scope != "project":
             return True
-        if project is None:
+        if project is None or not root:
             return False
         key = canonical_root(project)
-        if root and key != root:
+        if key != root:
             return False
         trusted = self._trust_seen.get(key)
         if trusted is None:  # no entry point checked it: here, and not kept
@@ -595,14 +675,23 @@ class McpService:
         return allowed is None or mine or name in allowed
 
     def session_scope(self, session_id: str | None) -> tuple[frozenset[str] | None, str | None]:
-        """(allowed connectors, agent id) of a conversation, (None, None) if no agent's."""
+        """(allowed connectors, agent id) of a conversation, (None, None) if no agent's.
+
+        A sub-agent's work goes by its conversation's id and its own
+        (`agents.orchestrator.agent_session`), which no saved conversation has:
+        it reaches what its conversation does.
+        """
         hook = self.scope_of
         if hook is None or not session_id:
             return None, None
         try:
-            return hook(session_id)
-        except Exception:
-            return None, None
+            for asked in dict.fromkeys((session_id, session_id.split("-", 1)[0])):
+                scope = hook(asked)
+                if scope != (None, None):
+                    return scope
+        except Exception:  # what is not known of it is no agent's
+            pass
+        return None, None
 
     def reaches(
         self, name: str, allowed: frozenset[str] | None = None, agent: str | None = None
@@ -746,10 +835,21 @@ class McpService:
             with contextlib.suppress(Exception):  # a client never breaks a server
                 listener(payload)
 
+    def _stopped(self, state: _ServerState) -> bool:
+        """Whether no timer will try a failed server again: a call to one of its
+        tools does, once the wait is over, or the owner."""
+        return (
+            self._autoconnect
+            and state.status == STATUS_ERROR
+            and state.retry_at is not None
+            and state.attempts > MAX_AUTO_RETRIES
+        )
+
     def _state_view(self, state: _ServerState) -> dict[str, Any]:
         error = state.error
         retry_in = None
-        if state.retry_at is not None and state.status == STATUS_ERROR:
+        stopped = self._stopped(state)
+        if state.retry_at is not None and state.status == STATUS_ERROR and not stopped:
             retry_in = max(0, round(state.retry_at - self._monotonic()))
         return {
             "status": state.status,
@@ -758,9 +858,11 @@ class McpService:
                 "hint": (error.hint or _HINTS.get(error.code)) if error is not None else None,
                 "message": error.message if error is not None else None,
                 "tools": len(state.tools or ()),
+                "catalog": state.catalog,
                 "resources": state.resources,
                 "attempts": state.attempts,
                 "retry_in_s": retry_in,
+                "retries_stopped": stopped,
                 "changed_at": state.changed_at,
             },
         }
@@ -772,6 +874,15 @@ class McpService:
             if not row.get("enabled"):
                 view = self._state_view(_ServerState(status=STATUS_DISABLED))
                 view["connection"]["changed_at"] = state.changed_at if state else None
+                return view
+            if unbound(row):
+                view = self._state_view(_ServerState(status=STATUS_ERROR))
+                view["connection"].update(
+                    code=UNBOUND_CODE,
+                    hint=UNBOUND_HINT,
+                    message=unbound_message(str(row.get("name"))),
+                    changed_at=None,
+                )
                 return view
             return self._state_view(state if state is not None else _ServerState())
 
@@ -805,7 +916,9 @@ class McpService:
             daemon=True,
         ).start()
 
-    def _open(self, name: str, project: Path | None) -> tuple[McpClient, list, bool, str]:
+    def _open(
+        self, name: str, project: Path | None
+    ) -> tuple[McpClient, tuple[list, dict], bool, tuple[str, str, str]]:
         """Connect and list the tools (no lock held: this is the slow part)."""
         row = self._find_row(name)
         if row is None:
@@ -814,8 +927,12 @@ class McpService:
             )
         if not row.get("enabled"):
             raise McpError(
-                "MCP_NOT_CONNECTED", f"server {name} is disabled", hint="server_disabled"
+                "MCP_NOT_CONNECTED",
+                f"server {name} is turned off; the owner can turn it on in Settings → Connectors",
+                hint="server_disabled",
             )
+        if unbound(row):
+            raise McpError("MCP_NOT_CONNECTED", unbound_message(name), hint=UNBOUND_HINT)
         if not self._trusted(row, project):
             raise McpError(
                 "MCP_NOT_CONNECTED",
@@ -834,7 +951,7 @@ class McpService:
         client = McpClient(transport, timeout_s=timeout)
         try:
             client.connect()
-            infos = client.list_tools()
+            listed = self._read_tools(name, client)
         except McpError as exc:
             self._log_entry(name, "error", f"connect failed: {exc.message}")
             with contextlib.suppress(Exception):
@@ -842,7 +959,26 @@ class McpService:
             raise
         self._log_entry(name, "info", f"connected ({row['transport']})")
         resources = "resources" in (client.capabilities or {})
-        return client, self._definitions(name, client, infos), resources, (scope, root, owner)
+        return client, listed, resources, (scope, root, owner, _saved_as(row))
+
+    def _read_tools(
+        self, name: str, client: McpClient, cancellation: Any = None
+    ) -> tuple[list, dict[str, Any]]:
+        """The server's tools as it lists them now, and what that list was."""
+        infos = client.list_tools(cancellation=cancellation)
+        definitions = self._definitions(name, client, infos)
+        missing = left_out(infos)
+        for note in (missing_note("tools", infos.partial), left_out_note(missing)):
+            if note is not None:
+                self._log_entry(name, "warning", note)
+        return definitions, {
+            "read_at": _now(self._ctx),
+            "received": infos.received,
+            "registered": len(definitions),
+            "left_out": missing,
+            "partial": infos.partial,
+            "refresh_error": None,
+        }
 
     def _attempt(
         self, name: str, project: Path | None, generation: int, done: threading.Event
@@ -852,7 +988,7 @@ class McpService:
         failure: McpError | None = None
         try:
             try:
-                client, definitions, resources, scope = self._open(name, project)
+                client, listed, resources, scope = self._open(name, project)
             except McpError as exc:
                 failure = exc
             except Exception as exc:  # a connect thread never dies silently
@@ -874,17 +1010,21 @@ class McpService:
                 else:
                     stale = self._clients.get(name)
                     self._clients[name] = client
-                    state.tools = definitions
+                    state.tools, state.catalog = listed
                     state.resources = resources
-                    state.scope, state.root, state.owner = scope
+                    state.scope, state.root, state.owner, state.saved = scope
                     state.about = _about(client)
                     state.attempts = 0
                     state.retry_at = None
+                    state.list_read_at = self._monotonic()
                     self._set(name, state, STATUS_CONNECTED, None)
+                    self._settle(state)
                     client.add_listener(
-                        lambda method, _params: self._on_notice(name, generation, method)
+                        lambda method, _params: self._on_notice(name, client, method)
                     )
                     self._sync(name)
+                    if client.tools_changed.is_set():  # said before anyone listened
+                        self._on_notice(name, client, TOOLS_LIST_CHANGED)
         finally:
             done.set()
             if stale is not None:
@@ -993,7 +1133,7 @@ class McpService:
                     and state.retry_at is not None
                     and self._monotonic() < state.retry_at
                 ):
-                    raise _unavailable(name, state, self._monotonic())
+                    raise _unavailable(name, state, self._monotonic(), stopped=self._stopped(state))
                 claimed = self._begin(name, project)
         self._flush()
         failure: McpError | None = None
@@ -1064,10 +1204,12 @@ class McpService:
         retry are left alone. Called when a session builds its runtime.
         """
         rows = self.list()
+        switched_off: list[str] = []
         scopes: dict[str, set] = {}
         for row in rows:
             scopes.setdefault(row["name"], set()).add(row.get("scope"))
         self._check_trust(project, any(row.get("scope") == "project" for row in rows))
+        self._drop_outdated(rows)
         with self._lock:
             for row in rows:
                 name = row["name"]
@@ -1076,16 +1218,40 @@ class McpService:
                 state = self._states.get(name)
                 if not row.get("enabled"):
                     if state is not None and state.status != STATUS_DISABLED:
-                        self._set(name, state, STATUS_DISABLED, None)
+                        switched_off.append(name)
                     continue
                 if not self._visible(row.get("scope"), project, row.get("project_root") or ""):
                     continue
                 state = self._state(name)
                 if state.status in (STATUS_IDLE, STATUS_DISABLED) and state.attempt is None:
-                    state.scope = row.get("scope") or "global"
-                    state.root = row.get("project_root") or ""
-                    state.owner = row.get("owner") or ""
+                    _adopt(state, row)
                     self._spawn(name, project)
+        self._flush()
+        for name in switched_off:  # by another process: a terminal, with the app open
+            self._switch_off(name)
+
+    def _drop_outdated(self, rows: list[dict]) -> None:
+        """Close what another process (a terminal, with the app open) removed or
+        edited: `start` then connects the edited one as it is saved now."""
+        with self._lock:
+            # A global server wins over a project's of the same name (`_find_row`).
+            saved = {row["name"]: row for row in rows if row.get("scope") == "project"}
+            saved |= {row["name"]: row for row in rows if row.get("scope") != "project"}
+            gone = [name for name in self._states if name not in saved]
+            edited = [
+                name
+                for name, state in self._states.items()
+                if name in saved and state.saved and state.saved != _saved_as(saved[name])
+            ]
+        for name in gone:
+            if self._find_row(name) is not None:
+                continue  # saved meanwhile
+            self.disconnect(name)
+            with self._lock:
+                self._states.pop(name, None)
+                self._sync(name)
+        for name in edited:
+            self.disconnect(name)
         self._flush()
 
     def start_background(self) -> None:
@@ -1113,6 +1279,10 @@ class McpService:
             raise LookupError(name)
         previous: McpClient | None = None
         with self._lock:
+            known = self._states.get(name)
+            project = project or (known.project if known is not None else None) or _own_folder(row)
+        self._check_trust(project)
+        with self._lock:
             state = self._state(name)
             if not row.get("enabled"):
                 self._set(name, state, STATUS_DISABLED, None)
@@ -1120,10 +1290,8 @@ class McpService:
                 # A fresh session: the old one is dropped, whatever its state.
                 previous = self._clients.pop(name, None)
                 state.attempts = 0
-                state.scope = row.get("scope") or "global"
-                state.root = row.get("project_root") or ""
-                state.owner = row.get("owner") or ""
-                self._spawn(name, project or state.project)
+                _adopt(state, row)
+                self._spawn(name, project)
             view = self._state_view(state)
         if previous is not None:
             with contextlib.suppress(Exception):
@@ -1164,6 +1332,7 @@ class McpService:
                     state.timer = None
                 state.attempt = None
                 state.tools = None
+                state.catalog = None
                 state.resources = False
                 state.attempts = 0
                 state.retry_at = None
@@ -1174,15 +1343,21 @@ class McpService:
         self._flush()
         return client is not None
 
-    def _restart(self, name: str) -> None:
-        """New configuration or enabled again: the Engine connects it at once."""
+    def _restart(self, name: str, project: Path | None = None) -> None:
+        """New configuration or enabled again: the Engine connects it at once.
+
+        A project's server only for `project`, when that folder is trusted.
+        """
         self.disconnect(name)
         if self._autoconnect:
             row = self._find_row(name)
-            with self._lock:
-                if row is not None and row.get("enabled") and self._visible(row.get("scope"), None):
-                    self._state(name).scope = row.get("scope") or "global"
-                    self._spawn(name, None)
+            if row is not None and row.get("enabled"):
+                root = row.get("project_root") or ""
+                self._check_trust(project)
+                with self._lock:
+                    if self._visible(row.get("scope"), project, root):
+                        _adopt(self._state(name), row)
+                        self._spawn(name, project)
             self._flush()
 
     def close(self) -> None:
@@ -1202,41 +1377,124 @@ class McpService:
 
     # -- notifications -------------------------------------------------------
 
-    def _on_notice(self, name: str, generation: int, method: str) -> None:
+    def _on_notice(self, name: str, client: McpClient, method: str) -> None:
         """A server notification, on its transport's thread: never block here."""
         if method != TOOLS_LIST_CHANGED:
             return
+        with self._lock:
+            if client in self._reading:
+                return  # whoever reads them looks again before it ends
+            self._reading.add(client)
         threading.Thread(
-            target=self._refresh_tools,
-            args=(name, generation),
-            name=f"mcp-tools-{name}",
-            daemon=True,
+            target=self._read_changes, args=(name, client), name=f"mcp-tools-{name}", daemon=True
         ).start()
 
-    def _refresh_tools(self, name: str, generation: int) -> None:
+    def _read_changes(self, name: str, client: McpClient) -> None:
+        """Read a server's tools until no change is left to read.
+
+        One reader for each connection: a server that says it once per tool is
+        not asked once per tool, and one that says it every time it is asked
+        waits longer each time. In a serving Engine a list that cannot be read
+        is tried a few times; after that the one it had stands, marked.
+        """
+        times = failed = 0
+        while True:
+            times += 1
+            failed = 0 if self._refresh_tools(name, client) else failed + 1
+            with self._lock:
+                again = client.tools_changed.is_set() or (
+                    self._autoconnect and 0 < failed < MAX_LIST_TRIES
+                )
+                if not again or self._clients.get(name) is not client:
+                    self._reading.discard(client)
+                    return
+            if failed or times > 1:
+                time.sleep(min(RETRY_BASE_S * 2 ** min(times - 2, 10), RETRY_MAX_S))
+
+    def _refresh_tools(self, name: str, client: McpClient, cancellation: Any = None) -> bool:
+        """Read a connected server's tools again; whether that worked.
+
+        While they cannot be read, the last ones that were stand and
+        `connection.catalog.refresh_error` says so. Neither an older answer nor
+        another connection's takes the place of what there is.
+        """
         with self._lock:
             state = self._states.get(name)
-            client = self._clients.get(name)
-            if state is None or client is None or state.generation != generation:
-                return
+            if state is None or self._clients.get(name) is not client:
+                return False
+            state.lists_asked += 1
+            turn = state.lists_asked
+            state.list_read_at = None
+        failure: McpError | None = None
         try:
-            infos = client.list_tools()
+            listed = self._read_tools(name, client, cancellation)
         except McpError as exc:
-            self._log_entry(name, "error", f"tools refresh failed: {exc.message}")
-            with self._lock:
-                if state.generation == generation and not client.connected:
-                    self._dropped(name, state, exc)
-            self._flush()
-            return
-        definitions = self._definitions(name, client, infos)
+            failure = exc
+        except Exception as exc:  # the thread that reads them never dies silently
+            failure = McpError("MCP_PROTOCOL", f"its tools could not be read: {type(exc).__name__}")
+        if failure is not None:
+            self._failed_call(name, client, failure)  # the connection itself may be gone
+            if failure.code == "MCP_CANCELLED":
+                # Whoever asked is gone, and what it was asking is still not known.
+                client.tools_changed.set()
+                self._on_notice(name, client, TOOLS_LIST_CHANGED)
+                return False
+            self._log_entry(name, "error", f"tools refresh failed: {failure.message}")
         with self._lock:
-            if state.generation != generation:
-                return
-            state.tools = definitions
+            if self._clients.get(name) is not client or turn < state.list_answered:
+                return failure is None
+            state.list_answered = turn
+            state.list_read_at = self._monotonic()
+            if failure is None:
+                state.tools, state.catalog = listed
+                self._settle(state)
+                self._sync(name)
+            else:
+                state.catalog = {
+                    **(state.catalog or {}),
+                    "refresh_error": {
+                        "code": failure.code,
+                        "hint": failure.hint or _HINTS.get(failure.code),
+                        "message": failure.message,
+                        "at": _now(self._ctx),
+                    },
+                }
             self._outbox.append(name)
-            self._sync(name)
-        self._log_entry(name, "info", f"tools refreshed ({len(definitions)})")
+        if failure is None:
+            self._log_entry(name, "info", f"tools refreshed ({len(listed[0])})")
         self._flush()
+        return failure is None
+
+    def listed_now(self, name: str, raw: str, *, cancellation: Any = None) -> tuple[Any, bool]:
+        """(a tool as its server lists it, or None; whether that list is whole and
+        was read well). Asked for after the server refused a call: a list read
+        long ago, or not read yet since it changed, is read again first."""
+        with self._lock:
+            state, client = self._states.get(name), self._clients.get(name)
+            read_at = state.list_read_at if state is not None else None
+            old = read_at is None or self._monotonic() - read_at >= LIST_IS_OLD_S
+        if client is not None and (old or client.tools_changed.is_set()):
+            self._refresh_tools(name, client, cancellation)
+        with self._lock:
+            state = self._states.get(name)
+            tools, catalog = (state.tools, state.catalog) if state is not None else (None, None)
+        found = next((t for t in tools or () if (t.manifest or {}).get("raw_name") == raw), None)
+        whole = bool(catalog) and not (catalog.get("partial") or catalog.get("refresh_error"))
+        return found, whole
+
+    def schemas_read(self, session_id: str) -> dict[str, tuple[str, str]]:
+        """What a conversation read of the connectors' tools (`mcp.versions`):
+        {tool: (server, version)}, for the caller to read and write.
+
+        Kept in this process, for the conversations used last. Without it, a
+        call that no longer fits is an argument error like any other.
+        """
+        with self._lock:
+            read = self._readers.pop(session_id, {})
+            self._readers[session_id] = read
+            while len(self._readers) > MAX_READERS:
+                del self._readers[next(iter(self._readers))]
+            return read
 
     # -- registries that follow the live servers --------------------------------
 
@@ -1261,6 +1519,33 @@ class McpService:
                 self._sync_one(follower, name)
             self._sync_resources(follower)
 
+    def follow_copy(self, registry: Any, project: Path | None = None) -> dict[str, str]:
+        """Keep the connectors' tools of a copied registry as they are now.
+
+        A sub-agent gets a copy of its parent's tools: one that its server
+        changed, or the owner blocked, stayed there as it was when the agent
+        started. It follows the servers like its parent, with the tools it was
+        given and never one more: {tool: server}, returned the first time and
+        empty for a registry that already follows.
+        """
+        with self._lock:
+            if any(isinstance(follower, _Follower) for follower in registry.followers):
+                return {}
+            tools = [registry.get(name) for name in registry.names()]
+            manifests = {tool.name: tool.manifest or {} for tool in tools if tool is not None}
+            given = {
+                name: str(manifest.get("server"))
+                for name, manifest in manifests.items()
+                if manifest.get("source") == "mcp" and manifest.get("server") in self._states
+            }
+            if given:
+                follower = _Follower(registry, project, given=given)
+                self._followers.add(follower)
+                registry.followers.append(follower)
+                for name in set(given.values()):
+                    self._sync_one(follower, name)
+            return given
+
     def available_tools(self, project: Path | None = None, session_id: str | None = None) -> list:
         """The tools known right now for a session in `project` (no waiting)."""
         self._check_trust(project)
@@ -1276,6 +1561,27 @@ class McpService:
                 tools.extend(resource_tools())
         return tools
 
+    def _settle(self, changed: _ServerState) -> None:
+        """Servers that share a group: a tool name is the oldest one's (under the lock)."""
+        if not changed.tools:
+            return
+        group = changed.tools[0].namespace
+        sharing = [
+            (name, state)
+            for name in self._groups()  # oldest first
+            if (state := self._states.get(name)) is not None
+            and state.tools
+            and state.tools[0].namespace == group
+        ]
+        taken: set[str] = set()
+        for name, state in sharing:
+            tools = apart(state.tools, taken)
+            taken |= {tool.name for tool in tools}
+            if [tool.name for tool in tools] != [tool.name for tool in state.tools]:
+                state.tools = tools
+                if state is not changed:  # the caller syncs the one that changed
+                    self._sync(name)
+
     def _sync(self, name: str) -> None:
         for follower in list(self._followers):
             with contextlib.suppress(Exception):
@@ -1284,12 +1590,15 @@ class McpService:
 
     def _sync_one(self, follower: _Follower, name: str) -> None:
         state = self._states.get(name)
-        tools = (
-            list(state.tools or ())
-            if state is not None
-            and self._sees(name, state, follower.project, follower.allowed, follower.agent)
-            else []
-        )
+        given = follower.given
+        if state is None:
+            tools = []
+        elif given is not None:  # what its parent saw is what it sees
+            tools = [tool for tool in state.tools or () if given.get(tool.name) == name]
+        elif self._sees(name, state, follower.project, follower.allowed, follower.agent):
+            tools = list(state.tools or ())
+        else:
+            tools = []
         follower.registry.replace_where(
             lambda tool: (
                 (tool.manifest or {}).get("source") == "mcp"
@@ -1299,6 +1608,8 @@ class McpService:
         )
 
     def _sync_resources(self, follower: _Follower) -> None:
+        if follower.given is not None:
+            return
         wanted = bool(
             self._resource_servers_locked(follower.project, follower.allowed, follower.agent)
         )
@@ -1328,33 +1639,65 @@ class McpService:
         *,
         allowed: frozenset[str] | None = None,
         agent: str | None = None,
+        only: Collection[str] | None = None,
     ) -> list[dict[str, Any]]:
         """The servers a session in `project` can see, with their state now (C6).
 
-        `{name, status, hint}` plus what the server said it is for at its
-        last connection (`description`, `title`, `instructions`), sorted by
-        name and never a secret. For the model's index of what is connected.
+        `{name, group, status, hint, stopped, partial, outdated}`
+        (`group`: what its tools are called by; `stopped`: it failed and
+        nothing tries it again on its own; `partial`: why its list of tools
+        is not whole; `outdated`: it could not be read again) plus what the server
+        said it is for at its last connection (`description`, `title`,
+        `instructions`), sorted by name and never a secret. For the model's
+        index of what is connected; one that is off, or nothing tried yet, is
+        there too with its status.
         An agent's conversation (by `session_id`, or `allowed`/`agent` given)
-        sees only its connectors (Rinari Agency).
+        sees only its connectors (Rinari Agency), and a sub-agent `only` those
+        it was given tools of.
         """
         self._check_trust(project)
         if allowed is None and agent is None:
             allowed, agent = self.session_scope(session_id)
+        rows = self.list()
+        groups = self._groups(rows)
         with self._lock:
+            states = {row["name"]: _untried(row) for row in rows} | self._states
             return [
                 {
                     "name": name,
-                    "status": state.status,
-                    "hint": (
-                        (state.error.hint or _HINTS.get(state.error.code))
-                        if state.error is not None
-                        else None
-                    ),
+                    "group": state.tools[0].namespace if state.tools else groups.get(name),
+                    **self._standing(state),
+                    "partial": (state.catalog or {}).get("partial"),
+                    "outdated": bool((state.catalog or {}).get("refresh_error")),
                     **(state.about or {}),
                 }
-                for name, state in sorted(self._states.items())
-                if self._sees(name, state, project, allowed, agent)
+                for name, state in sorted(states.items())
+                if (
+                    name in only
+                    if only is not None
+                    else self._sees(name, state, project, allowed, agent)
+                )
             ]
+
+    def _standing(self, state: _ServerState) -> dict[str, Any]:
+        """How a server is for whoever would call it (under the lock)."""
+        error = state.error
+        hint = (error.hint or _HINTS.get(error.code)) if error is not None else None
+        return {
+            "status": state.status,
+            "hint": hint,
+            "stopped": self._stopped(state),
+        }
+
+    def standing(self, name: str) -> dict[str, Any] | None:
+        """How `name` is now for a call to a tool of it that a conversation
+        already has, or None when it is no longer among the connectors."""
+        with self._lock:
+            state = self._states.get(name)
+            if state is not None:
+                return self._standing(state)
+        row = self._find_row(name)
+        return self._standing(_untried(row)) if row is not None else None
 
     def connectors_for(self, registry: Any) -> list[dict[str, Any]] | None:
         """`connectors` for a registry that follows the service, else None.
@@ -1373,7 +1716,12 @@ class McpService:
             )
         if follower is None:
             return None
-        return self.connectors(follower.project, allowed=follower.allowed, agent=follower.agent)
+        return self.connectors(
+            follower.project,
+            allowed=follower.allowed,
+            agent=follower.agent,
+            only=set(follower.given.values()) if follower.given is not None else None,
+        )
 
     def resource_servers(
         self, project: Path | None = None, session_id: str | None = None
@@ -1386,8 +1734,16 @@ class McpService:
 
     # -- capabilities -------------------------------------------------------------
 
+    def _groups(self, rows: list[dict] | None = None) -> dict[str, str]:
+        """What the tools of each saved server are called by (`mcp.<server>`)."""
+        saved = self.list() if rows is None else rows
+        saved = sorted(saved, key=lambda row: (row.get("created_at") or "", row["id"]))
+        return server_groups(row["name"] for row in saved)
+
     def _definitions(self, name: str, client: McpClient, infos: list[McpToolInfo]) -> list:
-        definitions = mcp_tool_definitions(name, infos, self.permissions(name))
+        definitions = mcp_tool_definitions(
+            name, infos, self.permissions(name), self._groups().get(name)
+        )
         note = getattr(client, "instructions", None)
         if note:
             from dataclasses import replace
@@ -1516,7 +1872,7 @@ class McpService:
                 self._dropped(name, state, exc)
         if reauth:
             with contextlib.suppress(Exception):
-                client.close()  # out of the registry: nothing else would close it
+                client.retire()  # out of the registry: nothing else would close it
         self._flush()
 
     def invoke(
@@ -1533,12 +1889,12 @@ class McpService:
         `MCP_CANCELLED` and tells the server (`notifications/cancelled`).
         `keep(data, mime, label)` stores the bytes of an image, audio or file
         the result carries and returns where (see `_content_summary`)."""
-        client = self._client(name, project, cancellation=cancellation)
-        try:
-            result = client.call_tool(tool, arguments, cancellation=cancellation)
-        except McpError as exc:
-            self._failed_call(name, client, exc)
-            raise _plain(exc, name)  # noqa: B904 - the same error, or said plainly
+        result = self._ask(
+            name,
+            project,
+            cancellation,
+            lambda client: client.call_tool(tool, arguments, cancellation=cancellation),
+        )
         payload: dict = {"content": _content_summary(result.get("content"), keep)}
         # Structured output is any JSON value the negotiated version allows;
         # never restrict it artificially to dict/list (§7).
@@ -1546,42 +1902,59 @@ class McpService:
             payload["structuredContent"] = result["structuredContent"]
         return payload
 
-    def _resources_client(
-        self, name: str, project: Path | None, cancellation: Any = None
-    ) -> McpClient:
+    def _ask(
+        self,
+        name: str,
+        project: Path | None,
+        cancellation: Any,
+        ask: Callable[[McpClient], Any],
+        *,
+        again: bool = True,
+    ) -> Any:
+        """What a server answers on the connection its conversations share.
+
+        When one of them reconnects it, or fails to renew its sign-in, just
+        before a request of another leaves, that request was never sent: it
+        goes on the connection there is now, or fails with why there is none.
+        """
         client = self._client(name, project, cancellation=cancellation)
-        if "resources" not in (client.capabilities or {}):
-            raise McpError(
-                "MCP_NOT_FOUND", f"server {name} does not offer resources", hint="no_resources"
-            )
-        return client
+        try:
+            return ask(client)
+        except McpError as exc:
+            self._failed_call(name, client, exc)
+            if again and exc.unsent:
+                return self._ask(name, project, cancellation, ask, again=False)
+            raise _plain(exc, name)  # noqa: B904 - the same error, or said plainly
 
     def list_resources(
         self, name: str, project: Path | None = None, *, cancellation: Any = None
     ) -> list[dict]:
-        client = self._resources_client(name, project, cancellation)
-        try:
-            return client.list_resources(cancellation=cancellation)
-        except McpError as exc:
-            self._failed_call(name, client, exc)
-            raise _plain(exc, name)  # noqa: B904 - the same error, or said plainly
+        return self._ask(
+            name,
+            project,
+            cancellation,
+            lambda client: _with_resources(client, name).list_resources(cancellation=cancellation),
+        )
 
     def read_resource(
         self, name: str, uri: str, project: Path | None = None, *, cancellation: Any = None
     ) -> dict:
-        client = self._resources_client(name, project, cancellation)
-        try:
-            return client.read_resource(uri, cancellation=cancellation)
-        except McpError as exc:
-            self._failed_call(name, client, exc)
-            raise _plain(exc, name)  # noqa: B904 - the same error, or said plainly
+        return self._ask(
+            name,
+            project,
+            cancellation,
+            lambda client: _with_resources(client, name).read_resource(
+                uri, cancellation=cancellation
+            ),
+        )
 
     def logs(self, name: str | None = None, limit: int = 50) -> list[dict]:
+        """The last `limit` entries, the newest first."""
         with self._lock:
             entries = list(self._logs)
         if name is not None:
             entries = [e for e in entries if e["server"] == name]
-        return list(reversed(entries))[-limit:]
+        return entries[::-1][:limit]
 
     # -- testing -----------------------------------------------------------------
 
@@ -1601,6 +1974,11 @@ class McpService:
                     "MCP_NOT_FOUND", f"unknown MCP server: {name}", hint="server_not_registered"
                 ),
             )
+        if unbound(row):
+            refused = McpError("MCP_NOT_CONNECTED", unbound_message(name), hint=UNBOUND_HINT)
+            return _failure(name, row.get("transport"), refused)
+        project = project or _own_folder(row)
+        self._check_trust(project)
         if not self._trusted(row, project):
             return _failure(
                 name,
@@ -1686,6 +2064,37 @@ def canonical_root(path: str | Path) -> str:
     return os.path.normcase(str(Path(path).expanduser().resolve()))
 
 
+def _own_folder(row: Mapping[str, Any]) -> Path | None:
+    """The folder a project's server is tied to: the one it works for when the
+    owner acts on it from outside a conversation, in Settings or a terminal."""
+    root = row.get("project_root")
+    return Path(root) if row.get("scope") == "project" and root else None
+
+
+def _adopt(state: _ServerState, row: Mapping[str, Any]) -> None:
+    """Who sees a server, from its row, before it starts connecting."""
+    state.scope = row.get("scope") or "global"
+    state.root = row.get("project_root") or ""
+    state.owner = row.get("owner") or ""
+    state.saved = _saved_as(row)
+
+
+def _saved_as(row: Mapping[str, Any]) -> str:
+    """What a connection is made of; the owner's settings about its tools are not."""
+    config = dict(stored_config(row))
+    config.pop(tool_permissions.PERMISSIONS_KEY, None)
+    config.pop(OWN_CONTENT_KEY, None)
+    keys = ("id", "transport", "command", "url", "scope", "project_root")
+    return json.dumps([[row.get(key) for key in keys], config], sort_keys=True)
+
+
+def _untried(row: Mapping[str, Any]) -> _ServerState:
+    """The state of a saved server this process has not tried."""
+    state = _ServerState(status=STATUS_IDLE if row.get("enabled") else STATUS_DISABLED)
+    _adopt(state, row)
+    return state
+
+
 def _failure(
     name: str | None, transport: str | None, exc: McpError, started: float | None = None
 ) -> dict:
@@ -1714,8 +2123,9 @@ def _diagnose(
         tools = client.list_tools()
         latency = int((time.monotonic() - started) * 1000)
         capabilities = client.capabilities
-        resources = _optional_count(client, "resources", capabilities)
-        prompts = _optional_count(client, "prompts", capabilities)
+        partial = {"tools": tools.partial}
+        resources = _optional_count(client, "resources", capabilities, partial)
+        prompts = _optional_count(client, "prompts", capabilities, partial)
     except McpError as exc:
         return _failure(name, transport_name, exc, started)
     finally:
@@ -1739,10 +2149,14 @@ def _diagnose(
         "names": [t.name for t in tools],
         "resources": resources,
         "prompts": prompts,
+        # The lists that may lack some, with why: their count is «at least».
+        "partial": {kind: why for kind, why in partial.items() if why is not None},
     }
 
 
-def _optional_count(client: McpClient, kind: str, capabilities: dict) -> int | None:
+def _optional_count(
+    client: McpClient, kind: str, capabilities: dict, partial: dict[str, str | None]
+) -> int | None:
     """Count resources/prompts when the server advertises them; None otherwise."""
     if kind not in capabilities:
         return None
@@ -1750,6 +2164,7 @@ def _optional_count(client: McpClient, kind: str, capabilities: dict) -> int | N
         items = client.list_resources() if kind == "resources" else client.list_prompts()
     except McpError:
         return None
+    partial[kind] = items.partial
     return len(items)
 
 

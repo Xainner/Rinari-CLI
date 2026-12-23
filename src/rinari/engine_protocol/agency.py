@@ -16,6 +16,7 @@ import threading
 from typing import TYPE_CHECKING, Any
 
 from rinari.agency import AgencyError
+from rinari.application.session_files import total_files
 from rinari.engine_protocol.errors import INVALID_PARAMS, EngineProtocolError
 from rinari.engine_protocol.messages import event
 from rinari.engine_protocol.snapshots import session_to_dict
@@ -384,11 +385,11 @@ class AgencyMethods:
             self._turns.emit_external(
                 event("schedule.changed", {"task_id": task_id, "change": "deleted"})
             )
-        deleted = 0
+        files = []
         for session_id in sessions:
             try:
-                self._server._session_delete({"ref": session_id, "cascade": True})
-                deleted += 1
+                gone = self._server._session_delete({"ref": session_id, "cascade": True})
+                files.append(gone["files"])
             except NotFoundError:
                 continue
         forget_place(self._services, "agent", agent["id"])
@@ -396,7 +397,12 @@ class AgencyMethods:
         self._turns.emit_external(
             event("agency.agent.changed", {"agent_id": agent["id"], "change": "deleted"})
         )
-        return {"deleted": agent["id"], "deleted_sessions": deleted, "deleted_rules": len(rules)}
+        return {
+            "deleted": agent["id"],
+            "deleted_sessions": len(files),
+            "deleted_rules": len(rules),
+            "files": total_files(files),
+        }
 
     def _draft_caller(self):
         """The owner's default model (the one a new conversation uses), or None."""

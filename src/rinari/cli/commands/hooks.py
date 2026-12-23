@@ -11,18 +11,12 @@ from pathlib import Path
 
 import typer
 
-from rinari.cli.deps import is_json, services, with_error_handling
+from rinari.cli.deps import is_json, services, with_error_handling, working_project
 from rinari.cli.output import emit_json, success_envelope
 from rinari.hooks import ALL_EVENTS
 from rinari.shared.errors import InvalidUsageError, RinariError
 
 app = typer.Typer(help="Manage lifecycle hooks.", no_args_is_help=True)
-
-
-def _project(ctx: typer.Context) -> Path | None:
-    from rinari.projects.detector import detect_project
-
-    return detect_project(Path.cwd(), Path.home()).project_root
 
 
 def _folders(s, project: Path | None) -> tuple[Path, ...]:
@@ -40,7 +34,7 @@ def _folders(s, project: Path | None) -> tuple[Path, ...]:
 def hooks_list(ctx: typer.Context) -> None:
     """List hook declarations (user, project, plugins) with their state."""
     with services(ctx) as s:
-        project = _project(ctx)
+        project = working_project(s)
         rows = s.hooks.list(project, folders=_folders(s, project))
         if is_json(ctx):
             emit_json(success_envelope("hooks.list", {"hooks": rows}))
@@ -66,7 +60,7 @@ def hooks_show(
 ) -> None:
     """Show one hook declaration and its trust state."""
     with services(ctx) as s:
-        project = _project(ctx)
+        project = working_project(s)
         row = s.hooks.show(name, source, "global" if source != "project" else "project", project)
         if row is None:
             raise RinariError(f"hook not found: {name} ({source})")
@@ -135,18 +129,19 @@ def hooks_test(
     except json.JSONDecodeError as exc:
         raise InvalidUsageError(f"--payload must be JSON: {exc}") from None
     with services(ctx) as s:
-        outcomes = s.hooks.test(event, data, _project(ctx))
+        outcomes = s.hooks.test(event, data, working_project(s))
         if is_json(ctx):
             emit_json(success_envelope("hooks.test", {"event": event, "outcomes": outcomes}))
-            return
-        if not outcomes:
+        elif not outcomes:
             typer.echo(f"No hooks for {event}.")
-            return
-        for outcome in outcomes:
-            status = "ok" if outcome["ok"] else f"FAIL {outcome['error']}"
-            typer.echo(f"{outcome['name']}  {status}")
-            if outcome.get("output"):
-                typer.echo(f"  {outcome['output'][:200]}")
+        else:
+            for outcome in outcomes:
+                status = "ok" if outcome["ok"] else f"FAIL {outcome['error']}"
+                typer.echo(f"{outcome['name']}  {status}")
+                if outcome.get("output"):
+                    typer.echo(f"  {outcome['output'][:200]}")
+        if not all(outcome["ok"] for outcome in outcomes):
+            raise typer.Exit(1)
 
 
 @app.command("doctor")
@@ -154,11 +149,10 @@ def hooks_test(
 def hooks_doctor(ctx: typer.Context) -> None:
     """Diagnose hook files, declarations, and trust state."""
     with services(ctx) as s:
-        report = s.hooks.doctor(_project(ctx))
+        report = s.hooks.doctor(working_project(s))
         if is_json(ctx):
             emit_json(success_envelope("hooks.doctor", {"report": report}))
-            return
-        for entry in report:
+        for entry in () if is_json(ctx) else report:
             if entry.get("file") is None:
                 if entry.get("status") == "errors":
                     for diag in entry["diagnostics"]:
@@ -173,6 +167,8 @@ def hooks_doctor(ctx: typer.Context) -> None:
                     )
                 continue
             typer.echo(f"{entry['file']}: {entry['status']} ({entry['hooks']} hook(s))")
+        if any(entry["status"] == "errors" for entry in report):
+            raise typer.Exit(1)
 
 
 __all__ = ["app"]

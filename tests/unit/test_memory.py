@@ -159,11 +159,11 @@ def test_prompt_segment_rendering(mem):
 def test_prompt_segment_prefers_relevant_older_records_and_has_budget(mem):
     for index in range(20):
         mem.remember_user(f"Unrelated recent note {index}", topic=f"note-{index}")
-    mem.remember_user("Saturno runs Ubuntu with an NVIDIA GPU", topic="saturno hardware")
+    mem.remember_user("Titan runs Ubuntu with an NVIDIA GPU", topic="titan hardware")
 
-    segment = mem.prompt_segment(None, query="revisa el hardware de saturno")
+    segment = mem.prompt_segment(None, query="revisa el hardware de titan")
     assert segment is not None
-    assert "Saturno runs Ubuntu" in segment
+    assert "Titan runs Ubuntu" in segment
     assert len(segment) <= 12000
 
 

@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import typer
 
-from rinari.cli.deps import is_json, services, with_error_handling
+from rinari.cli.deps import is_json, project_folder, services, with_error_handling
 from rinari.cli.output import emit_json, success_envelope
+from rinari.shared.errors import RinariError
 
 app = typer.Typer(help="Inspect and manage artifacts (file-backed spill store).")
 
@@ -15,12 +16,13 @@ app = typer.Typer(help="Inspect and manage artifacts (file-backed spill store)."
 def artifacts_list(
     ctx: typer.Context,
     session: str = typer.Option(None, "--session", help="Filter by session ID."),
-    project: str = typer.Option(None, "--project", help="Filter by project root."),
+    project: str = typer.Option(None, "--project", help="Those of the project of this folder."),
     limit: int = typer.Option(50, "--limit", min=1, max=500),
 ) -> None:
     """List artifacts (newest first)."""
     with services(ctx) as s:
-        items = s.artifacts.list(session_id=session, project_root=project, limit=limit)
+        root = str(project_folder(s, project)) if project else None
+        items = s.artifacts.list(session_id=session, project_root=root, limit=limit)
         if is_json(ctx):
             emit_json(success_envelope("artifacts.list", [r.to_dict() for r in items]))
             return
@@ -114,10 +116,12 @@ def artifacts_remove(ctx: typer.Context, uri: str = typer.Argument(...)) -> None
     """Remove an artifact (file + metadata)."""
     with services(ctx) as s:
         removed = s.artifacts.remove(uri)
+        if not removed:
+            raise RinariError(f"Artifact not found: {uri}")
         if is_json(ctx):
             emit_json(success_envelope("artifacts.remove", {"uri": uri, "removed": removed}))
             return
-        typer.echo(f"Removed {uri}" if removed else f"Artifact not found: {uri}")
+        typer.echo(f"Removed {uri}")
 
 
 @app.command("gc")
@@ -126,13 +130,16 @@ def artifacts_gc(
     ctx: typer.Context,
     session: str = typer.Option(None, "--session", help="Only consider one session."),
 ) -> None:
-    """Garbage-collect artifacts of gone sessions (session retention only)."""
+    """Remove what is left of deleted sessions: artifacts (session retention only) and files."""
     with services(ctx) as s:
-        deleted = s.artifacts.gc(session_id=session)
+        done = s.artifacts.gc(session_id=session)
         if is_json(ctx):
-            emit_json(success_envelope("artifacts.gc", {"deleted": deleted}))
+            data = {"deleted": done.removed, "pending": done.left}
+            emit_json(success_envelope("artifacts.gc", data))
             return
-        typer.echo(f"Deleted {deleted} orphaned artifact(s).")
+        typer.echo(f"Deleted {done.removed} orphaned artifact(s).")
+        if done.left:
+            typer.echo(f"{done.left} could not be removed now (in use): run it again later")
 
 
 __all__ = ["app"]

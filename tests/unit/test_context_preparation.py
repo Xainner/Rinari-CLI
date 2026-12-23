@@ -1,3 +1,4 @@
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -718,3 +719,17 @@ def test_a_subagent_compacts_without_a_session_record(app_ctx):
     prepare(service, ctx, rebuild(ctx), caller, rebuild, lambda *_: None, CancellationToken())
     assert state["summary"] in calls[before].messages[-1].content
     assert ctx.detached_compact_state["revision"] == 2
+
+
+def test_a_compaction_says_once_that_its_summary_model_was_deleted(app_ctx) -> None:
+    (app_ctx.home / "context-policy.json").write_text(
+        json.dumps({"model_id": "mdl_deleted"}), encoding="utf-8"
+    )
+    service, ctx, caller, _calls, rebuild = setup(app_ctx)
+    _manual(ctx)
+    said = []
+    for _ in range(2):
+        ctx.history.extend([ChatMessage.assistant("more " + "x" * 500), ChatMessage.user("go on")])
+        _result, events = _run(service, ctx, caller, rebuild)
+        said.append(any(data.get("summary_model_missing") for data in events))
+    assert said == [True, False]

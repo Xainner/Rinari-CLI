@@ -138,7 +138,7 @@ def test_workspace_search_and_text_attachment_reach_model(server, tmp_path, monk
 
 
 def _collect_until(server, session_id, timeout=30.0):
-    terminal = {"turn.completed", "turn.cancelled", "turn.failed"}
+    terminal = {"turn.completed", "turn.cancelled", "turn.failed", "turn.stopped"}
     seen: list = []
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -762,8 +762,18 @@ def test_cancel_reports_requested_then_cancelled(server, tmp_path, monkeypatch) 
         time.sleep(0.02)
     assert server.has_active_turns()
 
-    cancelled = server.handle_line(_req("t2", "session.turn.cancel", {"session_id": session_id}))
-    assert cancelled is not None and cancelled["ok"] is True
+    def cancel(turn_id: str) -> dict:
+        params = {"session_id": session_id, "turn_id": turn_id}
+        return server.handle_line(_req(f"cancel-{turn_id}", "session.turn.cancel", params))
+
+    # The one that was going on when it was asked is over: this one is not it.
+    late = cancel("turn_before")
+    assert late["ok"] is False and late["error"]["code"] == "NO_ACTIVE_TURN"
+    assert cancel("")["error"]["code"] == "INVALID_PARAMS"
+    assert server.has_active_turns()
+
+    cancelled = cancel(started["result"]["turn_id"])
+    assert cancelled["ok"] is True
     assert cancelled["result"]["status"] == "cancel_requested"
 
     terminal_started = time.monotonic()
@@ -1274,8 +1284,8 @@ def test_owner_turn_keeps_a_memory_in_the_models_own_words(server, services, tmp
                         arguments={
                             "scope": "user",
                             "kind": "fact",
-                            "topic": "casa3090",
-                            "text": "El bot de Discord de casa3090 es el stack Docker Together.",
+                            "topic": "homebox",
+                            "text": "El bot de Discord de homebox es el stack Docker Together.",
                         },
                     ),
                 ),
@@ -1285,7 +1295,7 @@ def test_owner_turn_keeps_a_memory_in_the_models_own_words(server, services, tmp
         ]
     )
     monkeypatch.setattr(agent_runtime, "_caller_for", lambda *_: fake)
-    message = "Guarda en memoria: el bot de discord de casa3090 es Together"
+    message = "Guarda en memoria: el bot de discord de homebox es Together"
     started = server.handle_line(
         _req(
             "memory-own-start", "session.turn.start", {"session_id": session_id, "message": message}
@@ -1302,7 +1312,7 @@ def test_owner_turn_keeps_a_memory_in_the_models_own_words(server, services, tmp
     assert completed and completed[0]["payload"]["ok"] is True, events
     records = services.memory.list_user()
     assert [row["text"] for row in records] == [
-        "El bot de Discord de casa3090 es el stack Docker Together."
+        "El bot de Discord de homebox es el stack Docker Together."
     ]
     owner = [row for row in services.ctx.message_repo.list(session_id) if row.role == "user"]
     assert records[0]["provenance"] == f"session:{session_id}/message:{owner[0].id}"
@@ -2751,7 +2761,9 @@ def test_a_waiting_approval_the_new_permissions_refuse_is_withdrawn(
             )
         )["ok"]
         resolved = _wait_event(server, sid, "approval.resolved")["payload"]
-        _collect_until(server, sid)  # the turn goes on, and ends by itself
+        deadline = time.time() + 30
+        while server.has_active_turns() and time.time() < deadline:
+            time.sleep(0.02)  # the turn goes on, and ends by itself
     finally:
         server.handle_line(_req("live-w-x", "session.turn.cancel", {"session_id": sid}))
     assert resolved["approval_id"] == asked["approval_id"]

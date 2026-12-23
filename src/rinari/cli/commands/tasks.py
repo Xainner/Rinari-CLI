@@ -155,9 +155,8 @@ def tasks_update(
             scope=scope,
             unresolved=unresolved,
             depends_on=depends_on,
+            evidence=evidence,
         )
-        if evidence is not None:
-            result = s.tasks.resolve_blocker(project, task_id, evidence)
         if is_json(ctx):
             emit_json(success_envelope("tasks.update", result))
             return

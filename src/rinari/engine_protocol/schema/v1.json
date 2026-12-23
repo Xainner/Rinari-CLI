@@ -38,6 +38,14 @@
     "toolResultDelivery",
     "messageOrigin",
     "queuedPromptEntry",
+    "scheduledTask",
+    "scheduledTime",
+    "scheduleTimeZone",
+    "scheduledRun",
+    "scheduledPhase",
+    "scheduledFile",
+    "scheduledDelivery",
+    "scheduleStats",
     "browserTarget",
     "browserContext",
     "browserControl",
@@ -59,10 +67,18 @@
     "providerAuthSnapshot",
     "providerLocalUsage",
     "providerIdentity",
+    "modelSelection",
+    "modelCheck",
+    "modelChanges",
+    "modelChangeCounts",
+    "modelListUpdate",
+    "modelsChanged",
+    "modelCatalogState",
     "turnTokenUsage",
     "mcpSecretState",
     "mcpServer",
     "mcpConnectionStatus",
+    "mcpCatalog",
     "mcpConnection",
     "mcpTestResult",
     "mcpAuthError",
@@ -698,6 +714,11 @@
         "schedule.run_now",
         "schedule.grant",
         "schedule.rehearse",
+        "schedule.seen",
+        "schedule.preview",
+        "schedule.run.get",
+        "schedule.delivery.retry",
+        "schedule.delivery.confirm",
         "agency.agent.list",
         "agency.agent.get",
         "agency.agent.create",
@@ -913,6 +934,7 @@
         "schedule.run.started",
         "schedule.run.needs_you",
         "schedule.run.completed",
+        "schedule.delivery.updated",
         "schedule.proposed",
         "steer.applied",
         "session.child.updated",
@@ -2450,6 +2472,10 @@
         "status"
       ],
       "properties": {
+        "summary_model_missing": {
+          "type": "boolean",
+          "description": "The chosen summary model was deleted: the conversation's own model writes this one and the choice was cleared."
+        },
         "compaction_id": {
           "type": "string"
         },
@@ -2949,6 +2975,757 @@
             "string",
             "null"
           ]
+        }
+      }
+    },
+    "scheduledTask": {
+      "type": "object",
+      "description": "A scheduled task as schedule.list/get/create/update give it. Times are epoch seconds; its schedule is in the local time of the machine the Engine runs on.",
+      "required": [
+        "id",
+        "name",
+        "kind",
+        "schedule",
+        "enabled"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "agent",
+            "reminder",
+            "command",
+            "tool",
+            "flow"
+          ]
+        },
+        "schedule": {
+          "type": "object"
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Its schedule in short English; clients word their own."
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "Whether it runs by itself. Never true without a next_run_at."
+        },
+        "off_reason": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "paused",
+            "time_passed",
+            "never_runs",
+            null
+          ],
+          "description": "schedule_times_v1: why it does not run by itself: its schedule matches no date (never_runs), its only time went by (time_passed) or it was switched off (paused, see paused_by). Null while it is on."
+        },
+        "paused_by": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Who switched it off when it was not the owner."
+        },
+        "next_run_at": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "When it runs next by itself. Null while it is off (0.4.6; an older Engine gave the date it had been going to run)."
+        },
+        "next_runs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/scheduledTime"
+          },
+          "description": "schedule_times_v1: its next three times, next_run_at first. Fewer when it has no more; empty while it is off."
+        },
+        "prompt": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "project_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "agent_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "target": {
+          "type": "string",
+          "enum": [
+            "new_session",
+            "this_conversation"
+          ]
+        },
+        "session_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mode": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "permission_profile": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "skills": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "grants": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "command": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "tool": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "flow": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "watch": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "deliver_to": {
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "notify": {
+          "type": "string",
+          "enum": [
+            "all",
+            "problems",
+            "none"
+          ]
+        },
+        "use_last_result": {
+          "type": "boolean",
+          "description": "schedule_continuity_v1: each run is given, as data and at most 4000 characters, what the last one that went well made. Only for a task that runs a turn (kind agent, or on_result agent); false in the rest."
+        },
+        "unseen_problems": {
+          "type": "integer",
+          "description": "schedule_history_v1: how many of its runs ended in a problem the owner was not shown yet (schedule.seen)."
+        },
+        "last_run": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/scheduledRun"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The newest, whatever it is: a skipped one too."
+        },
+        "active_run": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/scheduledRun"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "schedule_times_v1: the one in progress (queued, running or needs_you), however many were skipped since. Null when there is none."
+        },
+        "last_result_run": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/scheduledRun"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "schedule_times_v1: the last one that did something and ended (completed, failed, blocked or cancelled). It may be last_run."
+        },
+        "created_at": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "updated_at": {
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      }
+    },
+    "scheduledTime": {
+      "type": "object",
+      "description": "schedule_times_v1: a time of a schedule, worked out by the Engine that will run it.",
+      "required": [
+        "at",
+        "local"
+      ],
+      "properties": {
+        "at": {
+          "type": "number",
+          "description": "Epoch seconds."
+        },
+        "local": {
+          "type": "string",
+          "description": "The same moment by the clock of the Engine's machine, with its distance from UTC then: 2026-12-23T08:30:00-06:00."
+        }
+      }
+    },
+    "scheduleTimeZone": {
+      "type": "object",
+      "description": "schedule_times_v1: the time zone every schedule of this Engine is in (schedule.list/get/preview, as timezone).",
+      "required": [
+        "name",
+        "utc_offset"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "A name to show, as the system of its machine displays it (it may be translated): not an IANA name, so nothing is looked up or worked out from it. utc_offset is what says the distance from UTC."
+        },
+        "utc_offset": {
+          "type": "string",
+          "description": "Now, as -06:00."
+        }
+      }
+    },
+    "scheduledRun": {
+      "type": "object",
+      "description": "A run of a scheduled task (schedule.get/runs/run_now, a task's last_run). Times are epoch seconds.",
+      "required": [
+        "id",
+        "task_id",
+        "status",
+        "trigger"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "task_id": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "queued",
+            "running",
+            "needs_you",
+            "completed",
+            "failed",
+            "cancelled",
+            "blocked",
+            "skipped"
+          ]
+        },
+        "trigger": {
+          "type": "string",
+          "enum": [
+            "schedule",
+            "manual"
+          ]
+        },
+        "scheduled_for": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "The time it was planned for; null for one started by hand."
+        },
+        "started_at": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "finished_at": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "session_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "turn_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "summary": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Why it ended so, in the Engine's words: clients word it."
+        },
+        "problem": {
+          "type": "boolean",
+          "description": "schedule_delivery_v1: its end is something the owner has to hear of, also from a task that tells only problems. A completed run whose result was not delivered is one."
+        },
+        "unseen": {
+          "type": "boolean",
+          "description": "schedule_history_v1: it ended in a problem, or it is a reminder that was told late (not a problem), and no client said yet that the owner saw it (schedule.seen). A client that starts listening late finds in it what it missed."
+        },
+        "times": {
+          "type": "integer",
+          "description": "schedule_history_v1: how many times in a row it was skipped for this reason: they are one run, the last of them. 1 in any other."
+        },
+        "missed": {
+          "type": "integer",
+          "description": "schedule_history_v1: how many of its task's times had passed with nothing open to run them, this one too when its reason is missed. At most 1000 are counted."
+        },
+        "since": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "schedule_history_v1: when the first of those times was, or the first of the times it was skipped. Null when there was only this one."
+        },
+        "waits": {
+          "type": "integer",
+          "description": "schedule_history_v1: how often it waited for a permission."
+        },
+        "waited_s": {
+          "type": "number",
+          "description": "schedule_history_v1: for how long, in all."
+        },
+        "phases": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/scheduledPhase"
+          },
+          "description": "schedule_delivery_v1: what it went through, in order. Empty for a reminder and for a run from before 0.4.6."
+        },
+        "summary_cut": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "schedule_delivery_v1: summary is only a part; schedule.run.get gives the whole. Null in a run from before 0.4.6: not known."
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/scheduledFile"
+          },
+          "description": "schedule_delivery_v1: what its turn changed or showed, as the Engine saw it (at most 50; files_total says how many)."
+        },
+        "files_total": {
+          "type": "integer"
+        },
+        "verification": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "schedule_delivery_v1: the Engine's own verdict on the work of its turn, null when it checked nothing. Never what the answer claims.",
+          "properties": {
+            "outcome": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "reasons": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "left": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "what": {
+                "type": "string"
+              },
+              "why": {
+                "type": "string"
+              }
+            }
+          },
+          "description": "schedule_delivery_v1: what its answer says is still open. Not empty: a partial result."
+        },
+        "delivery": {
+          "type": "string",
+          "enum": [
+            "not_needed",
+            "pending",
+            "delivered",
+            "failed",
+            "unknown"
+          ],
+          "description": "schedule_delivery_v1: how its result got where it had to go, the worst of its deliveries. unknown: it went out and no answer came back, or the run is from before 0.4.6 and did not write it down (not confirmed). not_needed: it had nowhere to go, or there was no result."
+        },
+        "deliveries": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/scheduledDelivery"
+          },
+          "description": "schedule_delivery_v1: one per destination. Empty for a run from before 0.4.6."
+        }
+      }
+    },
+    "scheduledPhase": {
+      "type": "object",
+      "description": "schedule_delivery_v1: a step of a scheduled run: the turn, the command, the connector call or the flow it started.",
+      "required": [
+        "kind",
+        "status"
+      ],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "turn",
+            "command",
+            "connector",
+            "flow"
+          ]
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "running",
+            "completed",
+            "failed",
+            "cancelled",
+            "blocked",
+            "skipped",
+            "started"
+          ],
+          "description": "started: a flow that was started and is no longer there to say how it went. A flow's phase says how the flow goes now, after its scheduled run ended."
+        },
+        "reason": {
+          "type": "string"
+        },
+        "started_at": {
+          "type": "number"
+        },
+        "finished_at": {
+          "type": "number"
+        },
+        "exit_code": {
+          "type": "integer"
+        },
+        "duration_s": {
+          "type": "number"
+        },
+        "summary": {
+          "type": "string",
+          "description": "The end of what a command or a connector said, when a turn worked on it after."
+        },
+        "server": {
+          "type": "string"
+        },
+        "tool": {
+          "type": "string"
+        },
+        "team_id": {
+          "type": "string"
+        },
+        "flow_id": {
+          "type": "string"
+        },
+        "flow_run_id": {
+          "type": "string"
+        }
+      }
+    },
+    "scheduledFile": {
+      "type": "object",
+      "description": "schedule_delivery_v1: a file a scheduled run's turn changed or showed.",
+      "required": [
+        "path",
+        "shown"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Absolute path, or the address of a page."
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "change": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "created",
+            "modified",
+            "deleted",
+            "renamed",
+            null
+          ]
+        },
+        "shown": {
+          "type": "boolean",
+          "description": "It was presented to the owner (file.presented)."
+        },
+        "uri": {
+          "type": "string",
+          "description": "artifact:// address of a saved output."
+        }
+      }
+    },
+    "scheduledDelivery": {
+      "type": "object",
+      "description": "schedule_delivery_v1: a run's result on its way to one destination.",
+      "required": [
+        "destination",
+        "kind",
+        "status",
+        "attempts"
+      ],
+      "properties": {
+        "destination": {
+          "type": "string",
+          "description": "Its name within the run, the same in every attempt: what schedule.delivery.retry and schedule.delivery.confirm take."
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "office",
+            "agent",
+            "connector"
+          ]
+        },
+        "team_id": {
+          "type": "string"
+        },
+        "agent_id": {
+          "type": "string"
+        },
+        "server": {
+          "type": "string"
+        },
+        "tool": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "pending",
+            "delivered",
+            "failed",
+            "unknown"
+          ]
+        },
+        "attempts": {
+          "type": "integer"
+        },
+        "reason": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Why it did not arrive, or that it was posted and woke nobody."
+        },
+        "receipt": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "What says it arrived: the office message's id, what the connector answered (data from outside), or `owner` when the owner said so."
+        },
+        "attempted_at": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "delivered_at": {
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      }
+    },
+    "scheduleStats": {
+      "type": "object",
+      "description": "schedule_history_v1: how a task's last runs went, 200 at most (schedule.get, as stats). Numbers only.",
+      "required": [
+        "since",
+        "completed",
+        "failed",
+        "blocked",
+        "cancelled",
+        "missed",
+        "overlaps",
+        "skipped_other",
+        "waits",
+        "deliveries"
+      ],
+      "properties": {
+        "since": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "The first time these runs were for. Null without runs."
+        },
+        "completed": {
+          "type": "integer"
+        },
+        "failed": {
+          "type": "integer"
+        },
+        "blocked": {
+          "type": "integer"
+        },
+        "cancelled": {
+          "type": "integer"
+        },
+        "missed": {
+          "type": "integer",
+          "description": "Times that passed with nothing open to run them."
+        },
+        "overlaps": {
+          "type": "integer",
+          "description": "Times skipped because the run before was still in progress."
+        },
+        "skipped_other": {
+          "type": "integer",
+          "description": "Times skipped for anything else: nothing new, no changes, the limit of the day."
+        },
+        "waits": {
+          "type": "integer",
+          "description": "How often its runs waited for a permission."
+        },
+        "waited_s": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "For how long, in all."
+        },
+        "delay_avg_s": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "How late its own runs began."
+        },
+        "delay_max_s": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "duration_avg_s": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "How long its runs took, their waits included."
+        },
+        "duration_max_s": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "deliveries": {
+          "type": "object",
+          "description": "Of every run it keeps: how many are in each state, and how many were tried more than once.",
+          "required": [
+            "pending",
+            "delivered",
+            "failed",
+            "unknown",
+            "repeated"
+          ],
+          "properties": {
+            "pending": {
+              "type": "integer"
+            },
+            "delivered": {
+              "type": "integer"
+            },
+            "failed": {
+              "type": "integer"
+            },
+            "unknown": {
+              "type": "integer"
+            },
+            "repeated": {
+              "type": "integer"
+            }
+          }
         }
       }
     },
@@ -4165,6 +4942,13 @@
         "model_count": {
           "type": "integer"
         },
+        "selectable_count": {
+          "type": "integer",
+          "description": "How many of its saved models can be chosen now."
+        },
+        "catalog": {
+          "$ref": "#/$defs/modelCatalogState"
+        },
         "updated_at": {
           "type": "string"
         }
@@ -4175,6 +4959,332 @@
         "experimental",
         "model_count"
       ]
+    },
+    "modelSelection": {
+      "type": "object",
+      "description": "Whether a saved model can be chosen, and why (model_catalog_v1; `selection` in its view, beside `selectable`). Offer it for a use when `selectable` is true and that use is not false. One in use stays where it is, whatever this says.",
+      "required": [
+        "reason",
+        "verified",
+        "actions",
+        "uses"
+      ],
+      "properties": {
+        "reason": {
+          "type": "string",
+          "enum": [
+            "listed",
+            "answered",
+            "works_unlisted",
+            "not_verified",
+            "unlisted",
+            "provider_off"
+          ],
+          "description": "listed: its provider lists it. answered: no whole list settles it and it has answered. works_unlisted: its provider does not list it and it has answered since. not_verified: added by hand, a documented name, or left out of a list that is not whole. unlisted: its provider listed it and no longer does. provider_off: the owner turned its provider off."
+        },
+        "verified": {
+          "type": "boolean",
+          "description": "Its provider lists it, or it has answered a real call."
+        },
+        "actions": {
+          "type": "array",
+          "description": "What the owner can do about it, the most useful first.",
+          "items": {
+            "type": "string",
+            "enum": [
+              "test",
+              "refresh",
+              "choose_another",
+              "enable_provider"
+            ]
+          }
+        },
+        "uses": {
+          "type": "object",
+          "description": "What it serves for. null: nothing says.",
+          "required": [
+            "chat",
+            "subagent",
+            "fallback",
+            "auxiliary",
+            "vision",
+            "image"
+          ],
+          "properties": {
+            "chat": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "subagent": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "fallback": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "auxiliary": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "vision": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "image": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          }
+        }
+      }
+    },
+    "modelCheck": {
+      "type": "object",
+      "description": "The last test or call of a model that reached its provider (`last_check` in its view, null when there was none).",
+      "required": [
+        "kind",
+        "at",
+        "ok",
+        "error"
+      ],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "test",
+            "call"
+          ]
+        },
+        "at": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The kind of the failure, never its text: a provider_error_code, NETWORK, EMPTY_RESPONSE or ERROR."
+        }
+      }
+    },
+    "modelChanges": {
+      "type": "object",
+      "description": "What reading a provider's list really changed, by model ID: saved now, no longer listed, back, and described another way (a context window, vision).",
+      "required": [
+        "new",
+        "unlisted",
+        "recovered",
+        "changed"
+      ],
+      "properties": {
+        "new": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "unlisted": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "recovered": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "changed": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "modelChangeCounts": {
+      "type": "object",
+      "description": "How many of each of modelChanges.",
+      "required": [
+        "new",
+        "unlisted",
+        "recovered",
+        "changed"
+      ],
+      "properties": {
+        "new": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "unlisted": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "recovered": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "changed": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "modelListUpdate": {
+      "type": "object",
+      "description": "What reading one provider's list changed, apart from its totals (model_catalog_v1): in `updates` by provider alias (model.discover, model.discovery.completed) and in each provider of model.refresh. A second reading of the same list changes nothing.",
+      "required": [
+        "coverage",
+        "detail",
+        "changes",
+        "counts",
+        "revision"
+      ],
+      "properties": {
+        "coverage": {
+          "enum": [
+            "complete",
+            "partial",
+            "estimated",
+            null
+          ],
+          "description": "How much of the account's list it was. null: there was none."
+        },
+        "detail": {
+          "type": "string",
+          "description": "Why it was not all of it, in plain English. Empty otherwise."
+        },
+        "changes": {
+          "$ref": "#/$defs/modelChanges"
+        },
+        "counts": {
+          "$ref": "#/$defs/modelChangeCounts"
+        },
+        "revision": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      }
+    },
+    "modelsChanged": {
+      "type": "object",
+      "description": "The payload of models.changed: what a client shows of the models or their providers is old and is read again. One per change, after it is saved. A list that only confirms what was there sends none.",
+      "required": [
+        "reason",
+        "revision"
+      ],
+      "properties": {
+        "reason": {
+          "type": "string",
+          "enum": [
+            "added",
+            "refreshed",
+            "renamed",
+            "hidden",
+            "checked",
+            "updated"
+          ],
+          "description": "added: models saved. refreshed: a provider's list changed something else too. renamed. hidden: one taken out. checked: one answered for the first time, or its test went another way. updated: anything else they show, such as a provider turned off or on, set up another way or removed, or the one in use."
+        },
+        "revision": {
+          "type": "integer"
+        },
+        "provider_id": {
+          "type": "string"
+        },
+        "provider": {
+          "type": "string",
+          "description": "The provider's alias."
+        },
+        "model_id": {
+          "type": "string"
+        },
+        "added": {
+          "type": "object",
+          "description": "Aliases of the models saved, by provider alias.",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "changes": {
+          "$ref": "#/$defs/modelChanges"
+        },
+        "counts": {
+          "$ref": "#/$defs/modelChangeCounts"
+        }
+      }
+    },
+    "modelCatalogState": {
+      "type": "object",
+      "description": "How the list of models of a provider stands (`catalog` in its view). A list that could not be read again takes no model away: the last one is still in use.",
+      "required": [
+        "coverage",
+        "answered_at",
+        "complete_at",
+        "checked_at",
+        "error"
+      ],
+      "properties": {
+        "coverage": {
+          "enum": [
+            "complete",
+            "partial",
+            "estimated",
+            null
+          ],
+          "description": "How much of the account's list it is: all of it, a part, or names from the documentation. null: none was read yet."
+        },
+        "answered_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "When the list in use was read."
+        },
+        "complete_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The last whole list."
+        },
+        "checked_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The last attempt, whatever came of it."
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The kind of the failure when the last attempt gave no list: AUTH, NETWORK, TIMEOUT, RATE_LIMIT, QUOTA_EXHAUSTED, SERVER_ERROR, NO_LIST (it has none at that address, or answered with something else) or ERROR."
+        }
+      }
     },
     "turnTokenUsage": {
       "type": "object",
@@ -4491,6 +5601,110 @@
         "disabled"
       ]
     },
+    "mcpCatalog": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "description": "mcp_catalog_state_v1. What the server's list of tools is, from its last tools/list that could be read. null: none read yet.",
+      "properties": {
+        "read_at": {
+          "type": "string",
+          "description": "When that list was read (ISO 8601)."
+        },
+        "received": {
+          "type": "integer",
+          "description": "How many tools the server sent, over every page read."
+        },
+        "registered": {
+          "type": "integer",
+          "description": "How many of them are tools here: received minus what `left_out` counts."
+        },
+        "left_out": {
+          "type": "array",
+          "description": "The rest, by reason. Empty: every tool is here.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "reason": {
+                "type": "string",
+                "enum": [
+                  "no_name",
+                  "repeated_name"
+                ],
+                "description": "no_name: it cannot be called. repeated_name: listed again under a name already there; the last one is the tool."
+              },
+              "count": {
+                "type": "integer"
+              },
+              "names": {
+                "type": "array",
+                "description": "The server's own names of them, twenty at most; none for no_name.",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "required": [
+              "reason",
+              "count",
+              "names"
+            ]
+          }
+        },
+        "refresh_error": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "description": "The server is connected but its list could not be read again: everything else here, and its tools, are from the last time it was, and may be out of date. null: the last reading worked.",
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "hint": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "message": {
+              "type": "string",
+              "description": "Never carries a secret."
+            },
+            "at": {
+              "type": "string",
+              "description": "When it failed (ISO 8601)."
+            }
+          },
+          "required": [
+            "code",
+            "message",
+            "at"
+          ]
+        },
+        "partial": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "page_limit",
+            "repeated_cursor",
+            null
+          ],
+          "description": "Why the list may lack some tools: the server has more pages than Rinari reads, or repeats one. null: it is whole."
+        }
+      },
+      "required": [
+        "read_at",
+        "received",
+        "registered",
+        "left_out",
+        "refresh_error",
+        "partial"
+      ]
+    },
     "mcpConnection": {
       "type": "object",
       "description": "Why a server is in its state. Also the payload of mcp.status.changed, with `name` and `status`. `message` never carries a secret.",
@@ -4516,6 +5730,9 @@
         "tools": {
           "type": "integer"
         },
+        "catalog": {
+          "$ref": "#/$defs/mcpCatalog"
+        },
         "resources": {
           "type": "boolean"
         },
@@ -4527,6 +5744,10 @@
             "integer",
             "null"
           ]
+        },
+        "retries_stopped": {
+          "type": "boolean",
+          "description": "mcp_connection_state_v1. true: the server failed too many times in a row and nothing tries it again on its own (retry_in_s is null). A call to one of its tools does, and mcp.reconnect."
         },
         "changed_at": {
           "type": [
@@ -4610,6 +5831,13 @@
             "null"
           ]
         },
+        "partial": {
+          "type": "object",
+          "description": "mcp_catalog_state_v1. The lists that may lack some (tools, resources, prompts) with why (page_limit, repeated_cursor): their count is a minimum. Empty: all whole.",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
         "code": {
           "type": "string",
           "enum": [
@@ -4664,6 +5892,9 @@
             "secret_missing",
             "server_disabled",
             "project_not_trusted",
+            "project_unknown",
+            "reauth_required",
+            "protocol_version_unsupported",
             null
           ]
         },
@@ -6691,6 +7922,9 @@
         "status": {
           "$ref": "#/$defs/mcpConnectionStatus"
         },
+        "catalog": {
+          "$ref": "#/$defs/mcpCatalog"
+        },
         "default": {
           "type": [
             "string",
@@ -7832,7 +9066,7 @@
     },
     "presenceInboxItem": {
       "type": "object",
-      "description": "An event Presencia kept. title is who it is about (a chat, a task, a server) and detail the line worth keeping: the client words the rest. outcome is how a scheduled run ended (schedule.run.completed only: the event is the same for all). status: matched (an order wants her), woke (a turn of hers took it), filed (kept for the owner) or seen.",
+      "description": "An event Presencia kept. title is who it is about (a chat, a task, a server) and detail the line worth keeping: the client words the rest. outcome is how a scheduled run ended (schedule.run.completed only: the event is the same for all). status: matched (an order wants her), woke (a turn of hers took it), filed (kept for the owner) or seen. An event that meets several orders stays matched until each got it, and order_id and action_id are those of the last one that took it.",
       "properties": {
         "id": {
           "type": "string"

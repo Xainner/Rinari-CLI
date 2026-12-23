@@ -139,7 +139,7 @@ def token_for(providers, provider, *, rejected_token=None):
                 },
             )
             bundle = credential_bundle(tokens, bundle)
-            providers.set_oauth(provider.id, bundle)
+            providers.set_oauth(provider.id, bundle, renewed=True)
         return bundle["access_token"]
 
 

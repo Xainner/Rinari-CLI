@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 
 import pytest
 
@@ -54,6 +55,13 @@ def _req(request_id, method, params=None):
     if params is not None:
         line["params"] = params
     return json.dumps(line)
+
+
+def _until(true, timeout: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not true():
+        assert time.monotonic() < deadline, "never happened"
+        time.sleep(0.01)
 
 
 def _report(server):
@@ -161,7 +169,6 @@ def test_a_slow_request_logs_what_the_other_threads_were_doing(monkeypatch, capl
     # thread; the log said how long, never by what.
     import logging
     import threading
-    import time
 
     from rinari.engine_protocol import dispatcher as dispatcher_module
 
@@ -183,3 +190,46 @@ def test_a_slow_request_logs_what_the_other_threads_were_doing(monkeypatch, capl
     assert len(dumps) == 1
     assert "slow.thing" in dumps[0]
     assert "busy-neighbour:" in dumps[0] and "busy_neighbour (" in dumps[0]
+    dispatcher.close()
+
+
+def test_who_watches_for_slow_requests_rests_when_nobody_asks(monkeypatch, caplog) -> None:
+    # Its thread woke up twice a second for as long as the Engine lived, asked
+    # or not. At rest it wakes nobody, and it still sees the next slow request.
+    import logging
+
+    from rinari.engine_protocol import dispatcher as dispatcher_module
+
+    monkeypatch.setattr(dispatcher_module, "STACKS_AFTER_S", 0.05)
+    monkeypatch.setattr(dispatcher_module, "LOOK_EVERY_S", 0.05)
+    dispatcher = dispatcher_module.EngineDispatcher()
+    dispatcher.register("quick.thing", lambda params: {})
+    dispatcher.register("slow.thing", lambda params: time.sleep(0.6) or {})
+    watch = dispatcher._watch
+    try:
+        for request in ("1", "2"):
+            assert dispatcher.dispatch(f'{{"id": "{request}", "method": "quick.thing"}}')["ok"]
+            _until(lambda: watch._resting)
+        with caplog.at_level(logging.WARNING, logger=dispatcher_module.__name__):
+            assert dispatcher.dispatch('{"id": "3", "method": "slow.thing"}')["ok"]
+        [told] = [r.getMessage() for r in caplog.records if "other threads" in r.getMessage()]
+        assert "slow.thing" in told
+        _until(lambda: watch._resting)
+    finally:
+        dispatcher.close()
+    watch._thread.join(5)
+    assert not watch._thread.is_alive()
+
+
+def test_an_engine_that_closes_leaves_no_thread_behind(services, tmp_path) -> None:
+    import threading
+
+    before = set(threading.enumerate())
+    engine = EngineServer(services, user_home=tmp_path / "home")
+    for method in ("engine.info", "session.list", "schedule.list", "agency.team.list"):
+        assert engine.handle_line(_req(f"r-{method}", method))["ok"], method
+    engine.close()
+    deadline = time.monotonic() + 10
+    while left := [t.name for t in threading.enumerate() if t not in before]:
+        assert time.monotonic() < deadline, left
+        time.sleep(0.01)

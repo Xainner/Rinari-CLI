@@ -6,6 +6,7 @@ test that exercises its fix through the Engine's real code path."""
 
 from __future__ import annotations
 
+import time
 import types
 from pathlib import Path
 
@@ -473,6 +474,87 @@ def test_a_rule_delivers_its_runs_answer_to_a_teammate_and_wakes_only_them(serve
     assert posted["mentions"] == [beto["id"]]
     assert turns[-1]["session_id"] == _post(team, beto)
     assert not any(t["session_id"] == _post(team, cris) for t in turns)
+
+
+def _rule(server, agent, **fields):
+    return server._services.schedules.create(
+        {
+            "name": "Aviso",
+            "kind": "reminder",
+            "schedule": {"kind": "interval", "minutes": 30},
+            "prompt": "Revisen el tablero.",
+            "agent_id": agent["id"],
+            "notify": "problems",
+            **fields,
+        }
+    )
+
+
+def _ended(server, run_id):
+    """How the run ended, as its event told it (a command ends on its own thread)."""
+    deadline = time.monotonic() + 20
+    seen: list[dict] = []
+    while time.monotonic() < deadline:
+        seen.extend(_events(server, "schedule.run.completed"))
+        found = [payload for payload in seen if payload["run_id"] == run_id]
+        if found:
+            return found[0]
+        time.sleep(0.02)
+    raise AssertionError(f"the run never ended: {seen}")
+
+
+def test_a_result_that_was_not_delivered_is_a_problem_even_when_the_run_went_well(
+    server, turns
+) -> None:
+    """It ran and nobody got it: the run stayed «completed» and a task that tells
+    only problems said nothing."""
+    ana, beto = _agent(server, "Ana"), _agent(server, "Beto")
+    team = _team(server, "Mesa", [ana, beto])
+    told = _rule(server, ana, deliver_to={"kind": "office", "team": "Mesa"})
+    # A command that goes well says nothing by itself.
+    silent = _rule(
+        server,
+        ana,
+        name="Copia",
+        kind="command",
+        prompt="",
+        command={"command": "echo copiado"},
+        deliver_to={"kind": "office", "team": "Mesa"},
+    )
+    good = server._schedule.run_now(told["id"])["run"]
+    assert (good["status"], good["reason"], good["problem"]) == ("completed", None, False)
+    [went_well] = _events(server, "schedule.run.completed")
+
+    _ok(_call(server, "agency.team.leave", {"team_id": team["id"], "agent_id": ana["id"]}))
+    for task in (told, silent):
+        run_id = server._schedule.run_now(task["id"])["run"]["id"]
+        event = _ended(server, run_id)
+        run = server._services.ctx.schedule_repo.run(run_id)
+        # Both facts: it ran, and it was not delivered.
+        assert run["status"] == event["status"] == "completed"
+        assert run["reason"] == event["reason"] == "not delivered: Ana is no longer in Mesa"
+        assert event["notify"] == "problems" and "quiet" not in event
+        assert run["problem"] is True and event["problem"] is True
+    assert went_well["problem"] is False
+
+
+def test_a_teammate_a_rule_could_not_wake_is_a_problem_and_an_office_word_is_not(
+    server, turns, monkeypatch
+) -> None:
+    ana, beto = _agent(server, "Ana"), _agent(server, "Beto")
+    _team(server, "Mesa", [ana, beto])
+    monkeypatch.setattr(
+        server._teams, "_wake", lambda team, message, woken: {beto["id"]: "daily_budget"}
+    )
+    for deliver_to, prompt, problem in (
+        ({"kind": "agent", "agent": "Beto"}, "Mira el tablero.", True),
+        ({"kind": "office", "team": "Mesa"}, "El correo de @nadie no llegó.", False),
+    ):
+        task = _rule(server, ana, name=prompt, prompt=prompt, deliver_to=deliver_to)
+        run = server._schedule.run_now(task["id"])["run"]
+        assert run["status"] == "completed"
+        assert run["reason"].startswith("not delivered: posted, but not woken: ")
+        assert run["problem"] is problem
 
 
 @pytest.mark.parametrize(

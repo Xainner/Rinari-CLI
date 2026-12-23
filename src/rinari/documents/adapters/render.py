@@ -14,7 +14,6 @@ from __future__ import annotations
 import contextlib
 import io
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -23,6 +22,7 @@ from typing import Any
 
 from rinari.documents.contracts import DocumentError, DocumentErrorCode
 from rinari.shared.output_text import program_text
+from rinari.shared.programs import find_program, own_program
 
 OWNED = "owned.pids"
 _PROGIDS = {
@@ -138,7 +138,7 @@ def libreoffice_path() -> str | None:
         return configured
     if os.environ.get("RINARI_DOCUMENTS_NO_LIBREOFFICE"):
         return None
-    candidates = [shutil.which("soffice"), shutil.which("libreoffice")]
+    candidates = [find_program("soffice"), find_program("libreoffice")]
     if sys.platform == "win32":
         for base in (os.environ.get("PROGRAMFILES"), os.environ.get("PROGRAMFILES(X86)")):
             if base:
@@ -215,7 +215,7 @@ def _office(source: Path, kind: str, out_dir: Path, timeout_s: float) -> bytes:
     mark_before(out_dir.parent)
     result = _run(
         [
-            "powershell.exe",
+            own_program("powershell"),
             "-NoProfile",
             "-NonInteractive",
             "-ExecutionPolicy",

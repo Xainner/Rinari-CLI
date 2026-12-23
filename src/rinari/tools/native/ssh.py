@@ -19,6 +19,7 @@ import time
 from pathlib import Path
 
 from rinari.policy.engine import REMOTE_SCRIPT
+from rinari.shared.programs import own_program
 from rinari.tools.definition import (
     RISK_HIGH,
     SIDE_EFFECT_REMOTE_DESTRUCTIVE,
@@ -118,7 +119,7 @@ def _argv(folder: Path, destination: dict, key: Path, remote_command: str, *, st
     host_key_alias = destination.get("host_alias") if is_alias else alias
     host_key_options = ["-o", "HostKeyAlias=" + host_key_alias] if host_key_alias else []
     return [
-        "ssh",
+        own_program("ssh"),
         "-F",
         str(folder / "config"),
         "-T",

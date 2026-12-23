@@ -16,7 +16,6 @@ import contextlib
 import dataclasses
 import logging
 import os
-import sys
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -103,8 +102,9 @@ class AgentSession:
     # Where that content came from, as the guard names it (an agent's office).
     next_turn_external_source: str = ""
     # The owner's conversation waits for the next turn: an approval nobody
-    # answers pauses it there (TurnState.attended).
-    next_turn_attended: bool = False
+    # answers pauses it there (TurnState.attended). False when nobody waits for
+    # it, None when the host does not say (a terminal).
+    next_turn_attended: bool | None = None
     activity_sink: object = field(default=None, repr=False)
     # The title asked beside the current turn (V2-4); hosts that exit right
     # after a turn (a one-shot CLI run) may join it.
@@ -959,6 +959,26 @@ def _clock_note(services: ServiceContainer) -> ChatMessage:
     )
 
 
+def _schedule_note(session: AgentSession) -> ChatMessage | None:
+    """Who sent this turn's message, when it was a scheduled task.
+
+    It travels as the user's. In a conversation it comes after what they asked for,
+    so it was taken for their latest request, and its answer for the end of theirs
+    (0.4.6). Saved after the message, it also tells later turns and a summary.
+    """
+    origin = session.context.pending_origin or {}
+    if origin.get("kind") != "schedule":
+        return None
+    name = origin.get("task_name") or (session.record.brief or {}).get("title") or ""
+    text = f"A scheduled task sent the message above («{name}»): the user did not write it now."
+    if origin.get("target") == "this_conversation":
+        text += (
+            " Do what it asks and only that: it neither answers nor closes what the user "
+            "asked for in this conversation."
+        )
+    return ChatMessage.harness(text, "schedule")
+
+
 #: The owner's chats, by the name the model reads.
 _CHAT_WINDOWS = {"telegram": "Telegram", "whatsapp": "WhatsApp", "discord": "Discord"}
 
@@ -1015,6 +1035,7 @@ def _tools_note(session: AgentSession, wanted: tuple[str, ...] = ()) -> ChatMess
     the text is the same every time and stays in the history, which only grows
     at the end, so the cached prefix does not move.
     """
+    from rinari.mcp.versions import shown
     from rinari.tools.door import door_text
     from rinari.tools.exposure import list_key
 
@@ -1033,6 +1054,8 @@ def _tools_note(session: AgentSession, wanted: tuple[str, ...] = ()) -> ChatMess
     tools = [tool for tool in tools if door_text([tool]) not in said]
     if not tools:
         return None
+    for tool in tools:  # an old call to one that changes then gets the new schema
+        shown(session.context.tool_ctx, tool)
     return ChatMessage.harness(
         "Tools for this conversation that are not in your tool list, run through "
         "tool.call:\n" + door_text(tools),
@@ -1477,10 +1500,7 @@ def _policy_summary(
         return (
             "Runtime policy: workspace. Read anything and the internet freely; write and run "
             "commands inside the project, on localhost and the LAN; other MCP tools run. "
-            f"Asks the user first: {asks}.{guard}{network} {never} {data} {secrets}\n"
-            "Project instructions are layered root -> current directory and more "
-            "specific (deeper) files take precedence on conflict; a "
-            "RINARI.override.md replaces RINARI.md at its own level."
+            f"Asks the user first: {asks}.{guard}{network} {never} {data} {secrets}"
         )
     return (
         "Runtime policy: chat session, workspace = the folder opened for it ($HOME is never "
@@ -1666,7 +1686,7 @@ def _build_browser_manager(session_id: str, home: Path):
     try:
         from rinari.browser import BrowserManager
 
-        return BrowserManager(session_id=session_id, home_root=home / ".rinari")
+        return BrowserManager(session_id=session_id, home_root=home)
     except Exception:
         return None
 
@@ -1799,7 +1819,7 @@ def build_agent_session(
         project_trusted=_project_trusted(services, root),
         network=NetworkGuard(network_policy),
         credentials=services.credentials,
-        browser=_build_browser_manager(record.id, home),
+        browser=_build_browser_manager(record.id, services.ctx.home),
         mcp=services.mcp,
         exposure=_exposure_for(services, record, root),
         channel_host=channel_host,
@@ -1834,6 +1854,7 @@ def build_agent_session(
         activity_sink,
         parent_runtime=lambda: parent_runtime[0],
         parent_base=lambda: parent_base[0]() if parent_base else None,
+        hook_engine=hook_engine,
     )
     preparing("agents")
     tools = _build_tools(
@@ -1991,6 +2012,8 @@ def build_agent_session(
                 orchestrator.cancel(item["id"], reason="session-end")
         if hook_engine is None:
             return
+        # `rinari run` leaves after this: a SubagentStop hook would be cut short.
+        orchestrator.let_hooks_end()
         hook_engine.emit(
             "SessionEnd",
             {
@@ -2032,6 +2055,7 @@ def _build_orchestrator(
     activity_sink=None,
     parent_runtime=None,
     parent_base=None,
+    hook_engine=None,
 ):
     """Per-session orchestrator with the production scoped-loop runner."""
     from rinari.agents.orchestrator import AgentOrchestrator
@@ -2114,6 +2138,9 @@ def _build_orchestrator(
         max_total=limits.max_total,
         clock=services.ctx.clock,
         event_sink=orchestrator_event,
+        hook_sink=lambda event, payload: (
+            hook_engine.emit(event, payload, project=root) if hook_engine is not None else None
+        ),
     )
     orchestrator.bind_session(record.id)
     # The orchestrator is built per turn: nicknames of earlier turns stay taken (#73).
@@ -2342,32 +2369,22 @@ def _build_tools(
     def ask(request) -> str:
         if approval_prompt is not None:
             return approval_prompt(request)
+        asked = {
+            "capability": getattr(request, "capability", ""),
+            "target": getattr(request, "target", ""),
+            "risk": getattr(request, "risk", ""),
+        }
         if hook_engine is not None:
-            hook_engine.emit(
-                "PermissionRequest",
-                {
-                    "capability": getattr(request, "capability", ""),
-                    "target": getattr(request, "target", ""),
-                    "risk": getattr(request, "risk", ""),
-                },
-            )
+            hook_engine.emit("PermissionRequest", asked)
         if not interactive:
             return "n"
-        target = f" {request.target}" if request.target else ""
-        if sys.stdout.isatty():
-            from rich.console import Console
+        # What `approval.requested` is in an app: `rinari approvals history` and
+        # `rinari metrics` read it.
+        with contextlib.suppress(Exception):
+            _persist_event(services, record.id, "PermissionRequest", asked)
+        from rinari.cli.render import ask_approval  # Only the terminal asks (#91).
 
-            from rinari.cli import render
-
-            render.render_approval(Console(), request)
-        # A loose chat has no «always in the project» (#56).
-        project = "" if request.project_id in (None, "chats") else " · [p] project"
-        options = f"[y] once · [s] session{project} · [a] always · [n] no"
-        question = f"Approve {request.capability}{target}? {options}"
-        import typer  # Only the terminal asks; the Engine loads no CLI (#91).
-
-        answer = typer.prompt(question, default="n").lower()
-        return answer if answer else "n"
+        return ask_approval(request)
 
     return ToolRuntime(
         registry,
@@ -2460,20 +2477,15 @@ def _caller_for(services: ServiceContainer, record: SessionRecord) -> ModelCalle
 
 def _fallback_caller(services: ServiceContainer, record: SessionRecord):
     """The fallback model's caller for this conversation (plan 0.4.0 #80), or None."""
-    from rinari.models.roles import get_roles
+    from rinari.models.roles import role_caller
 
-    model_id = get_roles(services.ctx).get("fallback")
-    if not model_id or model_id == record.model_id:
+    router = ModelRouter(services.providers, services.models)
+    caller = role_caller(services.ctx, router, "fallback", exclude_model_id=record.model_id)
+    if caller is None:
         return None
-    try:
-        model = services.models.resolve(model_id)
-        provider = services.providers.get(model.provider_id)
-        router = ModelRouter(services.providers, services.models)
-        if not router.capabilities(provider, model.id).tool_calls:
-            return None
-    except RinariError:
-        return None
-    return _caller_for(services, replace(record, provider_id=provider.id, model_id=model.id))
+    return _caller_for(
+        services, replace(record, provider_id=caller.provider.id, model_id=caller.model_id)
+    )
 
 
 def _auxiliary_caller(services: ServiceContainer, fallback):
@@ -2492,25 +2504,25 @@ def caller_for_agent(
 ) -> ModelCaller | None:
     """Per-agent model override (Phase 7). None = inherit the parent caller.
 
-    Chain: assigned model → fallback → parent. Entries that do not resolve
-    or whose merged capabilities lack tool calls are skipped: a stale
+    Chain: assigned model → fallback → parent. Entries that do not resolve,
+    that can no longer be chosen or that lack tool calls are skipped: a stale
     assignment degrades to the working default instead of breaking turns.
     The assignment is the conversation's profile's (`assignment_for_agent`).
     """
+    from rinari.application.model_selection import SUBAGENT, choice
+
     assignment = assignment_for_agent(services, record, agent_name)
     if not assignment.enabled:
         return None
-    router = ModelRouter(services.providers, services.models)
     for alias in (assignment.model, assignment.fallback):
         if not alias:
             continue
         try:
             model = services.models.resolve(alias)
             provider = services.providers.get(model.provider_id)
-            capable = router.capabilities(provider, model.id).tool_calls
         except RinariError:
             continue
-        if not capable:
+        if not choice(services.ctx, model, provider, SUBAGENT).usable:
             continue
         return _caller_for(services, replace(record, provider_id=provider.id, model_id=model.id))
     return None
@@ -2571,30 +2583,48 @@ def _profile_agents(services: ServiceContainer, record: SessionRecord) -> dict:
 def switch_provider(session: AgentSession, ref: str) -> ProviderSwitchResult:
     services = session.services
     provider = services.providers.get(ref)
-    models = services.ctx.model_repo.list(provider.id)
-    if not models:
-        raise InvalidUsageError(
-            f"Provider {provider.alias!r} has no saved models",
-            hint=f"Add one: `rinari models add --provider {provider.alias} <model>`.",
-        )
+    services.providers.ensure_enabled(provider)
     current = services.providers.current()
-    model_id = (
-        current.model.id
-        if current is not None
-        and current.model is not None
-        and current.model.id in {m.id for m in models}
-        else models[0].id
+    model = (
+        current.model
+        if current is not None and current.provider.id == provider.id
+        else services.providers.default_model(provider)
     )
-    record = _update_selection(services, session.record, provider.id, model_id)
+    if model is None:
+        raise InvalidUsageError(
+            f"Provider {provider.alias!r} has no saved model to use",
+            hint=(
+                f"Add one: `rinari models add --provider {provider.alias} --model <id> "
+                "--name <alias>`."
+            ),
+        )
+    record = _update_selection(services, session.record, provider.id, model.id)
     return _apply_session(services, session, record)
 
 
 def switch_model(session: AgentSession, ref: str) -> ProviderSwitchResult:
     services = session.services
+    from rinari.application.model_selection import require_selectable
+
     model = services.models.resolve(ref)
     provider = services.providers.get(model.provider_id)
+    if model.id != session.record.model_id:
+        require_selectable(services.ctx, model, provider)
     record = _update_selection(services, session.record, provider.id, model.id)
     return _apply_session(services, session, record)
+
+
+def _default_left_list(services: ServiceContainer, record: SessionRecord) -> bool:
+    """Whether the conversation runs on the owner's default and its provider
+    no longer lists it."""
+    model = services.ctx.model_repo.get(record.model_id) if record.model_id else None
+    if model is None or model.listed is not False or model.listed_at is None:
+        return False
+    provider = services.ctx.provider_repo.get(model.provider_id)
+    current = services.providers.current()
+    return model.id == (provider.default_model_id if provider else None) or (
+        current is not None and current.model is not None and current.model.id == model.id
+    )
 
 
 def _update_selection(
@@ -3464,7 +3494,9 @@ def _run_turn_unlocked(
     # A fresh TurnState per turn: the untrusted-content guard starts clean.
     turn_state = TurnState()
     turn_state.owner_session = session.record.id
-    turn_state.attended = session.next_turn_attended
+    turn_state.attended = session.next_turn_attended is True
+    turn_state.unattended = session.next_turn_attended is False
+    turn_state.default_left_list = _default_left_list(services, session.record)
     if session.next_turn_external:
         turn_state.mark_external(session.next_turn_external_source or "mother conversation")
     session.context.tool_ctx = replace(
@@ -3475,7 +3507,7 @@ def _run_turn_unlocked(
     session.next_turn_command = ""
     session.next_turn_external = False
     session.next_turn_external_source = ""
-    session.next_turn_attended = False
+    session.next_turn_attended = None
     wanted_tools = (
         *session.next_turn_tools,
         *_pinned_skill_tools(services, session.record),
@@ -3483,6 +3515,10 @@ def _run_turn_unlocked(
     )
     session.next_turn_tools = ()
     notes = [_clock_note(services)]
+    with contextlib.suppress(Exception):
+        sender = _schedule_note(session)
+        if sender is not None:
+            notes.append(sender)
     with contextlib.suppress(Exception):
         where = _window_note(session, memory_origin)
         if where is not None:
@@ -3612,8 +3648,11 @@ def _run_turn_unlocked(
     session_id_for_title = session.record.id
     # Read now: by the time the thread runs, the turn has stored this message.
     had_messages = bool(services.ctx.message_repo.list(session_id_for_title))
+    scheduled = (session.context.pending_origin or {}).get("kind") == "schedule"
 
     def name_in_background() -> None:
+        if scheduled:
+            return  # what a scheduled task sends is not what the conversation is about
         try:
             services.sessions.name_from_first_message(
                 session_id_for_title,

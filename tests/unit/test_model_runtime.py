@@ -1305,7 +1305,7 @@ def test_self_hosted_endpoints_wait_longer_for_a_slow_model(monkeypatch, tmp_pat
         "http://localhost:11434/v1",
         "http://127.0.0.1:1234/v1",
         "http://[::1]:8080",
-        "http://192.168.1.20:11434",
+        "http://10.0.0.20:11434",
         "http://gpu-box.local:8000/v1",
     ):
         assert is_local_endpoint(url), url

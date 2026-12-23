@@ -330,23 +330,26 @@ class EnginePtyService:
 
 def available_shells() -> list[dict[str, str]]:
     """Shells a terminal can open here, the default first."""
-    import shutil
     import sys
+
+    from rinari.shared.programs import find_program
 
     shells: list[dict[str, str]] = []
     if sys.platform == "win32":
-        pwsh = shutil.which("pwsh")
+        pwsh = find_program("pwsh")
         if pwsh:
             shells.append({"id": "pwsh", "label": "PowerShell 7", "command": f'"{pwsh}" -NoLogo'})
-        if shutil.which("powershell"):
+        powershell = find_program("powershell")
+        if powershell:
             shells.append(
                 {
                     "id": "powershell",
                     "label": "Windows PowerShell",
-                    "command": "powershell.exe -NoLogo",
+                    "command": f'"{powershell}" -NoLogo',
                 }
             )
-        shells.append({"id": "cmd", "label": "Command Prompt", "command": "cmd.exe"})
+        cmd = f'"{find_program("cmd") or "cmd.exe"}"'
+        shells.append({"id": "cmd", "label": "Command Prompt", "command": cmd})
         for candidate in (
             Path(os.environ.get("PROGRAMFILES", r"C:\Program Files")) / "Git" / "bin" / "bash.exe",
             Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Git" / "bin" / "bash.exe",
@@ -361,7 +364,7 @@ def available_shells() -> list[dict[str, str]]:
     if login and Path(login).is_file():
         shells.append({"id": "login", "label": Path(login).name, "command": f"{login} -l"})
     for name in ("bash", "zsh", "sh"):
-        path = shutil.which(name)
+        path = find_program(name)
         if path and all(shell["command"].split()[0] != path for shell in shells):
             shells.append(
                 {"id": name, "label": name, "command": f"{path} -l" if name != "sh" else path}

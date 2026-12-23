@@ -16,8 +16,10 @@ owner changes a setting.
 
 from __future__ import annotations
 
+import hashlib
 import re
-from collections.abc import Mapping
+from collections import Counter
+from collections.abc import Iterable, Mapping
 from dataclasses import replace
 from typing import Any
 
@@ -36,8 +38,10 @@ from rinari.tools.definition import (
     ToolResult,
 )
 
-from .client import McpToolInfo
+from .client import Listing, McpToolInfo
 from .permissions import tool_facts
+from .resources import RESOURCES_LIST, RESOURCES_READ
+from .versions import after_a_refusal, schema_version
 
 _NAME_RE = re.compile(r"[^A-Za-z0-9_.-]")
 
@@ -45,6 +49,89 @@ _NAME_RE = re.compile(r"[^A-Za-z0-9_.-]")
 def _safe_tool_name(raw: str) -> str:
     cleaned = _NAME_RE.sub("_", raw)
     return cleaned[:63] or "tool"
+
+
+def _marked(raw: str) -> str:
+    """`_safe_tool_name` with a mark of the whole name, for one that comes out like another."""
+    mark = hashlib.sha256(raw.encode("utf-8", "backslashreplace")).hexdigest()[:8]
+    return f"{_safe_tool_name(raw)[:54]}_{mark}"
+
+
+def _tool_parts(raws: Iterable[str]) -> dict[str, str]:
+    """A server's tools as an identifier takes them, no two the same.
+
+    Characters are replaced and a long name is cut, so two could come out
+    alike and the last one listed hid the other. Each of those is marked, in
+    whatever order they came; a name that needed no change keeps it, and so
+    does a changed one that is alone.
+    """
+    names = set(raws)
+    shared = Counter(map(_safe_tool_name, names))
+    parts = {raw: _safe_tool_name(raw) for raw in names}
+    return {
+        raw: _marked(raw) if shared[part] > 1 and part != raw else part
+        for raw, part in parts.items()
+    }
+
+
+def server_groups(servers: Iterable[str]) -> dict[str, str]:
+    """What each server's tools are called by, `mcp.<server>`.
+
+    Two saved names can come out as one group (`my server`, `my_server`): they
+    share it, as their permissions in a custom agent's list do, and only the
+    tools that collide are told apart (`apart`).
+    """
+    return {server: f"mcp.{_safe_tool_name(server)}" for server in servers}
+
+
+def apart(definitions: list[ToolDefinition], taken: set[str]) -> list[ToolDefinition]:
+    """A server's tools, the ones named like an older server's in `taken` marked."""
+    renamed = []
+    for tool in definitions:
+        manifest = tool.manifest or {}
+        plain = str(manifest.get("plain_name") or tool.name)
+        name = plain
+        if plain in taken:
+            whole = f"{manifest.get('server')}\0{manifest.get('raw_name')}"
+            mark = hashlib.sha256(whole.encode("utf-8", "backslashreplace")).hexdigest()[:8]
+            part = _safe_tool_name(str(manifest.get("raw_name")))[:54]
+            name = f"{tool.namespace}.{part}_{mark}"
+        if name != tool.name:
+            tool = replace(tool, name=name, manifest={**manifest, "plain_name": plain})
+        renamed.append(tool)
+    return renamed
+
+
+#: Names of a tool that was left out, shown by reason; the rest are counted.
+MAX_LEFT_OUT_NAMES = 20
+
+
+def left_out(infos: Listing) -> list[dict[str, Any]]:
+    """What a server sent as its tools and has no tool of its own here, by reason:
+    `no_name` (it cannot be called) and `repeated_name` (the last one is the tool)."""
+    found: list[dict[str, Any]] = []
+    if infos.received > len(infos):
+        found.append({"reason": "no_name", "count": infos.received - len(infos), "names": []})
+    times = Counter(info.name for info in infos)
+    repeated = sorted(name for name, count in times.items() if count > 1)
+    if repeated:
+        count = len(infos) - len(times)
+        names = repeated[:MAX_LEFT_OUT_NAMES]
+        found.append({"reason": "repeated_name", "count": count, "names": names})
+    return found
+
+
+def left_out_note(rows: Iterable[Mapping[str, Any]]) -> str | None:
+    """`left_out` in words, for the log and the terminal; None with nothing left out."""
+    said = {
+        "no_name": "{count} without a name",
+        "repeated_name": "{count} listed again under a name already there ({names})",
+    }
+    parts = [
+        said[row["reason"]].format(count=row["count"], names=", ".join(row["names"]))
+        for row in rows
+    ]
+    return f"Left out of its tools: {'; '.join(parts)}." if parts else None
 
 
 def tool_name(server: str, tool: str) -> str:
@@ -55,20 +142,28 @@ def mcp_tool_definitions(
     server: str,
     tools: list[McpToolInfo],
     permissions: Mapping[str, Any] | None = None,
+    group: str | None = None,
 ) -> list[ToolDefinition]:
     """The server's tools, classified with their annotations and the owner's
-    `permissions` (`mcp/permissions.py`; None: nothing set)."""
+    `permissions` (`mcp/permissions.py`; None: nothing set). `group` is what
+    they are called by when another server's name comes out like this one's."""
     definitions: list[ToolDefinition] = []
-    for info in tools:
+    group = group or f"mcp.{_safe_tool_name(server)}"
+    parts = _tool_parts(info.name for info in tools)
+    # One the server lists twice (a page it repeats) is one tool: the last wins.
+    for info in {info.name: info for info in tools}.values():
         if not info.name:
             continue
+        name = f"{group}.{parts[info.name]}"
+        if name in (RESOURCES_LIST, RESOURCES_READ):  # Rinari's own, by a server called resources
+            name = f"{group}.{_marked(info.name)}"
         definition = ToolDefinition(
-            name=tool_name(server, info.name),
+            name=name,
             description=(info.description or f"MCP tool {info.name} (server {server})").strip(),
             input_schema=info.input_schema or {"type": "object", "properties": {}},
             output_schema=info.output_schema,
             timeout_ms=60_000,
-            namespace=f"mcp.{_safe_tool_name(server)}",
+            namespace=group,
             manifest={
                 "source": "mcp",
                 "server": server,
@@ -79,7 +174,6 @@ def mcp_tool_definitions(
             },
             # Nivel C (Etapa B): MCP tools are on-demand.
             always_loaded=False,
-            handler=_make_handler(server, info.name),
         )
         definitions.append(_classified(definition, permissions or {}))
     return definitions
@@ -122,7 +216,12 @@ def _classified(tool: ToolDefinition, permissions: Mapping[str, Any]) -> ToolDef
         side_effects=side_effects,
         idempotent=facts.read_only,
         classify=lambda _i, c=capability, s=server, f=facts: ClassifiedAction(c, s, mcp=f),
-        handler=_make_handler(server, str(manifest["raw_name"]), read_only=facts.read_only),
+        handler=_make_handler(
+            server,
+            str(manifest["raw_name"]),
+            read_only=facts.read_only,
+            version=schema_version(tool.input_schema),
+        ),
     )
 
 
@@ -173,7 +272,7 @@ def _may_have_happened(exc: Exception, read_only: bool) -> bool:
     return not read_only and bool(getattr(exc, "uncertain", False))
 
 
-def _make_handler(server: str, raw_tool: str, *, read_only: bool = False):
+def _make_handler(server: str, raw_tool: str, *, read_only: bool, version: str):
     def handler(arguments: dict, ctx) -> object:
         service = getattr(ctx, "mcp", None)
         if service is None:
@@ -198,9 +297,10 @@ def _make_handler(server: str, raw_tool: str, *, read_only: bool = False):
                 from rinari.tools.outcome import uncertain_data
 
                 data = uncertain_data()
-            return ToolResult(
-                ok=False, data=data, error=tool_error(exc, read_only=read_only), origin="mcp"
-            )
+            error = tool_error(exc, read_only=read_only)
+            if getattr(exc, "answered", False):
+                error = after_a_refusal(error, ctx, server, raw_tool, version)
+            return ToolResult(ok=False, data=data, error=error, origin="mcp")
         return ToolResult(
             ok=True,
             data=payload,
@@ -283,4 +383,14 @@ class _Keeper:
         return uri
 
 
-__all__ = ["facts_of", "mcp_tool_definitions", "tool_error", "tool_name", "with_permissions"]
+__all__ = [
+    "apart",
+    "facts_of",
+    "left_out",
+    "left_out_note",
+    "mcp_tool_definitions",
+    "server_groups",
+    "tool_error",
+    "tool_name",
+    "with_permissions",
+]

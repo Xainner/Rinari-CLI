@@ -39,6 +39,7 @@ def _door_calls(ctx, names) -> str:
     registry = getattr(exposure, "registry", None)
     if exposure is None or registry is None or registry.get("tool.call") is None:
         return ""
+    from rinari.mcp.versions import shown
     from rinari.tools.door import door_text
 
     tools = [
@@ -46,6 +47,8 @@ def _door_calls(ctx, names) -> str:
         for name in dict.fromkeys(names or ())
         if registry.get(name) is not None and not exposure.in_list(name, registry)
     ]
+    for tool in tools:
+        shown(ctx, tool)
     return door_text(tools) if tools else ""
 
 
@@ -131,6 +134,10 @@ def skill_tools(host: SkillToolHost):
     def list_(arguments, ctx):
         query = str((arguments or {}).get("query") or "").strip()
         rows = service.search(query, _project()) if query else service.summaries(_project())
+        # A sub-agent has the ones it activated for its own run, not its parent's.
+        pins = getattr(ctx, "skill_pins", None)
+        active = service.active_names(_sid(ctx)) if pins is None else frozenset(pins)
+        rows = [{**row, "active": row["name"] in active} for row in rows]
         return ToolResult(ok=True, data={"skills": rows}, origin="skills")
 
     def show(arguments, ctx):

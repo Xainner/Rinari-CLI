@@ -8,10 +8,11 @@
   agents (new, or the owner's own when they chose to reuse one), the team with
   its chief, manual, project and trusted work folders, its flow, its routines
   and its «To get started» list. If any part fails, what was made is undone.
-- `agency.team.setup.get` / `.resolve`: that list. A catalog connector is done
-  once the owner connects it; a need with no connector is done when the owner
-  assigns one of their connectors or says they will do it themselves. Routines
-  that waited for it start when the last piece is done.
+- `agency.team.setup.get` / `.resolve`: that list. A piece with a connector (from
+  the catalog, or one of the owner's assigned to it) is done once that connector
+  is signed in (if it needs it), connected and has listed its tools; the Engine
+  marks it by itself when it sees it. The owner can also say they will do that
+  part themselves. Routines that waited for it start when the last piece is done.
 
 The planning call has no tools: the model only writes a proposal, and what
 it reads from the owner and the connectors is data (`agency/plan.py`).
@@ -38,8 +39,16 @@ from rinari.agency.plan import (
     user_message,
     validate_plan,
 )
+from rinari.engine_protocol.agency_teams import (
+    PAUSED_BY_STOP,
+    PAUSED_BY_TEAM_ARCHIVE,
+    PAUSED_BY_TEAM_STOP,
+)
 from rinari.engine_protocol.errors import INVALID_PARAMS, EngineProtocolError
 from rinari.engine_protocol.messages import event
+from rinari.mcp.config import AUTH_OAUTH, draft_from_row
+from rinari.mcp.service import STATUS_CONNECTED, STATUS_IDLE
+from rinari.schedule.service import ScheduledTaskError
 from rinari.shared.errors import NotFoundError
 
 if TYPE_CHECKING:
@@ -49,6 +58,10 @@ if TYPE_CHECKING:
 PAUSED_FOR_SETUP = "setup"
 MAX_ANSWERS = 6
 MAX_ANSWER = 2000
+
+
+def _pending(setup: Any) -> bool:
+    return any(item.get("status") == "pending" for item in setup or [])
 
 
 def _language(value: Any) -> str:
@@ -62,6 +75,10 @@ class AgencyPlanner:
         self._server = server
         self._services = server._services
         self._turns = server._turns
+        # A list is read and saved from the owner's requests and from the thread of a
+        # connector that has just connected.
+        self._setup_lock = threading.RLock()
+        self._turns.add_observer(self._observe)
 
     # -- what the owner has -------------------------------------------------------------
 
@@ -95,6 +112,9 @@ class AgencyPlanner:
                 "status": state.get("status") or "idle",
                 "about": about,
                 "tools": tools,
+                "signed_in": self._signed_in(row),
+                "catalog_id": entry["id"] if entry is not None else None,
+                "title": entry.get("name") if entry is not None else None,
             }
         for entry in catalog.entries():
             if entry["id"] in inventory.catalog_added:
@@ -262,7 +282,7 @@ class AgencyPlanner:
                         "kind": "plan",
                         "plan": plan,
                         "notes": notes,
-                        "pending": pending_pieces(plan),
+                        "pending": pending_pieces(plan, inventory),
                     },
                 )
                 return
@@ -287,7 +307,7 @@ class AgencyPlanner:
         return {
             "plan": plan,
             "notes": notes,
-            "pending": pending_pieces(plan),
+            "pending": pending_pieces(plan, inventory),
             "connectors": {
                 name: item.get("status") for name, item in sorted(inventory.connectors.items())
             },
@@ -391,19 +411,14 @@ class AgencyPlanner:
                 {
                     "id": f"piece-{index + 1}",
                     "agent_id": ids[piece["agent"]],
-                    "kind": piece["kind"],
-                    **(
-                        {"catalog_id": piece["catalog_id"], "name": piece["name"]}
-                        if piece["kind"] == "catalog"
-                        else {"need": piece["need"]}
-                    ),
+                    **{key: value for key, value in piece.items() if key != "agent"},
                     "status": "pending",
                 }
-                for index, piece in enumerate(pending_pieces(plan))
+                for index, piece in enumerate(pending_pieces(plan, inventory))
             ]
             if setup:
                 team = board.teams.set_setup(team["id"], setup)
-            waiting = any(item["status"] == "pending" for item in setup)
+            waiting = _pending(setup)
             routines = []
             for routine in plan["routines"]:
                 if routine["starts_flow"] and flow is not None:
@@ -437,6 +452,8 @@ class AgencyPlanner:
         except Exception:
             self._undo(team, made_agents)
             raise
+        # A connector that became ready while the team was being made: its event has passed.
+        self.refresh(team)
         board._changed(team["id"], "created")
         board.tick()
         return {
@@ -502,54 +519,131 @@ class AgencyPlanner:
             for item in team.get("setup") or []
         ]
 
-    def refresh(self, team: dict[str, Any]) -> dict[str, Any]:
-        """Mark done each catalog piece the owner has connected since, and start the
-        routines that waited when nothing is left."""
+    def _observe(self, frame: dict[str, Any]) -> None:
+        """A connector that connects settles by itself the pieces that waited for it, in
+        every team. An archived team takes no changes: it is looked at when it is back."""
+        name, payload = frame.get("event"), frame.get("payload") or {}
+        if (name == "mcp.status.changed" and payload.get("status") == STATUS_CONNECTED) or (
+            name == "agency.team.changed" and payload.get("change") == "unarchived"
+        ):
+            for team in self._services.ctx.team_repo.list():
+                if _pending(team.get("setup")):
+                    self.refresh(team)
+
+    def _signed_in(self, row: dict[str, Any]) -> bool:
+        """Whether a connector has the sign-in it needs (one that needs none has it)."""
+        if draft_from_row(row).auth_kind != AUTH_OAUTH:
+            return True
+        session = self._server._mcp_auth.manager.status(row["id"])
+        return session["signed_in"] and not session["reauth_required"]
+
+    def _ready(self, row: dict[str, Any]) -> bool:
+        """Whether the Engine has seen the connector work: `connected` comes after its
+        tools were listed. Some servers list them to anyone, so the sign-in counts apart."""
+        status = self._services.mcp.status(row)["status"]
+        return status == STATUS_CONNECTED and self._signed_in(row)
+
+    @staticmethod
+    def _usable(team: dict[str, Any], item: dict[str, Any], row: dict[str, Any]) -> bool:
+        """Whether the agent of a piece can use a connector: everyone's, or its own or
+        its team's account."""
+        owners = {"", f"team:{team['id']}", f"agent:{item.get('agent_id')}"}
+        return (row.get("owner") or "") in owners
+
+    def _covers(self, team: dict[str, Any], item: dict[str, Any], row: dict[str, Any]) -> bool:
+        """Whether a connector is the one a piece waits for: the one chosen for it, or
+        any of its catalog entry. With one chosen, another of everyone's does not take
+        its place (it may be another account); one added for this team does."""
         from rinari.mcp import catalog
 
-        setup = [dict(item) for item in team.get("setup") or []]
-        if not any(item.get("status") == "pending" for item in setup):
-            return team
-        rows = self._services.mcp.list()
-        changed = False
-        team_connectors = list(team.get("connectors") or [])
-        for item in setup:
-            if item.get("status") != "pending" or item.get("kind") != "catalog":
-                continue
-            owners = {"", f"team:{team['id']}", f"agent:{item.get('agent_id')}"}
-            for row in rows:
-                if (row.get("owner") or "") not in owners or not row.get("enabled"):
-                    continue
-                entry = catalog.entry_for_row(row)
-                if entry is None or entry["id"] != item.get("catalog_id"):
-                    continue
-                if not (row.get("owner") or "") and row["name"] not in team_connectors:
-                    # A connector of everyone: this team's posts see it once it is the team's.
-                    team_connectors.append(row["name"])
-                item["status"] = "done"
-                item["resolution"] = f"connected:{row['name']}"
-                changed = True
-                break
-        if not changed:
-            return team
-        return self._save_setup(team, setup, team_connectors)
+        if not self._usable(team, item, row):
+            return False
+        chosen = item.get("connector")
+        if row["name"] == chosen:
+            return True
+        if not item.get("catalog_id") or (chosen and not row.get("owner")):
+            return False
+        entry = catalog.entry_for_row(row)
+        return entry is not None and entry["id"] == item["catalog_id"]
 
-    def _save_setup(
+    def refresh(self, team: dict[str, Any]) -> dict[str, Any]:
+        """Mark done each piece whose connector is ready, and start the routines that
+        waited when nothing is left."""
+        with self._setup_lock:
+            team = self._server._teams.teams.get(team["id"])
+            setup = [dict(item) for item in team.get("setup") or []]
+            if not setup or team.get("archived_at") is not None:
+                return team
+            return self._settle(team, setup, list(team.get("connectors") or []))
+
+    def _settle(
         self, team: dict[str, Any], setup: list[dict[str, Any]], connectors: list[str]
     ) -> dict[str, Any]:
+        """The list with what its connectors already cover, saved (`_setup_lock` held)."""
         board = self._server._teams
+        mcp = self._services.mcp
+        rows = mcp.list() if _pending(setup) else []
+        untried = False
+        for item in setup:
+            if item.get("status") != "pending":
+                continue
+            covering = [row for row in rows if self._covers(team, item, row)]
+            row = next((row for row in covering if self._ready(row)), None)
+            if row is None:
+                untried = untried or any(
+                    mcp.status(each)["status"] == STATUS_IDLE for each in covering
+                )
+                continue
+            if not (row.get("owner") or "") and row["name"] not in connectors:
+                # A connector of everyone: this team's posts see it once it is the team's.
+                connectors.append(row["name"])
+            item["status"] = "done"
+            item["connector"] = row["name"]
+            if item.get("resolution") != f"assigned:{row['name']}":
+                item["resolution"] = f"connected:{row['name']}"
+        if untried:
+            # Added where this Engine did not hear it (a terminal): it is tried now, in
+            # the background, and settles its piece when it connects.
+            mcp.start()
         if connectors != list(team.get("connectors") or []):
             board.teams.update(team["id"], {"connectors": connectors})
-        team = board.teams.set_setup(team["id"], setup)
-        if not any(item.get("status") == "pending" for item in setup):
-            now = board._clock.now()
-            for task in board._team_rules(team["id"]):
-                if not task.get("enabled") and task.get("paused_by") == PAUSED_FOR_SETUP:
-                    self._services.ctx.schedule_repo.set_enabled(task["id"], True, now)
-                    self._turns.emit_external(
-                        event("schedule.changed", {"task_id": task["id"], "change": "updated"})
-                    )
+        if setup != list(team.get("setup") or []):
+            board.teams.set_setup(team["id"], setup)
+        if not _pending(setup):
+            self._start_rules(team)
         return board.teams.get(team["id"])
+
+    def _start_rules(self, team: dict[str, Any]) -> None:
+        """Nothing is missing: the routines that waited start. In a team stopped or
+        archived meanwhile they take that pause instead, so they start when it ends."""
+        board = self._server._teams
+        now = board._clock.now()
+        for task in board._team_rules(team["id"]):
+            if task.get("enabled") or task.get("paused_by") != PAUSED_FOR_SETUP:
+                continue
+            held = None
+            if team.get("archived_at") is not None:
+                held = PAUSED_BY_TEAM_ARCHIVE
+            elif team["id"] in board._stopped_teams():
+                held = PAUSED_BY_TEAM_STOP
+            elif task.get("agent_id") and board._team_halted(team["id"]):
+                held = PAUSED_BY_STOP  # «Detener a todos» holds the rules of agents
+            repo = self._services.ctx.schedule_repo
+            if held is not None:
+                repo.set_enabled(task["id"], False, now, paused_by=held)
+            else:
+                try:
+                    # From now, not from the date it had while it was held.
+                    self._services.schedules.update(task["id"], {"enabled": True})
+                except KeyError:
+                    continue  # removed meanwhile
+                except ScheduledTaskError:
+                    # Its one time came while it was held, or it no longer validates. As
+                    # with the app closed: it runs late, or it is told that it did not.
+                    repo.set_enabled(task["id"], True, now)
+            self._turns.emit_external(
+                event("schedule.changed", {"task_id": task["id"], "change": "updated"})
+            )
 
     def setup_get(self, params: dict[str, Any]) -> dict[str, Any]:
         team = self._server._teams._team(params)
@@ -557,26 +651,35 @@ class AgencyPlanner:
         return {"team_id": team["id"], "setup": self._setup_view(team)}
 
     def setup_resolve(self, params: dict[str, Any]) -> dict[str, Any]:
-        """The owner settles one piece: `assign` one of their connectors to it, or
-        `manual` (they will do that part themselves; it is not asked again)."""
-        team = self._server._teams._team(params)
+        """The owner settles one piece: `assign` one of their connectors to it (done once
+        that connector is ready), or `manual` (they will do that part themselves; it is
+        not asked again)."""
         action = params.get("action")
         if action not in ("assign", "manual"):
             raise EngineProtocolError(INVALID_PARAMS, "Param 'action' must be assign or manual.")
-        setup = [dict(item) for item in team.get("setup") or []]
-        item = next((i for i in setup if i.get("id") == params.get("item_id")), None)
-        if item is None:
-            raise NotFoundError(f"Unknown piece: {params.get('item_id')}")
-        connectors = list(team.get("connectors") or [])
-        if action == "assign":
-            name = params.get("connector")
-            if not isinstance(name, str) or self._services.mcp.show(name) is None:
-                raise EngineProtocolError(INVALID_PARAMS, f"Unknown connector: {name}")
-            if name not in connectors:
-                connectors.append(name)
-            item["resolution"] = f"assigned:{name}"
-        else:
-            item["resolution"] = "manual"
-        item["status"] = "done"
-        team = self._save_setup(team, setup, connectors)
+        with self._setup_lock:
+            team = self._server._teams._team(params)
+            setup = [dict(item) for item in team.get("setup") or []]
+            item = next((i for i in setup if i.get("id") == params.get("item_id")), None)
+            if item is None:
+                raise NotFoundError(f"Unknown piece: {params.get('item_id')}")
+            connectors = list(team.get("connectors") or [])
+            if action == "assign":
+                name = params.get("connector")
+                row = self._services.mcp.show(name) if isinstance(name, str) else None
+                if row is None:
+                    raise EngineProtocolError(INVALID_PARAMS, f"Unknown connector: {name}")
+                if not self._usable(team, item, row):
+                    raise EngineProtocolError(
+                        INVALID_PARAMS,
+                        f"{name} is the account of another agent or team: the agent that needs "
+                        "it here cannot use it.",
+                    )
+                if name not in connectors:
+                    connectors.append(name)
+                item.update(status="pending", connector=name, resolution=f"assigned:{name}")
+            else:
+                item.pop("connector", None)
+                item.update(status="done", resolution="manual")
+            team = self._settle(team, setup, connectors)
         return {"team_id": team["id"], "setup": self._setup_view(team)}

@@ -51,6 +51,21 @@ def test_authority_decreasing() -> None:
     assert bundle.segments[0].authority == 10
 
 
+def test_which_instruction_file_wins_is_said_only_when_there_are_several() -> None:
+    """Said here, a subagent hears it too: its prompt carries the same files."""
+    files = [ProjectInstruction(f"{name}/RINARI.md", name) for name in ("global", ".", "deep")]
+
+    def instructions(*files):
+        bundle = PromptAssembler().build(AssemblerContext(project_instructions=files))
+        return [s.id for s in bundle.segments if s.kind == "project-instruction"]
+
+    assert instructions(files[0]) == ["project-instruction-0"]
+    assert instructions(*files) == [
+        "project-instruction-order",
+        *(f"project-instruction-{index}" for index in range(3)),
+    ]
+
+
 def test_system_prompt_contains_stable_segments_in_order() -> None:
     bundle = PromptAssembler().build(FULL_CONTEXT)
     system = bundle.system_prompt

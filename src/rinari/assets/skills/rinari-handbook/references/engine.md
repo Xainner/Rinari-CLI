@@ -11,7 +11,7 @@
 - `config.toml`: configuration (`rinari config`). `context-policy.json`: summarizer model and manual context windows.
 - `credentials/`: file-backed secrets (fallback). Secrets normally live in the OS store (`keyring://`); records hold references, never values.
 - `artifacts/<session>/<namespace>/<name>`: large outputs and media, addressed as `artifact://<session>/<namespace>/<name>`.
-- `workspaces/chat_…`: the working folder of a CHAT session. `souls/`, `skills/`: user souls and skills. `active_soul`: the global soul.
+- `workspaces/chat_…`: the working folder of a CHAT session; deleting the session leaves it when it has files, unless it was asked to delete them too. `souls/`, `skills/`: user souls and skills. `active_soul`: the global soul.
 - Model tools cannot read this folder; use `rinari.*`.
 
 ## Sessions and turns
@@ -24,6 +24,7 @@
 ## Providers, models, credentials
 - A provider = endpoint + auth (`api-key`, `oauth` subscription, `none`). A model = a saved alias of a provider model id.
 - `model.refresh` from the desktop ("Actualizar modelos") re-reads every provider: availability, capabilities, context windows, and saves new models under their provider id.
+- Whether a saved model can be chosen is one rule for every picker. Only a whole list says that a model is gone (`selection: "unlisted"` in `rinari.status`): new work cannot pick it until its provider lists it again or `rinari models test <model>` gets an answer. A conversation that has it keeps it and still calls it. A provider that cannot be read takes no model away.
 - Subscription logins (ChatGPT, Copilot) are OAuth; long tokens are stored in parts in the OS store. The ChatGPT catalog lists only models for a recent `client_version`, and its stream delivers output items in `response.output_item.done`.
 
 ## Context and compaction

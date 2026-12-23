@@ -17,6 +17,7 @@ from typing import Any
 
 from rinari.documents.contracts import DocumentError, DocumentErrorCode
 from rinari.shared.output_text import program_text
+from rinari.shared.programs import own_program
 
 OWNED = "owned.pids"
 
@@ -78,7 +79,7 @@ def calculate(source: Path, out_dir: Path, *, timeout_s: float = 300.0) -> Path:
     kwargs: dict[str, Any] = {"creationflags": subprocess.CREATE_NO_WINDOW}
     process = subprocess.Popen(
         [
-            "powershell.exe",
+            own_program("powershell"),
             "-NoProfile",
             "-NonInteractive",
             "-ExecutionPolicy",
@@ -132,7 +133,7 @@ def automation_pids() -> set[int]:
     if sys.platform != "win32":
         return set()
     result = subprocess.run(
-        ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", _AUTOMATION_QUERY],
+        [own_program("powershell"), "-NoProfile", "-NonInteractive", "-Command", _AUTOMATION_QUERY],
         capture_output=True,
         check=False,
         timeout=30,
@@ -176,7 +177,7 @@ def kill_owned(workdir: Path) -> None:
     for pid in sorted(pids):
         if pid > 0:
             subprocess.run(
-                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                [own_program("taskkill"), "/PID", str(pid), "/T", "/F"],
                 capture_output=True,
                 check=False,
                 creationflags=subprocess.CREATE_NO_WINDOW,

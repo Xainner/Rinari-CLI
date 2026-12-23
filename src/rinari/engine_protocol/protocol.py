@@ -202,6 +202,21 @@ CAPABILITIES: dict[str, bool] = {
     # mcp.status.changed event, mcp.reconnect, tools refreshed on the
     # server's list_changed, and mcp.resources.list/read for the model.
     "mcp_background_connect_v1": True,
+    # What a server's state says beyond that: connection.retries_stopped (it
+    # failed too many times and nothing tries it again on its own; until then
+    # retry_in_s says when).
+    "mcp_connection_state_v1": True,
+    # `connection.catalog` (also in mcp.tools.list): what the server's list of
+    # tools is; `partial` says why it may lack some (page_limit or
+    # repeated_cursor), `received`, `registered` and `left_out` how many it sent
+    # and what became of them, and `refresh_error` that it could not be read
+    # again since `read_at`. mcp.test / mcp.probe: `partial {tools?, resources?,
+    # prompts?}`, the lists whose count is a minimum.
+    "mcp_catalog_state_v1": True,
+    # mcp.get / update / remove / enable / disable take `scope` (global, the
+    # default, or project) and `path`, the project's folder: a project's server
+    # is turned on and off, edited and removed too.
+    "mcp_server_scope_v1": True,
     # OAuth for remote MCP servers (plan de conectores C1): auth.kind "oauth",
     # mcp.auth.start/status/cancel/signout, mcp.auth.progress/finished, the
     # `oauth` support block in mcp.test/mcp.probe, hints oauth_required and
@@ -325,7 +340,9 @@ CAPABILITIES: dict[str, bool] = {
     # errand of a run carries production_run_id and flow_step; office notices
     # {kind: flow, state: started | step | done, flow, step?, run_id}); and
     # agency.team.overview {team_id}: members, routines, flows and runs, the
-    # board's counts, recent activity and spend today and over 7 days.
+    # board's counts, recent activity and spend today and over 7 days. A routine's
+    # `last` is its newest run: status, `reason` (string or null, the run's own:
+    # why it ended so, «not delivered: …» too), finished_at, summary, session_id.
     # Since 0.4.6 a run keeps the flow as it was when it started (its name,
     # steps, doers and approvals: editing or re-saving the flow reaches only
     # later runs), and a step saved with no approval is the chief's to approve.
@@ -395,6 +412,15 @@ CAPABILITIES: dict[str, bool] = {
     # (workspace), and agency.agent.update moves the posts' mode only when the
     # card's mode changes.
     "agency_team_builder_v1": True,
+    # A piece of a team's «To get started» list is done when its connector works
+    # (signed in if it needs it, connected, its tools listed), not when it is
+    # added. The Engine settles it by itself when it sees that, and says so with
+    # agency.team.changed. `connector` in a piece is the one chosen for it:
+    # assigned with agency.team.setup.resolve (the piece stays pending until that
+    # one works), or an installed one the plan uses that misses its sign-in (also
+    # in `pending` of agency.team_draft.ready and agency.team.check). The account
+    # of another agent or team is refused.
+    "agency_setup_ready_v1": True,
     # Plan «Entornos» (E1). The hello's `environment` {id, name, name_set,
     # public_key}: the random id of <home>/home-id (home_id stays the digest of
     # the path), a name (environment.update, environment.changed) and the public
@@ -453,6 +479,14 @@ CAPABILITIES: dict[str, bool] = {
     # reads what it had. Every change: session.unread.changed {items:
     # [{session_id, read_seq, result_seq, unread}]}, for every window.
     "session_read_v1": True,
+    # A deleted conversation leaves no file that nobody can reach. session.delete
+    # and conversation.delete say in `files` how many went (`removed`), how many
+    # could not go now and go later (`pending`: one open in a program), and where
+    # some stay (`kept` [{path, in_use}]): its downloads, unless `cascade`, a chat
+    # folder with something in it, unless session.delete's `delete_files` (never
+    # implied by `cascade`), and what something else uses (`in_use`). Deleting an
+    # agent, a team or a project keeps those folders and says so in `files`.
+    "session_delete_files_v1": True,
     # Plan «Entornos» E6a (D16-D20): errands between environments. host.declare
     # takes `environments` [{id, name, online}], and then a turn may call
     # environment.errand (on demand): the Engine keeps it and asks its host with
@@ -531,6 +565,49 @@ CAPABILITIES: dict[str, bool] = {
     # details.stop.approval}. A goal pauses with that reason; a conversation
     # another one opened is `waiting`. Other work goes on without the step.
     "approval_pause_v1": True,
+    # A scheduled run says what it did and where its result went, apart:
+    # schedule.run.completed and a run (scheduledRun) carry `problem`, whether
+    # its end is something to tell a task that tells only problems. `completed`
+    # still means that the work ran: with a failed delivery it is a problem.
+    # A run also has its phases, files, verification, what is left open and its
+    # deliveries; schedule.run.get gives its whole result. A delivery that did
+    # not arrive is sent again with schedule.delivery.retry (never the work;
+    # `confirmed` for one that may have arrived) or taken as arrived with
+    # schedule.delivery.confirm; schedule.delivery.updated says how it went.
+    "schedule_delivery_v1": True,
+    # What a scheduled task does in a conversation is not the owner asking: a
+    # harness note says who sent the message, it is neither the conversation's
+    # goal nor its title, and the owner's steps stay as they were (a list of its
+    # own lasts while it runs). A task may set `use_last_result`: each run gets,
+    # as data, what the last one that went well made. Off by default.
+    "schedule_continuity_v1": True,
+    # When a task runs, whole: one that cannot run by itself is never `enabled`
+    # and `off_reason` says why (paused | time_passed | never_runs, a cron for a
+    # day that does not exist: refused when created or edited). A task gives its
+    # `next_runs` (three, in the clock of the Engine's machine, whose `timezone`
+    # comes with schedule.list/get), its `active_run` and its `last_result_run`;
+    # schedule.preview gives the times of a schedule before it is saved.
+    # schedule.run_now always runs and moves nothing.
+    "schedule_times_v1": True,
+    # A task's history stays short and says all of it: times skipped in a row for
+    # the same reason are one run (`times`, `since`), one after a gap says how many
+    # it `missed`, and past the last 200 only the runs that may still be needed are
+    # kept. A problem (`unseen`, `unseen_problems` on the task) is, until a client
+    # says with schedule.seen that the owner was shown it. schedule.runs goes back
+    # with `cursor`; schedule.get gives how the last ones went, in numbers (`stats`).
+    "schedule_history_v1": True,
+    # A list of models that says what each one is worth. A model's view carries
+    # `selectable` and `selection` {reason, verified, actions, uses}, where it
+    # came from (origin, listed_at, unlisted_at) and how its last real call went
+    # (last_check, last_success_at). `availability` stays for older clients. A
+    # provider's view says how old its list is (catalog) and how many of its
+    # models can be chosen (selectable_count). model.list, provider.list and the
+    # snapshot (models_revision) carry the revision of all that: model.list with
+    # known_revision answers `unchanged` when nothing did.
+    "model_catalog_v1": True,
+    # governor.compact carries summary_model_missing: true in the one
+    # compaction that found the chosen summary model deleted and took it out.
+    "compaction_model_missing_v1": True,
 }
 
 

@@ -324,7 +324,8 @@ def test_who_has_a_port_in_a_windows_in_another_language(monkeypatch, windows) -
     }
 
     def run(argv, **_kwargs):
-        return subprocess.CompletedProcess(argv, 0, said[argv[0]].encode("cp850"), b"")
+        text = said[os.path.basename(argv[0]).removesuffix(".exe")]
+        return subprocess.CompletedProcess(argv, 0, text.encode("cp850"), b"")
 
     monkeypatch.setattr(processes.sys, "platform", "win32")
     monkeypatch.setattr(processes.subprocess, "run", run)

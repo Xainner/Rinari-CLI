@@ -644,12 +644,13 @@ def attachment_prompt(prepared: list[PreparedAttachment]) -> str:
 def media_duration(path: Path) -> float | None:
     """Seconds of an audio or video file: WAV by itself, the rest with ffprobe
     when it is installed. None when it cannot be told."""
-    import shutil
     import wave
+
+    from rinari.shared.programs import find_program
 
     with contextlib.suppress(Exception), wave.open(str(path)) as wav:
         return round(wav.getnframes() / float(wav.getframerate()), 2)
-    ffprobe = shutil.which("ffprobe")
+    ffprobe = find_program("ffprobe")
     if ffprobe is None:
         return None
     from rinari.projects._git_process import run_process

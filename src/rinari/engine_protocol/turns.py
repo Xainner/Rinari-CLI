@@ -396,6 +396,8 @@ class TurnManager:
         self._closed_approvals: dict[str, dict[str, Any]] = {}
         # Set by close(): work that ends while the Engine shuts down wakes nothing.
         self._closing = False
+        # The turns the Engine cut as it left: nobody cancelled them.
+        self.cut: set[str] = set()
         # What the host declared it has at hand (environments.HostState).
         self.host: Any = None
         # (session_id, seq) of a turn's end that leaves something to read (D13).
@@ -463,6 +465,11 @@ class TurnManager:
                 drained.append(self._events.get_nowait())
             except queue.Empty:
                 return drained
+
+    def post_response(self, payload: dict[str, Any]) -> None:
+        """A late answer to a request, written with the events. No observer
+        hears it."""
+        self._events.put(payload)
 
     def _emit(self, payload: dict[str, Any]) -> None:
         self._events.put(payload)
@@ -765,7 +772,9 @@ class TurnManager:
         if service is None:
             return
         try:
-            cleared = service.begin_turn(turn.session_id, turn.turn_id)
+            cleared = service.begin_turn(
+                turn.session_id, turn.turn_id, scheduled=_origin_kind(turn.origin) == "schedule"
+            )
         except Exception:
             logger.exception("checklist rollover failed")
             return
@@ -1458,8 +1467,10 @@ class TurnManager:
                 None,
             )
         if turn is None:
+            named = f"Turn {turn_id} is not running in session {session_id}."
             raise EngineProtocolError(
-                errors.NO_ACTIVE_TURN, f"Session {session_id} has no running turn."
+                errors.NO_ACTIVE_TURN,
+                named if turn_id else f"Session {session_id} has no running turn.",
             )
         turn.cancel_requested.set()
         turn.status = "cancelling"
@@ -1474,6 +1485,8 @@ class TurnManager:
     def cancel_all_turns(self) -> None:
         with self._lock:
             active = [turn for turn in self._turns.values() if not turn.done.is_set()]
+            # One the owner was cancelling already is theirs.
+            self.cut.update(t.turn_id for t in active if not t.cancel_requested.is_set())
         for turn in active:
             with contextlib.suppress(Exception):
                 turn.cancel_requested.set()

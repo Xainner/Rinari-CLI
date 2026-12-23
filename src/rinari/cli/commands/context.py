@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import typer
 
-from rinari.cli.deps import is_json, services, with_error_handling
+from rinari.cli.deps import is_json, project_folder, services, with_error_handling
 from rinari.cli.output import emit_json, success_envelope
 
 app = typer.Typer(help="Inspect and manage context retrieval and pins.")
@@ -89,7 +89,8 @@ def context_retrieve(
 ) -> None:
     """Retrieve ranked, deduplicated context candidates for a query."""
     with services(ctx) as s:
-        results = s.retrieval.retrieve(session, query, project, limit=limit)
+        root = str(project_folder(s, project)) if project else None
+        results = s.retrieval.retrieve(session, query, root, limit=limit)
         if is_json(ctx):
             emit_json(success_envelope("context.retrieve", {"query": query, "results": results}))
             return

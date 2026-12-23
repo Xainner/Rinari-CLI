@@ -40,10 +40,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from rinari.browser import profiles
 from rinari.browser.cdp import CdpError, CdpSession
 from rinari.browser.discovery import CANDIDATES, find_browser
 from rinari.browser.keys import enter, key_events
 from rinari.browser.page_input import input_expression, input_function
+from rinari.shared.programs import own_program
 
 ENV_ENDPOINT = "RINARI_BROWSER_CDP"
 ENV_COMMAND = "RINARI_BROWSER_COMMAND"
@@ -180,6 +182,8 @@ class BrowserManager:
         # A desktop turn builds a new runtime. Never share Chromium's singleton
         # profile with a previous runtime (or another engine process).
         self._profile_instance = uuid.uuid4().hex
+        #: Held while its throwaway profile is this manager's.
+        self._lease: Any | None = None
         #: A real Chrome/Edge window the owner asked for (plan 0.4.0 #45): the
         #: desktop backend waits here while the session works over there, and
         #: comes back when that window is closed.
@@ -206,6 +210,10 @@ class BrowserManager:
             return bool(self._backend.connected)
         session = self._session
         return session is not None and not session.closed and session.fatal is None
+
+    @property
+    def home_root(self) -> Path:
+        return self._home_root
 
     @property
     def profile_dir(self) -> Path:
@@ -406,7 +414,7 @@ class BrowserManager:
         external = self._endpoint_cfg or os.environ.get(ENV_ENDPOINT)
         if external and command is None:
             return self.connect(external)
-        self.close()
+        self._stop()
         configured = command or self._command_cfg or os.environ.get(ENV_COMMAND)
         cmd = find_browser(configured)
         if not cmd:
@@ -418,6 +426,10 @@ class BrowserManager:
             )
         port = port or _pick_free_port()
         profile = self.profile_dir
+        if self._external_profile is None and self._lease is None:
+            self._lease = profiles.lease(profile)
+            # Years of launches may have left hundreds: this one does not wait.
+            profiles.sweep_in_background(self._home_root)
         profile.mkdir(parents=True, exist_ok=True)
         argv = [
             cmd,
@@ -450,12 +462,14 @@ class BrowserManager:
             )
             self._stderr_reader.start()
         except OSError as exc:
+            self._drop_profile()
             raise BrowserError(
                 "BROWSER_LAUNCH_FAILED", f"Could not start the browser: {exc}"
             ) from exc
         endpoint = f"ws://127.0.0.1:{port}"
         if not self._ensure_session(endpoint, deadline_s=25.0):
             self._kill_process()
+            self._drop_profile()
             raise BrowserError(
                 "BROWSER_LAUNCH_FAILED",
                 f"Browser did not open the CDP endpoint {endpoint}: {self._last_error}",
@@ -463,6 +477,12 @@ class BrowserManager:
         return endpoint
 
     def close(self) -> dict[str, Any]:
+        """Stop the browser for good: its throwaway profile goes with it."""
+        stopped = self._stop()
+        self._drop_profile()
+        return stopped
+
+    def _stop(self) -> dict[str, Any]:
         closed: list[str] = []
         if self._native_backend is not None:
             # Closing the session also closes the desktop context waiting
@@ -491,6 +511,11 @@ class BrowserManager:
         self._generation += 1
         self._elements.clear()
         return {"closed": closed}
+
+    def _drop_profile(self) -> None:
+        held, self._lease = self._lease, None
+        if held is not None:
+            profiles.release(held)
 
     def _kill_process(self) -> None:
         process, self._process = self._process, None
@@ -522,7 +547,7 @@ class BrowserManager:
             # profile lock behind and make the next launch immediately exit.
             with contextlib.suppress(OSError, subprocess.TimeoutExpired):
                 subprocess.run(
-                    ["taskkill.exe", "/PID", str(process.pid), "/T", "/F"],
+                    [own_program("taskkill"), "/PID", str(process.pid), "/T", "/F"],
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,

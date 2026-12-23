@@ -20,9 +20,11 @@ jobs:
       - run: uv run ruff check .
       - run: uv run ruff format --check .
 
+  # The runners differ: the same suite takes 11 minutes in one and more than 24
+  # in another. The limit is for a run that hangs, not for a slow machine.
   test-linux:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 50
     strategy:
       matrix:
         python-version: ["3.11", "3.12"]
@@ -37,7 +39,7 @@ jobs:
 
   test-windows:
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 100
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5

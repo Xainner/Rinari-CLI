@@ -14,17 +14,19 @@ import json
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 
 from rinari.application.services import build_services
 from rinari.mcp.adapter import mcp_tool_definitions, tool_error
 from rinari.mcp.client import McpClient, McpError, McpToolInfo
 from rinari.mcp.http_transport import StreamableHttpTransport
-from rinari.mcp.transport import InProcessTransport, StdioTransport
+from rinari.mcp.transport import InProcessTransport, StdioTransport, TransportError
 from rinari.runtime.cancellation import CancellationToken
 from rinari.tools.definition import ToolErrorCode
 from tests.unit.test_mcp_runtime import make_ctx
@@ -396,6 +398,32 @@ def services(app_ctx, tmp_path):
 
 def _view(services, name: str) -> dict:
     return services.mcp.status(services.mcp.show(name))
+
+
+@pytest.mark.parametrize("token", [None, CancellationToken()], ids=["none", "of a turn"])
+def test_closing_the_connection_ends_the_call_that_waits(token) -> None:
+    """Also where closing the client does not wake its read (Linux, macOS)."""
+    asked, answer = threading.Event(), threading.Event()
+
+    def holds_it(_request: httpx.Request) -> httpx.Response:
+        asked.set()
+        answer.wait(20)
+        return httpx.Response(202)
+
+    client = httpx.Client(transport=httpx.MockTransport(holds_it))
+    transport = StreamableHttpTransport("http://tracker.test/mcp", client=client)
+    frame = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call"})
+    with ThreadPoolExecutor(1) as pool:
+        try:
+            call = pool.submit(transport.send, frame, 30.0, token)
+            assert asked.wait(5)
+            transport.close()
+            with pytest.raises(TransportError) as excinfo:
+                call.result(PROMPT_S)
+        finally:
+            answer.set()
+    # It reached the server, so what it did there is not known.
+    assert excinfo.value.code == "TRANSPORT_IO" and excinfo.value.sent is not False
 
 
 def test_a_cancelled_tool_call_leaves_the_connector_connected(

@@ -9,8 +9,12 @@ ToolError/BeforeFinal) through a scripted provider.
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
@@ -214,6 +218,59 @@ def test_engine_shell_handler_echo():
     outcomes = engine.emit("PostToolUse", {})
     assert outcomes[0].ok is True
     assert "hooked" in outcomes[0].output.strip()
+
+
+def _shell_hook(command: str, timeout_s: float) -> HookEngine:
+    engine = HookEngine(timeout_s=timeout_s)
+    engine.add(
+        HookDeclaration(
+            name="sh",
+            event="PostToolUse",
+            handler_type="shell",
+            handler=command,
+            source="user",
+            capabilities=("shell.exec",),
+        )
+    )
+    return engine
+
+
+def _program(tmp_path, code: str) -> str:
+    """A command that runs `code`, with `here` as the folder of its marks."""
+    script = tmp_path / "program.py"
+    script.write_text(
+        f"import pathlib, sys, time\nhere = pathlib.Path(sys.argv[1])\n{code}", "utf-8"
+    )
+    return subprocess.list2cmdline([sys.executable, str(script), str(tmp_path)])
+
+
+def test_a_slow_shell_hook_holds_nobody_past_its_limit(tmp_path):
+    # It reads nothing of a payload that does not fit in a pipe, either.
+    command = _program(tmp_path, "time.sleep(15)\n(here / 'its-end').touch()\n")
+    (outcome,) = _shell_hook(command, 0.5).emit("PostToolUse", {"text": "x" * 300_000})
+    assert outcome.error.startswith("TIMEOUT"), outcome
+    assert not (tmp_path / "its-end").exists()
+
+
+def test_a_shell_hook_ends_although_it_leaves_a_program_open(tmp_path):
+    command = _program(
+        tmp_path,
+        "for _ in range(600):\n"
+        "    if (here / 'close').exists():\n"
+        "        break\n"
+        "    time.sleep(0.05)\n"
+        "(here / 'its-end').touch()\n",
+    )
+    left = f'start /b "" {command}' if sys.platform == "win32" else f"{command} &"
+    (outcome,) = _shell_hook(left, 20).emit("PostToolUse", {})
+    assert outcome.ok, outcome.error
+    assert not (tmp_path / "its-end").exists()
+    # It was left alone: it ends when it is told to, and not with the hook.
+    (tmp_path / "close").touch()
+    limit = time.monotonic() + 20
+    while not (tmp_path / "its-end").exists():
+        assert time.monotonic() < limit, "the hook's program was killed"
+        time.sleep(0.05)
 
 
 def test_a_file_named_like_a_hook_does_not_stand_in_for_it(tmp_path, monkeypatch):
@@ -437,6 +494,134 @@ def test_session_lifecycle_session_start_and_end(monkeypatch, app_ctx, tmp_path)
 
 
 # ---------------------------------------------------------------------------
+# Subagents
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def delegating(monkeypatch, app_ctx, tmp_path):
+    """Open a project whose subagents only say that they looked around, with hooks
+    for their start and their end: the session, and what the hooks were told."""
+    from rinari.agents import runtime as agents_runtime
+    from rinari.agents.orchestrator import AgentResult
+    from rinari.application.provider_service import AddProviderInput
+    from rinari.cli import agent_runtime
+
+    class Runner:
+        def run(self, spec):
+            return AgentResult(
+                agent=spec.definition.name,
+                objective=spec.objective,
+                status="completed",
+                summary="looked around",
+            )
+
+    class Model:
+        def capabilities(self):
+            from rinari.models.types import ProviderCapabilities
+
+            return ProviderCapabilities(streaming=False, tool_calls=False)
+
+    monkeypatch.setattr(agents_runtime, "make_subagent_runner", lambda config: Runner())
+    monkeypatch.setattr(agent_runtime, "_caller_for", lambda services, record: Model())
+    home, root = tmp_path / "home", tmp_path / "proj"
+    home.mkdir()
+    (root / ".git").mkdir(parents=True)
+    services = build_services(app_ctx, user_home=home)
+    services.providers.add(
+        AddProviderInput(
+            alias="fake",
+            provider_type="openai",
+            endpoint="http://127.0.0.1:9/v1",
+            secret="dummy-secret-not-real",
+        )
+    )
+    services.models.add("fake", "fake-model-1", "fake-one")
+    services.providers.use("fake")
+
+    def open_(scope="user", trusted=False, stopped=lambda payload: None):
+        told: list[tuple[str, dict]] = []
+        notes = ModuleType("subagent_notes")
+        notes.start = lambda payload: told.append(("start", payload))
+        notes.stop = lambda payload: (stopped(payload), told.append(("stop", payload)))
+        monkeypatch.setitem(sys.modules, "subagent_notes", notes)
+        path = root / ".rinari" / "hooks.json" if scope == "project" else None
+        path = path or services.hooks.user_hooks_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(
+                [
+                    {
+                        "name": event,
+                        "event": event,
+                        "handler_type": "python",
+                        "handler": f"subagent_notes:{function}",
+                    }
+                    for event, function in (("SubagentStart", "start"), ("SubagentStop", "stop"))
+                ]
+            ),
+            encoding="utf-8",
+        )
+        if trusted:
+            services.trust.add(root)
+        record = services.sessions.start(root).session
+        session = agent_runtime.build_agent_session(
+            services, record, interactive=False, user_home=home
+        )
+        return session, told
+
+    return open_
+
+
+@pytest.mark.parametrize(
+    ("scope", "trusted"),
+    [("user", False), ("project", True)],
+    ids=["the-owners", "a-trusted-projects"],
+)
+def test_the_hooks_for_a_subagent_run_when_it_starts_and_when_it_ends(delegating, scope, trusted):
+    session, told = delegating(scope, trusted)
+    agent_id = session.orchestrator.spawn("explore", "look around")
+    session.orchestrator.wait(agent_id, timeout_s=20)
+    session.end()
+
+    assert [name for name, _ in told] == ["start", "stop"]
+    start, stop = (payload for _, payload in told)
+    for payload in (start, stop):
+        assert payload["agent_id"] == agent_id
+        assert payload["agent"] == "explore"
+        assert payload["objective"] == "look around"
+        assert payload["session_id"] == session.record.id
+    assert (start["state"], start["status"]) == ("running", None)
+    assert (stop["status"], stop["summary"]) == ("completed", "looked around")
+
+
+def test_the_subagent_hooks_of_a_project_that_is_not_trusted_do_not_run(delegating):
+    session, told = delegating("project", trusted=False)
+    agent_id = session.orchestrator.spawn("explore", "look around")
+    assert session.orchestrator.wait(agent_id, timeout_s=20).ok
+    session.end()
+    assert told == []
+
+
+def test_a_session_ends_after_the_hooks_of_its_subagents(delegating):
+    """`rinari run` leaves right after that, and the hook was cut short."""
+    release = threading.Event()
+    session, told = delegating(stopped=lambda payload: release.wait(10))
+    agent_id = session.orchestrator.spawn("explore", "look around")
+    # The result does not wait for the hook.
+    assert session.orchestrator.wait(agent_id, timeout_s=20).summary == "looked around"
+    assert [name for name, _ in told] == ["start"]
+    ending = threading.Thread(target=session.end)
+    ending.start()
+    ending.join(0.3)
+    assert ending.is_alive()
+    release.set()
+    ending.join(20)
+    assert not ending.is_alive()
+    assert [name for name, _ in told] == ["start", "stop"]
+
+
+# ---------------------------------------------------------------------------
 # Agent-loop wiring
 # ---------------------------------------------------------------------------
 
@@ -574,3 +759,67 @@ def test_agent_loop_emits_hook_lifecycle(tmp_path):
         "AfterModel",
         "BeforeFinal",
     ]
+
+
+def test_importing_a_python_hook_is_inside_its_time_limit(tmp_path, monkeypatch):
+    (tmp_path / "slow_import_hook.py").write_text(
+        "import time\ntime.sleep(5)\ndef run(payload):\n    return 'ok'\n", "utf-8"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    engine = HookEngine(timeout_s=0.3)
+    engine.add(
+        HookDeclaration(
+            name="py",
+            event="PostToolUse",
+            handler_type="python",
+            handler="slow_import_hook:run",
+            source="user",
+        )
+    )
+
+    started = time.monotonic()
+    (outcome,) = engine.emit("PostToolUse", {})
+
+    assert not outcome.ok and time.monotonic() - started < 3
+
+
+def test_elsewhere_a_shell_hook_past_its_limit_takes_its_children(monkeypatch):
+    import os
+    import signal
+
+    from rinari.tools.native import jobs
+
+    spawned, killed, released = {}, [], threading.Event()
+
+    class Hanging:
+        pid = 4321
+        returncode = None
+
+        def poll(self):
+            return None
+
+        def communicate(self, data):
+            released.wait(5)
+            return b"", b""
+
+        def wait(self, timeout=None):
+            return 0
+
+        def kill(self):
+            killed.append("only the shell")
+
+    def popen(argv, **kwargs):
+        spawned.update(kwargs)
+        return Hanging(), None
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(jobs, "popen_in_job", popen)
+    monkeypatch.setattr(os, "getpgid", lambda pid: pid, raising=False)
+    monkeypatch.setattr(os, "killpg", lambda group, sig: killed.append(group), raising=False)
+    monkeypatch.setattr(signal, "SIGKILL", 9, raising=False)
+    (outcome,) = _shell_hook("hook", 0.1).emit("PostToolUse", {})
+    released.set()
+
+    assert not outcome.ok
+    assert spawned["start_new_session"] is True
+    assert killed == [4321]

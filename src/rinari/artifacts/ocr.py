@@ -9,11 +9,12 @@ document text cannot become command line syntax.
 from __future__ import annotations
 
 import os
-import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
+
+from rinari.shared.programs import find_program
 
 
 class OcrUnavailableError(RuntimeError):
@@ -39,7 +40,7 @@ def resolve_tesseract() -> tuple[Path, Path | None]:
         candidates.append(
             parent / "Rinari-Code" / "src-tauri" / "engine-dist" / "ocr" / "tesseract.exe"
         )
-    on_path = shutil.which("tesseract")
+    on_path = find_program("tesseract")
     if on_path:
         candidates.append(Path(on_path))
 

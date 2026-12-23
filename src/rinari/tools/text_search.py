@@ -45,7 +45,9 @@ def search_text(root, arguments, ctx, *, literal=False, ignore_case=None, relati
         manifest.write_text(json.dumps(config), encoding="utf-8")
         result = shell_exec(
             {
-                "argv": [sys.executable, "-m", "rinari.repo.scan_worker", str(manifest)],
+                # -P: it starts in the project, and Python would look there for its
+                # own modules first. A `json.py` ran with each search.
+                "argv": [sys.executable, "-P", "-m", "rinari.repo.scan_worker", str(manifest)],
                 "timeout_s": 15,
             },
             ctx,

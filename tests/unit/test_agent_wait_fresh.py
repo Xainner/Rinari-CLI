@@ -8,27 +8,12 @@ import threading
 import time
 from types import SimpleNamespace
 
+from rinari.agents.orchestrator import AgentResult
 from rinari.agents.tools import AgentToolHost, agent_tools
 
 
 def _result(name):
-    return SimpleNamespace(
-        agent=name,
-        objective="o",
-        status="completed",
-        ok=True,
-        summary=f"{name} done",
-        evidence=(),
-        files_changed=(),
-        validation=None,
-        patch=None,
-        branch=None,
-        commit=None,
-        conflicts=(),
-        error=None,
-        usage=None,
-        provenance=None,
-    )
+    return AgentResult(agent=name, objective="o", status="completed", summary=f"{name} done")
 
 
 class Orchestrator:

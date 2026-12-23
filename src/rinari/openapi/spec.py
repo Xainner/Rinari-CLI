@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -124,7 +124,7 @@ def _extract(data: dict) -> SpecDocument:
                 Operation(
                     method=method,
                     path=raw_path,
-                    operation_id=_safe(operation_id),
+                    operation_id=operation_id,
                     description=str(op.get("description") or op.get("summary") or ""),
                     summary=str(op.get("summary") or ""),
                     parameters=tuple(params),
@@ -142,7 +142,7 @@ def _extract(data: dict) -> SpecDocument:
         title=title,
         security_schemes=security_schemes,
         global_security=tuple(data.get("security") or []),
-        operations=tuple(operations),
+        operations=tuple(_apart(operations)),
     )
 
 
@@ -150,8 +150,19 @@ def _slug(text: str) -> str:
     return _NAME_RE.sub("_", text).strip("_") or "root"
 
 
-def _safe(operation_id: str) -> str:
-    return _NAME_RE.sub("_", operation_id)[:63] or "operation"
+def _apart(operations: list[Operation]) -> list[Operation]:
+    """Operations under names a tool can have, no two the same: one that is cut
+    or changed into another's would take its place without a word."""
+    from rinari.mcp.adapter import _tool_parts
+
+    raws: list[str] = []
+    for op in operations:
+        raw = op.operation_id
+        if raw in raws:  # an id the document repeats
+            raw = f"{raw}.{op.method}.{_slug(op.path)}"
+        raws.append(raw)
+    parts = _tool_parts(raws)
+    return [replace(op, operation_id=parts[raw]) for op, raw in zip(operations, raws, strict=True)]
 
 
 @dataclass(frozen=True, slots=True)

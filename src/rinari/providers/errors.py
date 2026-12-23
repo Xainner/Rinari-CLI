@@ -17,7 +17,11 @@ from typing import Any, TypeVar
 
 import httpx
 
-from rinari.shared.errors import ProviderModelError
+from rinari.shared.errors import (
+    AuthenticationRequiredError,
+    NetworkError,
+    ProviderModelError,
+)
 
 
 class ProviderErrorCode(StrEnum):
@@ -180,6 +184,57 @@ _REFUSAL_NAME = re.compile(
 )
 
 
+# A name that says the provider does not offer the model asked for, read word
+# by word: «model_not_found», «ModelNotFoundError», «invalid_model»,
+# «model_decommissioned». With any other word it is about something else:
+# «invalid_model_output», «model_not_ready».
+_MODEL_WORDS = frozenset(
+    {"error", "exception", "id", "identifier", "model", "name", "requested", "the"}
+)
+_NOT_OFFERED_WORDS = frozenset(
+    {"decommissioned", "deprecated", "invalid", "retired", "unknown", "unsupported"}
+)
+_OFFERED_WORDS = frozenset({"available", "exist", "exists", "found", "supported"})
+# What providers without such a name put in the message (DeepSeek, OpenRouter,
+# Fireworks, LM Studio...), with the model's own ID read as «<model>». Not
+# «is not supported»: that is as often about a parameter or the address.
+_NO_MODEL = re.compile(
+    r"(?:\bmodels?\b|<model>)[\s'\"`:/]*(?:<model>)?[\s'\"`]*(?:is |was |has been )?"
+    r"(?:not found|(?:does not |doesn't |not )exist|decommissioned|deprecated|retired)"
+    r"|\b(?:invalid|unknown|no such|not a valid) model"
+    r"(?: (?:id|identifier|name)\b|(?=[\s'\"`:]*(?:<model>|$)|\s*[:.,]))"
+)
+# The statuses of a request refused for what it asks, not for who asks.
+_REFUSED_STATUSES = frozenset({400, 404, 410, 422})
+
+
+def _names_no_model(name: str | None) -> bool:
+    said = {word.lower() for word in _NAME_WORDS.findall(name or "")}
+    if "model" not in said:
+        return False
+    rest = said - _MODEL_WORDS
+    if "not" in rest:
+        rest -= {"does", "not"}
+        return bool(rest) and rest <= _OFFERED_WORDS
+    return bool(rest) and rest <= _NOT_OFFERED_WORDS
+
+
+def _offers_no_model(status: int, fields: tuple[str, str | None, str | None], model: str) -> bool:
+    """Whether the provider says that it does not offer the model asked for.
+
+    A 404 alone does not say it: the address can be the wrong one. It does when
+    the answer names the model, unless it only quotes an address with it."""
+    if status not in _REFUSED_STATUSES:
+        return False
+    message, error_type, error_code = fields
+    if _names_no_model(error_type) or _names_no_model(error_code):
+        return True
+    text, named = re.subn(
+        rf"(?<![\w-]){re.escape(model.lower())}(?![\w-]|:\w)", "<model>", message.lower()
+    )
+    return (named > 0 and status in (404, 410)) or _NO_MODEL.search(text) is not None
+
+
 def _names_a_quota(name: str) -> bool:
     said = {word.lower() for word in _NAME_WORDS.findall(name)}
     return (
@@ -212,7 +267,19 @@ def _status_said(source: dict[str, Any], *names: str | None) -> int | None:
     for name in lowered:
         if name in _STATUS_OF_NAME:
             return _STATUS_OF_NAME[name]
+    if any(_names_no_model(name) for name in names):
+        return 404
     return 400 if any(_REFUSAL_NAME.search(name) for name in lowered) else None
+
+
+def failure_kind(exc: BaseException) -> str:
+    """The kind of a failure, to keep with its date. Never its text."""
+    code = getattr(exc, "error_code", None)
+    if code is not None:
+        return str(getattr(code, "value", code))
+    if isinstance(exc, NetworkError):
+        return "TIMEOUT" if exc.details.get("kind") == "TIMEOUT" else "NETWORK"
+    return "AUTH" if isinstance(exc, AuthenticationRequiredError) else "ERROR"
 
 
 class ProviderError(ProviderModelError):
@@ -344,9 +411,12 @@ def _safe_error_fields(payload: dict[str, Any] | None) -> tuple[str, str | None,
     if isinstance(error, str):
         return error[:300], None, None
     # `{"error": {...}}` is the common envelope; some providers put the same
-    # fields at the top level. Google calls its type `status`.
+    # fields at the top level. Google calls its type `status`, and what the
+    # standard for problems in HTTP answers calls `detail` is the message.
     source = error if isinstance(error, dict) else payload
     raw_message = source.get("message")
+    if not isinstance(raw_message, str):
+        raw_message = source.get("detail")
     message = str(raw_message)[:300] if isinstance(raw_message, str) else ""
     raw_type = source.get("type") or source.get("status")
     error_type = str(raw_type)[:100] if isinstance(raw_type, str) else None
@@ -466,6 +536,9 @@ def _classify(
             ),
             **common,
         )
+    asked = common.get("model")  # None: the request was not to a model
+    if asked and _offers_no_model(status, (error_message, *fields[1:]), asked):
+        return _not_offered(detail, **common)
     if status == 404:
         return ProviderError(message, code=ProviderErrorCode.MODEL_NOT_FOUND, **common)
     if status == 413:
@@ -528,6 +601,23 @@ def _classify(
     if status >= 500 or status in (409, 425):
         return ProviderError(message, code=ProviderErrorCode.SERVER_ERROR, retryable=True, **common)
     return ProviderError(message, code=ProviderErrorCode.SERVER_ERROR, **common)
+
+
+def _not_offered(detail: str, *, model: str, **common: Any) -> ProviderError:
+    """The model is what is wrong, in plain words and with the way out."""
+    result = ProviderError(
+        f"The provider says it does not offer the model {model!r}{detail}",
+        code=ProviderErrorCode.MODEL_NOT_FOUND,
+        hint=(
+            f"Test it (`rinari models test {model}`) or choose another model "
+            "(`rinari models list`)."
+        ),
+        model=model,
+        **common,
+    )
+    # What tells it from an address that answered 404 for its own reasons.
+    result.details.update(model_missing=True, actions=["test", "choose_another"])
+    return result
 
 
 def classify_stream_error(raw: Any, *, model: str | None = None) -> ProviderError:

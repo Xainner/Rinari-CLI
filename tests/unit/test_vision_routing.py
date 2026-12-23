@@ -22,8 +22,8 @@ from rinari.runtime.model_caller import ModelCaller
 
 @pytest.fixture
 def visual(app_ctx, tmp_path):
-    provider = SimpleNamespace(id="provider", alias="test")
-    model = SimpleNamespace(id="visual", provider_id="provider")
+    provider = SimpleNamespace(id="provider", alias="test", enabled=True)
+    model = SimpleNamespace(id="visual", provider_id="provider", listed=True)
     calls = []
 
     class Router:

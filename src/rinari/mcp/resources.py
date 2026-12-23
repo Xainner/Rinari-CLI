@@ -106,16 +106,31 @@ def _from_mcp_error(exc: Exception) -> ToolResult:
     return ToolResult(ok=False, error=tool_error(exc), origin="mcp")
 
 
-def _out_of_reach(service: Any, server: Any, ctx) -> ToolResult | None:
-    """Rinari Agency: an agent's conversation only reaches its own connectors."""
-    session_id = getattr(ctx, "session_id", None)
-    allowed, agent = service.session_scope(session_id)
-    if allowed is None and agent is None:
-        return None
-    if server in service.resource_servers(getattr(ctx, "project_root", None), session_id):
+def _out_of_reach(service: Any, server: str, ctx) -> ToolResult | None:
+    """A conversation reaches its connectors and no other: an agent's (Rinari
+    Agency), its own; any other, never an account that is an agent's. One that
+    is off or offers no resources is still its own, and the reading says so."""
+    project, session_id = getattr(ctx, "project_root", None), getattr(ctx, "session_id", None)
+    if any(row["name"] == server for row in service.connectors(project, session_id)):
         return None
     return _failure(
-        ToolErrorCode.NOT_FOUND, f"The MCP server {server} is not one of this agent's connectors."
+        ToolErrorCode.NOT_FOUND,
+        f"The MCP server {server} is not one of this conversation's connectors.",
+    )
+
+
+def _blocked(service: Any, server: str) -> bool:
+    """A server the owner blocked gives nothing, its resources included."""
+    from rinari.policy.mcp_tools import DECISION_DENY
+
+    return service.permissions(server).get("default") == DECISION_DENY
+
+
+def _refused_by_owner(server: str) -> ToolResult:
+    return _failure(
+        ToolErrorCode.POLICY_DENIED,
+        f"The owner blocked {server} in Settings → Connectors, and only they can allow it "
+        "there. Say so if the task needs it, instead of trying another way.",
     )
 
 
@@ -129,11 +144,15 @@ def _list_handler(arguments: dict, ctx) -> ToolResult:
         refused = _out_of_reach(service, server, ctx)
         if refused is not None:
             return refused
-    names = (
-        [server]
-        if isinstance(server, str) and server
-        else service.resource_servers(project, getattr(ctx, "session_id", None))
-    )
+        if _blocked(service, server):
+            return _refused_by_owner(server)
+        names = [server]
+    else:
+        names = [
+            name
+            for name in service.resource_servers(project, getattr(ctx, "session_id", None))
+            if not _blocked(service, name)
+        ]
     if not names:
         return _failure(
             ToolErrorCode.NOT_FOUND, "No connected MCP server offers resources right now."
@@ -155,9 +174,16 @@ def _list_handler(arguments: dict, ctx) -> ToolResult:
                 "server": name,
                 "resources": [_resource_entry(item) for item in items[:MAX_LISTED]],
                 **({"more": len(items) - MAX_LISTED} if len(items) > MAX_LISTED else {}),
+                **({"incomplete": note} if (note := _missing(items)) is not None else {}),
             }
         )
     return ToolResult(ok=True, data={"servers": servers}, origin="mcp")
+
+
+def _missing(items: Any) -> str | None:
+    from rinari.mcp.client import missing_note
+
+    return missing_note("resources", getattr(items, "partial", None))
 
 
 def _resource_entry(item: dict[str, Any]) -> dict[str, Any]:
@@ -179,6 +205,8 @@ def _read_handler(arguments: dict, ctx) -> ToolResult:
     refused = _out_of_reach(service, server, ctx)
     if refused is not None:
         return refused
+    if _blocked(service, server):
+        return _refused_by_owner(server)
     try:
         result = service.read_resource(
             server,

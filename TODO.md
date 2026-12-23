@@ -24,16 +24,12 @@ instrucciones de un proyecto que no es de confianza.
       turno como «con contenido externo». Hoy solo lo hacen la red no local y
       MCP.
 
-## Subagentes y hooks
+## Subagentes
 
-- [ ] Que los hooks del usuario para `SubagentStart` y `SubagentStop` se
-      ejecuten. `agents/orchestrator.py` emite los dos eventos y llegan a la
-      actividad, pero `_build_orchestrator` (`cli/agent_runtime.py`) no recibe
-      el `hook_engine`, así que un hook declarado para ellos nunca corre
-      (1978–1979).
-- [ ] Que el agente `verifier` sea de verdad de solo lectura: su objetivo dice
-      «Read-only», pero su perfil es `inherit` (`agents/definition.py`).
-      Con su prueba (2517).
+No queda nada pendiente. Que `verifier` fuera de solo lectura (2517) se quitó
+de la lista: los subagentes heredan los permisos de la sesión por diseño, así
+que no hay permisos por rol. Lo que estaba mal eran sus palabras, y ahora dicen
+lo que se le pide (comprobar y no cambiar) sin prometer que algo se lo impide.
 
 ## Navegador
 

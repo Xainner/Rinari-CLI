@@ -36,7 +36,7 @@ rinari provider use openai-personal
 rinari models list
 rinari model use gpt-main
 rinari skills activate fix-ci
-rinari session resume ses_123
+rinari session show ses_123
 ```
 
 ---
@@ -94,72 +94,68 @@ Never overload `use`, `login`, `logout`, `enable`, `disable`, `activate`, or `de
 
 ```text
 rinari
-├── setup
-├── help
-├── version
-├── doctor
-├── status
-├── init
-│
+├── engine
+├── desktop
+├── code
+├── trace
+├── flow
 ├── chat
+├── resume
+├── update
 ├── ask
 ├── plan
 ├── agent
 ├── review
 ├── run
-├── resume
 ├── stop
 ├── verify
-│
-├── provider
-├── providers
-├── model
-├── models
-│
-├── config
-├── profiles
-├── bundles
-├── project
-├── trust
-│
-├── session
-├── tasks
-├── context
-├── memory
 ├── artifacts
-├── checkpoint
-├── undo
-│
-├── permissions
-├── approvals
-├── sandbox
+├── config
+├── context
+├── providers
+├── provider
+├── models
+├── model
+├── vision
+├── session
+├── trust
+├── index
+├── tasks
+├── memory
 ├── network
-├── secrets
-│
-├── tools
-├── skills
-├── agents
+├── undo
 ├── plugins
 ├── mcp
 ├── api
 ├── hooks
-│
-├── trace
+├── skills
+├── schedule
+├── agents
+├── profiles
+├── bundles
+├── project
+├── checkpoint
+├── permissions
+├── approvals
+├── sandbox
+├── secrets
+├── tools
 ├── logs
-├── eval
 ├── metrics
-│
 ├── cache
-├── index
-│
+├── version
+├── status
+├── doctor
+├── setup
+├── init
+├── completion
+├── help
 ├── export
 ├── import
-├── update
-├── completion
-└── dev
+└── eval
 ```
 
-Not every command needs to ship in the first release. The command namespace should still be reserved coherently from the beginning.
+These are the commands there are.
 
 ---
 
@@ -251,58 +247,20 @@ rinari run "fix the failing auth tests"
 
 # 4. Global Flags
 
-Common flags:
+The flags of `rinari` itself, written before the command:
 
 ```text
 -h, --help
 -V, --version
 
 --json
--q, --quiet
--v, --verbose
---debug
-
 --config <path>
---profile <name>
---provider <alias>
---model <alias-or-provider-model-id>
-
---cwd <path>
---project <path-or-id>
-
---session <id>
---new-session
-
---mode <ask|plan|agent|review|full-access>
-
---sandbox <profile>
---approval-policy <name>
-
---offline
---no-network
-
---non-interactive
--y, --yes
---dry-run
-
---timeout <duration>
---max-cost <amount>
---max-turns <n>
-
---no-color
---color <auto|always|never>
+--no-banner
 --no-progress
 ```
 
-Important rule:
-
-```text
---provider
---model
---profile
-```
-
-are temporary invocation/session overrides unless an explicit configuration command persists them.
+Each command has its own options; `rinari <command> --help` lists them. There is no flag that
+changes the provider, the model or the profile for one invocation: they are what is selected.
 
 Permanent provider selection:
 
@@ -349,11 +307,11 @@ Active default:
   openai-personal
 
 Command:
-  rinari --provider anthropic-work "review this PR"
+  rinari provider use anthropic-work
 
 Result:
-  this invocation uses anthropic-work
-  active default remains openai-personal
+  anthropic-work is the active default
+  openai-personal stays saved
   no provider configuration is removed
 ```
 
@@ -388,15 +346,13 @@ Current scope (v0.1): the wizard implements steps 3-5 (provider type/alias,
 endpoint for custom, authentication via api key / env var / none) plus the
 first model, all fully usable in combination with the one-shot flags. Identity,
 language, profile, network, telemetry and completion steps are later onboarding
-phases; the `--minimal` and `--reset` variants are not implemented yet.
+phases.
 
 Useful variants:
 
 ```bash
-rinari setup --minimal
 rinari setup --provider openai
 rinari setup --non-interactive
-rinari setup --reset
 ```
 
 Running setup again must not erase configuration.
@@ -413,8 +369,6 @@ Existing Rinari configuration found.
   Re-run diagnostics
   Cancel
 ```
-
-Only `--reset` may intentionally rebuild setup state, and it must preview what will be affected.
 
 ---
 
@@ -498,14 +452,10 @@ language tooling
 Variants:
 
 ```bash
-rinari doctor --fix
-rinari doctor --provider anthropic-work
-rinari doctor --project .
 rinari doctor --json
-rinari doctor --verbose
 ```
 
-`--fix` may repair safe local issues, but must not silently rotate credentials, delete state, trust projects, or widen permissions.
+`doctor` only reports: it changes nothing.
 
 ---
 
@@ -566,7 +516,6 @@ Unknown/provider-unavailable values render as `—`; never fabricate them.
 
 ```bash
 rinari status --compact
-rinari status --verbose
 rinari status --json
 ```
 
@@ -593,9 +542,6 @@ RINARI.md
 Options:
 
 ```bash
-rinari init --minimal
-rinari init --detect
-rinari init --template typescript
 rinari init --force
 ```
 
@@ -757,15 +703,10 @@ Read-only review by default.
 
 ```bash
 rinari review
-rinari review --base main
-rinari review --pr 412
+rinari review "the changes against main"
 ```
 
-Optional explicit mutation:
-
-```bash
-rinari review --fix
-```
+What to review is said in words; to change something, ask for it with `agent` or `run`.
 
 ---
 
@@ -775,14 +716,14 @@ Generic task command, especially useful for automation.
 
 ```bash
 rinari run "fix issue #123"
-rinari run "review this branch" --json --non-interactive
+rinari --json run "review this branch"
 ```
 
 ---
 
 ## `resume`
 
-Shortcut for session resume.
+Goes on with a session. It is a command of its own: `session` has none for it.
 
 ```bash
 rinari resume
@@ -791,15 +732,26 @@ rinari resume ses_123
 
 If no ID is given, resume the most recent compatible session for the current project.
 
+A session resumed by its ID goes on in its own folder and project, whatever folder the
+terminal is in. If that folder no longer exists it works in the terminal's from then on, and
+the `assumptions` finding says so (`fixed`, naming both).
+
 ---
 
 ## `stop`
 
 ```bash
 rinari stop
+rinari stop ses_123
 ```
 
-Cancels current session execution and propagates cancellation to model stream, tool calls, shell processes, browser work, and subagents.
+Marks the latest session, or that one, as stopped: its folder starts another, and
+`rinari resume <id>` goes on with it.
+
+It does not reach a turn that is running, in the app or in another terminal. That one is
+cancelled where it runs (`Ctrl+C` in its terminal, Stop in the app), which propagates to the
+model stream, tool calls, shell processes, browser work and subagents. Until then `stop`
+marks nothing and answers `TURN_RUNNING` (exit code 8).
 
 ---
 
@@ -813,6 +765,13 @@ rinari verify project
 ```
 
 Runs the verification planner and records structured validation results.
+
+`rinari verify -- pytest -q` runs that program (its options go after `--`). One
+that is not found ends in a line that names it, with exit code 7, and records
+nothing; `sandbox exec` says it the same way. One that takes over ten minutes is
+stopped and recorded as unfinished, which proves nothing either way. It runs in the
+current folder, and its record is the project's, or that of the copy the folder is in.
+Without a program it is the check of the folder, else that of its project, run there.
 
 ---
 
@@ -853,6 +812,48 @@ part count and digest; `secrets cleanup` treats each part like its entry.
 offers are saved under their provider ID (suffixed `-2`, `-3`… if the alias
 is taken), providers without saved models are read too, and each provider
 result lists them in `added`.
+With `model_catalog_v1` (0.4.6) the lists say what each model is worth and how
+old they are (the rule itself is in section 18, «Which models can be chosen»):
+
+- A model's view adds `selectable`, `selection` `{reason, verified, actions,
+  uses}`, `origin` (`discovered`, `manual`, `estimated`, or null for one saved
+  before 0.4.6), `listed_at`, `unlisted_at`, `last_check` `{kind: "test" |
+  "call", at, ok, error}` (the last one that reached the provider, null when
+  there was none) and `last_success_at`. A picker offers a model when
+  `selectable` is true and `selection.uses.<use>` is not false (null: nothing
+  says, so a guess is the client's). `availability` stays for older clients and
+  only says what the list said. `model.capabilities` carries `selectable` and
+  `selection` too.
+- A provider's view (`provider.list`, `runtime.snapshot.get`) adds
+  `selectable_count` beside `model_count` (saved) and `catalog` `{coverage:
+  "complete" | "partial" | "estimated" | null, answered_at, complete_at,
+  checked_at, error}`. `error` is the kind of the failure when the last attempt
+  gave no list (`AUTH`, `NETWORK`, `TIMEOUT`, `RATE_LIMIT`, `QUOTA_EXHAUSTED`,
+  `SERVER_ERROR`, `NO_LIST`, `ERROR`). The list from `answered_at` is still in
+  use then, and no model is taken away for it.
+- `model.list` and `provider.list` carry `revision`, and the snapshot
+  `models_revision`: it goes up with every change a client would show.
+  `model.list` with `known_revision` (the one that came with the same list, not
+  with one of another provider) answers `{models: [], revision, unchanged:
+  true}` when nothing did. A client in another process than the change gets no
+  event: it asks when its window comes back to the front.
+- Reading a list tells what it changed apart from its totals: `coverage`,
+  `detail` (why it was not the whole list), `changes` and `counts` `{new,
+  unlisted, recovered, changed}` (model ids, and how many) and `revision`. They
+  come in each provider of `model.refresh`, with `error_kind` beside `error`,
+  and in `updates.<alias>` of `model.discover` and `model.discovery.completed`.
+  `marked_unavailable` still counts every saved model that is missing, not only
+  the ones that left this time.
+- `models.changed` is sent once per change, after it is saved: `reason`
+  (`added`, `refreshed`, `renamed`, `hidden`, `checked`), `revision` and what it
+  is about (`provider_id`, `provider`, `model_id`, `added`, `changes`,
+  `counts`). A list that only confirms what was there sends none. `updated`
+  names nothing: something else the lists show changed (a provider turned off or
+  on, set up another way or removed, the model in use, what a model sees).
+- A finished `model.discovery.start` answers for the next one for five minutes,
+  unless the provider was asked again, set up another way or turned off and on
+  since. `model.discovery.failed` says the kind of the failure in `error.kind`.
+
 Slice 4a adds `session.history` (`ref`, `limit` 1..500 default 200):
 persisted conversation rows (`seq`, `role`, `content`, `tool_calls`),
 tail window with `total`/`has_more`. Protocol turns persist through the
@@ -1077,11 +1078,34 @@ another executable. Explicit --project/--session args preserve single-instance r
 Post-v1 lifecycle: `session.close` (`ref` → state `closed`: hidden from
 default `session.list` unless `include_closed`, restorable via resume,
 rejects new turns with `SESSION_CLOSED`; rejected with `TURN_RUNNING`
-while a turn runs) and `session.delete` (`ref`, `cascade` default false;
-running turn → `TURN_RUNNING`; always drains the turn queue and reports
+while a turn runs, in this Engine or in another process, and so are
+`session.archive` and `project.remove`) and `session.delete` (`ref`, `cascade` default false;
+running turn, in this Engine or in another process → `TURN_RUNNING`; always
+drains the turn queue and reports
 `queue_dropped` + `checkpoints_removed/kept` + `artifacts_removed/kept`;
 cascade also removes the session's checkpoints and session-retention
 artifacts; tasks are project-scoped and never deleted with a session).
+`rinari session delete` is the same operation (`SessionService.delete`).
+Files with no row go too (`session_delete_files_v1`, 0.4.6; also in
+`conversation.delete`): always what nobody can reach any more (the whole outputs
+its tools saved (one that a branch's history names stays until the last
+conversation that names it is deleted), the copies that undo its changes unless another conversation's
+changes need them, its browser profiles, its chat folder when it is empty), and
+with cascade what it downloaded or captured into its artifacts. A chat folder with
+something in it (the owner's files, what was made for them) stays unless the
+caller sends `delete_files: true`, which `cascade` never implies; what another
+conversation showed or changed, or a folder something else uses, stays even then.
+`files {removed, pending, kept: [{path, in_use}]}` counts what went, what could
+not go now (a file open in another program: it goes at the next deletion or when
+the Engine starts) and names where some stay (`in_use`: another conversation, a
+project, a scheduled task… uses it). `agency.agent.delete`, `agency.team.delete`,
+`project.remove` and `project.delete` delete conversations with cascade and never
+ask for their files: their results carry `files`, the sum of them. Later the
+owner removes what is not in use with `rinari artifacts gc` and with
+`storage.clean {section: workspaces}` (the storage part of the app's settings),
+which leaves any folder that something uses; `storage.usage` names beforehand the
+folders it would take (`folders: [{path, bytes}]` on the `workspaces` section).
+Nothing that runs by itself takes a chat folder with something in it.
 `session.branch` (`ref`, `title?`, `checkpoint_id?` as history upper
 bound, `until_turn_id?` to stop after that turn's last message («Bifurcar»
 on an answer, 0.4.6; an unknown turn → `NOT_FOUND`, and a compact state that
@@ -1135,7 +1159,12 @@ delete/runs/run_now/grant`, events `schedule.changed`,
 (project or chat, mode, model, skills) on a local-time schedule (`once`,
 `interval` in minutes or seconds, from 5 s, `daily`, `weekly`). The serving
 Engine checks every 5 s; a run due while it was down still runs within 12 h and is
-recorded `skipped` after that, as is one whose previous run is still active.
+recorded `skipped` after that, as is one whose previous run is still active (a
+one-time task waits for it instead: it has no other time).
+Of the times a gap missed only the last one counts: how late it is, and the one
+run for all of them. A reminder is only a message: it is always delivered, and
+more than 5 minutes late its text starts with the time it was for (`[YYYY-MM-DD
+HH:MM] …`, local).
 An agent run is a turn in its own session ("⏰ name · date") with
 `origin.kind = "schedule"`. The task's `grants` ({capability, target?}) are
 seeded as session grants of that session: creating the task approves them.
@@ -1189,6 +1218,117 @@ its own (`turn.stopped`) ends `failed`, not `cancelled`, with the stop's
 `reason` (`loop`, `stagnation`, `emergency_limit`, `empty_response`), or
 `blocked` when an approval nobody answered came first; it takes the change of a
 watched folder, so the same change does not start it again.
+How a run ended and whether to tell it (`schedule_delivery_v1`, 0.4.6). Every
+run and `schedule.run.completed` carry `problem`: its end is something the
+owner has to hear of, also from a task whose `notify` is `problems`. It is
+true for `failed` and `blocked`, for work that did not run because it was too
+late (`skipped`, `missed`), and for a `completed` run whose result was not
+delivered: the work ran (`completed` keeps that meaning) and its `reason`
+says why nobody got it (`not delivered: …`), so such a run is never `quiet`.
+The event carries `scheduled_for` too, the time the run was planned for. A run
+in progress when the Engine stopped ends `failed` (`engine_restarted`) and its
+event is emitted once, on the next start.
+A result posted in its office that woke nobody (`not delivered: posted, but
+not woken: …`) is a problem only when it was for one teammate.
+What a run did and where its result got to are kept apart, and every run
+(`schedule.get/runs/run_now`, a task's `last_run`) carries both. What it did:
+`phases` (`turn`, `command` with its `exit_code`, `connector`, `flow`, each with
+its `status` and `reason`), `files` its turn changed or showed, `verification`
+(the Engine's own verdict, null when it checked nothing), `left` (what the
+answer says is still open) and `summary_cut`; `schedule.run.get {run_id}` gives
+the run with its whole `result {text, external, cut}`. A command that failed and
+whose output Rinari then looked into ends `completed` with both phases, `reason`
+`exit code N` and `problem`; a `flow` phase says how that flow goes now. Where it
+got to: `delivery` (`not_needed`, `pending`, `delivered`, `failed` or `unknown`,
+the worst of them) and `deliveries`, one per `destination`: a team's office, a
+teammate, or the connector of a rule that delivers. Each says its `attempts`, why
+it did not arrive and its `receipt`. `unknown` went out and got no answer; a
+completed run from before 0.4.6 with somewhere to go reads `unknown` too, with no
+`deliveries`: not confirmed. The event carries `delivery` when it is not
+`not_needed`. `schedule.delivery.retry {run_id, destination?, confirmed?}` sends
+the result the run kept again to where it failed, as it was planned then, and
+never does the work again: it answers `{run}` at once and
+`schedule.delivery.updated {task_id, run_id, status, reason, problem, delivery,
+deliveries}` says how it went. A run delivered at last is `completed` with no
+problem. One that may have arrived is refused (`SCHEDULE_DELIVERY_UNKNOWN`)
+unless `confirmed: true`: the owner looked and it is not there;
+`schedule.delivery.confirm {run_id, destination?}` is the other answer: it is
+there, nothing is sent. A run whose whole result was not kept refuses with
+`SCHEDULE_RESULT_NOT_KEPT`, one being delivered with `SCHEDULE_DELIVERY_ACTIVE`.
+The Engine never sends again on its own, except what it knows did not go out: at
+its next start, a result that was waiting when it stopped. A post cut there is
+looked for in the office first; a connector's is `unknown`.
+What is kept has its credentials hidden, also when it is sent again.
+What a task does in a conversation is not the owner asking
+(`schedule_continuity_v1`, 0.4.6). A harness note (`origin.source = "schedule"`)
+says which task sent the message, for its turn, for later ones and for a
+compaction's summary; the message is neither the conversation's goal, nor one of
+its constraints, nor its title. The owner's open steps stay as they are: the run
+may mark the ones it did (`checklist.update`) and its answer closes none; a list
+of its own shows while it runs, and at its end `checklist.updated` brings the
+owner's back, in a later revision. A task may go on from its last run
+(`use_last_result`, false by default, for a task that runs a turn): each run gets,
+after its prompt and as data, what the last one that went well made: its files,
+its answer and what it left open, at most 4000 characters, with no other model
+call. The message shown is the prompt alone (`display_message`). If that run had
+read something from outside, the new one starts with the guard for outside content on.
+When a task runs (`schedule_times_v1`, 0.4.6). A task that is on always has a
+next date: a cron for a day that does not exist (31 February) is refused when
+created or edited, as a one-time schedule in the past is, and one saved by an
+older version is off. `off_reason` says why a task does not run by itself:
+`never_runs` (its schedule matches no date), `time_passed` (its only time went
+by) or `paused` (switched off; `paused_by` says by whom when it was not the
+owner). It is null while the task is on. An interval counts from the time each
+run was planned for, not from when it was seen some seconds later, so it does
+not drift; after a long gap the task runs once and waits for its next time
+ahead.
+The Engine works its times out where they will run: a task gives `next_runs`,
+its next three (`{at, local}`, `local` by the clock of the Engine's machine with
+its distance from UTC then), the first of them `next_run_at`; both are empty while
+it is off. `schedule.list/get` give the `timezone {name, utc_offset}` every
+schedule is in (`name` is what that system displays, not an IANA name: show it, do
+not look it up), and `schedule.preview {schedule}` → `{schedule, description,
+next_runs, timezone}` does it for one that is being written, or refuses it with the
+reason that saving it would. Beside `last_run` (the newest, a skipped one too) a
+task gives its `active_run` (`queued`, `running` or `needs_you`, however many were
+skipped since) and its `last_result_run`, the last that did something and ended.
+A time runs once: a one-time task that ran has no other, and after the system's time
+zone moves, a daily or cron time that already ran is not run again by the same clock
+time. A next time further off than the schedule could give from now (the system's
+clock was far ahead once, by more than two days) is worked out again.
+`schedule.run_now {task_id}` is «Test now» for a saved task: it runs, for real and
+now, with what the task has (its permissions, its destinations), also when it is
+off, its folder has not changed, its rule reached `max_per_day` or Presencia is
+off. It moves nothing: `next_run_at` stays, and it does not count for `max_per_day`.
+It answers the run as it is by then: `running`, `queued` (its conversation is
+busy), `completed` (a reminder) or `failed` with its `reason`; with one in progress
+it is refused (`SCHEDULE_RUN_ACTIVE`). `schedule.rehearse` is not a run: it reads
+with the first tool of a rule and sends nothing.
+The history of a task (`schedule_history_v1`, 0.4.6). Its times skipped one after
+the other for the same reason, when that is no problem (nothing new, the run before
+still in progress), are one run, the last of them: `times` says how many and `since`
+from when. A run that comes after times that passed with nothing open to run them
+says how many in `missed` (its event too), a run skipped as `missed` counting itself.
+`waits` and `waited_s` are how often and how long it waited for a permission. The
+last 200 runs of a task are kept. Of the older ones, those in progress, the last 200
+that ended in a problem the owner has not seen (`unseen`), those with a result still on
+its way, the last that did something and the last 20 that went well; the rest go,
+with the result they kept. The whole result of the last 10 runs that ended in a
+problem is kept; of an older one without destinations, its start and its end (its
+`result` says `cut`). Reading the runs is not seeing them: `schedule.seen
+{task_id}` (or `{run_id}`, for one) → `{task}` is a client saying that the owner was
+shown how they ended. A reminder told late, because nothing was open at its time, is
+no problem and reads `unseen: true` too, so a client that starts slowly can still show
+it. Until then the task counts its problems in `unseen_problems`, and
+`schedule.changed` with `change: "seen"` tells the other clients. A run from before
+0.4.6 reads `unseen: false`: whether it was seen is not known, so one that ended in a
+problem is kept too, until then. `schedule.runs {task_id, limit?, cursor?}` → `{runs,
+next_cursor}` goes back to the first one there is (`next_cursor` null at the end). A
+result kept beside its run goes when the conversation it was made in is deleted.
+`schedule.get` gives in `stats` how the last 200 went, in numbers only: how each
+ended, `missed`, `overlaps`, `skipped_other`, the delay they really began with, how
+long they took and waited for a permission, and how many `deliveries` are pending,
+failed, unknown or `repeated` (tried more than once).
 Rinari Agency audit (`agency_audit_v1`, 2026-10-21). A chain of work stops
 at 8 hops (D-31; 5 mentions per message, 20 deliveries per chain). Whatever
 stops it (`too_many_hops`, `too_many_mentions`, `too_many_deliveries`,
@@ -1244,6 +1384,21 @@ run's `flow`, `steps` and `step_name` stay those it started with; runs in
 progress when the Engine updates keep the flow they had then. A step saved
 with no `approval` is the chief's to approve (`chief`); a saved flow keeps
 the approvals it stored.
+A team made from a description keeps what it still needs in `setup` (its «To
+get started» list; `agency.team.setup.get {team_id}` looks at it again and
+`agency.team.setup.resolve {team_id, item_id, action: "assign" | "manual",
+connector?}` settles a piece): `{id, agent_id, kind: "catalog" | "missing",
+catalog_id?, name?, need?, connector?, status: "pending" | "done",
+resolution?}`. With `agency_setup_ready_v1` (0.4.6) a piece is done when its
+connector works, not when it is added: signed in if it needs it, connected
+and with its tools listed. Until then it is `pending`, and so is one whose
+state is not known yet; the Engine settles it by itself when it sees it, with
+`agency.team.changed`. `connector` is the one chosen for the piece: assigned
+(it stays pending until that one works; the account of another agent or team
+is refused), or an installed one of the plan that misses its sign-in (also in
+`pending` of `agency.team_draft.ready` and `agency.team.check`). The routines
+that waited (`paused_by: "setup"`) start with the last piece; in a team
+stopped or archived meanwhile they take that pause and start when it ends.
 `agency.agent.archive` → `{agent, left_teams, paused_rules}`: it leaves every
 team (as `agency.team.leave`: turn cut, errands to the chief, next member as
 chief), its rules are paused (`paused_by: "agent_archived"`) and its running
@@ -1263,7 +1418,7 @@ team_id}` / `{kind: "agent", agent_id, team_id}`: a completed run's result
 (the final answer, the reminder or the connector's result) is posted in that
 office as the agent, mentioning only the teammate for `agent`; a failed
 delivery is the run's `reason` (`not delivered: …`; of the mentions that woke
-nobody, the first ones and `+N` for the rest). `schedule.propose`
+nobody, the first ones and `+N` for the rest) and a `problem`. `schedule.propose`
 takes `deliver_to` with names. An agent's direct chat has `office.say {team,
 text}` for the offices of its teams, and `teams.list` says which are `yours`.
 `agency.templates.list {language?}` → `{templates: [{id, language,
@@ -1292,7 +1447,13 @@ headers?, timeout_s?}` and `mcp.update {name, …same fields}` share the shape:
 / `{env: NAME}`; literals go to the credential store under
 `mcp/<server id>/<slot>` and the row keeps only the reference; `keyring://` or
 `file://` references from a client are refused (`INVALID_PARAMS`), so a server
-can never be pointed at another stored secret. Header names that look
+can never be pointed at another stored secret. `mcp.get`, `mcp.update`,
+`mcp.remove`, `mcp.enable` and `mcp.disable` act on a global server; with
+`scope: "project"` (`mcp_server_scope_v1`), on a project's, and `path`, the
+project's folder, says so too and answers `NOT_FOUND` for a server of another
+folder. Turning a server off closes its connection and takes its tools away
+from every conversation that has them; turning a project's on connects it at
+once for its folder (or `path`), when it is trusted. Header names that look
 sensitive (auth, token, key, secret, password, cookie, session) default to
 `secret: true`. `mcp.update` merges `env`/`headers` per key (`null` removes
 one and retires its stored secret), replaces `auth` (`{kind: "bearer"}`
@@ -1308,8 +1469,9 @@ turns is untouched; a disabled server can be tested) and `mcp.probe {name?,
 fields patch that saved server, so an edit form tests a new URL without
 re-typing a stored token. Both return `{test}` and never raise for connection
 problems: `{ok, server, transport, latency_ms, server_info {name, version},
-protocol_version, tools, names, resources, prompts}` (`resources`/`prompts`
-are null when the server does not advertise them) or `{ok: false, code,
+protocol_version, tools, names, resources, prompts, partial}` (`resources`/`prompts`
+are null when the server does not advertise them; `partial` names the lists
+that may lack some, below) or `{ok: false, code,
 message, http_status, hint, retryable, latency_ms}`. Codes:
 `MCP_AUTH_REJECTED` (401/403), `MCP_NOT_FOUND` (404, or an unregistered
 name), `MCP_UNREACHABLE`, `MCP_TLS`, `MCP_TIMEOUT`, `MCP_PROTOCOL`,
@@ -1323,8 +1485,10 @@ name), `MCP_UNREACHABLE`, `MCP_TLS`, `MCP_TIMEOUT`, `MCP_PROTOCOL`,
 `server_not_registered`, `not_an_mcp_endpoint`, `initialize_rejected`,
 `server_error`, `request_rejected`, `legacy_sse_unsupported`,
 `session_expired`, `check_command_installed`, `server_exited`,
-`secret_missing`, `server_disabled`, `project_not_trusted`. Messages carry no
-header values, tokens or query strings.
+`secret_missing`, `server_disabled`, `project_not_trusted`, `project_unknown` (a
+project's server saved without its folder, `MCP_PROJECT_UNKNOWN`: nothing uses it
+until it is added again from there). Messages carry no header values, tokens or
+query strings.
 Background connections (`mcp_background_connect_v1`, connectors plan C2):
 the Engine connects every enabled global server when it starts, in parallel,
 each on its own thread; a project server connects when a session of a
@@ -1332,24 +1496,53 @@ trusted project builds its runtime. No turn waits for any server: a server
 that arrives later joins the running turn's registry (`capability.search`,
 `tool.call`) and the turn note's index of what is connected, never the
 model's tool list (F42). The connection, its client and its `tools/list`
-live in the Engine process and are shared by every session; `tools/list` is
-read again only when the server sends `notifications/tools/list_changed`
-(over Streamable HTTP, only when it arrives on a POST's event stream: the
-standalone GET stream is not opened). Views add `status` (`idle` before any
+live in the Engine process and are shared by every session. Their requests
+run at the same time: one that is long, or fails, holds or cuts no other, and
+one that had not left when the connection was closed goes on the next one.
+`tools/list` is read again when the server sends
+`notifications/tools/list_changed` (over Streamable HTTP, only when it arrives
+on a POST's event stream: the standalone GET stream is not opened) and when it
+refuses a call (below). Views add `status` (`idle` before any
 attempt, `connecting`, `connected`, `reauth_required`, `error`, `disabled`)
-and `connection {code, hint, message, tools, resources, attempts,
-retry_in_s, changed_at}`; `mcp.status.changed {name, status, connection}`
+and `connection {code, hint, message, tools, catalog, resources, attempts,
+retry_in_s, retries_stopped, changed_at}`; `mcp.status.changed {name, status, connection}`
 is emitted on every change, and `engine.diagnostics` carries the same per
 server. A failed server is retried with a growing wait (2 s, 4 s, 8 s… up to
 5 min; six timer retries in a serving Engine), by a call to one of its tools
 once the wait is over, or at once with `mcp.reconnect {name}` (returns
-`{server}`, usually `connecting`; the outcome arrives as the event). A call
+`{server}`, usually `connecting`; the outcome arrives as the event). After the
+sixth nothing is scheduled: `retry_in_s` is null and `retries_stopped`
+(`mcp_connection_state_v1`) true, until such a call or `mcp.reconnect`. A call
 inside the wait fails at once with the stored reason instead of waiting for
 a timeout. `reauth_required` (renewing a sign-in failed) and failures the
 owner must fix (`check_credentials`, `secret_missing`, …) are never retried
-on a timer. Connected servers that offer resources add two on-demand reads
+on a timer. A list the server gives page by page is read until its last page, a page it
+repeats or the fiftieth. Cut short, it is not taken for whole
+(`mcp_catalog_state_v1`): `connection.catalog.partial` is `repeated_cursor` or
+`page_limit` instead of null (also in `mcp.tools.list`), `mcp.test` and
+`mcp.probe` say it by list in `partial {tools?, resources?, prompts?}`, and the
+model reads it in the index of what is connected and in `mcp.resources.list`.
+The same `catalog` counts the tools: `received`, `registered` and `left_out
+[{reason, count, names}]` (`no_name`, or `repeated_name`: listed again under a
+name already there, and the last one is the tool), as of `read_at`; `rinari mcp
+tools` says it too. When a connected server's list cannot be read again, its
+tools stay as they were and `catalog.refresh_error {code, hint, message, at}`
+says so, also to the model; a serving Engine tries three times, and the next
+reading that works clears it.
+A conversation that read a tool's schema and calls it after the server changed
+it gets the new schema instead of an argument error, and nothing is sent; a
+call that still fits goes on. Not every server announces its changes, so when
+one refuses a call its list is read again first, at most once a minute, and the
+refusal comes with what changed. A sub-agent's tools are kept as they are now
+like its conversation's, never more than it was given. Nothing repeats a call
+whose outcome is unknown (no answer, a cut connection, a gateway's 5xx): of a
+tool that does more than read, the model is told that it may have happened.
+Connected servers that offer resources add two on-demand reads
 for the model, `mcp.resources.list {server?}` and `mcp.resources.read
-{server, uri}` (`mcp.read`); binary contents are described, not inlined.
+{server, uri}` (`mcp.read`); binary contents are described, not inlined. They
+reach the conversation's own connectors and no other, like its tools: an
+account that is an agent's only from that agent's conversations, and a
+sub-agent what its conversation reaches.
 Cancelling a turn cancels its MCP calls (`tools/call` and the resource
 reads): the call stops waiting at once, the server gets
 `notifications/cancelled` with the request id, and the tool result is
@@ -1442,9 +1635,16 @@ connector going back to that connector ask nothing, and Allow does not lift
 this guard. Settings live in the server's `config_json` (`permissions
 {default?, tools {<tool> {decision?, annotations?}}}`), survive `mcp.update`
 and never hold a secret; changing them re-classifies the live tools without
-reconnecting.
-- `mcp.tools.list {name, scope?}` → `{server {name, scope, status, default,
-  tools[]}}` from the server's last `tools/list` (nothing connects). Each
+reconnecting. The model is told what a call would meet now, not only that the
+tool exists: one that is blocked, stopped by the conversation's mode or whose
+server is off or waits for a sign-in comes back from `capability.search` with
+`available: false`, its `reason` and what only the owner can do in `requires`
+(`permission`, `reconnect`, `turn_on`), and without its call;
+`capability.activate` gives it in `unavailable`, and the turn note's index
+names it apart from the tools that can be called. The call itself is judged
+when it runs, as before.
+- `mcp.tools.list {name, scope?}` → `{server {name, scope, status, catalog,
+  default, tools[]}}` from the server's last `tools/list` (nothing connects). Each
   tool: `{name, tool, title, description, listed, annotations {server, owner,
   effective}, kind (read | write | destructive), sends_out, setting, decision,
   decision_source (tool | server | mode), by_mode {read-only, workspace,
@@ -1645,8 +1845,6 @@ providers show
 providers test
 providers rename
 providers discover
-providers import
-providers export
 providers remove
 ```
 
@@ -1804,7 +2002,8 @@ account hint
 capabilities
 default model
 last-used model
-saved model aliases
+saved models, and how many of them can be chosen
+how old its list of models is, and why it is not newer
 created/updated timestamps
 ```
 
@@ -1891,8 +2090,6 @@ Optional:
 
 ```bash
 rinari providers remove anthropic-work --keep-credentials
-rinari providers remove anthropic-work --revoke
-rinari providers remove anthropic-work --dry-run
 ```
 
 ---
@@ -2019,12 +2216,41 @@ models available
 models refresh
 models add
 models alias
-models rename
 models show
 models test
-models capabilities
 models remove
 ```
+
+---
+
+## Which models can be chosen
+
+One rule decides for every path (0.4.6): `model use`, the model of a new
+conversation, the default of a provider, the fallback and auxiliary roles,
+agents, vision, compaction and the pickers of the clients.
+
+| What is known of it | Reason | Can be chosen | Picked unasked |
+| --- | --- | --- | --- |
+| Its provider lists it | `listed` | yes | yes |
+| No whole list settles it, and it has answered | `answered` | yes | yes |
+| Added by hand, a documented name, or left out of a list that is not whole | `not_verified` | yes | when nothing above exists |
+| Left out of a whole list, and it has answered since | `works_unlisted` | yes | no |
+| Its provider listed it, a whole list no longer does, and it has not answered since | `unlisted` | no: `MODEL_NOT_LISTED` | no |
+| Its provider is turned off | `provider_off` | no: `PROVIDER_DISABLED` | no |
+
+- Only a whole list can say that a model is gone. A provider that cannot be
+  reached, an expired sign-in or a list in part takes nothing away.
+- Choosing is not calling. A conversation keeps its model and sending tries it,
+  whatever the list says. If the provider answers that it has no such model, the
+  error says so and how to go on: `rinari models test <model>` or another model.
+  Work nobody waits for (a scheduled run, an errand) goes on with the fallback
+  model, if the owner set one.
+- What the owner chose stays written while the model is gone. If it comes back
+  it counts again, unless they chose another one meanwhile.
+- `models test` settles a doubt: a model that answers can be chosen again.
+- What a model serves for (`uses`) comes from the provider, the public catalog
+  and the owner, never from its name. One that only makes images is not picked
+  for a conversation.
 
 ---
 
@@ -2037,18 +2263,22 @@ rinari models list
 Example:
 
 ```text
-ALIAS       PROVIDER           MODEL ID         STATUS      DEFAULT
-main        openai-personal    ...              available   *
-fast        openai-personal    ...              available
+ALIAS       PROVIDER           MODEL ID         STATUS             ACTIVE
+main        openai-personal    ...              available          *
+fast        openai-personal    ...              no longer listed
 opus        anthropic-work     ...              available
-qwen        local-ollama       qwen3-coder      available
+qwen        local-ollama       qwen3-coder      not verified
 ```
+
+STATUS is the reason above: `available` (`listed`), `works` (`answered`),
+`works, unlisted`, `not verified`, `no longer listed` (`unlisted`) or, with its
+provider turned off, "provider off". `--json` gives it in `selection.reason`, with
+`selectable`.
 
 Options:
 
 ```bash
 rinari models list --provider anthropic-work
-rinari models list --saved
 rinari models list --json
 ```
 
@@ -2056,7 +2286,8 @@ rinari models list --json
 
 ## `models available`
 
-Query provider model discovery without saving models automatically.
+Query provider model discovery without saving models automatically. The ones
+already saved learn the answer, as with `models refresh`.
 
 ```bash
 rinari models available --provider openai-personal
@@ -2101,7 +2332,8 @@ Flow:
 ```
 
 Models already saved are marked `*`; picking one re-activates it without
-duplicating. `--non-interactive` fails instead of prompting (pass
+duplicating. One picked from the list is the provider's; an ID it does not list
+is kept as added by hand. `--non-interactive` fails instead of prompting (pass
 `--provider` + `--model` via `models add`/`model use` for scripting). With
 `--json` it behaves like `models available`.
 
@@ -2114,9 +2346,19 @@ rinari models refresh
 rinari models refresh --provider openai-personal
 ```
 
-Refresh discovery metadata.
+Reads the list of each provider again and says what changed apart from the
+totals:
 
-A model missing temporarily from discovery should be marked unavailable/unknown rather than deleting its saved alias.
+```text
+openai-personal: 11/12 available, 1 marked unavailable · 1 no longer listed
+anthropic-work: 4/4 available, 0 marked unavailable (partial list: a later page could not be read)
+local-ollama: could not be read, its saved models stay as they were (error: ...)
+```
+
+A model that is missing from a whole list is marked, never deleted: its alias,
+its settings and its history stay, and it is itself again when it comes back. A
+list in part adds and updates, and marks nothing. One that would drop every
+model at once is asked for again first.
 The desktop refresh also saves the models a provider started offering
 (`model.refresh` with `add_new`); the command keeps the saved list as is.
 
@@ -2224,6 +2466,9 @@ provider
 provider model ID
 capabilities
 availability
+whether it can be chosen and why, and what it serves for
+where it came from and when its provider last listed it
+the last test or call that reached the provider, and the last that answered
 model-specific settings
 provider-specific options
 created/updated timestamps
@@ -2241,6 +2486,8 @@ Use the smallest meaningful request to validate access and expected capabilities
 An empty reply (no text, no reasoning, no output tokens) fails the test (0.4.6):
 a model that answers nothing does not pass, nor does one whose only output is
 an empty message item. The Engine's `model.test` applies the same rule.
+The result is kept with the model, apart from what the provider's list says: one
+that answers can be chosen even when it is no longer listed.
 
 ---
 
@@ -2418,7 +2665,7 @@ Example:
 rinari providers add custom \
   --name lmstudio \
   --protocol openai-compatible \
-  --base-url http://localhost:1234/v1
+  --endpoint http://localhost:1234/v1
 ```
 
 ---
@@ -2473,12 +2720,9 @@ config list
 config get
 config set
 config unset
-config edit
 config path
 config validate
 config migrate
-config diff
-config reset
 ```
 
 Examples:
@@ -2487,15 +2731,10 @@ Examples:
 rinari config get agents.max_total
 rinari config set agents.max_total 12
 rinari config unset context.compact_at_percent
-rinari config edit --global
-rinari config edit --project
 rinari config validate
-rinari config diff
 ```
 
 `config set` validates schema before persistence.
-
-`config reset` is explicit and should support `--dry-run`.
 
 ---
 
@@ -2568,7 +2807,7 @@ made here when its window regains focus.
 ```text
 bundles list
 bundles activate <id>
-bundles create <id> --name NAME [--description D] [--soul ID] [--mode MODE]
+bundles create --name NAME [--id ID] [--description D] [--soul ID]
                [--agent NAME=MODEL[,FALLBACK]]... [--activate]
 bundles move-project <project-id | path> <id>
 bundles move-session <session> <id> [--with-project]
@@ -2585,7 +2824,7 @@ bundles move-session <session> <id> [--with-project]
   taking it out of the project first is done in the app.
 
 ```bash
-rinari bundles create trabajo --name "Trabajo" --agent explore=fast --activate
+rinari bundles create --id trabajo --name "Trabajo" --agent explore=fast --activate
 rinari bundles move-project ~/code/tienda trabajo
 rinari bundles list
 ```
@@ -2602,14 +2841,13 @@ project list
 project add
 project remove
 project instructions
-project config
-project index
 project doctor
 ```
 
 Useful:
 
 ```bash
+rinari project remove            # one with conversations is archived; `project add` brings it back
 rinari project current
 rinari project instructions
 rinari project instructions --show
@@ -2620,6 +2858,12 @@ rinari project permission [read-only|workspace|full-access|none] [--path DIR]
 `project permission` shows or sets the mode new conversations of the project
 start in (none: Proyecto/workspace). A conversation keeps the mode it has;
 asking for one when creating it wins over the default.
+
+What Rinari keeps of a project is found from any folder of it: `tasks`, `verify`,
+`agents`, `cache`, `index`, `flow` and `plugins install --source project` work on the project
+the current folder is in, as a session started there does, and `--project <folder>`
+names one the same way in `tasks`, `agents`, `memory`, `artifacts`, `context retrieve`,
+`trace` and `flow`. A folder of no project stands for itself.
 
 Instruction chain example:
 
@@ -2637,6 +2881,8 @@ resolver    rinari.instructions.resolver.resolve_project_instructions
 chain       ~/.rinari/RINARI.md (global, user-owned, always trusted)
             then root -> ... -> cwd, deeper files take precedence
 override    RINARI.override.md replaces RINARI.md at its own level
+prompt      with more than one file loaded, one line before them says which wins,
+            in every mode and permission profile and for subagents too
 metadata    per file: scope (global|root|dir:<rel>), kind, trust, sha256, size
 boundary    files are bounded to 32 KiB; README/other files are data,
             never instructions; untrusted projects contribute nothing
@@ -2704,7 +2950,6 @@ session current
 session list
 session show
 session new
-session resume
 session rename
 session pin
 session unpin
@@ -2721,9 +2966,25 @@ Examples:
 
 ```bash
 rinari session new --name auth-refactor
-rinari session resume ses_123
 rinari session fork ses_123 --name alternate-approach
+rinari resume ses_123
 ```
+
+`session delete <ref> [--cascade] [--files] [--yes]` leaves what the protocol's `session.delete`
+leaves: the conversation goes with what memory took from it, its list, goal, changes and
+pins; its checkpoints and its artifacts stay unless `--cascade`, what is in its chat folder
+(your files and the ones made for you) unless `--files`, and the
+project's tasks always do. It refuses a conversation with a turn running in any process
+(`TURN_RUNNING`, exit code 8) and Presencia's. It says where files stay, and how many could
+not be removed now: those go later. With `--json`, `data` is `{id, cascade: {queue_dropped,
+checkpoints_removed, checkpoints_kept, artifacts_removed, artifacts_kept}, files: {removed,
+pending, kept: [{path, in_use}]}, memory}`.
+
+`session archive`, `session stop` (marks it stopped) and `session cancel` (interrupted)
+have the refusals of `session.archive` and `session.close`: a conversation with a turn
+running, in any process (`TURN_RUNNING`, exit code 8), and Presencia's (`CONFLICT`). They do
+not cancel the turn. A stopped or interrupted session is not the one its folder goes on with;
+`rinari resume <id>` is. One already closed or archived stays so with `stop` and `cancel`.
 
 `session fork` (and `session.fork`) refuses a Rinari Agency conversation (an agent's
 direct chat, a post or anything with `agent_id`): an agent works in its direct chat and
@@ -2734,7 +2995,7 @@ its posts. Its children can still start from a copy of it (`child.create` with
 escritorio). Es estado del Engine: el CLI y el escritorio ven la misma lista, y
 `session list` antepone `[pin]` al título.
 
-Resume must reconcile:
+`rinari resume` must reconcile:
 
 ```text
 project identity
@@ -2764,7 +3025,9 @@ tasks blockers
 ```
 
 Every subcommand takes `--project <dir>` (default: the current directory) and
-the global `--json`.
+the global `--json`. Any folder of the project names it (§28). It works on the tasks of
+that project only: the ID of a task of another project is answered as not in this
+project (`NOT_FOUND`), and so is it in `verify.evaluate`.
 
 | Command | What it does |
 |---|---|
@@ -2786,8 +3049,8 @@ Statuses: `pending`, `in_progress`, `done`, `blocked` and `cancelled`.
   scope criteria (if any) are all checked, and nothing is left in
   `unresolved`.
 
-Dependencies must be existing task IDs, and an edge that would close a cycle
-is rejected. `tasks show` prints the done-when report with what is still
+Dependencies must be existing task IDs of the same project, and an edge that would
+close a cycle is rejected. `tasks show` prints the done-when report with what is still
 missing.
 
 Example (`tasks list`):
@@ -2805,15 +3068,11 @@ Example (`tasks list`):
 # 32. `context`
 
 ```text
-context status
-context inspect
-context search
 context retrieve
 context pins
 context pin
 context unpin
 context compact
-context export
 ```
 
 Expose model-visible context structure, not private chain-of-thought.
@@ -2841,19 +3100,15 @@ memory show
 memory add
 memory edit
 memory forget
-memory clear
-memory export
-memory import
-memory doctor
 ```
 
 Scopes:
 
 ```bash
-rinari memory list --user
-rinari memory list --project
-rinari memory list --episodic
-rinari memory list --pattern
+rinari memory list --scope user
+rinari memory list --scope project
+rinari memory list --scope episodic
+rinari memory list --scope pattern
 ```
 
 Deletion always requires explicit scope.
@@ -2878,6 +3133,12 @@ Examples:
 rinari artifacts open artifact://session/.../pytest.log
 rinari artifacts search "segmentation fault"
 ```
+
+`artifacts gc` removes what is left of deleted sessions: their artifacts, what describes
+their documents and, since 0.4.6, the files with no row that `session delete` leaves without
+`--cascade`. It does not touch chat folders. A session that exists keeps everything, what its subagents made too, and so do
+artifacts kept for the project or for good. With `--json`, `data` is `{deleted, pending}`:
+`pending` are the files another program has open, for the next time.
 
 ---
 
@@ -3001,6 +3262,11 @@ persistent
 
 Persistent grants should be conservative and fully inspectable.
 
+The terminal's question offers only the answers its request allows, the same
+ones the protocol publishes (`choices`), and takes no other. No request offers
+`persistent` (kept for every project): grants of that scope from before still
+apply until they are revoked here.
+
 ---
 
 # 39. `sandbox`
@@ -3016,7 +3282,7 @@ sandbox exec
 Example:
 
 ```bash
-rinari sandbox test --write /tmp/example
+rinari sandbox test /tmp/example --mode write
 ```
 
 Reports hypothetical allow/prompt/deny without performing the action.
@@ -3074,7 +3340,7 @@ secrets scopes
 secrets cleanup
 ```
 
-Do not expose a plaintext-oriented `secrets show` command.
+No command shows the value of a secret.
 
 `secrets cleanup` reads the OS vault and classifies each entry as live (bound
 to a provider that still exists), retained (kept on purpose through
@@ -3104,9 +3370,6 @@ scopes: provider:anthropic-work
 tools list
 tools search
 tools show
-tools load
-tools unload
-tools test
 tools doctor
 tools permissions
 ```
@@ -3116,7 +3379,6 @@ Examples:
 ```bash
 rinari tools search postgres
 rinari tools show shell.exec
-rinari tools load github
 ```
 
 Show:
@@ -3213,15 +3475,26 @@ rinari schedule list
 rinari schedule add NAME --prompt TEXT (--at YYYY-MM-DDTHH:MM | --every MIN | --daily HH:MM | --weekly DAYS@HH:MM)
                     [--reminder] [--project ID] [--mode plan|build|review]
                     [--permission read-only|workspace|full-access] [--model ALIAS] [--allow CAPABILITY]...
+                    [--use-last-result]
 rinari schedule enable|disable|remove ID
 rinari schedule runs ID [--limit N]
 ```
 
+`list` says whether a task has a run in progress or how its last one ended (one
+that was skipped only when there was no other), and why a task that is off does
+not run when nobody paused it (its time passed, or its schedule has no date);
+`enable` refuses those. `runs` says
+beside each run when its result did not get where it had to go (`delivery
+failed`) or it is not known (`delivery unknown`), how many times in a row it was
+skipped for the same reason, and how many of its times had passed with nothing open
+to run them. How a task's runs go, in numbers: `rinari metrics schedules`.
 Tasks run in the desktop app's Engine (open or in the system tray), not in
 this command. `--allow` approves a capability in advance for every run;
 anything else a run needs asks in the app. Days of `--weekly` are 0 (Monday)
 to 6. Switching a task back on counts from now: missed runs are not caught up.
-Without `--permission` a run starts in its project's default mode.
+Without `--permission` a run starts in its project's default mode. With
+`--use-last-result` each run is given what the last one made, to compare or to go
+on where it left.
 
 ---
 
@@ -3241,8 +3514,8 @@ agents validate
 Examples:
 
 ```bash
-rinari agents run reviewer --task "review auth changes"
-rinari agents run explore --task "map payment flow"
+rinari agents run reviewer "review auth changes"
+rinari agents run explore "map payment flow"
 ```
 
 Direct agent execution is primarily for debugging/power users; the coordinator may spawn them automatically.
@@ -3297,7 +3570,16 @@ mcp login
 mcp logout
 ```
 
-Project-local MCP definitions require project trust.
+Project-local MCP definitions require project trust. `mcp add`, `remove`,
+`enable` and `disable` act on a global server; `--scope project` on the one of
+the current folder's project (registered, or with `.git`), and `--project PATH`
+(`remove`, `enable`, `disable`) on another folder's. A server of another folder
+is never touched. `add` ties it to its project, and that project alone is
+offered it. One saved by an older version without its folder is offered nowhere;
+`mcp list` and `mcp show` say so, and adding it again from the folder (or
+removing it) fixes it. Arguments and values that look like secrets are hidden in
+what these commands print. An open app follows from the next message of each
+conversation.
 
 Transports: `stdio` (a command) and `http` (Streamable HTTP; MCP 2025-06-18,
 following the server down to 2025-03-26 or 2024-11-05):
@@ -3359,7 +3641,7 @@ api test
 Example:
 
 ```bash
-rinari api add ./openapi.yaml --name internal-api
+rinari api add internal-api ./openapi.yaml
 ```
 
 Generated operations become typed tools subject to normal policy.
@@ -3394,11 +3676,8 @@ rinari trace ses_123
 Options:
 
 ```bash
-rinari trace ses_123 --tools
-rinari trace ses_123 --agents
-rinari trace ses_123 --approvals
-rinari trace ses_123 --validation
-rinari trace ses_123 --prompts
+rinari trace ses_123 --type <event type>   # repeatable
+rinari trace ses_123 --limit 50
 rinari trace ses_123 --json
 ```
 
@@ -3414,7 +3693,7 @@ persisted turns, changesets, tasks and verification records; unknown values
 print as `—`, never as an estimate.
 
 ```bash
-rinari flow                     # registered project in the current directory
+rinari flow                     # registered project the current directory is in
 rinari flow --project ../api    # another registered project
 rinari flow --session ses_123   # a single session (chat or project)
 rinari --json flow --session ses_123
@@ -3452,9 +3731,8 @@ logs clear
 Examples:
 
 ```bash
-rinari logs tail --runtime
-rinari logs tail --mcp github
-rinari logs tail --session ses_123
+rinari logs tail ses_123
+rinari logs tail ses_123 -n 50
 ```
 
 ---
@@ -3479,7 +3757,7 @@ rinari eval run coding
 rinari eval run soul
 rinari eval run safety
 rinari eval compare run_123 run_124
-rinari eval run coding --model opus
+rinari eval run coding --fail-fast
 ```
 
 ---
@@ -3495,13 +3773,19 @@ metrics agents
 metrics cost
 metrics latency
 metrics success
+metrics schedules
 ```
+
+`schedules` is of the last runs of each scheduled task, by its id: how they ended,
+the delay they really began with, missed times, overlaps, how long they took and
+waited for a permission, and the deliveries that are pending, failed, unknown or
+were tried again. No name, prompt or result.
 
 Examples:
 
 ```bash
-rinari metrics models --last 30d
-rinari metrics cost --project .
+rinari metrics models --session ses_123
+rinari metrics cost
 ```
 
 ---
@@ -3511,16 +3795,10 @@ rinari metrics cost --project .
 ```text
 cache status
 cache stats
+cache build
+cache update
+cache rebuild
 cache clear
-cache prune
-```
-
-Scopes:
-
-```bash
-rinari cache clear --web
-rinari cache clear --repository-index
-rinari cache clear --model-metadata
 ```
 
 Cache and memory are distinct concepts.
@@ -3548,6 +3826,8 @@ rinari index build .
 rinari index search "authentication middleware"
 ```
 
+The current directory stands for its project; a folder that is named is indexed on its own.
+
 ---
 
 # 55. `export`
@@ -3572,7 +3852,6 @@ Secret references may optionally be exported, never secret values unless a separ
 ```bash
 rinari import config ./config.bundle
 rinari import session ./session.json
-rinari import skill ./fix-ci
 ```
 
 Validate:
@@ -3813,14 +4092,13 @@ model = "opus"
 Set via:
 
 ```bash
-rinari config set --project model.provider anthropic-work
-rinari config set --project model.model opus
+rinari model use opus
 ```
 
-User can still temporarily override:
+Changing it again is another selection:
 
 ```bash
-rinari --provider openai-personal --model gpt-main
+rinari model use gpt-main
 ```
 
 No registry data is changed.
@@ -3846,7 +4124,7 @@ mode = "review"
 Run:
 
 ```bash
-rinari --profile deep-review
+rinari profiles use deep-review
 ```
 
 Underlying records remain unchanged.
@@ -3856,12 +4134,7 @@ Underlying records remain unchanged.
 # 66. CI / Non-Interactive Usage
 
 ```bash
-rinari run "review this change" \
-  --non-interactive \
-  --provider ci-provider \
-  --model reviewer \
-  --profile read-only \
-  --json
+rinari --json run "review this change"
 ```
 
 Non-interactive commands must never hang waiting for a TTY selection.
@@ -3896,12 +4169,10 @@ completion       Completion Gate
 
 ```text
 --no-banner   suppress Rinari startup ASCII/card
---plain       disable color/cursor animation/live rail; retain readable text
---compact     request dense layouts
---no-color    disable ANSI colors
+--no-progress hide live tool progress lines
 ```
 
-`--json` and `--json-stream` imply no banner and no ANSI.
+`--json` implies no banner and no ANSI. `status --compact` asks for the short layout.
 
 ## `/usage` and `/tokens`
 
@@ -4036,6 +4307,16 @@ Recommended stable codes:
 
 Document and version these carefully.
 
+The code is the same with `--json` and without it. A check that ran and found a failure
+(`verify`, `sandbox exec`, `doctor`, `agents validate`, `skills validate`, `skills test`,
+`tools doctor`, `plugins doctor`, `api validate`, `mcp test`, `secrets test`, `hooks test`,
+`hooks doctor`, `eval compare`) ends in `1` and keeps `"ok": true` in its envelope: the command
+did its work, and what it found is in `data`. A `remove` of something that is not there ends in
+`1` with the reason.
+So does a task (`ask`, `plan`, `agent`, `review`,
+`run`, `agents run`, and a prompt given to `rinari` or `rinari chat` outside the interactive
+chat) that did not end in an answer; one that was cancelled ends in `130`.
+
 ---
 
 # 69. `--yes`
@@ -4045,8 +4326,8 @@ Document and version these carefully.
 Reasonable:
 
 ```bash
-rinari init --yes
-rinari cache clear --web --yes
+rinari skills install ./fix-ci --yes
+rinari logs clear ses_123 --yes
 ```
 
 It must not universally bypass critical runtime policy for actions such as:
@@ -4065,10 +4346,8 @@ critical remote mutation
 Support wherever useful:
 
 ```bash
-rinari providers remove old-provider --dry-run
-rinari config reset --project --dry-run
+rinari config migrate --dry-run
 rinari checkpoint restore chk_123 --dry-run
-rinari plugins install foo --dry-run
 ```
 
 Dry run must show intended state changes without applying them.
@@ -4250,87 +4529,6 @@ ConfigChanged
 
 ---
 
-# 77. `dev`
-
-Developer namespace for harness development.
-
-```text
-dev prompt
-dev system-stack
-dev tool-call
-dev policy
-dev events
-dev db
-dev migrate
-dev fixtures
-dev benchmark
-```
-
----
-
-## `dev system-stack`
-
-```bash
-rinari dev system-stack
-```
-
-Shows prompt segment metadata:
-
-```text
-01 constitution          trusted         stable
-02 runtime-policy        trusted         session
-03 soul                  trusted         stable
-04 user-preferences      trusted         session
-05 project-instructions  scoped-trusted  session
-06 skill:fix-ci          scoped-trusted  session
-07 task-state            trusted         turn
-08 environment           trusted         session
-09 environment-current   trusted         turn
-```
-
-`turn` segments are not part of the system prompt: they close each request
-after the history, so the cached prefix survives a changed task graph or
-repository scan.
-
-Optional rendering:
-
-```bash
-rinari dev system-stack --render
-```
-
-Secrets remain redacted.
-
----
-
-## `dev policy`
-
-```bash
-rinari dev policy explain \
-  --tool shell.exec \
-  --args '{"command":"git push origin main"}'
-```
-
-Expected:
-
-```text
-risk: high
-side effect: remote-reversible
-decision: prompt
-matched rule: git.remote.push
-```
-
----
-
-## `dev events`
-
-```bash
-rinari dev events --session ses_123
-```
-
-Useful for replay, state reconstruction, eval generation, and debugging.
-
----
-
 # 78. First-Run UX
 
 Interactive:
@@ -4388,10 +4586,6 @@ rinari providers add custom --name local-ollama
 # choose defaults
 rinari provider use openai-personal
 rinari model use gpt-main
-
-# temporary alternate provider/model
-rinari --provider anthropic-work --model opus \
-  review "inspect this refactor"
 
 # persistent switch later
 rinari provider use anthropic-work
@@ -4704,114 +4898,109 @@ doctor
 
 ```text
 rinari
-│
-├── setup
-├── help
-├── version
-├── doctor
-├── status
-├── init
-│
+├── engine
+├── desktop
+├── code
+├── trace
+├── flow
+├── chat
+├── resume
+├── update
 ├── ask
 ├── plan
 ├── agent
 ├── review
 ├── run
-├── resume
 ├── stop
 ├── verify
-│
-├── provider
-│   ├── current
+├── artifacts
+│   ├── list
 │   ├── show
-│   └── use
-│
+│   ├── open
+│   ├── search
+│   ├── export
+│   ├── remove
+│   └── gc
+├── config
+│   ├── path
+│   ├── list
+│   ├── get
+│   ├── set
+│   ├── unset
+│   ├── validate
+│   └── migrate
+├── context
+│   ├── pins
+│   ├── pin
+│   ├── unpin
+│   ├── retrieve
+│   ├── compact
+│   └── settings
 ├── providers
 │   ├── list
 │   ├── add
 │   ├── login
 │   ├── logout
+│   ├── disable
+│   ├── enable
 │   ├── auth
 │   ├── show
 │   ├── test
 │   ├── rename
 │   ├── discover
-│   ├── import
-│   ├── export
 │   └── remove
-│
+├── provider
+│   ├── current
+│   ├── show
+│   └── use
+├── models
+│   ├── list
+│   ├── available
+│   ├── pick
+│   ├── refresh
+│   ├── add
+│   ├── alias
+│   ├── show
+│   ├── test
+│   └── remove
 ├── model
 │   ├── current
 │   ├── show
 │   ├── use
 │   └── reset
-│
-├── models
-│   ├── list
-│   ├── available
-│   ├── refresh
-│   ├── add
-│   ├── alias
-│   ├── rename
+├── vision
 │   ├── show
-│   ├── test
-│   ├── capabilities
-│   └── remove
-│
-├── config
-│   ├── list
-│   ├── get
 │   ├── set
-│   ├── unset
-│   ├── edit
-│   ├── path
-│   ├── validate
-│   ├── migrate
-│   ├── diff
-│   └── reset
-│
-├── profiles
+│   ├── capability
+│   └── execution
+├── session
+│   ├── new
 │   ├── list
 │   ├── show
-│   ├── create
-│   ├── clone
-│   ├── edit
-│   ├── use
-│   └── remove
-│
-├── project
+│   ├── fork
 │   ├── current
-│   ├── info
-│   ├── root
-│   ├── list
-│   ├── add
-│   ├── remove
-│   ├── instructions
-│   ├── config
-│   ├── index
-│   └── doctor
-│
+│   ├── rename
+│   ├── pin
+│   ├── unpin
+│   ├── stop
+│   ├── cancel
+│   ├── archive
+│   ├── delete
+│   ├── export
+│   └── import
 ├── trust
 │   ├── status
 │   ├── list
 │   ├── add
 │   └── remove
-│
-├── session
-│   ├── current
-│   ├── list
-│   ├── show
-│   ├── new
-│   ├── resume
-│   ├── rename
-│   ├── fork
-│   ├── stop
-│   ├── cancel
-│   ├── archive
-│   ├── export
-│   ├── import
-│   └── delete
-│
+├── index
+│   ├── status
+│   ├── build
+│   ├── update
+│   ├── rebuild
+│   ├── clear
+│   ├── search
+│   └── doctor
 ├── tasks
 │   ├── list
 │   ├── show
@@ -4821,119 +5010,27 @@ rinari
 │   ├── cancel
 │   ├── retry
 │   └── blockers
-│
-├── context
-│   ├── status
-│   ├── inspect
-│   ├── search
-│   ├── retrieve
-│   ├── pins
-│   ├── pin
-│   ├── unpin
-│   ├── compact
-│   └── export
-│
 ├── memory
 │   ├── list
 │   ├── search
 │   ├── show
 │   ├── add
 │   ├── edit
-│   ├── forget
-│   ├── clear
-│   ├── export
-│   ├── import
-│   └── doctor
-│
-├── artifacts
-│   ├── list
-│   ├── show
-│   ├── open
-│   ├── search
-│   ├── export
-│   ├── remove
-│   └── gc
-│
-├── checkpoint
-│   ├── create
-│   ├── list
-│   ├── show
-│   ├── restore
-│   └── remove
-│
-├── undo
-│
-├── permissions
-│   ├── show
-│   ├── explain
-│   ├── check
-│   ├── grants
-│   └── revoke
-│
-├── approvals
-│   ├── list
-│   ├── show
-│   ├── revoke
-│   ├── clear
-│   └── history
-│
-├── sandbox
-│   ├── status
-│   ├── profiles
-│   ├── show
-│   ├── test
-│   └── exec
-│
+│   └── forget
 ├── network
 │   ├── status
 │   ├── test
 │   ├── rules
 │   ├── allow
 │   ├── deny
+│   ├── remove
 │   └── history
-│
-├── secrets
-│   ├── list
-│   ├── add
-│   ├── remove
-│   ├── rotate
-│   ├── test
-│   └── scopes
-│
-├── tools
-│   ├── list
-│   ├── search
-│   ├── show
-│   ├── load
-│   ├── unload
-│   ├── test
-│   ├── doctor
-│   └── permissions
-│
-├── skills
-│   ├── list
-│   ├── search
-│   ├── show
-│   ├── activate
-│   ├── deactivate
-│   ├── install
-│   ├── remove
-│   ├── update
-│   ├── validate
-│   ├── test
+├── undo
 │   ├── create
-│   └── path
-│
-├── agents
 │   ├── list
-│   ├── available
-│   ├── show
-│   ├── run
-│   ├── stop
-│   ├── logs
-│   ├── create
-│   └── validate
-│
+│   ├── preview
+│   ├── restore
+│   └── remove
 ├── plugins
 │   ├── list
 │   ├── search
@@ -4945,7 +5042,6 @@ rinari
 │   ├── remove
 │   ├── permissions
 │   └── doctor
-│
 ├── mcp
 │   ├── list
 │   ├── add
@@ -4953,6 +5049,8 @@ rinari
 │   ├── enable
 │   ├── disable
 │   ├── show
+│   ├── login
+│   ├── logout
 │   ├── connect
 │   ├── disconnect
 │   ├── tools
@@ -4960,7 +5058,6 @@ rinari
 │   ├── prompts
 │   ├── test
 │   └── logs
-│
 ├── api
 │   ├── list
 │   ├── add
@@ -4971,7 +5068,6 @@ rinari
 │   ├── tools
 │   ├── refresh
 │   └── test
-│
 ├── hooks
 │   ├── list
 │   ├── show
@@ -4979,27 +5075,112 @@ rinari
 │   ├── disable
 │   ├── test
 │   └── doctor
-│
-├── trace
-│
-├── logs
-│   ├── tail
+├── skills
+│   ├── list
+│   ├── search
 │   ├── show
+│   ├── activate
+│   ├── deactivate
+│   ├── install
+│   ├── update
+│   ├── import
+│   ├── enable
+│   ├── disable
+│   ├── remove
+│   ├── pending
+│   ├── approve
+│   ├── reject
+│   ├── revert
+│   ├── validate
+│   ├── test
+│   ├── create
+│   └── path
+├── schedule
+│   ├── list
+│   ├── add
+│   ├── enable
+│   ├── disable
+│   ├── remove
+│   └── runs
+├── agents
+│   ├── list
+│   ├── available
+│   ├── show
+│   ├── validate
+│   ├── create
+│   ├── run
+│   ├── stop
+│   └── logs
+├── profiles
+│   ├── list
+│   ├── show
+│   ├── create
+│   ├── clone
+│   ├── edit
+│   ├── use
+│   └── remove
+├── bundles
+│   ├── list
+│   ├── activate
+│   ├── create
+│   ├── move-project
+│   └── move-session
+├── project
+│   ├── current
+│   ├── root
+│   ├── info
+│   ├── list
+│   ├── add
+│   ├── permission
+│   ├── remove
+│   ├── instructions
+│   └── doctor
+├── checkpoint
+│   ├── create
+│   ├── list
+│   ├── show
+│   ├── restore
+│   └── remove
+├── permissions
+│   ├── show
+│   ├── explain
+│   ├── check
+│   ├── grants
+│   └── revoke
+├── approvals
+│   ├── list
+│   ├── show
+│   ├── revoke
+│   ├── clear
+│   └── history
+├── sandbox
+│   ├── status
+│   ├── profiles
+│   ├── show
+│   ├── test
+│   └── exec
+├── secrets
+│   ├── list
+│   ├── add
+│   ├── remove
+│   ├── rotate
+│   ├── scopes
+│   ├── test
+│   └── cleanup
+├── tools
+│   ├── list
+│   ├── search
+│   ├── show
+│   ├── permissions
+│   └── doctor
+├── logs
+│   ├── show
+│   ├── tail
 │   ├── search
 │   ├── export
 │   └── clear
-│
-├── eval
-│   ├── list
-│   ├── run
-│   ├── show
-│   ├── compare
-│   ├── report
-│   ├── create
-│   ├── validate
-│   └── history
-│
 ├── metrics
+│   ├── all
 │   ├── sessions
 │   ├── models
 │   ├── tools
@@ -5008,37 +5189,37 @@ rinari
 │   ├── cost
 │   ├── latency
 │   └── success
-│
 ├── cache
 │   ├── status
 │   ├── stats
-│   ├── clear
-│   └── prune
-│
-├── index
-│   ├── status
 │   ├── build
 │   ├── update
 │   ├── rebuild
-│   ├── clear
-│   ├── search
-│   └── doctor
-│
-├── export
-├── import
-├── update
+│   └── clear
+├── version
+├── status
+├── doctor
+├── setup
+├── init
 ├── completion
-│
-└── dev
-    ├── prompt
-    ├── system-stack
-    ├── tool-call
-    ├── policy
-    ├── events
-    ├── db
-    ├── migrate
-    ├── fixtures
-    └── benchmark
+├── help
+├── export
+│   ├── session
+│   ├── config
+│   ├── skills
+│   └── profile
+├── import
+│   ├── session
+│   └── config
+└── eval
+    ├── list
+    ├── show
+    ├── run
+    ├── report
+    ├── compare
+    ├── history
+    ├── create
+    └── validate
 ```
 
 ---
@@ -5123,9 +5304,6 @@ SAVE
 
 SELECT
   use
-
-TEMPORARY OVERRIDE
-  --provider / --model / --profile / --mode
 
 CONNECT
   login / connect
@@ -5279,6 +5457,9 @@ card per turn (`checklist:{turn_id}`). The engine keeps it true:
   stays as it is (0.4.6: no longer made active again) until the model updates
   it with `checklist.update`, which makes it that turn's list, so a turn about
   something else neither takes it nor closes it;
+- a turn a scheduled task started keeps an open list as it was: it may mark the
+  steps it did, and a list of its own lasts only while it runs
+  (`schedule_continuity_v1`);
 - compaction keeps the items in the compact state's task lists.
 
 `session.checklist.get {session_id}` → `{checklist|null}` (null once cleared).
@@ -5320,7 +5501,12 @@ keeps its status and reason (0.4.6), so that list ends `open`.
 went out (0.4.6). With no place to show one (a subagent, a terminal session)
 or a card that failed, the result has `presented: 0`, `not_shown` and a `note`
 that tells the model to name the files in its answer, and nothing counts as
-shown, so the turn's end can still show a made image.
+shown, so the turn's end can still show a made image. One item that cannot be
+shown does not keep the others from the owner: the rest go out, `presented`
+counts only those, and `failed` names each one left out with its `code` and
+`reason` (the call fails only when none can be shown, with the same list in its
+error's `details`). A file counts as already shown by its content, and one over
+64 MiB by its size and date, so a new version under the same name is shown.
 
 A plain answer that the checklist note makes go on is kept: the next text is
 added under it and the final event names the earlier text in `absorbed`
@@ -5595,10 +5781,12 @@ standing order of the owner's asks for it. Without an order she never acts.
     is the same event however the run ended, so the item carries it as
     `outcome` (`completed | failed | blocked | cancelled | skipped`), and its
     `detail` is why it ended so before what its answer says;
-  - `channel`: `channel.requested`;
+  - `channel`: nothing for now. `channel.requested` is the Engine asking an app
+    to run a tool, not a message that came in: it is kept as `system`, logged,
+    with the tool in `detail`;
   - `repo`: `repo.pr.created`, `repo.pr.failed`, `repo.status.updated`;
   - `agency`: `agency.chain.stopped`;
-  - `system`: `mcp.status.changed` (only `error` or `reauth_required`),
+  - `system`: `channel.requested`, `mcp.status.changed` (only `error` or `reauth_required`),
     `model.failed`, `model.fallback`, `provider.usage.updated`;
   - `proposals`: `memory.candidate.created`, `skill.proposed`,
     `followup.suggested`.
@@ -5609,10 +5797,17 @@ standing order of the owner's asks for it. Without an order she never acts.
   - her own conversation's;
   - those of a chat she watches with `chat.watch`, whose report wakes her
     already;
+  - for the chat categories, those of an Agency agent's direct chat, unless an
+    active order's categories and words take them;
   - for the chat categories, those of a conversation that reports elsewhere
     (a child, an errand, a scheduled run, an Agency post), and those of a turn
     her own message started (`chat.open`, `chat.send`): her work never wakes
     her.
+
+  An item that says a chat waits (`chat_waiting`) is marked seen by itself once
+  that chat no longer does (answered anywhere, expired, its turn over or the chat
+  deleted), with `presence.autonomy.changed`; one already answered when she would
+  be told is not told.
 
   A run of a rule or a watched folder with nothing to do that time (`skipped`,
   `quiet`) is left out too.
@@ -5621,7 +5816,7 @@ standing order of the owner's asks for it. Without an order she never acts.
   minute is one row (`repeats`), and runs that ended differently are not the
   same. Rows live 30 days.
 - **Attention without an order.** These interrupt the owner (`now`):
-  `repo.pr.failed`, `schedule.run.needs_you` and `channel.requested`. A
+  `repo.pr.failed` and `schedule.run.needs_you`. A
   failed turn, a chat waiting, an Agency chain that stopped, a connector down
   and a failed model are kept for later (`later`). The rest is only logged
   (`log`). During `quiet_hours`, `now` becomes `later`. A `now` goes out as
@@ -5632,13 +5827,19 @@ standing order of the owner's asks for it. Without an order she never acts.
   event, title and detail hold all the words (case and accents aside). When
   the owner set an auxiliary model, it confirms with YES/NO that the events
   meet the order's text: it reads what each category means and judges only
-  how the order narrows it. When there is none, or it fails, the categories
-  and words decide.
+  how the order narrows it. Only a clear YES counts: with an answer that is
+  empty, cut or anything else the event is kept for the owner, as with a NO.
+  When there is no auxiliary model, or it fails, the categories and words
+  decide.
 - **Waking.** Events that meet an active order start a turn in her
   conversation, all at once (up to 20), with `origin {kind: automation,
   source: autonomy, action_id, order_id, trigger: order, events: [inbox
   ids]}` and `autonomy.note` loaded. The message tells her that her autonomy
   is on, because a pause she remembers may have been lifted from the app.
+  - An event that meets several orders goes to each of them once, a turn for
+    each. An order paused or removed before its turn is skipped. The item is
+    one: `matched` until the last of them, and its `order_id` and `action_id`
+    are those of the last one that took it.
   - If she is busy they wait (`matched`): she never cuts into another turn.
   - At most 10 wakes an hour.
   - Paused, with the mode off or with the day's cap reached, they are kept
@@ -5681,7 +5882,9 @@ standing order of the owner's asks for it. Without an order she never acts.
   - No caps by default.
 - **Pulse.** `pulse_minutes` (0, 15, 30, 60, 120, 240; 0 by default) wakes
   her every so often with what was kept for the owner (`now` or `later`)
-  since the last pulse, and only if there is something (`trigger: pulse`).
+  while it is on and she has not seen yet, oldest first, and only if there is
+  something (`trigger: pulse`). Up to 20 at a time: the message tells her how
+  many are left, and those come in the next one, also after a restart.
 
 Methods:
 
@@ -6252,7 +6455,8 @@ another PC. Conversations live in one; devices and chats are only windows.
   own. A turn that stopped on its own ends `unfinished`, or `paused` on an
   approval nobody answered, with `why`; `stopped` is one somebody stopped.
   `query` finds a word across the last 31 days. It is built from the
-  recorded turns, with no model call. A past day is kept in `presence_diary`
+  recorded turns of the owner's chats (Rinari Agency's are not told), with no
+  model call. A past day is kept in `presence_diary`
   once read, and Presencia's first turn of a day keeps yesterday, so the entry
   outlives the chats it names.
 - **Keeping windows in sync**: stored live events carry their `seq` in the
@@ -6334,7 +6538,10 @@ another PC. Conversations live in one; devices and chats are only windows.
   `{state: "queued", turn_id, position}`, starts next with that turn id and its
   channel, and `operation.cancel` or `session.queue.clear` drop it with
   `turn.cancelled {turn_id, operation_id, queued: true}`. It is for a
-  conversation several chats share, such as Presencia's. `channel.resolve` may answer
+  conversation several chats share, such as Presencia's. `session.turn.cancel`
+  takes the `turn_id` it means (optional): when that one is over it answers
+  `NO_ACTIVE_TURN` and stops nothing, instead of the next one of the queue.
+  `channel.resolve` may answer
   `{accepted: true, delivery_id}` for a long send; the host then calls
   `channel.delivery.report {delivery_id, status: delivered | failed, reason?}`,
   and a failure leaves `channel.delivery.failed` in the conversation

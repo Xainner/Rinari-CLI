@@ -15,7 +15,7 @@ from rinari.application.context import AppContext, build_app_context
 from rinari.application.services import ServiceContainer, build_services
 from rinari.cli.output import emit_json, failure_envelope
 from rinari.net import shared_client
-from rinari.shared.errors import RinariError
+from rinari.shared.errors import NotFoundError, RinariError
 from rinari.shared.paths import HomeLayout
 
 
@@ -89,6 +89,36 @@ def services(ctx: typer.Context) -> Iterator[ServiceContainer]:
             yield build_services(c, http_client=client, user_home=Path.home())
         finally:
             client.close()
+
+
+def project_folder(s: ServiceContainer, named: str | Path | None = None) -> Path:
+    """The root of the project that folder, or the current one, is in; a folder of no
+    project is its own. What is kept under any other path (a folder inside the project,
+    a `.`) is found by nobody who works in it."""
+    return s.projects.folders.root_of(named or Path.cwd())
+
+
+def working_project(s: ServiceContainer) -> Path | None:
+    """`project_folder` of the current folder, or None when it is of no project: then
+    nothing that belongs to a project (skills, hooks, servers) applies here."""
+    from rinari.projects.detector import detect_project
+
+    folder = project_folder(s)
+    if s.projects.folders.owner_of(folder) is not None:
+        return folder
+    return folder if detect_project(Path.cwd(), Path.home()).project_root else None
+
+
+def known_project(s: ServiceContainer, named: str | Path | None = None) -> str:
+    """The id of the project that folder, or the current one, is in."""
+    folder = project_folder(s, named)
+    project_id = s.projects.folders.owner_of(folder)
+    if project_id is None:
+        raise NotFoundError(
+            f"No registered project at {folder}",
+            hint="Register it first with `rinari project add <path>`.",
+        )
+    return project_id
 
 
 def fail(ctx: typer.Context | None, command: str, err: RinariError) -> NoReturn:

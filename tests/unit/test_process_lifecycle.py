@@ -3,6 +3,7 @@ notices, the durable ledger and, on Windows, Job Objects."""
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import time
@@ -76,6 +77,91 @@ def test_ready_when_a_line_and_the_same_command_is_reused(tmp_path, registry) ->
     assert again.data["handle"] == started.data["handle"]
     listed = process_list({}, ctx).data["processes"]
     assert len(listed) == 1 and listed[0]["name"] == "dev" and listed[0]["ready"] is True
+
+
+PORT_SERVER = (
+    "import os, time\nprint('port', os.environ.get('PORT', 'none'), flush=True)\ntime.sleep(60)\n"
+)
+
+
+def test_the_same_command_with_other_variables_is_another_process(tmp_path, registry) -> None:
+    """`PORT=4000` was answered with the one that served 3000, «already running»."""
+    ctx = _ctx(tmp_path, registry)
+    command = _script(tmp_path, "server.py", PORT_SERVER)
+    ready_when = {"line": "port", "timeout_s": 20}
+
+    def start(**variables):
+        call = {"command": command, "ready_when": ready_when}
+        return process_start({**call, "env": variables} if variables else call, ctx).data
+
+    first, second, bare = start(PORT="3000"), start(PORT="4000"), start()
+    assert [row["last_lines"] for row in (first, second, bare)] == [
+        ["port 3000"],
+        ["port 4000"],
+        ["port none"],
+    ]
+    assert not any(row.get("reused") for row in (first, second, bare))
+    # Asked for again, each is the one it was, a number or a text being the same.
+    for row, again in ((first, start(PORT=3000)), (second, start(PORT="4000")), (bare, start())):
+        assert again["reused"] is True and again["handle"] == row["handle"]
+
+
+def test_a_variable_that_changes_nothing_is_not_another_process(
+    tmp_path, registry, monkeypatch
+) -> None:
+    from rinari.tools.native import process
+
+    ctx = _ctx(tmp_path, registry)
+    command = _script(tmp_path, "server.py", SERVER)
+    # What the Engine adds by itself to a command that only reads.
+    monkeypatch.setattr(process, "_only_reads", lambda _input: True)
+    started = process_start({"command": command}, ctx).data["handle"]
+    monkeypatch.setattr(process, "_only_reads", lambda _input: False)
+    # One it has already, with the case that Windows does not tell apart.
+    path = "Path" if sys.platform == "win32" else "PATH"
+    for env in ({}, {path: os.environ["PATH"]}):
+        again = process_start({"command": command, "env": env}, ctx)
+        assert again.data["reused"] is True and again.data["handle"] == started
+
+
+def test_a_command_moved_to_the_background_keeps_its_variables(
+    tmp_path, registry, monkeypatch
+) -> None:
+    from rinari.tools.native import shell
+
+    monkeypatch.setattr(shell, "SHORT_EXPLICIT_TIMEOUT_S", 0.5)
+    ctx = _shell_ctx(tmp_path, registry, "call_env")
+    command = _script(tmp_path, "server.py", PORT_SERVER)
+    call = {"command": command, "env": {"PORT": "3000"}}
+    moved = shell.shell_exec({**call, "timeout_s": 1}, ctx).data["handle"]
+    assert process_start(call, ctx).data["handle"] == moved
+    assert process_start({"command": command, "env": {"PORT": "4000"}}, ctx).data["handle"] != moved
+
+
+def test_a_port_served_with_other_variables_is_said_and_not_reused(tmp_path, registry) -> None:
+    import socket
+
+    with socket.create_server(("127.0.0.1", 0)) as free:
+        port = free.getsockname()[1]
+    ctx = _ctx(tmp_path, registry)
+    listen = (
+        "import socket, time\n"
+        f"server = socket.create_server(('127.0.0.1', {port}))\n"
+        "time.sleep(60)\n"
+    )
+    ready_when = {"port": port, "timeout_s": 20}
+    call = {"command": _script(tmp_path, "server.py", listen), "ready_when": ready_when}
+    started = process_start({**call, "name": "dev", "env": {"API_KEY": "first-key"}}, ctx)
+    assert started.data["ready"] is True, started
+    # It cannot be started there, and the one there is not what was asked for.
+    refused = process_start({**call, "env": {"API_KEY": "second-key", "DEBUG": "1"}}, ctx)
+    assert not refused.ok and refused.error.code.value == "CONFLICT"
+    message = refused.error.message
+    assert f"{started.data['handle']} dev" in message and "(API_KEY, DEBUG)" in message
+    # The names are enough: a value may be a secret.
+    assert "first-key" not in message and "second-key" not in message
+    # Nothing asked for: the one that serves the port, as before.
+    assert process_start(call, ctx).data["reused"] is True
 
 
 def test_at_most_eight_live_processes(tmp_path, registry) -> None:

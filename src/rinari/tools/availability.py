@@ -6,6 +6,8 @@ import functools
 import os
 import shutil
 
+from rinari.shared.programs import own_program
+
 HOSTS = {
     "browser": "browser",
     "memory": "memory",
@@ -49,7 +51,7 @@ def availability(name: str, ctx=None) -> dict:
             "requires": ["POSIX"],
         }
     binary = {"git": "git", "ssh": "ssh"}.get(family)
-    if binary and not shutil.which(binary):
+    if binary and not shutil.which(own_program(binary)):
         return {
             "available": False,
             "reason": f"Install {binary} and add it to PATH.",
@@ -67,6 +69,28 @@ def availability(name: str, ctx=None) -> dict:
         "reason": "Permissions and resource availability are checked at execution.",
         "requires": [host] if host else [],
     }
+
+
+class Availability:
+    """`availability` of the registered tools in one conversation. A
+    connector's is what its call would meet now (`mcp.reach`), read once."""
+
+    def __init__(self, ctx=None) -> None:
+        self._ctx = ctx
+        self._reach = None
+
+    def of(self, tool) -> dict:
+        return self.met(tool) or availability(tool.name, self._ctx)
+
+    def met(self, tool) -> dict | None:
+        """What a call to a connector's tool meets before it runs, or None."""
+        if (tool.manifest or {}).get("source") != "mcp":
+            return None
+        if self._reach is None:
+            from rinari.mcp.reach import Reach
+
+            self._reach = Reach(self._ctx)
+        return self._reach.of(tool)
 
 
 # Tools only some conversations get, by what brings them (2026-12 review, A6).
@@ -141,12 +165,20 @@ def absent_reason(name: str, ctx=None, registry=None) -> str | None:
     """Why a tool Rinari has is not in this conversation, or None for a name it has not.
 
     A sub-agent's registry says what it was not given (`registry.withheld`);
-    a tool only some conversations get says which; a built-in tool this
-    conversation lacks (a remote destination, a channel) says only that.
+    a tool only some conversations get says which; a connector that is off or
+    not connected says what brings it back, and one whose tools changed says
+    so of a tool this conversation read; a built-in tool this conversation
+    lacks (a remote destination, a channel) says only that.
     """
     withheld = getattr(registry, "withheld", None) or {}
     if name in withheld:
         return withheld[name]
+    if name.startswith("mcp."):
+        from rinari.mcp.reach import absent_server
+        from rinari.mcp.versions import no_longer_there
+
+        absent = absent_server(name, registry)
+        return absent[1] if absent is not None else no_longer_there(name, ctx)
     pack = _scoped().get(name)
     if pack is not None:
         return SCOPED_REASONS[pack]

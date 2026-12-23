@@ -126,10 +126,9 @@ def test_llama_cpp_reports_its_window_inside_meta() -> None:
 
 
 def test_shell_choice_wraps_the_command_only_at_launch(monkeypatch) -> None:
-    import shutil
-
     monkeypatch.setattr(
-        shutil, "which", lambda name, *a, **k: f"/bin/{name}" if name != "pwsh" else None
+        "rinari.tools.native.shell.find_program",
+        lambda name: f"/bin/{name}" if name != "pwsh" else None,
     )
     assert shell_argv("ls | head -3", None) == "ls | head -3"
     assert shell_argv("ls | head -3", "default") == "ls | head -3"
@@ -149,11 +148,9 @@ def test_shell_choice_wraps_the_command_only_at_launch(monkeypatch) -> None:
 
 
 def test_shell_exec_reports_a_missing_shell_without_running(monkeypatch, tmp_path) -> None:
-    import shutil
-
     from rinari.tools.native.shell import shell_exec
 
-    monkeypatch.setattr(shutil, "which", lambda *a, **k: None)
+    monkeypatch.setattr("rinari.tools.native.shell.find_program", lambda name: None)
     result = shell_exec({"command": "Get-Date", "shell": "powershell"}, object())
     assert not result.ok and "PowerShell is not installed" in result.error.message
 
@@ -208,9 +205,9 @@ def test_the_prompt_knows_today_where_it_runs_and_which_model_answers() -> None:
     assert "model" not in _runtime_facts(services, record)
     assert "continued_here" not in facts
     # A conversation that came from another environment says so (Presence, 8-dic).
-    record.continued_from = {"environment": {"name": "saturno"}, "at": "2026-12-08T22:41:50.000Z"}
+    record.continued_from = {"environment": {"name": "titan"}, "at": "2026-12-08T22:41:50.000Z"}
     moved = _runtime_facts(services, record)["continued_here"]
-    assert moved.startswith("this conversation continued here from saturno at 2026-12-08 22:41")
+    assert moved.startswith("this conversation continued here from titan at 2026-12-08 22:41")
 
 
 def test_anthropic_marks_tools_system_and_newest_message_for_caching() -> None:

@@ -63,8 +63,16 @@ def schedule_tools(host: ScheduleToolHost):
         named = [task for task in tasks if (task.get("name") or "").lower() == ref.strip().lower()]
         if len(named) == 1:
             return named[0], None
+        if all(mine(task) for task in named):
+            # Two projects may each have one named the same: the one meant here is
+            # this conversation's, or else its project's.
+            session_id = getattr(ctx, "session_id", "") or ""
+            for place in ((session_id, None), (None, host.project_id or None)):
+                here = [task for task in named if _place(task) == place]
+                if len(here) == 1:
+                    return here[0], None
         if named:
-            ids = ", ".join(task["id"] for task in named)
+            ids = ", ".join(f"{t['id']} in {project_of(t) or 'no project'}" for t in named)
             return None, f"Several tasks are named {ref}: use one id ({ids})."
         return None, f"No task of yours named {ref} (see schedule.list)."
 
@@ -72,16 +80,23 @@ def schedule_tools(host: ScheduleToolHost):
         if getattr(host.service, "on_changed", None) is not None:
             host.service.on_changed(task_id, change)
 
+    def project_of(task: dict[str, Any]) -> str | None:
+        # Two tasks may share a name in different projects: this tells which is which.
+        return host.service.project_name(task.get("project_id"))
+
     def view(task: dict[str, Any]) -> dict[str, Any]:
         return {
             "id": task["id"],
             "name": task["name"],
+            "project": project_of(task),
             "kind": task.get("kind"),
             "when": task.get("description"),
             "enabled": bool(task.get("enabled")),
+            **({} if task.get("enabled") else {"off_reason": task.get("off_reason")}),
             "next_run_local": _local(task.get("next_run_at")) if task.get("enabled") else None,
             "here": task.get("target") == "this_conversation",
             "notify": task.get("notify") or "all",
+            **({"use_last_result": True} if task.get("use_last_result") else {}),
             "prompt": (task.get("prompt") or "")[:300],
             **({"mine": False} if host.agent_id and task.get("agent_id") != host.agent_id else {}),
         }
@@ -100,7 +115,8 @@ def schedule_tools(host: ScheduleToolHost):
         task, problem = find(args.pop("task", None), ctx)
         if task is None:
             return fail(ToolErrorCode.NOT_FOUND, problem or "not found")
-        patch = {key: args[key] for key in ("name", "schedule", "prompt", "notify") if key in args}
+        changes = ("name", "schedule", "prompt", "notify", "use_last_result")
+        patch = {key: args[key] for key in changes if key in args}
         if "enabled" in args:
             if not isinstance(args["enabled"], bool):
                 return fail(ToolErrorCode.INVALID_ARGUMENT, "enabled must be true or false")
@@ -200,17 +216,23 @@ def schedule_tools(host: ScheduleToolHost):
                 origin="schedule",
             )
         # The same name again, in the same place, is the same task changed
-        # (owner, 22-oct: «cada minuto» left the 30-second one running too).
+        # (owner, 22-oct: «cada minuto» left the 30-second one running too). In
+        # another project it is another task.
         same = [
             task
             for task in host.service.list()
             if mine(task)
             and (task.get("name") or "").lower() == str(args.get("name") or "").strip().lower()
-            and task.get("session_id") == args.get("session_id")
+            and _place(task) == _place(args)
         ]
         if len(same) == 1 and not command:
+            # Asked for again it is on: a one-time task switches off as it fires. One a
+            # stop of the owner paused stays off until the owner resumes it.
+            stopped = bool(same[0].get("paused_by"))
             try:
-                saved = host.service.update(same[0]["id"], args)
+                saved = host.service.update(
+                    same[0]["id"], args if stopped else {**args, "enabled": True}
+                )
             except ScheduledTaskError as exc:
                 return fail(ToolErrorCode.INVALID_ARGUMENT, str(exc))
             changed(saved["id"], "updated")
@@ -220,9 +242,16 @@ def schedule_tools(host: ScheduleToolHost):
                     "status": "updated",
                     "task_id": saved["id"],
                     "description": saved.get("description") or "",
-                    "next_run_at": saved.get("next_run_at"),
-                    "next_run_local": _local(saved.get("next_run_at")),
-                    "note": "A task of yours had this name here: it was changed, not duplicated.",
+                    "enabled": saved["enabled"],
+                    "next_run_at": None if stopped else saved.get("next_run_at"),
+                    "next_run_local": None if stopped else _local(saved.get("next_run_at")),
+                    "note": "A task of yours had this name here: it was changed, not duplicated."
+                    + (
+                        " It stays off: the owner paused it with a stop and only the owner "
+                        "resumes it."
+                        if stopped
+                        else ""
+                    ),
                 },
                 origin="schedule",
             )
@@ -282,7 +311,8 @@ def schedule_tools(host: ScheduleToolHost):
                 "time: 'HH:MM'} | {kind: cron, expr: 'minute hour day month weekday'}. For kind "
                 "'agent' each run starts in a fresh session, so the prompt must stand alone, "
                 "unless in_this_conversation is true: then it runs in this conversation as a "
-                "new message, with its history. In a Rinari "
+                "new message, with its history. use_last_result gives each run, as data, what "
+                "the last one made (to compare, or to go on where it left). In a Rinari "
                 "Agency agent's conversation this creates one of its permanent rules, and "
                 "kind 'tool' calls one of its connectors with "
                 "fixed arguments and no model: tool = {server, tool, arguments, on_result: "
@@ -324,6 +354,7 @@ def schedule_tools(host: ScheduleToolHost):
                     "skills": {"type": "array", "items": {"type": "string"}},
                     "in_this_project": {"type": "boolean"},
                     "in_this_conversation": {"type": "boolean"},
+                    "use_last_result": {"type": "boolean"},
                     "deliver_to": {
                         "type": "object",
                         "properties": {
@@ -364,8 +395,8 @@ def schedule_tools(host: ScheduleToolHost):
             name="schedule.update",
             description=(
                 "Change one of your scheduled tasks (task: its id or name): its schedule (same "
-                "shapes as schedule.propose), prompt or name, or switch it off (enabled: false) "
-                "and back on. It keeps its id and history."
+                "shapes as schedule.propose), prompt, name or use_last_result, or switch it off "
+                "(enabled: false) and back on. It keeps its id and history."
             ),
             input_schema={
                 "type": "object",
@@ -375,6 +406,7 @@ def schedule_tools(host: ScheduleToolHost):
                     "schedule": {"type": "object"},
                     "prompt": {"type": "string", "maxLength": 8000},
                     "enabled": {"type": "boolean"},
+                    "use_last_result": {"type": "boolean"},
                     "notify": {"type": "string", "enum": ["all", "problems", "none"]},
                 },
                 "required": ["task"],
@@ -405,6 +437,13 @@ def schedule_tools(host: ScheduleToolHost):
             handler=cancel,
         ),
     ]
+
+
+def _place(task: dict[str, Any]) -> tuple[str | None, str | None]:
+    """Where a task's name means that one task: the conversation it runs in, or its
+    project (or no project) when each run has a conversation of its own."""
+    session_id = task.get("session_id") or None
+    return session_id, None if session_id else task.get("project_id") or None
 
 
 def _already_here(service: Any, task: dict[str, Any]) -> dict[str, Any]:

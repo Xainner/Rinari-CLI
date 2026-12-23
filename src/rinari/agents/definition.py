@@ -61,31 +61,31 @@ class AgentDefinition:
         return False
 
 
+# What each one is asked, never what it can do: they inherit the session's
+# permissions and tools, by design, and nothing here narrows that. So their words
+# ask ("do not change it") and promise no limit ("read-only"), which the owner and
+# the model take for one that the system enforces.
 BUILTIN_AGENTS: dict[str, AgentDefinition] = {
     "explore": AgentDefinition(
         name="explore",
-        description="Read-only repository exploration: find file, symbol, and convention answers.",
+        description="Repository exploration: find file, symbol, and convention answers.",
         objective=(
-            "Answer the scoped question using read-only repository tools. "
-            "Return findings with file:line references; do not modify anything."
+            "Answer the scoped question by reading the repository. "
+            "Return findings with file:line references. Look, do not change anything."
         ),
     ),
     "reviewer": AgentDefinition(
         name="reviewer",
-        description="Read-only code review of a defined diff range; severity-ranked findings.",
+        description="Code review of a defined diff range; severity-ranked findings.",
         objective=(
             "Review the scoped change for defects, security issues, and contract "
             "violations. Return severity-ranked findings with file:line evidence. "
-            "Read-only: never modify code."
+            "Say what should change, do not change it."
         ),
     ),
-    # The debugger is NOT on the harness 112 read-only list: reproducing a defect
-    # requires running commands, so it maps to the workspace profile. Its
-    # isolation comes from the allowlist (no structured fs.write/fs.patch and no
-    # worktree by default), not from prompt text.
     "debugger": AgentDefinition(
         name="debugger",
-        description="Reproduce and root-cause a defect; may run commands but not edit code.",
+        description="Reproduce and root-cause a defect; asked to run commands, not to edit code.",
         objective=(
             "Reproduce the described failure, isolate the boundary, and confirm the "
             "root cause with a minimal experiment. Report mechanism + repro. "
@@ -95,7 +95,7 @@ BUILTIN_AGENTS: dict[str, AgentDefinition] = {
     "researcher": AgentDefinition(
         name="researcher",
         description=(
-            "External/local technical research with cited evidence (no local writes by default)."
+            "External/local technical research with cited evidence; asked not to write files."
         ),
         objective=(
             "Answer the research question with cited evidence (web + local docs). "
@@ -104,7 +104,9 @@ BUILTIN_AGENTS: dict[str, AgentDefinition] = {
     ),
     "implementer": AgentDefinition(
         name="implementer",
-        description="Scoped writer: implements one bounded task inside its isolated worktree.",
+        description=(
+            "Scoped writer: implements one bounded task, in its own worktree when asked for one."
+        ),
         objective=(
             "Implement the bounded objective following existing conventions, add "
             "tests, and leave the workspace with a verified, self-contained change. "
@@ -119,7 +121,8 @@ BUILTIN_AGENTS: dict[str, AgentDefinition] = {
         objective=(
             "Independently verify the claimed result: re-run the named validations, "
             "inspect the final diff, and decide DONE / IMPLEMENTED_UNVERIFIED / "
-            "PARTIAL / BLOCKED / FAILED with the evidence table. Read-only."
+            "PARTIAL / BLOCKED / FAILED with the evidence table. Check the work, "
+            "do not change it: what is wrong goes in your report."
         ),
     ),
 }

@@ -19,6 +19,7 @@ from rinari.application.credentials import (
     CredentialStore,
     validate_env_name,
 )
+from rinari.application.model_selection import first_choice
 from rinari.providers.adapters.base import ProviderHealth
 from rinari.providers.registry import adapter_for, validate_provider_type
 from rinari.shared.clock import now_iso
@@ -519,7 +520,7 @@ class ProviderService:
             if was_active:
                 now = self._now()
                 if target is not None:
-                    fallback = self._default_model_for(target)
+                    fallback = self.default_model(target)
                     self._ctx.config_repo.set(
                         ConfigValue(key=KEY_ACTIVE_PROVIDER, value=target.id, updated_at=now)
                     )
@@ -644,6 +645,7 @@ class ProviderService:
         secret_env: str | None,
         now: str,
         auth_method: str = "api-key",
+        renewed: bool = False,
     ) -> ProviderRecord:
         existing = self._ctx.provider_repo.get_credential(record.id)
         previous_ref = existing.secret_ref if existing is not None else None
@@ -662,11 +664,13 @@ class ProviderService:
                             secret_ref=secret_ref,
                             method=auth_method,
                             updated_at=now,
-                        )
+                        ),
+                        same_account=renewed,
                     )
                     record.auth_method = auth_method
-                    record.status_connected = None
-                    record.status_checked_at = None
+                    if not renewed:
+                        record.status_connected = None
+                        record.status_checked_at = None
                     record.updated_at = now
                     if staged_ref is not None:
                         self._ctx.provider_repo.remove_pending_credential_cleanup(staged_ref)
@@ -736,7 +740,7 @@ class ProviderService:
     def use(self, ref: str) -> ProviderSelection:
         record = self.get(ref)
         self.ensure_enabled(record)
-        model = self._default_model_for(record)
+        model = self.default_model(record)
         now = self._now()
         with self._ctx.db.transaction():
             self._ctx.config_repo.set(
@@ -759,13 +763,11 @@ class ProviderService:
             return None
         model_id = self._ctx.config_repo.get(KEY_ACTIVE_MODEL)
         model = self._ctx.model_repo.get(model_id) if model_id else None
-        if model is not None and model.provider_id != provider.id:
-            model = None
-        if model is None:
+        if model is None or model.provider_id != provider.id:
             # Resolution order (commands.md #20): explicit active model, then the
             # provider's own default / last-used model. `models add` sets the
             # provider default, so a fresh provider+model pair is immediately usable.
-            model = self._default_model_for(provider)
+            model = self.default_model(provider)
         return ProviderSelection(provider=provider, model=model)
 
     # -- adapter-backed operations ---------------------------------------
@@ -776,16 +778,19 @@ class ProviderService:
         model = self._ctx.model_repo.get(model_id)
         return model.alias if model is not None else None
 
-    def _default_model_for(self, record: ProviderRecord):
-        models = self._ctx.model_repo.list(record.id)
-        if not models:
+    def default_model(self, record: ProviderRecord):
+        """The model new work on this provider starts with, or None.
+
+        The one written stays, also when its provider stopped listing it: the
+        owner's choice is shown with its state and never swapped. One is picked
+        here only when nothing is written."""
+        if not record.enabled:
             return None
         for model_id in (record.default_model_id, record.last_used_model_id):
-            if model_id:
-                candidate = self._ctx.model_repo.get(model_id)
-                if candidate is not None and candidate.provider_id == record.id:
-                    return candidate
-        return models[0]
+            candidate = self._ctx.model_repo.get(model_id) if model_id else None
+            if candidate is not None and candidate.provider_id == record.id:
+                return candidate
+        return first_choice(self._ctx, record)
 
     def credential_ref(self, record: ProviderRecord) -> str | None:
         credential = self._ctx.provider_repo.get_credential(record.id)
@@ -821,7 +826,9 @@ class ProviderService:
             raise missing_key_error(record)
         return self.resolve_secret(record)
 
-    def set_oauth(self, ref, bundle):
+    def set_oauth(self, ref, bundle, *, renewed=False):
+        """Keep a sign-in. `renewed`: a new token of the one already in use, which
+        says nothing new about the account, its models or its connection."""
         import json
 
         record = self.get(ref)
@@ -829,10 +836,16 @@ class ProviderService:
             raise InvalidUsageError("Provider is not configured for subscription login.")
         with self._credential_lock():
             return self._set_auth_locked(
-                record, json.dumps(bundle), None, self._now(), auth_method="oauth"
+                record,
+                json.dumps(bundle),
+                None,
+                self._now(),
+                auth_method="oauth",
+                renewed=renewed,
             )
 
     def test(self, ref: str) -> ProviderHealth:
+        generation = self._ctx.catalog_repo.state(self.get(ref).id).generation
         record = self.get(ref)
         if self.missing_key(record):
             health = ProviderHealth(connected=False, detail=missing_key_error(record).message)
@@ -840,9 +853,16 @@ class ProviderService:
             adapter = adapter_for(record, self._client)
             health = adapter.health(self.resolve_secret(record), record.endpoint)
         with self._ctx.db.transaction():
-            record.status_connected = health.connected
-            record.status_checked_at = self._now()
-            self._ctx.provider_repo.update(record)
+            # Read again: writing back the one from before the question undid
+            # whatever the owner changed while the provider was answering.
+            current = self._ctx.provider_repo.get(record.id)
+            if (
+                current is not None
+                and self._ctx.catalog_repo.state(record.id).generation == generation
+            ):
+                current.status_connected = health.connected
+                current.status_checked_at = self._now()
+                self._ctx.provider_repo.update(current)
         return health
 
     def discover(self) -> list[DiscoveryCandidate]:

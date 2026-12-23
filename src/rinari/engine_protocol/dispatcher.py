@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import re
@@ -30,6 +31,8 @@ SLOW_REQUEST_S = 3.0
 #: GIL) is in another thread, and a listing of 35 ms took 4 s in the app with
 #: nothing to say why (23-oct).
 STACKS_AFTER_S = 2.0
+#: How often the watcher looks at the request in progress.
+LOOK_EVERY_S = 0.5
 
 
 def _stacks(skip: int) -> str:
@@ -56,31 +59,50 @@ def _stacks(skip: int) -> str:
 
 
 class _Watch:
-    """Logs the other threads' stacks when a request runs too long."""
+    """Logs the other threads' stacks when a request runs too long.
+
+    Its thread looks now and then while requests come, waits to be called when
+    none does, and ends with the Engine: a thread that wakes up for nothing
+    takes the GIL from the others each time."""
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
+        self._called = threading.Condition()
         self._current: tuple[str, float, int] | None = None
         self._thread: threading.Thread | None = None
+        self._resting = False
+        self._closed = False
 
     def begin(self, method: str) -> None:
-        with self._lock:
+        with self._called:
             self._current = (method, time.monotonic(), threading.get_ident())
-            if self._thread is None:
+            if self._resting:
+                self._resting = False
+                self._called.notify()
+            elif self._thread is None and not self._closed:
                 self._thread = threading.Thread(
                     target=self._run, name="rinari-slow-request-watch", daemon=True
                 )
                 self._thread.start()
 
     def end(self) -> None:
-        with self._lock:
+        with self._called:
             self._current = None
+
+    def close(self) -> None:
+        with self._called:
+            self._closed = True
+            self._called.notify()
 
     def _run(self) -> None:
         dumped: tuple[str, float, int] | None = None
         while True:
-            time.sleep(0.5)
-            with self._lock:
+            with self._called:
+                self._called.wait_for(lambda: self._closed, LOOK_EVERY_S)
+                if self._current is None and not self._closed:
+                    self._resting = True
+                    self._called.wait_for(lambda: self._closed or not self._resting)
+                if self._closed:
+                    return
                 current = self._current
             if current is None or current is dumped:
                 continue
@@ -110,9 +132,19 @@ class EngineDispatcher:
         self._handlers: dict[str, Handler] = {}
         self._seen_ids: set[Any] = set()
         self._watch = _Watch()
+        #: Called with the method when a request is over, whatever came of it.
+        self.after: Callable[[str], None] | None = None
+        #: Methods that may wait for a provider. With `send_later` set each runs
+        #: in its own thread and its answer goes out when it is done.
+        self.later: set[str] = set()
+        self.send_later: Callable[[str, dict[str, Any]], None] | None = None
 
     def register(self, method: str, handler: Handler) -> None:
         self._handlers[method] = handler
+
+    def close(self) -> None:
+        """Nobody asks for anything any more."""
+        self._watch.close()
 
     def handler(self, method: str) -> Handler | None:
         """A registered method, for another method that reuses it."""
@@ -155,8 +187,27 @@ class EngineDispatcher:
                 details={"method": method},
             )
         self._seen_ids.add(request_id)
+        if self.send_later is not None and method in self.later:
+            send = self.send_later
+            threading.Thread(
+                target=lambda: send(line, self._answer(request_id, method, handler, params)),
+                name=f"rinari-{method}",
+                daemon=True,
+            ).start()
+            return None
         started = time.monotonic()
         self._watch.begin(method)
+        try:
+            return self._answer(request_id, method, handler, params)
+        finally:
+            self._watch.end()
+            elapsed = time.monotonic() - started
+            if elapsed >= SLOW_REQUEST_S:
+                _log.warning("Slow request on the request thread: %s took %.1fs", method, elapsed)
+
+    def _answer(
+        self, request_id: str | int, method: str, handler: Handler, params: dict[str, Any]
+    ) -> dict[str, Any]:
         try:
             return success(request_id, handler(params))
         except EngineProtocolError as err:
@@ -169,7 +220,6 @@ class EngineDispatcher:
         except Exception as err:  # defensive: never break the stdio frame stream
             return failure(request_id, errors.ENGINE_ERROR, f"{type(err).__name__}: {err}")
         finally:
-            self._watch.end()
-            elapsed = time.monotonic() - started
-            if elapsed >= SLOW_REQUEST_S:
-                _log.warning("Slow request on the request thread: %s took %.1fs", method, elapsed)
+            if self.after is not None:
+                with contextlib.suppress(Exception):
+                    self.after(method)

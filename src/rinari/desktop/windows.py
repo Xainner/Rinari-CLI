@@ -17,7 +17,6 @@ import contextlib
 import ctypes
 import json
 import os
-import shutil
 import subprocess
 import threading
 import time
@@ -34,6 +33,7 @@ from rinari.desktop.backend import (
     WindowInfo,
     refuse_interpreter,
 )
+from rinari.shared.programs import find_program, own_program
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -188,7 +188,7 @@ def _start_apps() -> list[AppEntry]:
     )
     try:
         done = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+            [own_program("powershell"), "-NoProfile", "-NonInteractive", "-Command", script],
             capture_output=True,
             timeout=30,
             creationflags=CREATE_NO_WINDOW,
@@ -212,7 +212,7 @@ def _powershell(script: str, env: dict[str, str] | None = None, timeout: float =
     """Run a Windows PowerShell script with no window; its standard output, or raise."""
     encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
     done = subprocess.run(
-        ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+        [own_program("powershell"), "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
         capture_output=True,
         timeout=timeout,
         creationflags=CREATE_NO_WINDOW,
@@ -524,7 +524,7 @@ class WindowsDesktop(DesktopBackend):
             return False
         target = _app_paths(plain)
         if target is None and plain.lower().removesuffix(".exe") in SYSTEM_APPS:
-            found = shutil.which(plain.lower().removesuffix(".exe"))
+            found = find_program(plain.lower().removesuffix(".exe"))
             windir = os.environ.get("SYSTEMROOT", r"C:\Windows").lower()
             if found and found.lower().startswith(windir):
                 target = found

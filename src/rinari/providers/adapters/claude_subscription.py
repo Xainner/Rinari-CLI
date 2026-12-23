@@ -31,8 +31,10 @@ from rinari.models.types import (
 )
 from rinari.providers.adapters.anthropic import anthropic_input_total
 from rinari.providers.adapters.base import (
+    ESTIMATED,
     AuthStatus,
     DiscoveredModel,
+    ModelListing,
     ProviderAdapter,
     ProviderHealth,
 )
@@ -142,7 +144,7 @@ class ClaudeSubscriptionAdapter(ProviderAdapter):
 
     # -- models ------------------------------------------------------------
 
-    def list_models(self, secret: str | None, endpoint: str | None = None) -> list[DiscoveredModel]:
+    def listing(self, secret: str | None, endpoint: str | None = None) -> ModelListing:
         self.require_subscription()
         version = self._runtime.version()
         if not version.supported:
@@ -156,18 +158,26 @@ class ClaudeSubscriptionAdapter(ProviderAdapter):
         except ProviderError:
             live = []
         if live:
-            return [_discovered(model) for model in live]
+            return ModelListing(tuple(_discovered(model) for model in live))
         # Plan section 19, last resort: the aliases the CLI documents, with
         # availability unknown and no reasoning levels claimed -- metadata.py
         # supplies the product default for those.
-        return [
-            DiscoveredModel(
-                provider_model_id=alias,
-                availability="unknown",
-                capabilities={**_BASE_CAPABILITIES, "label": label, "source": "claude-cli-aliases"},
-            )
-            for alias, label in PINNED_ALIASES
-        ]
+        return ModelListing(
+            tuple(
+                DiscoveredModel(
+                    provider_model_id=alias,
+                    availability="unknown",
+                    capabilities={
+                        **_BASE_CAPABILITIES,
+                        "label": label,
+                        "source": "claude-cli-aliases",
+                    },
+                )
+                for alias, label in PINNED_ALIASES
+            ),
+            ESTIMATED,
+            "the CLI did not say which models this plan includes",
+        )
 
     def health(self, secret: str | None, endpoint: str | None = None) -> ProviderHealth:
         status = self._runtime.auth_status()

@@ -529,7 +529,9 @@ class _SubagentRunner:
 
         browser = BrowserManager(
             session_id=spec.agent_session,
-            home_root=(parent_ctx.user_home or parent_ctx.artifact_root) / ".rinari",
+            # Rinari's home, wherever it is: where deleting the conversation looks.
+            home_root=getattr(parent_ctx.browser, "home_root", None)
+            or (parent_ctx.user_home or parent_ctx.artifact_root) / ".rinari",
         )
         # The turn that started it: the context the session was built with has none.
         parent_state = spec.turn_state or getattr(parent_ctx, "turn_state", None)

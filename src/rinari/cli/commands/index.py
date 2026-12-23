@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import typer
 
-from rinari.cli.deps import is_json, services, with_error_handling
+from rinari.cli.deps import is_json, project_folder, services, with_error_handling
 from rinari.cli.output import emit_json, success_envelope
 
 app = typer.Typer(help="Repository intelligence index.", no_args_is_help=True)
@@ -12,11 +12,17 @@ app = typer.Typer(help="Repository intelligence index.", no_args_is_help=True)
 PathArg = typer.Argument(".", help="Project directory.")
 
 
+def _where(s, path: str) -> str:
+    """The current folder stands for its project; one that is named is taken as it is."""
+    return str(project_folder(s)) if path == "." else path
+
+
 @app.command("status")
 @with_error_handling("index.status")
 def index_status(ctx: typer.Context, path: str = PathArg) -> None:
     """Show index state for a project directory."""
     with services(ctx) as s:
+        path = _where(s, path)
         report = s.index.status(path)
         if is_json(ctx):
             emit_json(success_envelope("index.status", report))
@@ -53,6 +59,7 @@ def _print_build(command: str, report: dict, path: str) -> None:
 def index_build(ctx: typer.Context, path: str = PathArg) -> None:
     """Build or incrementally update the index."""
     with services(ctx) as s:
+        path = _where(s, path)
         result = s.index.build(path)
         data = result.to_dict()
         if is_json(ctx):
@@ -66,6 +73,7 @@ def index_build(ctx: typer.Context, path: str = PathArg) -> None:
 def index_update(ctx: typer.Context, path: str = PathArg) -> None:
     """Incremental update (reuses the per-file hash cache)."""
     with services(ctx) as s:
+        path = _where(s, path)
         result = s.index.update(path)
         data = result.to_dict()
         if is_json(ctx):
@@ -79,6 +87,7 @@ def index_update(ctx: typer.Context, path: str = PathArg) -> None:
 def index_rebuild(ctx: typer.Context, path: str = PathArg) -> None:
     """Full rebuild (ignore the cache)."""
     with services(ctx) as s:
+        path = _where(s, path)
         result = s.index.rebuild(path)
         data = result.to_dict()
         if is_json(ctx):
@@ -92,6 +101,7 @@ def index_rebuild(ctx: typer.Context, path: str = PathArg) -> None:
 def index_clear(ctx: typer.Context, path: str = PathArg) -> None:
     """Delete all index state for a project."""
     with services(ctx) as s:
+        path = _where(s, path)
         cleared = s.index.clear(path)
         if is_json(ctx):
             emit_json(success_envelope("index.clear", {"cleared": cleared}))
@@ -109,7 +119,7 @@ def index_search(
 ) -> None:
     """Query the index for a symbol: definitions, references, related tests."""
     with services(ctx) as s:
-        result = s.index.search(path, query, limit=limit)
+        result = s.index.search(_where(s, path), query, limit=limit)
         if is_json(ctx):
             emit_json(success_envelope("index.search", result))
             return
@@ -139,7 +149,7 @@ def index_search(
 def index_doctor(ctx: typer.Context, path: str = PathArg) -> None:
     """Consistency report (counts + drift vs disk)."""
     with services(ctx) as s:
-        report = s.index.doctor(path)
+        report = s.index.doctor(_where(s, path))
         if is_json(ctx):
             emit_json(success_envelope("index.doctor", report))
             return

@@ -6,6 +6,7 @@ import typer
 
 from rinari.cli.deps import is_json, services, with_error_handling
 from rinari.cli.output import emit_json, success_envelope
+from rinari.shared.errors import RinariError
 
 app = typer.Typer(help="Inspect and manage the network policy.")
 
@@ -103,12 +104,12 @@ def network_remove(
     """Remove the persisted rule(s) for a host."""
     with services(ctx) as s:
         removed = s.network.remove_rule(host, decision or None)
+        if not removed:
+            raise RinariError(f"no rule found for {host}")
         if is_json(ctx):
             emit_json(success_envelope("network.remove", {"host": host, "removed": removed}))
             return
-        typer.echo(
-            f"removed {removed} rule(s) for {host}" if removed else f"no rule found for {host}"
-        )
+        typer.echo(f"removed {removed} rule(s) for {host}")
 
 
 @app.command("history")

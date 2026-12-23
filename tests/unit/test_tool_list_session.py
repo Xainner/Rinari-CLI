@@ -118,3 +118,20 @@ def test_deleting_a_session_drops_its_state(app_ctx, tmp_path):
     assert path.exists()
     services.sessions.delete(record.id)
     assert not path.exists()
+
+
+def test_a_schema_given_in_the_turn_note_counts_as_read(app_ctx, tmp_path):
+    from rinari.mcp.adapter import mcp_tool_definitions
+    from rinari.mcp.client import McpToolInfo
+
+    services, record = _session(app_ctx, tmp_path)
+    session = build_agent_session(services, record, interactive=False)
+    registry = session.loop._tools.registry
+    session.context.tool_ctx.exposure.for_model(registry)
+    raw = {"name": "close_thing", "inputSchema": {"type": "object"}}
+    registry.register_all(mcp_tool_definitions("tracker", [McpToolInfo.from_raw(raw)]))
+    ctx = session.context.tool_ctx
+
+    assert _tools_note(session, ("mcp.tracker.close_thing",)) is not None
+    assert "mcp.tracker.close_thing" in ctx.mcp.schemas_read(ctx.session_id)
+    session.end()

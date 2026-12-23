@@ -6,6 +6,8 @@ import os
 import shutil
 from pathlib import Path
 
+from rinari.shared.programs import find_program
+
 CANDIDATES = (
     "chromium",
     "chromium-browser",
@@ -50,7 +52,7 @@ def find_browser(explicit: str | None = None) -> str | None:
     if explicit:
         return shutil.which(explicit)
     for candidate in CANDIDATES:
-        if resolved := shutil.which(candidate):
+        if resolved := find_program(candidate):
             return resolved
     if os.name == "nt":
         for candidate in windows_candidates():

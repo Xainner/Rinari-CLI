@@ -291,6 +291,81 @@ def test_the_engine_retries_a_failed_server_on_a_timer(services, monkeypatch) ->
     assert len(calls) == 2
 
 
+def test_a_server_no_longer_retried_says_so_and_what_tries_it_again(services, monkeypatch) -> None:
+    """After the sixth timer it still promised another try «in 128s», with none scheduled."""
+    from rinari.mcp import service as service_module
+
+    monkeypatch.setattr(service_module, "RETRY_BASE_S", 0.005)
+    clock = [100.0]
+    services.mcp._monotonic = lambda: clock[0]
+    healthy = FakeServer()
+    down = [True]
+    calls: list[int] = []
+
+    def transport(_row):
+        calls.append(1)
+        if down[0]:
+            return FailingTransport(TransportError("TRANSPORT_UNREACHABLE", "no route"))
+        return healthy.transport()
+
+    def connection() -> dict:
+        return services.mcp.status(services.mcp.show("away"))["connection"]
+
+    events: list[dict] = []
+    services.mcp.on_status = events.append
+    services.mcp.add("away", ["fake"])
+    services.mcp._transport_for = transport
+    services.mcp.start_background()
+    # The first attempt and six timers; the seventh failure schedules nothing.
+    assert wait_for(lambda: events and events[-1]["connection"]["attempts"] == 7)
+    assert connection()["retry_in_s"] is None and len(calls) == 7
+    assert connection()["retries_stopped"] is True
+    failed = [event["connection"] for event in events if event["status"] == "error"]
+    assert {(c["attempts"] == 7, c["retry_in_s"] is None) for c in failed} == {
+        (False, False),
+        (True, True),
+    }
+    assert services.mcp.connectors()[0]["stopped"] is True
+
+    with pytest.raises(Exception, match="stopped trying to connect it after 7 attempts") as caught:
+        services.mcp.invoke("away", "read_thing", {})
+    assert "is retried in" not in str(caught.value) and "Settings → Connectors" in str(caught.value)
+
+    clock[0] += 400  # what restarts it: a call once the wait is over
+    with pytest.raises(Exception, match="no route"):
+        services.mcp.invoke("away", "read_thing", {})
+    assert len(calls) == 8 and connection()["retries_stopped"] is True
+    down[0] = False
+    clock[0] += 400
+    assert services.mcp.invoke("away", "read_thing", {})["content"][0]["text"] == "done"
+    assert _status(services, "away") == "connected"
+    assert connection()["retries_stopped"] is False and connection()["attempts"] == 0
+
+
+def test_a_project_server_without_its_folder_is_not_tried_again(services, monkeypatch) -> None:
+    """Only the owner can say whose it is: trying again changes nothing."""
+    from rinari.mcp import service as service_module
+
+    monkeypatch.setattr(service_module, "RETRY_BASE_S", 0.005)
+    attempts: list[str] = []
+    opening = services.mcp._open
+
+    def counted(name, *args, **kwargs):
+        attempts.append(name)
+        return opening(name, *args, **kwargs)
+
+    monkeypatch.setattr(services.mcp, "_open", counted)
+    services.mcp.add("orphan", ["fake"], scope="project")  # as older versions saved it
+    services.mcp._transport_for = FakeServer().transport
+    services.mcp.start_background()
+    services.mcp.reconnect("orphan")
+    assert wait_for(lambda: attempts == ["orphan"])
+    time.sleep(0.2)
+    assert attempts == ["orphan"]
+    view = services.mcp.status(services.mcp.show("orphan", "project"))["connection"]
+    assert view["code"] == "MCP_PROJECT_UNKNOWN" and view["retry_in_s"] is None
+
+
 def test_two_sessions_share_one_connection_and_tools_list(services) -> None:
     server = FakeServer()
     services.mcp.add("tracker", ["fake"])
@@ -724,7 +799,7 @@ def test_an_untrusted_project_server_keeps_its_reason_and_waits(services, tmp_pa
 
     project = tmp_path / "proj"
     project.mkdir()
-    services.mcp.add("local-db", ["fake"], scope="project")
+    services.mcp.add("local-db", ["fake"], scope="project", project_root=project)
     services.mcp._transport_for = FakeServer().transport
     services.mcp.start(project)  # untrusted: nothing starts
     assert _status(services, "local-db") == "idle"

@@ -10,6 +10,8 @@ import threading
 import time
 from pathlib import Path
 
+from rinari.shared.programs import own_program
+
 _REMOTE = r"""
 import os,sys,stat,json,hashlib
 p=sys.argv[1]
@@ -50,7 +52,7 @@ def retrieve(store, target, path, ctx, maximum=None):
     (folder / "config").write_text("")
     command = "python3 -c " + shlex.quote(_REMOTE) + " " + shlex.quote(path) + " " + str(maximum)
     argv = [
-        "ssh",
+        own_program("ssh"),
         "-F",
         str(folder / "config"),
         "-T",

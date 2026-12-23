@@ -18,6 +18,7 @@ from rinari.cli.serializers import provider_dict
 from rinari.providers.registry import PROVIDER_TYPES
 from rinari.runtime.identity import IdentityAsset, load_constitution, load_soul
 from rinari.shared.errors import InvalidUsageError, RinariError
+from rinari.shared.programs import own_program
 
 system_app = typer.Typer(help="System commands (registered on the root app).")
 
@@ -67,7 +68,7 @@ def status_cmd(ctx: typer.Context, compact: bool = typer.Option(False, "--compac
     """Fast operational overview of the current context."""
     with services(ctx) as s:
         cwd = Path.cwd()
-        detection = s.sessions.detect(cwd)
+        detection = s.sessions.project_detection(cwd)
         selection = s.providers.current()
         data: dict = {
             "version": __version__,
@@ -210,8 +211,8 @@ def doctor_cmd(ctx: typer.Context) -> None:
         checks.append(
             _check(
                 "git",
-                shutil.which("git") is not None,
-                "available" if shutil.which("git") else "git not found",
+                shutil.which(own_program("git")) is not None,
+                "available" if shutil.which(own_program("git")) else "git not found",
             )
         )
 
@@ -231,7 +232,7 @@ def doctor_cmd(ctx: typer.Context) -> None:
         failed = [c for c in checks if c["status"] == "fail"]
         if is_json(ctx):
             emit_json(success_envelope("doctor", {"checks": checks, "failed": len(failed)}))
-            return
+            raise typer.Exit(1 if failed else 0)
         from rich.console import Console
         from rich.table import Table
         from rich.text import Text
@@ -521,9 +522,9 @@ def completion_cmd(
                     {"shell": None, "hint": "pass --shell bash|zsh|fish|powershell|pwsh"},
                 )
             )
-            return
-        typer.echo("Usage: rinari completion --shell <bash|zsh|fish|powershell|pwsh>")
-        typer.echo("Then source/save the printed script per your shell's docs.")
+        else:
+            typer.echo("Usage: rinari completion --shell <bash|zsh|fish|powershell|pwsh>")
+            typer.echo("Then source/save the printed script per your shell's docs.")
         raise typer.Exit(2)
     try:
         script = get_completion_script(

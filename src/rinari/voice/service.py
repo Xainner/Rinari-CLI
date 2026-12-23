@@ -204,6 +204,8 @@ class VoiceService:
                 with contextlib.suppress(Exception):
                     secret = self.services.credentials.resolve(key_ref)
         else:
+            # Turned off, nothing calls it: not the voice either.
+            self.services.providers.ensure_enabled(provider)
             secret = self.services.providers.resolve_secret(provider)
         if not secret:
             raise refused(
@@ -318,7 +320,11 @@ class VoiceService:
         for voice in Settings → Conversation."""
         if not config["brain_model_id"]:
             return None
-        return self.services.models.resolve(config["brain_model_id"])
+        from rinari.application.model_selection import selectable
+
+        model = self.services.models.resolve(config["brain_model_id"])
+        provider = self.services.providers.get(model.provider_id)
+        return model if selectable(self.services.ctx, model, provider) else None
 
     def _use_model(self, session_id: str, provider_id: str, model_id: str) -> None:
         record = self.services.sessions.set_model(session_id, model_id, provider_id)

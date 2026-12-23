@@ -25,6 +25,8 @@ app = typer.Typer(
 
 def _agents(s, specs: list[str]) -> dict[str, dict[str, str]]:
     """`name=model[,fallback]` → the profile's agents map (validated)."""
+    from rinari.application.model_selection import require_selectable
+
     known = s.agents.list()
     agents: dict[str, dict[str, str]] = {}
     for spec in specs:
@@ -40,7 +42,8 @@ def _agents(s, specs: list[str]) -> dict[str, dict[str, str]]:
         entry: dict[str, str] = {}
         for key, alias in (("model", model.strip()), ("fallback", fallback.strip())):
             if alias:
-                s.models.resolve(alias)  # NotFound for an unknown alias
+                record = s.models.resolve(alias)  # NotFound for an unknown alias
+                require_selectable(s.ctx, record, s.providers.get(record.provider_id))
                 entry[key] = alias
         agents[name] = entry
     return agents

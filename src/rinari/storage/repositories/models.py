@@ -2,6 +2,7 @@ import json
 
 from rinari.storage.db import Database
 from rinari.storage.records import ModelRecord
+from rinari.storage.repositories.model_catalog import catalog_changed
 
 
 class ModelRepository:
@@ -13,8 +14,9 @@ class ModelRepository:
             """
             INSERT INTO models (
                 id, alias, provider_id, provider_model_id,
-                settings_json, capabilities_json, availability, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                settings_json, capabilities_json, availability, created_at, updated_at,
+                origin, listed, listed_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 rec.id,
@@ -28,8 +30,12 @@ class ModelRepository:
                 rec.availability,
                 rec.created_at,
                 rec.updated_at,
+                rec.origin,
+                _tri(rec.listed),
+                rec.listed_at,
             ),
         )
+        catalog_changed(self._db)
 
     def get(self, model_id: str) -> ModelRecord | None:
         row = self._db.query_one("SELECT * FROM models WHERE id = ?", (model_id,))
@@ -61,33 +67,90 @@ class ModelRepository:
         return [_row_to_record(r) for r in rows]
 
     def update(self, rec: ModelRecord) -> None:
+        with self._db.transaction():
+            before = self.get(rec.id)
+            self._db.execute(
+                """
+                UPDATE models SET
+                    alias = ?, provider_model_id = ?, settings_json = ?,
+                    capabilities_json = ?, availability = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    rec.alias,
+                    rec.provider_model_id,
+                    json.dumps(rec.settings, sort_keys=True),
+                    json.dumps(rec.capabilities, sort_keys=True)
+                    if rec.capabilities is not None
+                    else None,
+                    rec.availability,
+                    rec.updated_at,
+                    rec.id,
+                ),
+            )
+            if before is not None and _shown(before) != _shown(rec):
+                catalog_changed(self._db)
+
+    def save_listing(self, rec: ModelRecord) -> None:
+        """What a list of the provider said of a model. The owner's own words for
+        it (alias, capabilities) are not touched, and the revision is the
+        caller's: most lists only confirm what was there."""
         self._db.execute(
             """
             UPDATE models SET
-                alias = ?, provider_model_id = ?, settings_json = ?,
-                capabilities_json = ?, availability = ?, updated_at = ?
+                provider_model_id = ?, settings_json = ?, availability = ?, updated_at = ?,
+                listed = ?, listed_at = ?, unlisted_at = ?
             WHERE id = ?
             """,
             (
-                rec.alias,
                 rec.provider_model_id,
                 json.dumps(rec.settings, sort_keys=True),
-                json.dumps(rec.capabilities, sort_keys=True)
-                if rec.capabilities is not None
-                else None,
                 rec.availability,
                 rec.updated_at,
+                _tri(rec.listed),
+                rec.listed_at,
+                rec.unlisted_at,
                 rec.id,
             ),
         )
 
+    def note_check(
+        self, model_id: str, *, kind: str, at: str, error: str | None = None, gone: bool = False
+    ) -> None:
+        """The last test or call that reached the provider, by kind and result.
+        `gone`: the provider said it does not offer the model, which cancels
+        that it ever answered."""
+        self._db.execute(
+            """
+            UPDATE models SET
+                check_kind = ?, check_at = ?, check_error = ?,
+                answered_at = CASE WHEN ? IS NULL THEN ? WHEN ? THEN NULL ELSE answered_at END
+            WHERE id = ?
+            """,
+            (kind, at, error, error, at, gone, model_id),
+        )
+
     def delete(self, model_id: str) -> bool:
         cursor = self._db.execute("DELETE FROM models WHERE id = ?", (model_id,))
+        if cursor.rowcount > 0:
+            catalog_changed(self._db)
         return cursor.rowcount > 0
 
     def delete_by_provider(self, provider_id: str) -> int:
         cursor = self._db.execute("DELETE FROM models WHERE provider_id = ?", (provider_id,))
+        if cursor.rowcount > 0:
+            catalog_changed(self._db)
         return cursor.rowcount
+
+
+def _shown(rec: ModelRecord) -> tuple:
+    """What a client shows of a model. The date of a list is not news."""
+    settings = {k: v for k, v in (rec.settings or {}).items() if k != "discovered_at"}
+    return rec.alias, rec.provider_model_id, settings, rec.capabilities, rec.availability
+
+
+def _tri(value: bool | None) -> int | None:
+    return None if value is None else int(value)
 
 
 def _row_to_record(row: dict) -> ModelRecord:
@@ -102,4 +165,12 @@ def _row_to_record(row: dict) -> ModelRecord:
         availability=row["availability"],
         created_at=row["created_at"],
         updated_at=row["updated_at"],
+        origin=row["origin"],
+        listed=None if row["listed"] is None else bool(row["listed"]),
+        listed_at=row["listed_at"],
+        unlisted_at=row["unlisted_at"],
+        check_kind=row["check_kind"],
+        check_at=row["check_at"],
+        check_error=row["check_error"],
+        answered_at=row["answered_at"],
     )

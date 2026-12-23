@@ -64,7 +64,7 @@ def _tool_ctx(app_ctx, tmp_path, *, project: bool = False, events: list | None =
 
 
 def _propose(ctx, **kwargs):
-    return memory_propose({"topic": "saturno", "text": "Saturno is at 10.0.0.7", **kwargs}, ctx)
+    return memory_propose({"topic": "titan", "text": "Titan is at 10.0.0.7", **kwargs}, ctx)
 
 
 # -- A. setting ------------------------------------------------------------------
@@ -95,8 +95,8 @@ def test_ask_mode_creates_a_pending_card_and_stores_nothing(app_ctx, tmp_path) -
     assert name == "memory.candidate.created"
     assert payload == {
         "candidate_id": result.data["id"],
-        "topic": "saturno",
-        "text": "Saturno is at 10.0.0.7",
+        "topic": "titan",
+        "text": "Titan is at 10.0.0.7",
         "kind": "environment",
         "scope": "user",
         "reason": "learned facts wait for the owner's approval",
@@ -122,8 +122,8 @@ def test_auto_mode_saves_with_learned_provenance_and_emits_remembered(app_ctx, t
             "memory.remembered",
             {
                 "memory_id": row["id"],
-                "topic": "saturno",
-                "text": "Saturno is at 10.0.0.7",
+                "topic": "titan",
+                "text": "Titan is at 10.0.0.7",
                 "kind": "environment",
                 "scope": "user",
                 "place": "general",
@@ -158,8 +158,8 @@ def test_auto_mode_saves_after_the_web_and_in_the_owners_automations(app_ctx, tm
     assert _propose(replace(ctx, turn_state=state)).data["status"] == "saved"
     facts = {
         "automation": "The nightly backup writes to E:/Copias",
-        "schedule": "Blender 5.2 runs inside a container on saturno",
-        "flow": "The gallery uploads go through casa3090",
+        "schedule": "Blender 5.2 runs inside a container on titan",
+        "flow": "The gallery uploads go through homebox",
         "child_brief": "pytest on Windows needs the venv activated first",
         "environment": "The reports live in D:/Informes",
     }
@@ -187,9 +187,9 @@ def test_only_real_personal_data_waits(app_ctx, tmp_path) -> None:
     were held back as personal data."""
     needs = MemoryService.requires_owner_consent
     for topic, text in (
-        ("hangar-models", "Blender corre en saturno; se entra a server2 por ssh sin contraseña."),
+        ("hangar-models", "Blender corre en titan; se entra a boxb por ssh sin contraseña."),
         ("office tooling", "Conviene usar los documentos del harness en vez de scripts propios."),
-        ("gpu", "La tarjeta gráfica de saturno es una 3090 y el banco de pruebas está en server2."),
+        ("gpu", "La tarjeta gráfica de titan es una 3090 y el banco de pruebas está en boxb."),
         ("tokens", "Los tokens de salida van en el composer; el token del bot, en el keyring."),
         ("diagnóstico", "Exportar diagnóstico deja un ZIP; la medición de rendimiento va aparte."),
         ("equipo", "Hacemos programación en pareja los viernes."),
@@ -230,7 +230,7 @@ def test_duplicates_declined_and_forgotten_facts_are_not_stored_again(app_ctx, t
     pending = _propose(ctx)
     assert _propose(ctx).data["status"] == "already_proposed"
     memory.resolve_candidate(pending.data["id"], "deny")
-    assert _propose(ctx, text="Saturno is at 10.0.0.7.").data["status"] == "declined"
+    assert _propose(ctx, text="Titan is at 10.0.0.7.").data["status"] == "declined"
 
     memory.set_learned_facts_mode("auto")
     saved = _propose(ctx, topic="dev server", text="The dev server runs with npm run dev on 5173")
@@ -309,11 +309,11 @@ def test_resolve_saves_the_edited_version_and_rechecks_secrets(app_ctx, tmp_path
             first.data["id"], "allow_once", text="ssh password: " + "hunter" + "2Xq9zzz"
         )
     resolved = memory.resolve_candidate(
-        first.data["id"], "allow_once", text="Saturno (Ubuntu) is at 10.0.0.8", topic="saturno host"
+        first.data["id"], "allow_once", text="Titan (Ubuntu) is at 10.0.0.8", topic="titan host"
     )
     assert resolved["status"] == "accepted" and resolved["scope"] == "user"
     stored = memory.get_user(resolved["memory_id"])
-    assert stored["text"] == "Saturno (Ubuntu) is at 10.0.0.8"
+    assert stored["text"] == "Titan (Ubuntu) is at 10.0.0.8"
     assert stored["provenance"] == f"learned:session/{SESSION}"
 
     project = memory_propose(
@@ -350,20 +350,20 @@ def test_candidates_list_filters_and_shape(app_ctx, tmp_path) -> None:
 
 def test_search_ranks_by_terms_not_the_whole_query(app_ctx) -> None:
     memory = MemoryService(app_ctx)
-    memory.remember_user("Saturno corre Ubuntu con una GPU NVIDIA", topic="saturno hardware")
-    memory.remember_user("Casa3090 aloja el bot de Discord", topic="casa3090")
-    memory.remember_user("Configuración del servidor Saturno en /srv", topic="saturno config")
-    rows = memory.search_user("¿qué GPU tiene saturno?")
-    assert [row["topic"] for row in rows][:2] == ["saturno hardware", "saturno config"]
+    memory.remember_user("Titan corre Ubuntu con una GPU NVIDIA", topic="titan hardware")
+    memory.remember_user("Homebox aloja el bot de Discord", topic="homebox")
+    memory.remember_user("Configuración del servidor Titan en /srv", topic="titan config")
+    rows = memory.search_user("¿qué GPU tiene titan?")
+    assert [row["topic"] for row in rows][:2] == ["titan hardware", "titan config"]
     assert all(row["scope"] == "user" for row in rows)
     # Accents fold: "configuracion" finds "Configuración".
-    assert memory.search_user("configuracion")[0]["topic"] == "saturno config"
+    assert memory.search_user("configuracion")[0]["topic"] == "titan config"
     assert memory.search_user("kubernetes") == []
 
 
 def test_episodic_recall_uses_the_query_without_a_project(app_ctx) -> None:
     memory = MemoryService(app_ctx)
-    memory.record_episodic("s1", "", "Fixed the Discord bot reconnect loop on casa3090")
+    memory.record_episodic("s1", "", "Fixed the Discord bot reconnect loop on homebox")
     for index in range(12):
         memory.record_episodic("s1", "/repo", f"Unrelated refactor number {index}")
     rows = memory.search_episodic("", "discord bot")
@@ -392,14 +392,12 @@ def test_project_records_have_revision_and_scope(app_ctx) -> None:
 
 def test_environment_facts_reach_the_prompt_as_a_bounded_list(app_ctx) -> None:
     memory = MemoryService(app_ctx)
-    memory.remember_user(
-        "Saturno is at 10.0.0.7 (ssh as deploy)", topic="saturno", kind="environment"
-    )
+    memory.remember_user("Titan is at 10.0.0.7 (ssh as deploy)", topic="titan", kind="environment")
     memory.remember_project("/repo", "Start with npm run dev", topic="dev", kind="workflow")
     memory.remember_user("Prefers short answers", topic="style")
     segment = memory.prompt_segment("/repo", query="write a poem about cats")
     assert "Known environment and workflows:" in segment
-    assert "- saturno: Saturno is at 10.0.0.7 (ssh as deploy)" in segment
+    assert "- titan: Titan is at 10.0.0.7 (ssh as deploy)" in segment
     assert "- [project] dev: Start with npm run dev" in segment
     assert "Other records:" in segment and "[preference] Prefers short answers" in segment
     # Other projects' workflows stay out.
@@ -517,7 +515,7 @@ def test_protocol_resolves_a_learned_card_during_a_turn_and_records_it(
     memory = server._services.memory
     memory.set_learned_facts_mode("ask")
     _session(app_ctx)
-    proposed = memory.propose_learned(SESSION, text="Saturno is at 10.0.0.7", topic="saturno")
+    proposed = memory.propose_learned(SESSION, text="Titan is at 10.0.0.7", topic="titan")
     candidate_id = proposed["candidate"]["id"]
     app_ctx.event_repo.insert(
         SessionEventRecord(
@@ -535,7 +533,7 @@ def test_protocol_resolves_a_learned_card_during_a_turn_and_records_it(
     resolved = _call(
         server,
         "memory.candidate.resolve",
-        {"id": candidate_id, "decision": "allow_once", "topic": "saturno host"},
+        {"id": candidate_id, "decision": "allow_once", "topic": "titan host"},
     )
     assert resolved["ok"], resolved
     row = resolved["result"]["candidate"]

@@ -85,6 +85,11 @@ def cancelled_error() -> TransportError:
     )
 
 
+def closed_error() -> TransportError:
+    """The connection was closed before the request left."""
+    return TransportError("TRANSPORT_CLOSED", "transport is closed", sent=False)
+
+
 class McpTransport:
     """Channel contract for the MCP client."""
 
@@ -212,7 +217,7 @@ class StdioTransport(McpTransport):
 
     def send(self, payload: str, timeout_s: float, cancellation: Any = None) -> McpMessage:
         if self._closed:
-            raise TransportError("TRANSPORT_CLOSED", "transport is closed")
+            raise closed_error()
         try:
             expected = json.loads(payload).get("id")
         except (ValueError, AttributeError) as exc:
@@ -320,7 +325,7 @@ class InProcessTransport(McpTransport):
     def send(self, payload: str, timeout_s: float, cancellation: Any = None) -> McpMessage:
         # The handler answers synchronously: there is no wait to cancel.
         if self._closed:
-            raise TransportError("TRANSPORT_CLOSED", "transport is closed")
+            raise closed_error()
         frame = self._handler(payload)
         if frame is None:
             raise TransportError("TRANSPORT_IO", "server produced no response")
@@ -352,5 +357,6 @@ __all__ = [
     "StdioTransport",
     "TransportError",
     "cancelled_error",
+    "closed_error",
     "is_cancelled",
 ]

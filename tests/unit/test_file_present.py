@@ -267,3 +267,83 @@ def test_a_card_that_failed_is_not_counted_as_shown(ctx):
     again = TOOL.handler(_one_image(working), working)
     assert again.data["presented"] == 1 and "already_shown" not in again.data
     assert len(shown) == 1
+
+
+# -- 0.4.6: what can be shown is shown, and what cannot is said --------------------------
+
+
+def _with_state(ctx, seen):
+    import dataclasses
+    import types
+
+    return dataclasses.replace(ctx, turn_state=types.SimpleNamespace(presented=set()))
+
+
+def test_one_bad_item_does_not_keep_the_others_from_the_user(ctx, seen):
+    """Nine files were refused because the tenth did not exist."""
+    (ctx.cwd / "informe.pdf").write_bytes(b"%PDF-1.7\n")
+    (ctx.cwd / "datos.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+    result = TOOL.handler(
+        {
+            "items": [
+                {"path": "informe.pdf"},
+                {"path": "no-existe.mp3"},
+                {"url": "ftp://example.com/x"},
+                {"path": "datos.csv"},
+            ]
+        },
+        ctx,
+    )
+    assert result.ok, result.error
+    assert [item["name"] for item in seen[0][1]["items"]] == ["informe.pdf", "datos.csv"]
+    assert result.data["presented"] == 2
+    assert [(f["item"], f.get("path") or f["url"], f["code"]) for f in result.data["failed"]] == [
+        (1, "no-existe.mp3", "NOT_FOUND"),
+        (2, "ftp://example.com/x", "INVALID_ARGUMENT"),
+    ]
+    assert "does not exist" in result.data["failed"][0]["reason"]
+    assert "2 of the 4 items could not be shown" in result.data["note"]
+
+
+def test_when_nothing_can_be_shown_the_call_fails_and_names_each_one(ctx, seen):
+    result = TOOL.handler({"items": [{"path": "uno.mp3"}, {"path": "dos.mp3"}]}, ctx)
+    assert not result.ok and seen == []
+    assert "uno.mp3" in result.error.message and "dos.mp3" in result.error.message
+    assert [f["path"] for f in result.error.details["failed"]] == ["uno.mp3", "dos.mp3"]
+
+
+def test_a_new_version_of_a_large_file_is_shown_again(ctx, seen):
+    """Past 64 MiB a file was told by its path, so its new version had «already
+    been shown»."""
+    import os
+
+    ctx = _with_state(ctx, seen)
+    video = ctx.cwd / "clip.mp4"
+    try:
+        with video.open("wb") as stream:
+            stream.write(b"\0\0\0\x18ftypisom")
+            stream.truncate(64 * 1024 * 1024 + 1)
+        os.utime(video, ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
+        call = {"items": [{"path": "clip.mp4"}]}
+        assert TOOL.handler(call, ctx).data["presented"] == 1
+        assert TOOL.handler(call, ctx).data["already_shown"] == 1
+        # Rendered again, as long as before.
+        os.utime(video, ns=(1_700_000_060_000_000_000, 1_700_000_060_000_000_000))
+        assert TOOL.handler(call, ctx).data["presented"] == 1
+        assert len(seen) == 2
+    finally:
+        video.unlink(missing_ok=True)
+
+
+def test_a_saved_output_made_again_under_its_name_is_shown_again(ctx, seen, app_ctx):
+    from dataclasses import replace
+
+    ctx, store = _stored_ctx(ctx, app_ctx)
+    ctx = _with_state(ctx, seen)
+    uri = store.create(ctx.session_id, "media", "grafico.png", b"\x89PNG\r\n\x1a\n uno").uri()
+    call = {"items": [{"path": uri}]}
+    assert TOOL.handler(call, ctx).data["presented"] == 1
+    assert TOOL.handler(call, replace(ctx, tool_call_id="c2")).data["already_shown"] == 1
+    store.create(ctx.session_id, "media", "grafico.png", b"\x89PNG\r\n\x1a\n dos")
+    assert TOOL.handler(call, replace(ctx, tool_call_id="c3")).data["presented"] == 1
+    assert [payload["present_id"] for _, payload in seen] == ["c1", "c3"]

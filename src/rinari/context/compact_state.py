@@ -219,7 +219,7 @@ def extract_from_history(
     counts as changed only when the call that changes it has a result that
     does not report a failure.
     """
-    goal = ""
+    goal = scheduled = ""
     constraints: list[str] = []
     changed: list[str] = []
     seen_files: set[str] = set()
@@ -233,6 +233,10 @@ def extract_from_history(
         text = (message.content or "").strip()
         if (message.origin or {}).get("kind") == "harness":
             # Runtime notes are not the owner's goal or constraints.
+            continue
+        if (message.origin or {}).get("kind") == "schedule":
+            # A task that runs here asks for its own work, not for the conversation's.
+            scheduled = scheduled or text[:GOAL_MAX_CHARS]
             continue
         if message.role == ROLE_USER and text:
             if not goal:
@@ -252,7 +256,8 @@ def extract_from_history(
                         changed.append(path)
 
     return CompactState(
-        goal=goal,
+        # In a conversation of its own the task's is the only goal there is.
+        goal=goal or scheduled,
         constraints=tuple(constraints),
         changed_files=tuple(changed),
     )
@@ -262,7 +267,8 @@ def explicit_goal(history: tuple[ChatMessage, ...] | list[ChatMessage]) -> str:
     """The latest goal the user set explicitly ("Nuevo objetivo: ..."), if any."""
     goal = ""
     for message in history:
-        if message.role != ROLE_USER or (message.origin or {}).get("kind") == "harness":
+        kind = (message.origin or {}).get("kind")
+        if message.role != ROLE_USER or kind in ("harness", "schedule"):
             continue
         text = (message.content or "").strip()
         lowered = text.lower()

@@ -25,6 +25,7 @@ import math
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from functools import lru_cache
 from typing import Any
 
 #: How often the scheduler looks for what is due. It is the only floor of an
@@ -37,14 +38,20 @@ MAX_INTERVAL_SECONDS = 7 * 24 * 3600
 # A run that was due while the app was closed still runs when it comes back,
 # but not a stale one: after this it is recorded as skipped.
 CATCH_UP_WINDOW_S = 12 * 3600
+# The furthest a change of zone is looked for in a time worked out before it (`following`).
+_ZONE_SHIFT_S = 12 * 3600
+_CLOCK_SLACK_S = 48 * 3600
+# A clock that reads before 2020 has been reset: it says nothing about what is far ahead.
+_EARLIEST_CLOCK = 1_577_836_800
 
 _TIME = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 KINDS = ("once", "interval", "daily", "weekly", "cron")
 #: Units of a relative one-time schedule, in seconds.
 AFTER_UNITS = {"minutes": 60, "hours": 3600, "days": 86400}
 MAX_AFTER_S = 366 * 86400
-# How far ahead a cron expression is searched for its next match.
-_CRON_HORIZON_DAYS = 366 * 4
+# How far ahead a cron expression is searched for its next match: 29 February
+# can be eight years away (2096 to 2104). One with no date there has none.
+_CRON_HORIZON_DAYS = 366 * 8
 
 
 class ScheduleError(ValueError):
@@ -109,7 +116,12 @@ def resolve_after(raw: Any, now: float) -> Any:
     return {key: value for key, value in raw.items() if key != "after"} | {"at": at}
 
 
-def parse_schedule(raw: Any) -> Schedule:
+def parse_schedule(raw: Any, *, stored: bool = False) -> Schedule:
+    """The schedule `raw` says, or ScheduleError.
+
+    `stored`: a task's own, read as it is even when no date matches it: versions
+    before 0.4.6 saved those, and the task still has to be shown and removed.
+    """
     if not isinstance(raw, dict):
         raise ScheduleError("The schedule must be an object.")
     kind = raw.get("kind")
@@ -118,6 +130,8 @@ def parse_schedule(raw: Any) -> Schedule:
     if kind == "cron":
         expr = " ".join(str(raw.get("expr") or "").split())
         _cron_fields(expr)
+        if not stored:
+            _refuse_dateless(expr)
         return Schedule("cron", expr=expr)
     if kind == "once":
         at = raw.get("at")
@@ -173,14 +187,20 @@ def _epoch(moment: datetime) -> float:
     return moment.timestamp()
 
 
-def next_run(schedule: Schedule, after: float) -> float | None:
-    """The first run strictly after `after`, or None when there is none left."""
+def next_run(schedule: Schedule, after: float, planned: float | None = None) -> float | None:
+    """The first run strictly after `after`, or None when there is none left.
+
+    An interval counts from `planned`, the time its last run was for: every run
+    is seen some seconds late, and counting from there it would drift. Without
+    one it counts from `after`.
+    """
     if schedule.kind == "once":
         assert schedule.at is not None
         due = _epoch(schedule.at)
         return due if due > after else None
     if schedule.kind == "interval":
-        return after + schedule.seconds
+        start = after if planned is None else planned
+        return start + ((after - start) // schedule.seconds + 1) * schedule.seconds
     if schedule.kind == "cron":
         return _cron_next(schedule.expr, after)
     base = _local(after)
@@ -194,6 +214,93 @@ def next_run(schedule: Schedule, after: float) -> float | None:
         if due > after:
             return due
     return None  # unreachable for valid daily/weekly schedules
+
+
+def following(schedule: Schedule, planned: float, after: float) -> float | None:
+    """The time after the one a task was due at (`planned`), seen at `after`.
+
+    A time runs once: a one-time schedule has no other, whatever its date reads as now.
+    A daily or cron time worked out before the system's zone moved west reads an hour or
+    more early by this clock, with the same time of the rule still ahead: that one was
+    this run. A rule that comes round often enough to match either way is left alone.
+    """
+    if schedule.kind == "once":
+        return None
+    if schedule.kind != "interval" and next_run(schedule, planned - 1) != planned:
+        ahead = next_run(schedule, planned)
+        if (
+            ahead is not None
+            and ahead - planned <= _ZONE_SHIFT_S
+            # Unless a time of the rule is just as near behind.
+            and next_run(schedule, planned - (ahead - planned)) == ahead
+        ):
+            after = max(after, ahead)
+    return next_run(schedule, after, planned)
+
+
+def out_of_reach(schedule: Schedule, next_at: float, now: float) -> bool:
+    """Whether a task's next time is one the rule could not have given by now: the system's
+    clock was far ahead when it was worked out. The one after the first ahead is within
+    reach (`following`), and so are a few hours of a clock or a zone set back."""
+    if schedule.kind == "once" or next_at - now <= _CLOCK_SLACK_S or now < _EARLIEST_CLOCK:
+        return False
+    first = next_run(schedule, now)
+    second = None if first is None else next_run(schedule, first, first)
+    return second is not None and next_at > second
+
+
+def times_before(schedule: Schedule, first: float, until: float, most: int = 1000) -> int:
+    """How many times a schedule came round from `first`, one of them, up to `until`, which
+    is not counted. Never says more than `most`: by then the number tells nothing new."""
+    if schedule.kind == "interval":
+        return min(most, round((until - first) / schedule.seconds))
+    count, due = 0, first
+    while due is not None and due < until and count < most:
+        count, due = count + 1, next_run(schedule, due)
+    return count
+
+
+def upcoming(schedule: Schedule, first: float, now: float, count: int) -> list[float]:
+    """A task's next `count` times: `first`, the one it waits for (it may have passed, if
+    nothing was open to run it), and the ones after it that are still ahead."""
+    times, due = [first], next_run(schedule, max(first, now), first)
+    while due is not None and len(times) < count:
+        times.append(due)
+        due = next_run(schedule, due, due)
+    return times
+
+
+def wall_clock(epoch: float) -> str:
+    """A moment as this machine's clock says it, with how far that is from UTC then
+    (`2026-12-23T08:30:00-06:00`): a client elsewhere cannot work it out."""
+    return datetime.fromtimestamp(epoch).astimezone().isoformat(timespec="seconds")
+
+
+def time_zone(epoch: float) -> dict[str, str]:
+    """This machine's time zone at one moment, named as its system does."""
+    here = datetime.fromtimestamp(epoch).astimezone()
+    return {"name": here.tzname() or "", "utc_offset": here.isoformat()[-6:]}
+
+
+def last_due(schedule: Schedule, planned: float, now: float) -> float:
+    """The last time a task was due, from `planned` (the first it missed) to `now`.
+
+    After a gap of days what is late is judged by this one: the run of this
+    morning is an hour late, whatever was missed since Friday.
+    """
+    if schedule.kind == "interval":
+        return planned + (now - planned) // schedule.seconds * schedule.seconds
+    # Looked for from now backwards, further each time: a gap may hold thousands.
+    last, back = planned, CATCH_UP_WINDOW_S
+    while now - back > planned:
+        due = next_run(schedule, now - back)
+        if due is not None and due <= now:
+            last = due
+            break
+        back *= 2
+    while (due := next_run(schedule, last)) is not None and due <= now:
+        last = due
+    return last
 
 
 def describe(schedule: Schedule) -> str:
@@ -218,6 +325,8 @@ def describe(schedule: Schedule) -> str:
 
 _CRON_RANGES = ((0, 59), (0, 23), (1, 31), (1, 12), (0, 7))
 _CRON_NAMES = ("minute", "hour", "day of month", "month", "day of week")
+#: The most days each month has.
+_MONTH_DAYS = (31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
 
 
 def _cron_field(text: str, low: int, high: int, name: str) -> frozenset[int]:
@@ -248,6 +357,7 @@ def _cron_field(text: str, low: int, high: int, name: str) -> frozenset[int]:
     return frozenset(values)
 
 
+@lru_cache(maxsize=256)
 def _cron_fields(expr: str) -> tuple[frozenset[int], ...]:
     parts = expr.split()
     if len(parts) != 5:
@@ -262,6 +372,20 @@ def _cron_fields(expr: str) -> tuple[frozenset[int], ...]:
     # 7 is Sunday too.
     weekdays = frozenset(0 if day == 7 else day for day in fields[4])
     return (*fields[:4], weekdays)
+
+
+def _refuse_dateless(expr: str) -> None:
+    """31 February has the right shape and never comes: such a task looked on forever."""
+    _, _, days, months, _ = _cron_fields(expr)
+    parts = expr.split()
+    if parts[2] != "*" and parts[4] != "*":
+        return  # either one is enough (`_cron_next`), and every week has the weekday
+    if any(min(days) <= _MONTH_DAYS[month - 1] for month in months):
+        return
+    where = ", ".join(str(month) for month in sorted(months))
+    raise ScheduleError(
+        f"This cron expression would never run: day {min(days)} does not exist in month {where}."
+    )
 
 
 def _cron_next(expr: str, after: float) -> float | None:
@@ -281,9 +405,13 @@ def _cron_next(expr: str, after: float) -> float | None:
                 matches = in_month and in_week
             if matches:
                 for hour in sorted(hours):
+                    if day.replace(hour=hour, minute=59) < start:
+                        continue
                     for minute in sorted(minutes):
                         moment = day.replace(hour=hour, minute=minute)
-                        if moment >= start:
-                            return _epoch(moment)
+                        # In an hour the clock repeats, a time still ahead by the
+                        # clock may have passed already.
+                        if moment >= start and (due := _epoch(moment)) > after:
+                            return due
         day = day + timedelta(days=1)
     return None

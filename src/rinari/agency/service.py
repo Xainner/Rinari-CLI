@@ -98,12 +98,15 @@ class AgencyService:
         resolve_model: Callable[[str], str | None] = lambda model: model,
         connector_exists: Callable[[str], bool] = lambda name: True,
         soul_exists: Callable[[str], bool] = lambda soul_id: True,
+        check_model: Callable[[str], None] | None = None,
     ) -> None:
         self._repo = repo
         self._clock = clock
         self._ids = ids
         # The model's id (the card keeps the id, whatever the owner typed).
         self._resolve_model = resolve_model
+        # Refuses a model its provider dropped, when it is being chosen.
+        self._check_model = check_model
         self._connector_exists = connector_exists
         # A saved Soul (soul.list): an agent can speak with one (D-34).
         self._soul_exists = soul_exists
@@ -111,6 +114,8 @@ class AgencyService:
         # its session id, and announces a change (agency.agent.changed).
         self.open_chat: Callable[[dict[str, Any]], str] | None = None
         self.on_changed: Callable[[str, str], None] | None = None
+        # Set with the teams: refuses a name that a teammate of the agent has.
+        self.check_name: Callable[[str, str], None] | None = None
 
     # -- validation --------------------------------------------------------
 
@@ -130,6 +135,8 @@ class AgencyService:
             if resolved is None:
                 raise AgencyError(f"Unknown model: {model}.")
             model = resolved
+            if self._check_model is not None and model != (current or {}).get("model"):
+                self._check_model(model)
         agent["model"] = model
         effort = merged.get("reasoning_effort") or None
         if effort is not None and effort not in EFFORTS:
@@ -232,6 +239,8 @@ class AgencyService:
         if not isinstance(raw, dict):
             raise AgencyError("The changes must be an object.")
         agent = self._normalize(raw, current)
+        if self.check_name is not None and agent["name"].lower() != current["name"].lower():
+            self.check_name(current["id"], agent["name"])
         saved = self._repo.save(
             current["id"], {**current, **agent, "updated_at": self._clock.now()}
         )

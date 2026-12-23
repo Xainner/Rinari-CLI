@@ -23,7 +23,7 @@ from rinari.cli import agent_runtime
 from rinari.engine_protocol.protocol import CAPABILITIES
 from rinari.engine_protocol.server import EngineServer
 from rinari.models.types import ModelRequest, ModelResponse, ProviderCapabilities, StopReason
-from rinari.schedule.rules import ScheduleError, resolve_after
+from rinari.schedule.rules import CATCH_UP_WINDOW_S, ScheduleError, resolve_after
 from rinari.schedule.service import ScheduledTaskError
 from rinari.schedule.tools import ScheduleToolHost, schedule_tools
 from rinari.shared.errors import CancelledError
@@ -341,6 +341,27 @@ def test_a_run_whose_queue_died_with_the_engine_runs_once(server, monkeypatch) -
     assert len(fake.requests) == 1
 
 
+def test_a_run_that_waited_too_long_in_a_lost_queue_is_told_as_a_problem(server) -> None:
+    session_id = _ok(_call(server, "session.create", {"chat": True}))["session"]["id"]
+    task = _here(server, session_id, notify="problems")
+    now = server._services.ctx.clock.now()
+    server._services.ctx.schedule_repo.save_run(
+        "run_waiting",
+        task_id=task["id"],
+        status="queued",
+        trigger="schedule",
+        scheduled_for=now - CATCH_UP_WINDOW_S - 60,
+        session_id=session_id,
+    )
+    server._schedule._recovered = False
+    server._schedule.tick(now)
+    run = _run(server, "run_waiting")
+    assert (run["status"], run["reason"], run["problem"]) == ("skipped", "missed", True)
+    assert (run["missed"], run["unseen"]) == (1, True)
+    [told] = [e for e in server.drain_events() if e["event"] == "schedule.run.completed"]
+    assert told["payload"]["problem"] is True and "quiet" not in told["payload"]
+
+
 def test_an_archived_conversation_runs_and_stays_archived(server, monkeypatch) -> None:
     fake = FakeModel(["hecho"])
     monkeypatch.setattr(agent_runtime, "_caller_for", lambda services, rec: fake)
@@ -534,6 +555,65 @@ def test_the_same_name_here_changes_the_task_instead_of_doubling_it(services) ->
     assert result.ok and result.data["status"] == "updated"
     [task] = services.schedules.list()
     assert task["schedule"] == {"kind": "interval", "minutes": 1}
+
+
+def test_the_same_name_in_another_project_is_another_task(services, tmp_path) -> None:
+    """A «Digest» asked for in a second project replaced the first project's one: its
+    prompt and its project were gone, and the tool said it had updated it."""
+    owner = SimpleNamespace(session_id="ses_x", origin_kind="user")
+    projects = {None: None}
+    for name in ("alpha", "beta", "gamma"):
+        (tmp_path / name).mkdir()
+        projects[name] = services.projects.upsert(tmp_path / name).id
+    tools = {name: _tools(services, project_id=ref) for name, ref in projects.items()}
+    for name in ("alpha", "beta", None):
+        made = tools[name]["schedule.propose"].handler(
+            _task(name="Digest", prompt=f"News of {name}"), owner
+        )
+        assert made.ok and made.data["status"] == "created"
+    assert {(task["project_id"], task["prompt"]) for task in services.schedules.list()} == {
+        (projects["alpha"], "News of alpha"),
+        (projects["beta"], "News of beta"),
+        (None, "News of None"),
+    }
+    # The same name in the same project is still that task, changed.
+    again = tools["alpha"]["schedule.propose"].handler(
+        _task(name="digest", prompt="Short news of alpha"), owner
+    )
+    assert again.ok and again.data["status"] == "updated"
+    assert len(services.schedules.list()) == 3
+    # By its name, each conversation reaches its own project's.
+    changed = tools["beta"]["schedule.update"].handler({"task": "Digest", "enabled": False}, owner)
+    assert changed.ok and changed.data["project"] == "beta"
+    assert [t["project_id"] for t in services.schedules.list() if not t["enabled"]] == [
+        projects["beta"]
+    ]
+    # From anywhere else the name says too little: it asks for the id, and says which is which.
+    unsure = tools["gamma"]["schedule.cancel"].handler({"task": "Digest"}, owner)
+    assert not unsure.ok and "in alpha" in unsure.error.message
+    assert len(services.schedules.list()) == 3
+
+
+def test_asking_again_for_a_reminder_that_already_fired_switches_it_on(services) -> None:
+    """The same name changed the finished one, which stayed off: the tool gave a next
+    run and nothing would ever happen."""
+    owner = SimpleNamespace(session_id="ses_x", origin_kind="user")
+    propose = _tools(services)["schedule.propose"].handler
+    call = {"name": "Call the clinic", "kind": "reminder", "prompt": "Call the clinic"}
+    assert propose({**call, "schedule": {"kind": "once", "after": {"minutes": 5}}}, owner).ok
+    [task] = services.schedules.list()
+    services.schedules.advance(services.schedules.get(task["id"]), task["next_run_at"])
+    assert services.schedules.get(task["id"])["enabled"] is False
+    again = propose({**call, "schedule": {"kind": "once", "after": {"minutes": 9}}}, owner)
+    [task] = services.schedules.list()
+    assert again.ok and task["enabled"] is True
+    assert again.data["enabled"] is True and again.data["next_run_at"] == task["next_run_at"]
+    # One the owner paused with a stop is changed, stays off and says so.
+    services.ctx.schedule_repo.set_enabled(task["id"], False, 0.0, paused_by="agency_stop")
+    paused = propose({**call, "schedule": {"kind": "daily", "time": "09:00"}}, owner)
+    assert paused.ok and paused.data["enabled"] is False
+    assert paused.data["next_run_local"] is None and "only the owner" in paused.data["note"]
+    assert services.schedules.get(task["id"])["enabled"] is False
 
 
 def test_a_model_lists_changes_and_cancels_only_its_own_tasks(services) -> None:

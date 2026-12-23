@@ -14,8 +14,10 @@ from pathlib import Path
 import typer
 from rich.console import Console
 
+from rinari.application.model_selection import choice
 from rinari.cli.agent_runtime import AgentSession
 from rinari.cli.render import banner_fields
+from rinari.cli.serializers import MODEL_STATUS
 from rinari.cli.snapshot import build_snapshot
 from rinari.projects._git_process import run_git
 from rinari.shared.copies import work_tree
@@ -192,9 +194,13 @@ def handle(session: AgentSession, console: Console, message: str) -> SlashOutcom
         return _STAY
     if command == "/model":
         if arg is None:
-            for record in session.services.ctx.model_repo.list(session.record.provider_id):
+            ctx = session.services.ctx
+            provider = ctx.provider_repo.get(session.record.provider_id)
+            for record in ctx.model_repo.list(session.record.provider_id):
                 marker = "*" if record.id == session.record.model_id else " "
-                console.print(f" {marker} {record.alias}  ({record.provider_model_id})")
+                known = choice(ctx, record, provider)
+                gone = "" if known.selectable else f"  {MODEL_STATUS[known.reason]}"
+                console.print(f" {marker} {record.alias}  ({record.provider_model_id}){gone}")
             return _STAY
         from rinari.cli import agent_runtime
 

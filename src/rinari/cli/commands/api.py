@@ -107,10 +107,12 @@ def api_remove(
     """Remove a registered spec and its generated tools."""
     with services(ctx) as s:
         removed = s.api.remove(name, scope)
+        if not removed:
+            raise RinariError(f"no such spec: {name} ({scope})")
         if is_json(ctx):
             emit_json(success_envelope("api.remove", {"removed": removed}))
             return
-        typer.echo(f"removed {name}" if removed else f"no such spec: {name} ({scope})")
+        typer.echo(f"removed {name}")
 
 
 @app.command("show")
@@ -155,11 +157,12 @@ def api_validate(
         data = s.api.validate(name, scope)
         if is_json(ctx):
             emit_json(success_envelope("api.validate", data))
-            return
-        if data.get("ok"):
+        elif data["ok"]:
             typer.echo(f"OK: {data['operations']} operation(s)")
         else:
             typer.echo(f"FAIL [{data.get('code')}]: {data.get('message')}")
+        if not data["ok"]:
+            raise typer.Exit(1)
 
 
 @app.command("auth")

@@ -12,6 +12,8 @@ from rinari.application.services import build_services
 from rinari.cli.agent_runtime import build_assembler_context, folder_instructions
 from rinari.engine_protocol.server import EngineServer
 from rinari.hooks.engine import HookEngine
+from rinari.policy.engine import PermissionProfile
+from rinari.prompts.assembler import INSTRUCTION_ORDER, PromptAssembler
 
 
 @pytest.fixture
@@ -79,6 +81,36 @@ def test_trusted_extra_folders_bring_their_instructions_labelled(services, tmp_p
     assert web_entry.endswith("Use pnpm, never npm.")
     # An untrusted folder stays data: nothing of it reaches the prompt.
     assert not any("SECRET-UNTRUSTED" in i.content for i in context.project_instructions)
+
+
+@pytest.mark.parametrize("profile", list(PermissionProfile))
+@pytest.mark.parametrize("mode", ["build", "plan"])
+def test_with_several_files_which_one_wins_is_said_once_in_any_mode(
+    services, tmp_path, profile, mode
+):
+    """It was only said in the workspace profile, whether one file or several."""
+    api = _folder(tmp_path, "api", "Use FastAPI.")
+    services.projects.create(name="Shop", folders=[str(api)])
+    services.trust.add(api)
+    record = services.sessions.new(api, mode=mode)
+
+    def prompt() -> str:
+        context = build_assembler_context(services, record, profile)
+        return PromptAssembler().build(context).system_prompt
+
+    one = prompt()
+    assert "Use FastAPI." in one and "RINARI.override.md" not in one  # nothing to weigh
+
+    (services.ctx.home / "RINARI.md").write_text("Answer briefly.", encoding="utf-8")
+    several = prompt()
+    assert several.count(INSTRUCTION_ORDER) == 1 and "\n" not in INSTRUCTION_ORDER
+    order = [several.index(text) for text in (INSTRUCTION_ORDER, "Answer briefly.", "Use FastAPI.")]
+    assert order == sorted(order)
+
+    # The next turn sends the same bytes.
+    services.sessions.touch(record.id)
+    services.memory.remember_user("Prefers tabs", kind="preference", topic="tabs")
+    assert prompt() == several
 
 
 def test_extra_folder_instructions_follow_the_cwd_inside_it(tmp_path):

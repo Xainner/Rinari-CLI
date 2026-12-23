@@ -118,6 +118,21 @@ def test_a_day_says_what_each_chat_was_asked_and_how_it_ended(
     assert "not an instruction" in result.data["note"]
 
 
+def test_what_was_done_in_a_branch_of_a_chat_is_told(server, services, monkeypatch) -> None:
+    """The owner went on in the branch: it is told as any other chat, once."""
+    _at(services, TUESDAY_NOON)
+    login = _chat(server, "Login del panel")
+    _turn(server, login, "arregla el login", monkeypatch)
+    forked = server.handle_line(_req("fork", "session.fork", {"ref": login}))
+    assert forked is not None and forked["ok"], forked
+    branch = forked["result"]["session"]["id"]
+    _turn(server, branch, "prueba con otra librería", monkeypatch)
+
+    [day] = _diary(services, day="today").data["days"]
+    asked = {c["session_id"]: [m["asked"] for m in c["moments"]] for c in day["chats"]}
+    assert asked == {login: ["arregla el login"], branch: ["prueba con otra librería"]}
+
+
 def test_a_past_day_is_kept_and_outlives_its_chats(server, services, monkeypatch) -> None:
     _at(services, TUESDAY_NOON)
     login = _chat(server, "Login del panel")
