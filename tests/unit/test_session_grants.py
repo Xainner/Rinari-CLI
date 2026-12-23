@@ -10,12 +10,14 @@ from __future__ import annotations
 import itertools
 import json
 import shutil
+import sqlite3
 import time
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
+from rinari.application.context import build_app_context
 from rinari.application.provider_service import AddProviderInput
 from rinari.application.services import build_services
 from rinari.cli import agent_runtime
@@ -480,3 +482,52 @@ def test_grants_from_before_say_where_they_came_from_when_it_can_be_told(tmp_pat
         (None, None),
     ]
     assert SessionGrantRegistry(db).revoke("mother", "2") == {"mother": ["2"], "child": ["3"]}
+
+
+@pytest.fixture(name="other")
+def _other(services, tmp_path):
+    """A second Engine on the same home, with its own connection, as another process has."""
+    ctx = build_app_context(home=str(services.ctx.home))
+    engine = EngineServer(
+        build_services(ctx, user_home=tmp_path / "home"), user_home=tmp_path / "home"
+    )
+    yield engine
+    engine.close()
+    ctx.close()
+
+
+def test_what_another_process_takes_back_no_longer_holds_here(
+    server, other, tmp_path, monkeypatch
+) -> None:
+    session_id, out = chat(server, tmp_path), tmp_path / "out"
+    out.mkdir()
+
+    def take_back() -> None:
+        ask(other, "session.grants.revoke", ref=session_id, all=True)
+        assert grants(server, session_id) == []
+
+    model = Scripted(write(out / "a"), write(out / "b"), before={2: take_back})
+    asked = play(server, monkeypatch, session_id, model, "allow_session", "deny")
+
+    assert [each["target"] for each in asked] == [str(out / "a"), str(out / "b")]
+    assert not (out / "b").exists()
+
+
+def test_a_list_that_cannot_be_checked_stays_and_all_empties_it(tmp_path, monkeypatch) -> None:
+    db = _db(tmp_path)
+    registry = SessionGrantRegistry(db)
+    kept = registry.for_session("s1")
+    engine = ApprovalEngine(session_grants=kept)
+    stored = kept.append(_grant("s1", "a"))
+    assert stored.grant_id is not None
+
+    def unreadable(*_args, **_kwargs):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(db, "query", unreadable)
+        assert engine.still_allows(_send(), stored)
+    db.execute("DELETE FROM session_approval_grants")
+
+    assert registry.revoke("s1") == {}
+    assert list(kept) == []

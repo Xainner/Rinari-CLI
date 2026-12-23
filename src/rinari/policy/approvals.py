@@ -227,7 +227,7 @@ class ApprovalEngine:
         after a call was judged and before it runs, and something else may allow
         it all the same."""
         if grant.scope is GrantScope.SESSION:
-            kept = list(self._session_grants)
+            kept = self._kept_in_session()
         elif grant.scope is GrantScope.PROJECT:
             kept = list(self._project_grants)
             if self._project_store is not None:
@@ -242,6 +242,12 @@ class ApprovalEngine:
             or self._find_grant(request) is not None
         )
 
+    def _kept_in_session(self) -> list[ApprovalGrant]:
+        """A copy of this conversation's grants (the owner may take one back
+        while it is read), without those taken back from another process."""
+        current = getattr(self._session_grants, "current", None)
+        return current() if current is not None else list(self._session_grants)
+
     def _find_grant(self, request: ApprovalRequest) -> ApprovalGrant | None:
         # Old «always in chats» grants no longer apply (#56).
         project_grants = list(self._project_grants) if _has_project(request) else []
@@ -250,8 +256,7 @@ class ApprovalEngine:
         for store, scope_filter in (
             (self._store.values() if self._store else [], GrantScope.PERSISTENT),
             (project_grants, GrantScope.PROJECT),
-            # A copy: the owner may take one back while this looks.
-            (list(self._session_grants), GrantScope.SESSION),
+            (self._kept_in_session(), GrantScope.SESSION),
         ):
             for grant in store:
                 if grant.scope is not scope_filter:

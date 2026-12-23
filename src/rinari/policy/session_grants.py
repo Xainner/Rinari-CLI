@@ -7,7 +7,9 @@ is the one the turn's ApprovalEngine appends to, so nothing else changes.
 
 A person may take one back at any moment, also while a turn reads the list:
 `SessionGrantRegistry.revoke` removes the row, the copies that conversations
-opened from this one got of it, and the item from the lists in use.
+opened from this one got of it, and the item from the lists in use. Another
+process on the same home can only remove the row, so a list is checked against
+the rows before it is used to judge (`SessionGrants.current`).
 """
 
 from __future__ import annotations
@@ -126,6 +128,26 @@ class SessionGrants(list):
             return grant
         return replace(grant, grant_id=str(cursor.lastrowid), granted_at=granted_at, source=source)
 
+    def current(self) -> list[ApprovalGrant]:
+        """The ones that still stand, to judge a call with. Another process on
+        the same home may have taken one back, and only its row says so. One
+        that could not be stored has no row to lose, and a database that cannot
+        be read says nothing: the list stays as it is."""
+        with self._lock:
+            stored = {kept.grant_id for kept in self if kept.grant_id is not None}
+            if stored:
+                with contextlib.suppress(sqlite3.Error):
+                    rows = self._db.query(
+                        "SELECT id FROM session_approval_grants WHERE session_id = ?",
+                        (self._session_id,),
+                    )
+                    self.drop(stored - {str(row["id"]) for row in rows})
+            return list(self)
+
+    def clear(self) -> None:
+        with self._lock:
+            super().clear()
+
     def rebind(self, grant: ApprovalGrant, bound: ApprovalGrant) -> None:
         """Keep `bound` (the same grant with its new target) in place of `grant`."""
         with self._lock:
@@ -141,15 +163,10 @@ class SessionGrants(list):
                     (bound.target, int(grant.grant_id), self._session_id),
                 )
 
-    def drop(self, grant_ids: set[str], *, unsaved: bool = False) -> None:
-        """Take those out of the list a turn may be reading (`unsaved`: and the
-        ones that could not be stored)."""
+    def drop(self, grant_ids: set[str]) -> None:
+        """Take those out of the list a turn may be reading."""
         with self._lock:
-            self[:] = [
-                kept
-                for kept in self
-                if kept.grant_id not in grant_ids and not (unsaved and kept.grant_id is None)
-            ]
+            self[:] = [kept for kept in self if kept.grant_id not in grant_ids]
 
 
 def _same(kept: ApprovalGrant, grant: ApprovalGrant) -> bool:
@@ -214,5 +231,6 @@ class SessionGrantRegistry:
                 if holder in self._lists:
                     self._lists[holder].drop(set(ids))
             if grant_id is None and session_id in self._lists:
-                self._lists[session_id].drop(set(), unsaved=True)
+                # Also what another process already removed, and what was never stored.
+                self._lists[session_id].clear()
         return gone
