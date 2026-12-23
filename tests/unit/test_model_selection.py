@@ -25,6 +25,7 @@ from rinari.models.router import ModelRouter
 from rinari.models.types import ModelResponse, ProviderCapabilities, StopReason
 from rinari.providers import metadata
 from rinari.providers.catalog import PROVIDER_CATALOG, product_for
+from rinari.providers.errors import ProviderError
 from rinari.shared.errors import ModelNotListedError, ProviderDisabledError
 from rinari.voice.settings import VoiceSettings
 from tests.unit import test_agent_loop
@@ -360,6 +361,9 @@ def test_a_provider_without_the_model_is_told_in_plain_words(status, body) -> No
         (404, {"error": {"message": "POST /v1beta/models/mx-a:generateContent is no route"}}),
         (404, {"error": {"message": "This model is only supported in v1/responses"}}),
         (404, {"error": {"message": "No endpoints found that support tool use"}}),
+        (404, {"error": {"message": "mx-a does not support tools"}}),
+        (404, {"error": {"message": "mx-a is not supported in v1/chat/completions"}}),
+        (404, {"error": {"message": "No endpoints found for mx-a that support image input"}}),
         (400, {"error": {"message": "mx-a does not support the parameter 'top_k'"}}),
         (
             400,
@@ -378,6 +382,47 @@ def test_another_refusal_is_not_blamed_on_the_model(status, body) -> None:
     assert f"HTTP {status}" in failure.message
 
 
+@pytest.mark.parametrize(
+    ("status", "body", "refused", "kind"),
+    [
+        (400, {"error": {"message": "temperature is invalid"}}, "request", "INVALID_REQUEST"),
+        (400, {"error": {"message": "bad input_schema"}}, "request", "INVALID_TOOL_SCHEMA"),
+        (415, {"error": {"message": "send JSON"}}, "request", "INVALID_REQUEST"),
+        (404, {"detail": "Not Found"}, "route", "ROUTE_NOT_FOUND"),
+        (405, {"detail": "Method Not Allowed"}, "route", "ROUTE_NOT_FOUND"),
+        (404, {"error": {"message": "model 'mx-a' not found"}}, "model", "MODEL_NOT_FOUND"),
+        # Who asks, how much, or a server that fails: nothing was refused for what it is.
+        (401, {"error": {"message": "bad key"}}, None, "AUTH"),
+        (402, {"error": {"message": "no credit"}}, None, "QUOTA_EXHAUSTED"),
+        (408, {}, None, "TIMEOUT"),
+        (409, {}, None, "SERVER_ERROR"),
+        (429, {}, None, "RATE_LIMIT"),
+        (503, {}, None, "SERVER_ERROR"),
+    ],
+)
+def test_a_wrong_request_a_missing_route_and_a_missing_model_are_three_things(
+    status, body, refused, kind
+) -> None:
+    from rinari.engine_protocol.errors import from_rinari_error
+    from rinari.providers.errors import failure_kind
+
+    failure = _refused(status, body)
+    assert from_rinari_error(failure).details.get("refused") == refused
+    assert failure_kind(failure) == kind
+    # A question that was not to a model, like a list, has nothing to tell apart.
+    assert "refused" not in _refused(status, body, model=None).details
+
+
+def test_what_is_not_found_inside_a_stream_is_not_its_address() -> None:
+    """The answer had started, so something answers there."""
+    from rinari.providers.errors import classify_stream_error
+
+    failure = classify_stream_error(
+        {"type": "not_found_error", "message": "No previous answer with that id"}, model="mx-a"
+    )
+    assert failure.details["refused"] == "request" and failure.hint is None
+
+
 def test_a_missing_model_inside_a_stream_is_told_the_same_way() -> None:
     from rinari.providers.errors import classify_stream_error
 
@@ -389,6 +434,46 @@ def test_a_missing_model_inside_a_stream_is_told_the_same_way() -> None:
         failure = classify_stream_error(said, model="mx-a")
         assert failure.details["model_missing"] is True, said
         assert failure.message.startswith("The provider says it does not offer the model 'mx-a'")
+
+
+def test_a_provider_without_the_model_gets_its_list_read_again_and_only_its_own(
+    services, server, lists
+) -> None:
+    catalog._provider(services, "part", endpoint=catalog.OTHER)
+    lists.offer(["mx-a", "mx-b"])
+    lists.offer(["mx-seen"], catalog.OTHER)
+    services.models.discover("main")
+    services.models.discover("part")
+    model = _saved(services)["mx-a"]
+    waiting: list = []
+    services.models.catalog.later = waiting.append
+    lists.asked.clear()
+    lists.offer(["mx-b"])
+    services.ctx.clock.advance(3600)
+
+    def call(status: int, message: str) -> None:
+        lists.says = httpx.Response(status, json={"error": {"message": message}})
+        with pytest.raises(ProviderError):
+            catalog._ask(services, model)
+
+    # Neither a wrong request nor an address with nothing there is about its models.
+    call(400, "temperature is invalid")
+    call(404, "Not Found")
+    call(404, "mx-a does not support tools")
+    assert waiting == []
+    call(404, "The model `mx-a` does not exist")
+    call(404, "The model `mx-a` does not exist")
+    # Whoever called did not wait for it, and two calls read one list.
+    assert lists.asked == [] and len(waiting) == 1
+    waiting.pop()()
+    assert [request.url.host for request in lists.asked] == [httpx.URL(catalog.HOST).host]
+    assert _saved(services)["mx-a"].listed is False
+    # It says the same for a while: the list was just read.
+    call(404, "The model `mx-a` does not exist")
+    assert waiting == []
+    services.ctx.clock.advance(3600)
+    call(404, "The model `mx-a` does not exist")
+    assert len(waiting) == 1
 
 
 def _loses_its_model(env):
@@ -414,7 +499,6 @@ def _loses_its_model(env):
 def test_only_work_nobody_waits_for_moves_on_from_a_missing_model(env, state, moves) -> None:
     """With the owner there the turn says it and they choose: no other model
     gets the conversation on its own."""
-    from rinari.providers.errors import ProviderError
     from rinari.tools.definition import TurnState
 
     turn_state = TurnState()

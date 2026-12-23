@@ -223,7 +223,9 @@ def _offers_no_model(status: int, fields: tuple[str, str | None, str | None], mo
     """Whether the provider says that it does not offer the model asked for.
 
     A 404 alone does not say it: the address can be the wrong one. It does when
-    the answer names the model, unless it only quotes an address with it."""
+    the answer names the model, unless it only quotes an address with it or
+    speaks of what is supported: that is about what was asked of the model
+    (tools, pictures, a protocol), and it may be there for anything else."""
     if status not in _REFUSED_STATUSES:
         return False
     message, error_type, error_code = fields
@@ -232,7 +234,9 @@ def _offers_no_model(status: int, fields: tuple[str, str | None, str | None], mo
     text, named = re.subn(
         rf"(?<![\w-]){re.escape(model.lower())}(?![\w-]|:\w)", "<model>", message.lower()
     )
-    return (named > 0 and status in (404, 410)) or _NO_MODEL.search(text) is not None
+    if _NO_MODEL.search(text) is not None:
+        return True
+    return named > 0 and status in (404, 410) and "support" not in text
 
 
 def _names_a_quota(name: str) -> bool:
@@ -275,6 +279,13 @@ def _status_said(source: dict[str, Any], *names: str | None) -> int | None:
 def failure_kind(exc: BaseException) -> str:
     """The kind of a failure, to keep with its date. Never its text."""
     code = getattr(exc, "error_code", None)
+    refused = (getattr(exc, "details", None) or {}).get("refused")
+    # The code of an address with nothing there is the one of a missing model,
+    # and that of a request found wrong is the one of a server that failed.
+    if refused == "route":
+        return "ROUTE_NOT_FOUND"
+    if refused == "request" and code is ProviderErrorCode.SERVER_ERROR:
+        return "INVALID_REQUEST"
     if code is not None:
         return str(getattr(code, "value", code))
     if isinstance(exc, NetworkError):
@@ -485,6 +496,40 @@ def _classify_http_error(
 
 
 def _classify(
+    status: int, lead: str, fields: tuple[str, str | None, str | None], **more: Any
+) -> ProviderError:
+    """The category of a failure and, when a model was asked for, which of three
+    things the provider refused: the `request`, for what it says, the `route`,
+    which is not there, or the `model`, which it does not have. Each has its own
+    way out, and only the provider's own words settle the last one."""
+    error = _categorize(status, lead, fields, **more)
+    if not more.get("model"):
+        return error
+    if error.details.get("model_missing"):
+        error.details["refused"] = "model"
+    elif status in (404, 405, 410):
+        error.details["refused"] = "route"
+        error.hint = (
+            "Nothing answers there for this request, which says nothing of the model: "
+            "check the address of the provider and its protocol."
+        )
+    elif 400 <= status < 500 and error.error_code not in _NOT_REFUSED and not error.retryable:
+        error.details["refused"] = "request"
+    return error
+
+
+#: What a status of the 400s can be besides a refusal of what was asked.
+_NOT_REFUSED = frozenset(
+    {
+        ProviderErrorCode.AUTH,
+        ProviderErrorCode.QUOTA_EXHAUSTED,
+        ProviderErrorCode.RATE_LIMIT,
+        ProviderErrorCode.TIMEOUT,
+    }
+)
+
+
+def _categorize(
     status: int,
     lead: str,
     fields: tuple[str, str | None, str | None],
@@ -665,6 +710,9 @@ def classify_stream_error(raw: Any, *, model: str | None = None) -> ProviderErro
         )
         if said is not None and said < 500:
             result.details["http_status"] = said
+        if result.details.get("refused") == "route":
+            # The answer had started: what is not there is something else it asked for.
+            result.details["refused"], result.hint = "request", None
     result.details["provider_error"] = raw
     if error_type:
         result.details["provider_error_type"] = error_type

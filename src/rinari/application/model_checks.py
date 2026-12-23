@@ -343,7 +343,7 @@ class ModelTest:
                 reached=Check(YES, "responded") if told else Check(UNKNOWN, "not_told"),
                 signed_in=Check(NO, kind),
             )
-        elif _never_arrived(exc):
+        elif _never_arrived(exc) or kind == "ROUTE_NOT_FOUND":
             checks = _checks("not_reached", reached=Check(NO, kind))
         else:
             checks = _checks(

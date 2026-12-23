@@ -197,6 +197,16 @@ def test_a_failure_tells_how_far_the_test_got(
     )
 
 
+@pytest.mark.parametrize("status", [404, 405])
+def test_an_address_with_nothing_there_is_not_blamed_on_the_model(services, lists, status) -> None:
+    services.models.add("main", "mx-a", "mx-a")
+    lists.says = httpx.Response(status, json={"detail": "Not Found"})
+    result = services.models.test("mx-a")
+    assert _told(result.found)["reached"] == "no: ROUTE_NOT_FOUND"
+    assert _told(result.found)["answered"] == "not_tried: not_reached"
+    assert services.models.resolve("mx-a").check_error == "ROUTE_NOT_FOUND"
+
+
 def test_what_never_went_out_says_so_and_is_not_kept(services, lists) -> None:
     services.models.add("main", "mx-a", "mx-a")
     services.models.test("mx-a")

@@ -2303,7 +2303,13 @@ agents, vision, compaction and the pickers of the clients.
   whatever the list says. If the provider answers that it has no such model, the
   error says so and how to go on: `rinari models test <model>` or another model.
   Work nobody waits for (a scheduled run, an errand) goes on with the fallback
-  model, if the owner set one.
+  model, if the owner set one. Then the list of that provider, and only that one,
+  is read again in the background, at most every ten minutes.
+- Only the provider's own words say that it does not have a model. An address
+  where nothing answers, or a request that it finds wrong, say nothing of the
+  model: `details.refused` of the error tells the three apart (`request`,
+  `route`, `model`), and so does the kind that is kept of a call
+  (`INVALID_REQUEST`, `ROUTE_NOT_FOUND`, `MODEL_NOT_FOUND`).
 - What the owner chose stays written while the model is gone. If it comes back
   it counts again, unless they chose another one meanwhile.
 - `models test` settles a doubt: a model that answers can be chosen again.

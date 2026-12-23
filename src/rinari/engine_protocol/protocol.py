@@ -645,6 +645,11 @@ CAPABILITIES: dict[str, bool] = {
     # answers are works (pictures, sound, video, embeddings) is never asked for one:
     # `ok` is false there, with answered not_tried, and that is no failure.
     "model_test_checks_v1": True,
+    # What a call to a model that failed says, in the details of its error. `refused`:
+    # what its provider refused, the `request` (for what it says), the `route` (nothing
+    # answers at that address; provider_error_code is MODEL_NOT_FOUND there too) or the
+    # `model` (it does not have it, by its own words: model_missing).
+    "model_failures_v1": True,
 }
 
 
