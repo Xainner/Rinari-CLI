@@ -27,6 +27,7 @@ from rinari.application.session_service import (
     SESSION_STATE_ARCHIVED,
     SESSION_STATE_CLOSED,
 )
+from rinari.browser import profiles
 from rinari.cli.serializers import model_dict
 from rinari.engine_protocol import protocol
 from rinari.engine_protocol.diagnostics import RequestLog
@@ -983,6 +984,10 @@ class EngineServer:
         self._services.mcp.start_background()
         # Files of deleted conversations that another program had open then.
         self._services.sessions.files.sweep_in_background()
+        # Browser profiles of a process that was killed.
+        threading.Thread(
+            target=profiles.sweep, args=(self._services.ctx.home,), daemon=True
+        ).start()
 
     def close(self) -> None:
         # The Agency board ticks on its own thread and reads the database.
