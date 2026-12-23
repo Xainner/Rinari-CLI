@@ -279,3 +279,19 @@ def test_an_old_result_that_never_said_how_it_ended_still_says_so() -> None:
         error=ToolErrorInfo(ToolErrorCode.TIMEOUT, "No answer"),
     )
     assert "check that before repeating it" in _settled(lost)
+
+
+@pytest.mark.parametrize(
+    ("tool", "look"),
+    [
+        ("channel.reply", "channel.delivery_get"),
+        ("owner.deliver", "Look at the chat"),
+    ],
+)
+def test_an_unconfirmed_delivery_says_what_to_look_at(tool, look) -> None:
+    bound = _bound()
+    bound.channel["capabilities"].append("owner.deliver")
+    ctx = SimpleNamespace(tool_call_id="c1", deadline_at=time.time() + 0.1, cancellation=None)
+    result = ChannelBroker().call(bound, lambda *_: None, tool, {"text": "hola"}, ctx)
+
+    assert "it may have arrived" in result.error.message and look in result.error.message

@@ -147,7 +147,13 @@ class ChannelBroker:
                         )
                     return unanswered(
                         ToolErrorCode.TIMEOUT,
-                        "Delivery not confirmed; query status before retrying",
+                        "Delivery not confirmed: it may have arrived. "
+                        + (
+                            "Look at the chat before sending it again."
+                            if tool == "owner.deliver"
+                            else "Ask channel.delivery_get with its delivery_id before sending "
+                            "it again."
+                        ),
                     )
             result = entry["result"]
             if result.get("ok") is True:

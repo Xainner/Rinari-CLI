@@ -116,6 +116,20 @@ class BrowserError(Exception):
         self.retryable = retryable
 
 
+#: CDP calls that are not safe to repeat blindly, and the ends that leave them
+#: unknown.
+_ACTS_ON_THE_PAGE = frozenset(
+    {
+        "Input.dispatchMouseEvent",
+        "Input.dispatchKeyEvent",
+        "Input.insertText",
+        "Page.navigate",
+        "DOM.setFileInputFiles",
+    }
+)
+_ANSWER_LOST = frozenset({"CDP_TIMEOUT", "CDP_DISCONNECTED"})
+
+
 def _cdp_to_browser(exc: CdpError) -> BrowserError:
     return BrowserError(_CDP_TO_BROWSER[exc.code], exc.message, retryable=exc.retryable)
 
@@ -766,7 +780,10 @@ class BrowserManager:
         try:
             return session.send(method, params, session_id=session_id, timeout_s=timeout_s)
         except CdpError as exc:
-            raise _cdp_to_browser(exc) from exc
+            failure = _cdp_to_browser(exc)
+            # The request left and its answer did not come back: it may be done.
+            failure.uncertain = method in _ACTS_ON_THE_PAGE and exc.code in _ANSWER_LOST
+            raise failure from exc
 
     def evaluate(
         self,

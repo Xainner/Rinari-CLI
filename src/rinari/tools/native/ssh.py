@@ -67,7 +67,8 @@ RUN_MAX_TIMEOUT_S = 600.0
 _SSH_DIAGNOSTIC = re.compile(
     r"^ssh: |host key verification failed|remote host identification has changed|"
     r"permission denied \(|connection (refused|timed out|closed|reset)|"
-    r"could not resolve hostname|no route to host|network is unreachable",
+    r"could not resolve hostname|no route to host|network is unreachable|"
+    r"^client_loop: |^connection to .+ closed by remote host",
     re.IGNORECASE | re.MULTILINE,
 )
 
@@ -247,6 +248,20 @@ def _transport_failure(stderr_text: str) -> tuple[ToolErrorCode, str] | None:
             "SSH authentication failed; verify the configured user and identity",
         )
     return None
+
+
+def _never_connected(stderr_text: str) -> bool:
+    """OpenSSH failed before the script could start: nothing ran over there."""
+    diagnostic = stderr_text.lower()
+    return _transport_failure(stderr_text) is not None or any(
+        sign in diagnostic for sign in ("ssh: connect to host", "could not resolve hostname")
+    )
+
+
+def _unknown_end(code: ToolErrorCode, message: str, data: dict) -> ToolResult:
+    from rinari.tools.outcome import uncertain_data, uncertain_message
+
+    return _fail(code, uncertain_message(message), data=uncertain_data(data))
 
 
 def ssh_tools(store, bound=None):
@@ -455,23 +470,33 @@ def ssh_tools(store, bound=None):
         }
         captured = capture.result() if data["truncated"] else None
         if ctx.cancellation and ctx.cancellation.cancelled:
-            result = _fail(
+            result = _unknown_end(
                 ToolErrorCode.CANCELLED,
-                "SSH command cancelled; remote completion not guaranteed",
-                data=data,
+                "SSH command cancelled; what the script did on the remote side is not known. "
+                "Look there before running it again",
+                data,
             )
         elif timed_out:
-            result = _fail(
+            result = _unknown_end(
                 ToolErrorCode.TIMEOUT,
-                timeout_message(timeout) + "; the remote side may still be running it",
-                data=data,
+                timeout_message(timeout) + "; the remote side may still be running it. Look "
+                "there before running it again",
+                data,
             )
         elif process.returncode == 255 and _SSH_DIAGNOSTIC.search(data["stderr"]):
             code, message = _transport_failure(data["stderr"]) or (
                 ToolErrorCode.NETWORK_ERROR,
                 "SSH connection failed; inspect stderr and destination connectivity",
             )
-            result = _fail(code, message, data=data)
+            if _never_connected(data["stderr"]):
+                result = _fail(code, message, data=data)
+            else:
+                result = _unknown_end(
+                    code,
+                    f"{message}. The connection broke: what the script did on the remote side "
+                    "is not known. Look there before running it again",
+                    data,
+                )
         else:
             # Like shell.exec, a non-zero exit is the script's answer, not a
             # tool failure: the model reads exit_code and stderr.

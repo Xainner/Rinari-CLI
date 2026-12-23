@@ -292,6 +292,20 @@ def test_run_reports_the_script_exit_code_and_classifies_ssh_failures(setup, mon
     )
     assert not timed_out.ok and timed_out.error.code == "TIMEOUT"
     assert "timeout_s=1s" in timed_out.error.message
+    # Neither done nor failed: what ran over there is not known.
+    assert timed_out.data["outcome"] == "unknown"
+    assert "check its result before repeating it" in timed_out.error.message
+
+    refused = b"ssh: connect to host 192.0.2.10 port 22: Connection refused"
+    monkeypatch.setattr(ssh.subprocess, "Popen", _remote([], [], exit_code=255, stderr=refused))
+    never = rt.execute("ssh.run", {"target_id": "fixture", "script": "true"}, ctx)
+    assert not never.ok and "outcome" not in never.data
+
+    cut = b"client_loop: send disconnect: Broken pipe"
+    monkeypatch.setattr(ssh.subprocess, "Popen", _remote([], [], exit_code=255, stderr=cut))
+    broken = rt.execute("ssh.run", {"target_id": "fixture", "script": "true"}, ctx)
+    assert not broken.ok and broken.data["outcome"] == "unknown"
+    assert "Look there before running it again" in broken.error.message
 
 
 def test_run_is_never_freer_than_a_shell_ssh_command(setup, monkeypatch):
