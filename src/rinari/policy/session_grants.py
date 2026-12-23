@@ -78,6 +78,19 @@ def copies(db: Any, session_id: str) -> dict[str, list[dict[str, str]]]:
     return found
 
 
+def hand_on_copies(db: Any, session_id: str) -> None:
+    """Before the rows of a deleted conversation go: a copy made from one of
+    its grants now says which grant that one was a copy of, so taking the first
+    one back still reaches it. In the same transaction as the deletion."""
+    db.execute(
+        "UPDATE session_approval_grants SET copied_from = ("
+        "SELECT gone.copied_from FROM session_approval_grants AS gone "
+        "WHERE gone.id = session_approval_grants.copied_from) "
+        "WHERE copied_from IN (SELECT id FROM session_approval_grants WHERE session_id = ?)",
+        (session_id,),
+    )
+
+
 class SessionGrants(list):
     """The grants of one conversation. Its turn reads and adds to them while
     another thread may take one back: a change is made under one lock, and a

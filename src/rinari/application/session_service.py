@@ -23,6 +23,7 @@ from rinari.application.provider_service import ProviderService
 from rinari.application.reconcile import Finding, ResumeReconciler, trust_warning
 from rinari.context.compact_state import remap_compact_state
 from rinari.policy.engine import PermissionProfile, named_profile, normalize_profile
+from rinari.policy.session_grants import hand_on_copies
 from rinari.presence import is_presence
 from rinari.projects.detector import ProjectDetection, detect_project
 from rinari.sessions.turn_lock import (
@@ -1141,6 +1142,7 @@ class SessionService:
                 memory = MemoryService(self._ctx).delete_conversation(record.id)
                 for table, column in (_OWN_ROWS + described) if cascade else _OWN_ROWS:
                     db.execute(f"DELETE FROM {table} WHERE {column} = ? OR {column} GLOB ?", ids)
+                hand_on_copies(db, record.id)
                 # The rest goes with this row (ON DELETE CASCADE).
                 db.execute("DELETE FROM sessions WHERE id = ?", (record.id,))
         # After the rows: no turn can start in a session that is gone. A lock

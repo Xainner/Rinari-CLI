@@ -22,6 +22,7 @@ from rinari.application.provider_service import AddProviderInput
 from rinari.application.services import build_services
 from rinari.cli import agent_runtime
 from rinari.engine_protocol.server import EngineServer
+from rinari.memory.service import MemoryService
 from rinari.models.types import (
     ModelRequest,
     ModelResponse,
@@ -531,3 +532,47 @@ def test_a_list_that_cannot_be_checked_stays_and_all_empties_it(tmp_path, monkey
 
     assert registry.revoke("s1") == {}
     assert list(kept) == []
+
+
+@pytest.mark.parametrize("how", ["deleted", "forgotten_in_a_restore"])
+def test_deleting_the_conversation_in_between_does_not_cut_the_way_back(
+    server, tmp_path, monkeypatch, how
+) -> None:
+    """Mother, child, grandchild: the child goes, the grandchild still has a copy of hers."""
+    mother, out = chat(server, tmp_path), tmp_path / "out"
+    out.mkdir()
+    play(server, monkeypatch, mother, Scripted(write(out / "a")), "allow_session")
+
+    family = [mother]
+
+    def opened(parent: str, title: str) -> str:
+        monkeypatch.setattr(agent_runtime, "_caller_for", lambda *_: Scripted())
+        child = server.turns.children.create(
+            parent, title=title, prompt="Something on its own.", origin="start"
+        )["child_session_id"]
+        family.append(child)
+        follow(server, child)
+        # A report wakes the conversation above: wait until all of them stay still.
+        calm, deadline = 0, time.time() + 30
+        while calm < 40 and time.time() < deadline:
+            busy = any(server.turns.has_active_turn(each) for each in family)
+            calm = 0 if busy else calm + 1
+            time.sleep(0.01)
+        return child
+
+    child = opened(mother, "Child")
+    grandchild = opened(child, "Grandchild")
+    if how == "deleted":
+        ask(server, "session.delete", ref=child)
+    else:
+        memory = MemoryService(server._services.ctx)
+        ledger = memory.export_privacy_ledger()
+        ledger["conversation_controls"] = [
+            {"session_id": child, "mode": "deleted", "deleted_at": "2026-01-01T00:00:00+00:00"}
+        ]
+        memory.import_privacy_ledger(ledger)
+
+    taken = ask(server, "session.grants.revoke", ref=mother, all=True)
+
+    assert [each["session_id"] for each in taken["children"]] == [grandchild]
+    assert grants(server, grandchild) == []

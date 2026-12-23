@@ -29,6 +29,7 @@ from typing import Any
 
 from rinari.application.context import AppContext
 from rinari.memory.forgotten import Readable, readable, visible_messages
+from rinari.policy.session_grants import hand_on_copies
 from rinari.presence import is_presence
 from rinari.shared.clock import now_iso
 from rinari.shared.errors import ConflictError, InvalidUsageError, NotFoundError
@@ -2155,6 +2156,7 @@ class MemoryService:
                         self.repo._db.execute(
                             "DELETE FROM session_messages WHERE session_id = ?", (session_id,)
                         )
+                        hand_on_copies(self.repo._db, session_id)
                         self.repo._db.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
                     source_sessions_to_refresh.add(session_id)
             # A stale backup can contain a forgotten live or superseded row.
