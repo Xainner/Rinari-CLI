@@ -4,11 +4,18 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import threading
 
 import pytest
 
 from rinari.tools.definition import ToolResult
-from rinari.tools.output_contracts import OPEN, REQUIRED, missing_fields, output_schema
+from rinari.tools.output_contracts import (
+    OPEN,
+    REQUIRED,
+    missing_fields,
+    output_schema,
+    types_only,
+)
 from rinari.tools.schema import validate_against
 from tests.unit.test_every_tool import EVERY
 from tests.unit.test_tool_contract import _ctx, _runtime
@@ -85,3 +92,43 @@ def test_a_missing_field_is_logged_once_and_the_result_is_left_alone(tmp_path, c
     assert first.data == {"size_bytes": 1}
     logged = [r for r in caplog.records if r.name == "rinari.tools.output_contracts"]
     assert [r.getMessage() for r in logged] == ["tool fs.stat answered without 'type'"]
+
+
+def test_the_office_answers_with_the_type_it_declares() -> None:
+    from rinari.agency.tools import _said
+
+    answer = _said({"name": "Web"}, {"hop": 0}, {"woken": ["b"]}, ["b"])
+    assert not validate_against(types_only(output_schema("office.say")), answer.data)
+
+
+def test_an_answer_belongs_to_the_test_that_started_its_thread() -> None:
+    """A thread an earlier test left running does not fail this one."""
+    from rinari.tools import output_contracts
+
+    def answer():
+        output_contracts.report_missing("git.log", {})
+
+    def left_by_an_earlier_test():
+        threading.current_thread().rinari_test = object()
+        child = threading.Thread(target=answer)
+        child.start()
+        child.join()
+
+    earlier = threading.Thread(target=left_by_an_earlier_test)
+    earlier.start()
+    earlier.join()
+    assert not output_contracts.reported
+
+    own = threading.Thread(target=answer)
+    own.start()
+    own.join()
+    assert ("git.log", "entries") in output_contracts.reported
+    output_contracts.reported.clear()
+
+
+def test_an_answer_with_another_type_is_seen_by_the_test_that_got_it() -> None:
+    from rinari.tools import output_contracts
+
+    output_contracts.report_mistyped("office.say", ["posted: expected object"])
+    assert ("office.say", "posted: expected object") in output_contracts.reported
+    output_contracts.reported.clear()

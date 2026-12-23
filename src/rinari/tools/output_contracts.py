@@ -242,7 +242,7 @@ FIELDS = {
     "session.children": "children:a",
     "session.message": "child_session_id:s delivery:s",
     "session.offer": "decision:s",
-    "office.say": "posted:o team:s",
+    "office.say": "posted:b team:s",
     "office.wait": "waiting_for:s",
     "office.read": "team:s messages:a",
     "board.list": "team:s errands:a",
@@ -482,7 +482,7 @@ def types_only(schema: dict) -> dict:
     return {k: v for k, v in schema.items() if k not in ("required", "anyOf")}
 
 
-#: (tool, field) already logged by this process.
+#: (tool, field or type error) already logged by this process.
 reported: set[tuple[str, str]] = set()
 
 
@@ -506,3 +506,11 @@ def report_missing(name: str, data: object) -> None:
         if (name, field) not in reported:
             reported.add((name, field))
             logger.warning("tool %s answered without %r", name, field)
+
+
+def report_mistyped(name: str, errors: list[str]) -> None:
+    """Log, once each, an answer with a type its own contract does not declare."""
+    for error in errors:
+        if (name, error) not in reported:
+            reported.add((name, error))
+            logger.warning("tool %s answered with another type: %s", name, error)

@@ -1,5 +1,7 @@
 """Tests use isolated credential storage unless a case explicitly overrides it."""
 
+import threading
+
 import pytest
 
 
@@ -36,16 +38,41 @@ def pytest_configure(config):
     )
 
 
-@pytest.fixture(autouse=True)
-def built_in_answers_keep_their_contract(request):
-    """A built-in that answers without a field its contract requires fails the
-    test that saw it (at run time it is only logged). Cases marked
-    `fake_answers` replace a real tool's handler with a stub."""
-    from rinari.tools.output_contracts import reported
+_start_thread = threading.Thread.start
 
-    reported.clear()
+
+def _start_owned_thread(thread):
+    """A thread belongs to the test that started it, and so does one it starts."""
+    thread.rinari_test = getattr(threading.current_thread(), "rinari_test", _running_test)
+    _start_thread(thread)
+
+
+threading.Thread.start = _start_owned_thread
+_running_test: object = None
+
+
+class _ReportsOf(set):
+    """What one test saw: an answer a thread of an earlier one gave is nobody's."""
+
+    def __init__(self, test):
+        super().__init__()
+        self.test = test
+
+    def add(self, item):
+        if getattr(threading.current_thread(), "rinari_test", self.test) is self.test:
+            super().add(item)
+
+
+@pytest.fixture(autouse=True)
+def built_in_answers_keep_their_contract(request, monkeypatch):
+    """A built-in that answers without a field its contract requires, or with
+    another type, fails the test that saw it (at run time it is only logged).
+    Cases marked `fake_answers` replace a real tool's handler with a stub."""
+    global _running_test
+    _running_test = object()
+    reported = _ReportsOf(_running_test)
+    monkeypatch.setattr("rinari.tools.output_contracts.reported", reported)
     yield
-    missing = sorted(reported)
-    reported.clear()
-    if missing and request.node.get_closest_marker("fake_answers") is None:
-        pytest.fail(f"answers without a required field: {missing}", pytrace=False)
+    broken = sorted(reported)
+    if broken and request.node.get_closest_marker("fake_answers") is None:
+        pytest.fail(f"answers that break their contract: {broken}", pytrace=False)

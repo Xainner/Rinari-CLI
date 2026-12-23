@@ -55,7 +55,7 @@ from rinari.tools.definition import (
     work_path,
 )
 from rinari.tools.output_contracts import output_schema as output_contract
-from rinari.tools.output_contracts import report_missing, types_only
+from rinari.tools.output_contracts import report_missing, report_mistyped, types_only
 from rinari.tools.registry import ToolRegistry
 from rinari.tools.schema import (
     coerce_types,
@@ -1033,6 +1033,7 @@ class ToolRuntime:
             # to the turn.
             report_missing(tool_name, result.data)
             errors = validate_against(types_only(tool.output_schema), result.data)
+            report_mistyped(tool_name, errors)
         if not errors:
             return result
         summary = "; ".join(errors[:5])
