@@ -2087,7 +2087,6 @@ class AgentLoop:
         """
         from rinari.context.preparation import ContextPreparationError
         from rinari.runtime.model_caller import Unfit
-        from rinari.shared.errors import NetworkError, ProviderModelError
 
         gateway = self._provider
         offer = getattr(gateway, "fallback", None)
@@ -2097,6 +2096,7 @@ class AgentLoop:
         previous = ctx.model_ref
         model_id = getattr(caller, "model_id", None)
         skip = caller.reason if isinstance(caller, Unfit) else _cannot_take(caller, request)
+        said = None
         if skip is None:
             gateway.use_fallback(caller)
             ctx.model_ref = model_id or previous
@@ -2109,10 +2109,13 @@ class AgentLoop:
                     messages=fitted.messages,
                     tools=fitted.tools,
                 )
-            except (ContextPreparationError, ProviderModelError, NetworkError):
+            except Exception as exc:
                 gateway.restore_primary()
                 ctx.model_ref = previous
-                skip = "window"
+                if isinstance(exc, (CancelledError, StepInterrupted)):
+                    raise
+                skip = "window" if isinstance(exc, ContextPreparationError) else "failed"
+                said = str(exc)[:300]
         payload = {
             "from_model": previous,
             # The one the turn goes on with: after a skip, still the same.
@@ -2129,6 +2132,8 @@ class AgentLoop:
         if skip is not None:
             ctx.fallback_skipped = True
             payload.update(skipped=True, skipped_model=model_id, skip_reason=skip)
+            if said:
+                payload["skip_message"] = said
         self._emit_activity("model.fallback", payload)
         self._emit(ctx.session_id, "ModelFallback", payload)
         return request if skip is None else None

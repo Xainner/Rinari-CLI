@@ -22,6 +22,7 @@ from rinari.models.types import (
     StopReason,
 )
 from rinari.policy.approvals import ApprovalRequest
+from rinari.providers.errors import ProviderError, ProviderErrorCode
 from rinari.runtime.cancellation import CancellationToken
 from rinari.shared.errors import CancelledError
 
@@ -533,6 +534,40 @@ def test_turn_streams_content_deltas_in_order(server, tmp_path, monkeypatch) -> 
     assert completed_content["payload"]["output_kind"] == "final"
     assert completed_content["payload"]["content"] == "hola"
     assert events[-1]["event"] == "turn.completed"
+
+
+def test_the_answer_a_fallback_starts_again_takes_the_place_of_the_cut_one(
+    server, tmp_path, monkeypatch
+) -> None:
+    """Whoever opened the window meanwhile read both, one after the other."""
+    shown: list[str] = []
+
+    class Cut(FakeStreamModel):
+        model_id = "main"
+
+        def invoke_stream(self, request, on_delta):
+            on_delta("Half an ans")
+            raise ProviderError("no credit", code=ProviderErrorCode.QUOTA_EXHAUSTED)
+
+    class Backup(FakeStreamModel):
+        model_id = "backup"
+
+        def invoke_stream(self, request, on_delta):
+            on_delta("ho")
+            (turn,) = server._turns.runtime_state()["active_turns"]
+            shown.extend(item["content"] for item in turn["items"] if item.get("content"))
+            return self.scripted.pop(0)
+
+    monkeypatch.setattr(agent_runtime, "_caller_for", lambda *_: Cut(scripted=[]))
+    monkeypatch.setattr(agent_runtime, "_fallback_caller", lambda *_: Backup(scripted=[_answer()]))
+    session_id = _create_chat(server, tmp_path)
+    started = server.handle_line(
+        _req("t1", "session.turn.start", {"session_id": session_id, "message": "hi"})
+    )
+    assert started is not None and started["ok"] is True
+    events = _collect_until(server, session_id)
+    assert events[-1]["event"] == "turn.completed" and events[-1]["payload"]["content"] == "hola"
+    assert shown == ["ho"]
 
 
 def test_persisted_timeline_replays_visible_model_content(server, tmp_path, monkeypatch) -> None:

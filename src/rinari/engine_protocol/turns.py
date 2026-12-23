@@ -3192,8 +3192,10 @@ class TurnManager:
                     current = {**current, "content": str(current.get("content") or "") + delta}
                 elif effective_event == "model.content.completed":
                     current = {**current, "content": str(safe.get("content") or "")}
-                elif effective_event == "model.retrying":
-                    # The retry streams its answer again from the start.
+                elif effective_event == "model.retrying" or (
+                    effective_event == "model.fallback" and not safe.get("skipped")
+                ):
+                    # The answer is streamed again from the start.
                     current = {**current, "content": ""}
                 elif effective_event == "tool.output.delta":
                     stream = safe.get("stream")

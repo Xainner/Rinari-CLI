@@ -650,8 +650,11 @@ CAPABILITIES: dict[str, bool] = {
     # answers at that address; provider_error_code is MODEL_NOT_FOUND there too) or the
     # `model` (it does not have it, by its own words: model_missing). `retry_at`: from
     # when it may be asked again, as it said (UTC). model.fallback with `skipped`,
-    # `skipped_model` and `skip_reason`: the fallback cannot go on with this turn, and
-    # `to_model` is the model that stays. And how each attempt went, in model.retrying
+    # `skipped_model` and `skip_reason` (tools, images, window, unlisted, provider_off,
+    # not_for_text, or `failed`, when it could not summarize the conversation to go on
+    # with it; `skip_message` is what went wrong): the fallback cannot go on with this
+    # turn, and `to_model` is the model that stays. Without `skipped`, it answers again
+    # from the start, as after model.retrying. And how each attempt went, in model.retrying
     # (wait_source, transport, duration_ms), model.fallback (attempts, waited_s, and those
     # two) and model.failed (category, attempt, requests, waited_s, transport).
     "model_failures_v1": True,

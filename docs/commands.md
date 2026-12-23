@@ -2532,10 +2532,13 @@ the visual model does), and the request fits its window, compacted for it when
 that is what it takes. One that cannot is skipped, and so is one that its
 provider no longer lists or whose provider is off. `model.fallback` says so once
 per turn, with `skipped: true`, `skipped_model` and `skip_reason` (`tools`,
-`images`, `window`, `unlisted`, `provider_off`, `not_for_text`). `to_model` is
-then the model that stays, and the turn ends with the failure it had. A test of
+`images`, `window`, `unlisted`, `provider_off`, `not_for_text`, or `failed` when
+it could not compact the conversation, with what went wrong in `skip_message`).
+`to_model` is then the model that stays, and the turn ends with the failure it had.
+Without `skipped`, the answer starts again, as after `model.retrying`. A test of
 a model (`models test`) that saw it call a tool, or its server refuse one, goes
-before what its provider or the catalog say.
+before what its provider or the catalog say, and what its owner declares goes
+before both. A model that called one gets the tools, whatever its catalog says.
 
 The events also say how each attempt went, never what was said in it.
 `model.retrying` has the `transport` and the `duration_ms` of the attempt that

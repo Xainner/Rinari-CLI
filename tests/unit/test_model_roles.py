@@ -17,7 +17,9 @@ from rinari.models.types import (
 )
 from rinari.providers.errors import ProviderError, ProviderErrorCode, classify_stream_error
 from rinari.runtime.agent import AgentLoop, _cannot_take
+from rinari.runtime.budget import BudgetMeter, TurnBudgetLimits
 from rinari.runtime.model_caller import SessionModelGateway, Unfit
+from rinari.shared.errors import CancelledError
 from tests.unit import test_agent_loop as base
 from tests.unit.test_visual_context import image
 
@@ -324,3 +326,52 @@ def test_what_the_fallback_gets_fits_its_window(env, compacts) -> None:
         assert [told["skip_reason"] for told in _told(activity)] == ["window"]
         assert gateway.current is primary and ctx.model_ref == "main"
     assert prepared == ["main", "backup"]
+
+
+def _summarizing(call):
+    """The conversation does not fit the fallback, which is asked to summarize it."""
+
+    def prepare(ctx, request, caller, rebuild, emit, cancel):
+        if caller.current.model_id == "backup":
+            call()
+        return request
+
+    return prepare
+
+
+def _wrong_key(env) -> None:
+    raise _error(ProviderErrorCode.AUTH)
+
+
+def _nothing_left(env) -> None:
+    BudgetMeter(TurnBudgetLimits(max_model_calls=0), env["clock"]).reserve_model_call()
+
+
+@pytest.mark.parametrize(
+    ("call", "said"),
+    [(_wrong_key, "provider failed: AUTH"), (_nothing_left, "budget exhausted")],
+)
+def test_a_fallback_that_fails_before_it_answers_says_why(env, call, said) -> None:
+    """It was told as a window too small, or took the place of what had failed."""
+    ctx, down = env["ctx"], _error(ProviderErrorCode.SERVER_ERROR)
+    ctx.model_ref = "main"
+    loop, activity, gateway = _loop(env, Able("main", [down]), Able("backup", []))
+    loop._prepare_context = _summarizing(lambda: call(env))
+    with pytest.raises(ProviderError) as failed:
+        loop.turn(ctx, "hola")
+    assert failed.value is down and not gateway.on_fallback and ctx.model_ref == "main"
+    (told,) = _told(activity)
+    assert told["skipped"] and told["skip_reason"] == "failed" and said in told["skip_message"]
+
+
+def test_a_turn_stopped_while_the_fallback_gets_ready_is_stopped(env) -> None:
+    def stopped() -> None:
+        raise CancelledError("Stopped.")
+
+    ctx, down = env["ctx"], _error(ProviderErrorCode.SERVER_ERROR)
+    ctx.model_ref = "main"
+    loop, activity, gateway = _loop(env, Able("main", [down]), Able("backup", []))
+    loop._prepare_context = _summarizing(stopped)
+    with pytest.raises(CancelledError):
+        loop.turn(ctx, "hola")
+    assert _told(activity) == [] and not gateway.on_fallback and ctx.model_ref == "main"
