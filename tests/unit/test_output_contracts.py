@@ -132,3 +132,19 @@ def test_an_answer_with_another_type_is_seen_by_the_test_that_got_it() -> None:
     output_contracts.report_mistyped("office.say", ["posted: expected object"])
     assert ("office.say", "posted: expected object") in output_contracts.reported
     output_contracts.reported.clear()
+
+
+@pytest.mark.parametrize(
+    "name,answer",
+    [
+        ("agent.synthesize", {"agents": [], "contradictions": [], "all_ok": True}),
+        ("browser.snapshot", {"nodes": [], "snapshot_id": "x", "target_id": "t"}),
+        ("browser.launch", {"launched": "ws://127.0.0.1:1", "diagnostics": {}}),
+        ("browser.network", {"requests": []}),
+        ("lsp.signature", {"signatures": [], "active_signature": None}),
+    ],
+)
+def test_the_contract_names_what_the_tool_answers(name, answer) -> None:
+    assert not missing_fields(name, answer)
+    declared = output_schema(name)["properties"]
+    assert not {"conflicts", "endpoint", "events", "active_parameter"} & set(declared)
