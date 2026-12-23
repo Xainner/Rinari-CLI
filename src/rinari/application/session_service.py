@@ -27,6 +27,7 @@ from rinari.policy.session_grants import hand_on_copies
 from rinari.presence import LINEAGE_PRESENCE, is_presence
 from rinari.projects.detector import ProjectDetection, detect_project
 from rinari.runtime.durable_history import whole_conversation
+from rinari.runtime.turn_ends import to_tell
 from rinari.sessions.turn_lock import (
     CANCEL_WHERE_IT_RUNS,
     SessionTurnLock,
@@ -535,24 +536,11 @@ class SessionService:
                 "Rinari Agency conversations cannot be forked: an agent works in "
                 "its direct chat and its posts."
             )
-        # A fork copies message content into a new session with new message
-        # identifiers.  Copying a privacy-retired source would otherwise
-        # bypass its source tombstones and let the new session extract it
-        # again.  Until source-to-fork mappings are persisted, fail closed for
-        # this case and for any privacy-retired ancestor.
-        ancestor = source
-        while ancestor is not None:
-            control = self._ctx.memory_repo.control(ancestor.id)
-            if (control is not None and control.get("mode") != "auto") or (
-                self._ctx.memory_repo.suppressed_message_ids(ancestor.id)
-            ):
-                raise ConflictError(
-                    "This conversation cannot be forked after a memory privacy action."
-                )
-            parent_id = ancestor.forked_from
-            ancestor = self._ctx.session_repo.get(parent_id) if parent_id else None
+        self._refuse_forgotten(source)
         now = self._now()
         originals, compact_state = whole_conversation(self._ctx, source)
+        # Before the cut: only the last turn of the source may be running.
+        ends = to_tell(self._ctx, source, originals)
         until = None
         if until_turn_id is not None:
             last = max(
@@ -610,11 +598,14 @@ class SessionService:
                 rinari_profile_id=source.rinari_profile_id,
             )
             with self._ctx.db.transaction():
+                # Another window may have done it while the files were linked.
+                self._refuse_forgotten(source)
                 self._ctx.session_repo.insert(record)
                 if messages:
                     self._ctx.message_repo.append_many(record.id, messages)
                 files.save()
                 came = {"from": source.id, "until": until, **files.opens(originals)}
+                came["ends"] = {new_ids[turn]: how for turn, how in ends.items() if turn in new_ids}
                 came = {key: value for key, value in came.items() if value}
                 self._append_event(record.id, EVENT_SESSION_FORKED, came)
                 inherit_agency(self._ctx, source, record)
@@ -623,6 +614,24 @@ class SessionService:
                 self._ctx.worktree_repo.copy(source.id, record.id)
         self._announce_created(record)
         return StartedSession(session=record, created=True)
+
+    def _refuse_forgotten(self, source: SessionRecord) -> None:
+        """A fork copies message content into a new session with new message
+        identifiers.  Copying a privacy-retired source would otherwise bypass its
+        source tombstones and let the new session extract it again.  Until
+        source-to-fork mappings are persisted, fail closed for this case and for
+        any privacy-retired ancestor."""
+        ancestor: SessionRecord | None = source
+        while ancestor is not None:
+            control = self._ctx.memory_repo.control(ancestor.id)
+            if (control is not None and control.get("mode") != "auto") or (
+                self._ctx.memory_repo.suppressed_message_ids(ancestor.id)
+            ):
+                raise ConflictError(
+                    "This conversation cannot be forked after a memory privacy action."
+                )
+            parent_id = ancestor.forked_from
+            ancestor = self._ctx.session_repo.get(parent_id) if parent_id else None
 
     def _began(self, message: SessionMessageRecord) -> str | None:
         """When the turn of that message did: its rows are saved as it ends."""

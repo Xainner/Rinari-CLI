@@ -1964,6 +1964,14 @@ class MemoryService:
         kept = {row.seq for row in visible_messages(rows, forgotten, running)}
         return {row.seq: row.seq in kept for row in rows}
 
+    def hidden_turns(self, session_id: str) -> frozenset[str]:
+        """The turns that said something the owner had forgotten: what they did (a file, a
+        check) repeats it."""
+        if not self.repo.suppressed_message_ids(session_id):
+            return frozenset()
+        rows = self._ctx.message_repo.outline(session_id)
+        return self.without_forgotten(session_id, rows).hidden_turns
+
     def without_forgotten(
         self, session_id: str, records: list, events: list = (), title: str | None = None
     ) -> Readable:
@@ -2003,6 +2011,21 @@ class MemoryService:
             return
         # Only these: the owner may be changing the rest of it meanwhile.
         self._ctx.session_repo.update_fields(session_id, compact_state=None, updated_at=self._now())
+
+    def retire_summary(self, session_id: str) -> None:
+        """Drop the summary of a conversation when it was made of something forgotten: a
+        turn that asks to forget what it says itself keeps its own messages until it ends
+        (`visible_messages`), and one made in the meantime has their words."""
+        forgotten = self.repo.suppressed_message_ids(session_id)
+        record = self._ctx.session_repo.get(session_id) if forgotten else None
+        state = (record.compact_state if record is not None else None) or {}
+        covered = set(state.get("covered_message_ids") or ())
+        if not covered:
+            return
+        rows = self._ctx.message_repo.outline(session_id)
+        kept = {row.id for row in visible_messages(rows, forgotten)}
+        if any(row.id in covered and row.id not in kept for row in rows):
+            self.invalidate_compact_state(session_id)
 
     # -- backup/recovery privacy ledger ---------------------------------------
 

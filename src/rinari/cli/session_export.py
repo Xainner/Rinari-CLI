@@ -19,6 +19,8 @@ from types import SimpleNamespace
 from typing import Any
 
 from rinari.memory.forgotten import Readable, readable
+from rinari.runtime.durable_history import whole_conversation
+from rinari.runtime.turn_ends import EVENT_SESSION_IMPORTED, as_told, to_tell
 from rinari.shared.errors import ConfigurationError, InvalidUsageError
 
 EXPORT_VERSION = "1"
@@ -33,13 +35,14 @@ def export_session(s, ref: str | None) -> dict:
     else:
         record = s.sessions.show(ref)
     memory = getattr(s, "memory", None)
-    messages = s.ctx.message_repo.list(record.id)
+    messages, _ = whole_conversation(s.ctx, record)
     events = s.ctx.event_repo.list(record.id)
     view = (
         memory.redact_for_export(record, messages, events)
         if memory is not None
         else Readable(messages, events)
     )
+    ends = to_tell(s.ctx, record, messages)
     return {
         "version": EXPORT_VERSION,
         "session": {
@@ -58,6 +61,7 @@ def export_session(s, ref: str | None) -> dict:
             "forked_from": record.forked_from,
             "git_branch": record.git_branch,
             "active_skills": list(record.active_skills or ()),
+            "ends": {turn: how for turn, how in ends.items() if turn not in view.hidden_turns},
         },
         "messages": [
             {
@@ -71,15 +75,11 @@ def export_session(s, ref: str | None) -> dict:
                 "tool_call_id": m.tool_call_id,
                 "name": m.name,
                 "tool_calls": [
-                    (
-                        {
-                            "id": tc.get("id", ""),
-                            "name": tc.get("name", ""),
-                            "arguments": tc.get("arguments") or {},
-                        }
-                        if isinstance(tc, dict)
-                        else {"id": tc.id, "name": tc.name, "arguments": tc.arguments}
-                    )
+                    {
+                        "id": tc.get("id", ""),
+                        "name": tc.get("name", ""),
+                        "arguments": tc.get("arguments") or {},
+                    }
                     for tc in (m.tool_calls or ())
                 ],
                 "created_at": m.created_at,
@@ -165,7 +165,7 @@ def import_document(s, text: str) -> ImportedSession:
         )
     data = document.get("session") or {}
     from rinari.shared.clock import now_iso
-    from rinari.storage.records import SessionMessageRecord, SessionRecord
+    from rinari.storage.records import SessionEventRecord, SessionMessageRecord, SessionRecord
 
     now = now_iso(s.ctx.clock)
     view = _as_it_stands(s, data, document)
@@ -230,6 +230,16 @@ def import_document(s, text: str) -> ImportedSession:
         )
     if messages:
         s.ctx.message_repo.append_many(record.id, messages)
+    s.ctx.event_repo.insert(
+        SessionEventRecord(
+            id=s.ctx.ids.new("evt"),
+            session_id=record.id,
+            seq=1,
+            type=EVENT_SESSION_IMPORTED,
+            payload={"from": data.get("id"), "ends": as_told(data.get("ends"), turns, messages)},
+            created_at=now,
+        )
+    )
     return ImportedSession(record, forgotten=len(document.get("messages") or []) - len(messages))
 
 

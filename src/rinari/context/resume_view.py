@@ -15,12 +15,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Collection
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from rinari.context.compact_state import as_called, changed_paths
 from rinari.runtime.durable_history import StoredResults
+from rinari.runtime.turn_ends import CUT, RUNNING, UNKNOWN, json_object, turn_ended
 from rinari.sessions.turn_lock import is_held, lock_path
 from rinari.shared.copies import work_tree
 from rinari.shared.redaction import redact_text
@@ -37,12 +39,6 @@ MAX_FILE_BYTES = 8 * 1024 * 1024
 #: A file system may round the time of a write up.
 _CLOCK_SLACK_S = 2.0
 
-_ENDS = {
-    "turn.completed": "completed",
-    "turn.failed": "failed",
-    "turn.cancelled": "cancelled",
-    "turn.stopped": "stopped",
-}
 _WRITES = ("fs.write", "fs.patch")
 
 
@@ -59,8 +55,10 @@ def resume_view(
     at = shape[-1]["created_at"] if shape else lost["at"]
     asked, told = sum(row["calls"] for row in shape), sum(row["role"] == "tool" for row in shape)
     long_ago = ctx.clock.now() - (_seconds(at) or ctx.clock.now()) >= PAUSE_S
-    ended = _ended(ctx, session_id, turn_id, partial=long_ago)
-    if ended != "cut" and asked <= told and not long_ago:
+    ended = turn_ended(ctx, session_id, turn_id, partial=long_ago)
+    if ended in (RUNNING, UNKNOWN):
+        return None  # Of a copy: nobody left it, or nothing says that somebody did.
+    if ended != CUT and asked <= told and not long_ago:
         return None
     # Last, because to look takes the lock for an instant, and a turn may be starting.
     if running is None and is_held(lock_path(ctx.layout.dir("sessions"), session_id), session_id):
@@ -73,16 +71,17 @@ def resume_view(
     calls = _calls(ctx, session_id, turn_id, rows)
     unknown = [call for call in calls if call["end"] is None]
     reasons = {
-        "cut": ended == "cut",
+        "cut": ended == CUT,
         "unknown_results": bool(unknown),
         "long_pause": long_ago and (step is not None or ended in ("failed", "stopped")),
     }
     if not any(reasons.values()):
         return None
 
-    left = _files_left(ctx, record, turn_id, calls)
+    hidden = services.memory.hidden_turns(session_id)
+    left = _files_left(ctx, record, turn_id, calls, hidden)
     changes = _changes(ctx, record, at, left)
-    checks = _checks(ctx, record)
+    checks = _checks(ctx, record, hidden)
     return {
         "session_id": session_id,
         "turn_id": turn_id,
@@ -131,45 +130,10 @@ def _last_turn(ctx, session_id: str, running: str | None) -> tuple[str | None, d
         or start.turn_id == turn_id
         or ((start.payload or {}).get("origin") or {}).get("kind") == "schedule"
         or ctx.message_repo.shape(session_id, start.turn_id)
-        or _ended(ctx, session_id, start.turn_id) != "cut"
+        or turn_ended(ctx, session_id, start.turn_id) != CUT
     ):
         return turn_id, {}
     return start.turn_id, {**start.payload, "turn_id": start.turn_id, "at": start.created_at}
-
-
-def _ended(ctx, session_id: str, turn_id: str, partial: bool = False) -> str:
-    """How a turn ended. `cut`: the Engine closed or went down in it, or nothing says that it
-    ended, and its answer is not there. `partial`: look also whether an answer was left half
-    way."""
-    ends = ctx.event_repo.stored(session_id, turn_id, ("turn.started", *_ENDS))
-    if ends:
-        end, said = _ENDS.get(ends[-1]["type"]), _object(ends[-1]["payload_json"])
-        error = said.get("error") if end == "failed" else None
-        details = (error.get("details") or {}) if isinstance(error, dict) else said
-        if end is not None and details.get("reason") != "engine_exited":
-            return end
-    last = ctx.message_repo.shape(session_id, turn_id)[-1:]
-    ended = (
-        "completed" if last and last[0]["role"] == "assistant" and not last[0]["calls"] else "cut"
-    )
-    # The terminal stores no such events, and a conversation that was moved has none.
-    if ends or (ended == "completed" and not partial):
-        return ended
-    failed = ctx.event_repo.latest(session_id, ("TurnInterrupted",))
-    if failed is None or (failed.payload or {}).get("turn_id") != turn_id:
-        return ended
-    reason = str((failed.payload or {}).get("reason") or "")
-    return "cancelled" if reason in ("KeyboardInterrupt", "CancelledError") else "failed"
-
-
-def _object(text: Any) -> dict[str, Any]:
-    """The JSON object that it is or says; an empty one if it is neither."""
-    if isinstance(text, str):
-        try:
-            text = json.loads(text)
-        except ValueError:
-            return {}
-    return text if isinstance(text, dict) else {}
 
 
 def _next_step(services, session_id: str) -> dict[str, Any] | None:
@@ -201,7 +165,7 @@ def _requests(
     found: list[SessionMessageRecord] = []
     for row in reversed(shown):
         other = row.turn_id != found[-1].turn_id if found else taken
-        if len(found) == 3 or (other and _ended(ctx, session_id, row.turn_id or "") != "cut"):
+        if len(found) == 3 or (other and turn_ended(ctx, session_id, row.turn_id or "") != CUT):
             break
         found.append(row)
     said = [
@@ -233,7 +197,7 @@ def _calls(
             call["end"] = _end(stored.get((call["message_id"], call["tool_call_id"])))
         waiting = {}
         for wire in (row.tool_calls or ()) if row is not None else ():
-            tool, arguments = as_called(str(wire.get("name")), _object(wire.get("arguments")))
+            tool, arguments = as_called(str(wire.get("name")), json_object(wire.get("arguments")))
             call = {
                 "turn_id": turn_id,
                 "message_id": row.id,
@@ -250,7 +214,7 @@ def _calls(
 
 
 def _end(said: str | None) -> str | None:
-    envelope = _object(said)
+    envelope = json_object(said)
     if said is None or envelope.get("outcome") == "unknown":
         return None
     return "failed" if envelope.get("ok") is False else "ok"
@@ -270,11 +234,17 @@ def _named(call: dict[str, Any]) -> dict[str, Any]:
 
 
 def _files_left(
-    ctx, record: SessionRecord, turn_id: str, calls: list[dict[str, Any]]
+    ctx,
+    record: SessionRecord,
+    turn_id: str,
+    calls: list[dict[str, Any]],
+    hidden: Collection[str],
 ) -> list[dict[str, Any]]:
-    """The files the conversation changed as each was left, the last ones first. A turn of the
-    terminal has no list of its own, only the calls that say they wrote."""
+    """The files the conversation changed as each was left, the last ones first, but for the
+    `hidden` turns. A turn of the terminal has no list of its own, only the calls that say
+    they wrote."""
     left = ctx.turn_change_repo.left_by(record.id, MAX_FILES * 3)
+    left = [row for row in left if row["turn_id"] not in hidden]
     if all(row["turn_id"] != turn_id for row in left):
         wrote = [
             {
@@ -347,9 +317,10 @@ def _work_tree(record: SessionRecord) -> Path | None:
     return root if root is not None and root.is_dir() else None
 
 
-def _checks(ctx, record: SessionRecord) -> list[dict[str, Any]]:
-    """The last checks of this conversation, and whether each is of the files as they are
-    (None: not known). One of an earlier version only says how it went then."""
+def _checks(ctx, record: SessionRecord, hidden: Collection[str]) -> list[dict[str, Any]]:
+    """The last checks of this conversation, but for the `hidden` turns, and whether each is
+    of the files as they are (None: not known). One of an earlier version only says how it
+    went then."""
     root = _work_tree(record) or Path(record.current_cwd)
     if not root.is_dir():
         return []
@@ -357,8 +328,11 @@ def _checks(ctx, record: SessionRecord) -> list[dict[str, Any]]:
 
     newest: dict[tuple[str, str], dict[str, Any]] = {}
     for row in ctx.validation_repo.list(str(root.resolve()), limit=50):
-        if row["session_ref"] == record.id:
-            newest.setdefault((row["kind"], row["command"]), row)
+        if row["session_ref"] != record.id:
+            continue
+        if hidden and ctx.message_repo.turn_at(record.id, row["created_at"]) in hidden:
+            continue
+        newest.setdefault((row["kind"], row["command"]), row)
     if not newest:
         return []
     now = revision(root)

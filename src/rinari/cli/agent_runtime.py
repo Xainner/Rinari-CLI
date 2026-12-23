@@ -3566,6 +3566,7 @@ def _run_turn_unlocked(
     # the authority for the discarded prefix.
     # What is forgotten from here on is seen before each model call (`read_again`).
     forgotten = services.ctx.memory_repo.suppressed_message_ids(session.record.id)
+    services.memory.retire_summary(session.record.id)
     latest_record = records_get(services, session.record.id)
     previous_compact_state = session.record.compact_state
     session.record = latest_record
@@ -3875,6 +3876,7 @@ def _run_turn_unlocked(
         session.context.tool_ctx = replace(session.context.tool_ctx, memory_source=None)
         # Never retain a callback bound to this turn across reloads/continuations.
         session.context.read_again = None
+        services.memory.retire_summary(session.record.id)
         session.context.history = list(session.context.history)
     new_msgs = _without_pre_persisted_owner_message(
         _new_history(session.context, before, dropped_before), owner_source_record

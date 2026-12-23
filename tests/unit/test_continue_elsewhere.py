@@ -17,6 +17,7 @@ import pytest
 from rinari.application.context import build_app_context
 from rinari.application.provider_service import AddProviderInput
 from rinari.application.services import build_services
+from rinari.engine_protocol import elsewhere
 from rinari.engine_protocol.elsewhere import repo_key
 from rinari.engine_protocol.server import EngineServer
 from rinari.shared.clock import FakeClock
@@ -270,6 +271,63 @@ def test_a_result_that_a_crash_left_in_the_events_travels(engines):
 
     last = ctx.message_repo.list(new["id"])[-1]
     assert (last.role, last.content, last.tool_call_id) == ("tool", "what it read", "c1")
+
+
+def _turn(ctx, sid: str, turn_id: str, end: str | None) -> None:
+    """One that somebody asked for, and that ended so without an answer."""
+
+    def event(kind: str) -> None:
+        ctx.event_repo.insert(
+            SessionEventRecord(
+                id=ctx.ids.new("evt"),
+                session_id=sid,
+                seq=0,
+                type=kind,
+                payload={"turn_id": turn_id},
+                created_at="2026-12-01T00:00:03Z",
+                turn_id=turn_id,
+            )
+        )
+
+    event("turn.started")
+    asked = SessionMessageRecord(
+        id=ctx.ids.new("msg"),
+        session_id=sid,
+        seq=0,
+        role="user",
+        content="delete the old invoices",
+        created_at="2026-12-01T00:00:03Z",
+        turn_id=turn_id,
+        origin={"kind": "user"},
+    )
+    ctx.message_repo.append_many(sid, [asked])
+    if end is not None:
+        event(end)
+
+
+@pytest.mark.parametrize(
+    ("end", "said", "goes_on"),
+    [
+        (None, True, "cut"),
+        ("turn.cancelled", True, None),
+        ("turn.failed", True, None),
+        # The package of an earlier version: what nobody knows is not taken up.
+        (None, False, None),
+    ],
+)
+def test_the_other_engine_knows_how_the_last_turn_ended(engines, monkeypatch, end, said, goes_on):
+    pc, pc_services, pc_ctx = engines("PC de casa")
+    server, _services, _ctx = engines("Servidor")
+    # The clock of the tests is before these turns: no pause counts as a long one.
+    sid, _ids = _conversation(pc, pc_services, pc_ctx)
+    _turn(pc_ctx, sid, "turn_a", end)
+    if not said:
+        monkeypatch.setattr(elsewhere, "to_tell", lambda *_: None)
+    package = _ok(pc, "session.export", {"session_id": sid})["package"]
+    new = _ok(server, "session.import", {"path": package["path"]})["session"]
+
+    view = _ok(server, "session.resume_view.get", {"session_id": new["id"]})["view"]
+    assert (view and view["ended"]) == goes_on
 
 
 def test_without_an_account_the_only_provider_of_that_kind_keeps_the_model(engines):

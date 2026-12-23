@@ -439,6 +439,42 @@ def test_a_turn_goes_on_with_its_own_message(services, tmp_path, monkeypatch, fo
     assert "forget what I say here" not in later and "look at 1" in later
 
 
+@pytest.mark.parametrize("ended", [True, False])
+def test_a_summary_of_what_was_forgotten_goes_with_the_turn_that_made_it(
+    services, tmp_path, monkeypatch, forget, ended
+) -> None:
+    """That turn goes on with its own words, and what it compacts in the meantime has them."""
+    sid = _chat(services, tmp_path)
+    _turns(services, sid, 0, 2)
+    asked = "forget what I say here"
+
+    def happens() -> None:
+        forget(sid, asked)
+        _summarize(services, sid, _ids(services, sid))
+
+    if ended:
+        model = _Meanwhile(scripted=[LOOK, ANSWER, ANSWER])
+        model.happens = happens
+        _run(services, monkeypatch, sid, model, asked)
+        assert services.sessions.show(sid).compact_state is None
+        model.requests.clear()
+    else:  # The process went down in it.
+        _say(services, sid, "turn_x", "user", asked, origin={"kind": "user"})
+        happens()
+        model = _Meanwhile(scripted=[ANSWER])
+    [later] = _run(services, monkeypatch, sid, model)
+    assert "Half was looked at." not in later and asked not in later and "look at 1" in later
+
+
+def test_a_summary_without_what_was_forgotten_stays(services, tmp_path, monkeypatch, forget):
+    sid = _chat(services, tmp_path)
+    _turns(services, sid, 0, 4)
+    forget(sid, "look at 3")
+    _summarize(services, sid, _ids(services, sid)[:8])
+    [said] = _run(services, monkeypatch, sid, FakeModel(scripted=[ANSWER]))
+    assert "Half was looked at." in said and "look at 1" not in said and "look at 3" not in said
+
+
 # -- the evidence of a call -----------------------------------------------------------
 
 

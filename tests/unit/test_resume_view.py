@@ -8,6 +8,7 @@ what changed since and what to check before it does anything again.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 from datetime import datetime
@@ -18,6 +19,7 @@ from types import SimpleNamespace
 import pytest
 
 from rinari.cli import agent_runtime
+from rinari.cli.session_export import export_session, import_session
 from rinari.context.resume_view import MAX_CHARS, PAUSE_S, render, resume_view
 from rinari.engine_protocol import orphans
 from rinari.models.types import ModelResponse, ToolCall
@@ -247,6 +249,57 @@ def test_one_that_somebody_stopped_is_not_taken_up_unasked(services, sid) -> Non
     assert "only if the user asks for that above" in note and "to go on with" not in note
 
 
+def _branched(services, sid: str) -> str:
+    return services.sessions.fork(sid).session.id
+
+
+def _written_down(services, sid: str) -> str:
+    return import_session(services, json.dumps(export_session(services, sid))).id
+
+
+COPIES = pytest.mark.parametrize("copied", [_branched, _written_down])
+
+
+@COPIES
+@pytest.mark.parametrize("ended", ["cancelled", "failed", "stopped", "cut"])
+def test_a_copy_goes_on_as_its_original_did(services, sid, copied, ended) -> None:
+    """It has the messages of its turns, and none of the events that say how they ended."""
+    _turns(services, sid, 0, 2)
+    for turn, call, result in (("turn_c", "c1", None), ("turn_d", "d1", '{"ok": true}')):
+        _event(services, sid, turn, "turn.started")
+        _say(services, sid, turn, "user", f"delete them: {call}", origin={"kind": "user"})
+        _call(services, sid, turn, call, "shell.exec", result, argv=["rm"])
+        if ended != "cut":
+            _event(services, sid, turn, f"turn.{ended}")
+        here = _view(services, sid)
+        there = copied(services, sid)
+        for copy in (there, copied(services, there)):
+            view = _view(services, copy)
+            assert (view and view["ended"], view and view["reasons"]) == (
+                here and here["ended"],
+                here and here["reasons"],
+            )
+        # Somebody ended it and nothing waits: only work that was cut is told of.
+        assert (here is None) is (result is not None and ended != "cut")
+
+
+@COPIES
+def test_the_work_of_one_that_is_copied_as_it_works_is_not_the_copys(services, sid, copied) -> None:
+    _cut_off(services, sid, "turn_c", "c1")
+    with SessionTurnLock(lock_path(services.ctx.layout.dir("sessions"), sid), sid):
+        there = copied(services, sid)
+    assert _view(services, there) is None and _view(services, copied(services, there)) is None
+    assert _view(services, sid)["ended"] == _view(services, copied(services, sid))["ended"] == "cut"
+
+
+def test_a_document_that_does_not_say_how_its_turns_ended_is_not_taken_up(services, sid) -> None:
+    """One of an earlier version."""
+    _cut_off(services, sid, "turn_c", "c1")
+    document = export_session(services, sid)
+    del document["session"]["ends"]
+    assert _view(services, import_session(services, json.dumps(document)).id) is None
+
+
 def test_an_engine_that_closes_leaves_work_that_was_cut(services, sid) -> None:
     """Nobody stopped it: the app was closed, or its server started again."""
     asked = {"id": "c1", "name": "fs.read", "arguments": {"path": "a.txt"}}
@@ -456,6 +509,29 @@ def test_what_was_forgotten_is_not_told(services, sid) -> None:
     [asked] = [row for row in services.ctx.message_repo.list(sid) if row.content == "do c1"]
     services.ctx.memory_repo.source_suppression_insert(sid, asked.id, "2026-06-15T10:00:00Z")
     assert _view(services, sid) is None
+
+
+def test_what_a_forgotten_turn_did_is_not_told(services, sid, work) -> None:
+    _turns(services, sid, 0, 1)
+    for turn, name in (("turn_f", "illness"), ("turn_g", "garden")):
+        _say(services, sid, turn, "user", f"write of my {name}", origin={"kind": "user"})
+        _changed(services, sid, turn, work / f"{name}.txt", "x")
+        check = {"kind": "test", "command": f"check {name}.txt", "session_ref": sid}
+        services.verification.record(work, result="passed", **check)
+        _say(services, sid, turn, "assistant", "done")
+        services.ctx.clock.advance(1)
+    _cut_off(services, sid, "turn_c", "c1")
+    for name in ("illness", "garden"):
+        (work / f"{name}.txt").unlink()
+
+    def told() -> set[str]:
+        said = json.dumps(_view(services, sid))
+        return {word for word in ("illness", "garden", "turn_f", "turn_g") if word in said}
+
+    assert told() == {"illness", "garden", "turn_f", "turn_g"}
+    [asked] = [row for row in services.ctx.message_repo.list(sid) if "illness" in row.content]
+    services.ctx.memory_repo.source_suppression_insert(sid, asked.id, "2026-06-15T10:00:00Z")
+    assert told() == {"garden", "turn_g"}
 
 
 def test_the_note_has_a_size(services, sid, work) -> None:

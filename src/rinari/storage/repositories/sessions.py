@@ -505,6 +505,17 @@ class SessionEventRepository:
                 return _event_to_record(row)
         return None
 
+    def opening(self, session_id: str, types: Sequence[str]) -> str | None:
+        """What the first event of those types says, as it is stored, when a conversation
+        starts with one."""
+        marks = ", ".join("?" for _ in types)
+        row = self._db.query_one(
+            "SELECT payload_json FROM session_events "
+            f"WHERE session_id = ? AND seq <= 20 AND type IN ({marks}) ORDER BY seq LIMIT 1",
+            (session_id, *types),
+        )
+        return row["payload_json"] if row else None
+
     def stored(self, session_id: str, turn_id: str, types: Sequence[str]) -> list[Any]:
         """The rows, as they are, of the events of those types that name the turn."""
         marks = ", ".join("?" for _ in types)
@@ -810,6 +821,15 @@ class SessionMessageRepository:
             "AND role = 'user' AND COALESCE(json_extract(origin_json, '$.kind'), 'user') "
             "NOT IN ('schedule', 'harness') ORDER BY seq DESC LIMIT 1",
             (session_id, besides),
+        )
+        return row["turn_id"] if row is not None else None
+
+    def turn_at(self, session_id: str, at: str) -> str | None:
+        """The turn that a conversation was in at that moment: that of its last message."""
+        row = self._db.query_one(
+            "SELECT turn_id FROM session_messages WHERE session_id = ? AND created_at <= ? "
+            "ORDER BY seq DESC LIMIT 1",
+            (session_id, at),
         )
         return row["turn_id"] if row is not None else None
 

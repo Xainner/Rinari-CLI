@@ -18,6 +18,7 @@ from types import SimpleNamespace
 import pytest
 
 from rinari.agents.orchestrator import agent_session
+from rinari.application.branch_files import BranchFiles
 from rinari.application.vision import observation_origin
 from rinari.artifacts.transfer import media_bytes
 from rinari.cli.agent_runtime import _restore_history
@@ -242,6 +243,39 @@ def test_a_branch_that_cannot_be_made_leaves_no_files(
         services.sessions.fork(source)
     folders = {path.name for path in services.ctx.layout.artifacts_dir.glob("ses_*")}
     assert folders == {source, agent_session(source, "agt_001")}
+
+
+def test_what_another_process_forgets_as_it_is_made_is_in_no_branch(
+    services, server, source, monkeypatch
+) -> None:
+    [asked] = [row for row in services.ctx.message_repo.list(source) if row.content == "go on"]
+    plain = BranchFiles.summary
+
+    def summary(files, state):
+        services.ctx.memory_repo.source_suppression_insert(source, asked.id, _now(services))
+        return plain(files, state)
+
+    monkeypatch.setattr(BranchFiles, "summary", summary)
+    before = {row.id for row in services.ctx.session_repo.list(limit=50)}
+    answer = _call(server, "session.branch", {"ref": source})
+    assert "memory privacy action" in answer["error"]["message"]
+    assert {row.id for row in services.ctx.session_repo.list(limit=50)} == before
+    folders = {path.name for path in services.ctx.layout.artifacts_dir.glob("ses_*")}
+    assert folders == {source, agent_session(source, "agt_001")}
+
+
+def test_a_cleanup_of_another_process_as_it_is_made_takes_none_of_its_files(
+    services, server, source, monkeypatch
+) -> None:
+    plain = BranchFiles.summary
+
+    def summary(files, state):
+        services.artifacts.gc()
+        return plain(files, state)
+
+    monkeypatch.setattr(BranchFiles, "summary", summary)
+    branch = _branch(server, source)
+    assert _opened(server, services, branch) == _opened(server, services, source)
 
 
 def test_a_branch_of_an_old_one_takes_the_files_that_it_named(services, server, source) -> None:

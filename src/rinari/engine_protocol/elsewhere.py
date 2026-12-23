@@ -60,10 +60,11 @@ from rinari.engine_protocol.errors import INVALID_PARAMS, TURN_RUNNING, EnginePr
 from rinari.engine_protocol.snapshots import session_to_dict
 from rinari.policy.engine import normalize_profile
 from rinari.runtime.durable_history import whole_conversation
+from rinari.runtime.turn_ends import EVENT_SESSION_IMPORTED, as_told, to_tell
 from rinari.shared.clock import iso_utc, now_iso
 from rinari.shared.copies import work_tree
 from rinari.shared.errors import NotFoundError
-from rinari.storage.records import SessionMessageRecord
+from rinari.storage.records import SessionEventRecord, SessionMessageRecord
 
 logger = logging.getLogger(__name__)
 
@@ -374,6 +375,7 @@ class Elsewhere:
                 "soul_id": record.soul_id,
                 "created_at": record.created_at,
                 "presence": presence.is_presence(record),
+                "ends": to_tell(ctx, record, messages),
             },
             "model": check["model"],
             "project": check["project"],
@@ -734,6 +736,16 @@ class Elsewhere:
         with ctx.db.transaction():
             if messages:
                 ctx.message_repo.append_many(session_id, messages)
+            ctx.event_repo.insert(
+                SessionEventRecord(
+                    id=ctx.ids.new("evt"),
+                    session_id=session_id,
+                    seq=ctx.event_repo.next_seq(session_id),
+                    type=EVENT_SESSION_IMPORTED,
+                    payload={"from": old_id, "ends": as_told(data.get("ends"), turns, messages)},
+                    created_at=now_iso(ctx.clock),
+                )
+            )
             ctx.session_repo.update(dataclasses.replace(record, **changes))
             ctx.session_repo.set_continued_from(
                 session_id,
