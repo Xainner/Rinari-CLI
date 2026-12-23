@@ -44,6 +44,23 @@ def test_headers_give_the_latest_of_their_resets() -> None:
     assert resets_at(headers=anthropic, now=NOW) == "2026-10-16T20:45:00+00:00"
 
 
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"Retry-After": "1766500000000"},
+        {"Retry-After": "1e400"},
+        {"Retry-After": "Mon, 01 Jan 0001 00:00:00 +1400"},
+        {"x-ratelimit-reset-requests": "99999999999999h"},
+    ],
+)
+def test_a_reset_out_of_all_measure_is_none(headers) -> None:
+    """Not a failure of its own in the middle of telling one, nor the end of the others."""
+    assert resets_at(headers=headers, now=NOW) is None
+    assert resets_at(payload={"resets_in_seconds": 1e300}, headers=headers, now=NOW) is None
+    known = {**headers, "x-ratelimit-reset-tokens": "6m0s"}
+    assert resets_at(headers=known, now=NOW) == (NOW + timedelta(minutes=6)).isoformat()
+
+
 def test_the_claude_cli_text_gives_the_next_such_time() -> None:
     local = NOW.astimezone()
     moment = from_cli_text("You've hit your limit · resets 5pm", NOW)

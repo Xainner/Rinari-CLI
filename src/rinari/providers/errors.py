@@ -336,31 +336,34 @@ class ProviderError(ProviderModelError):
         return self._retryable
 
 
+#: More than this is no wait: a moment given in seconds or milliseconds, or «inf».
+_LONGEST_WAIT_S = 31 * 86_400.0
+
+
 def _retry_after(response: httpx.Response) -> float | None:
     """Seconds from `Retry-After`, given as a number or as an HTTP date."""
     raw = response.headers.get("retry-after")
     if raw is None:
         return None
     try:
-        return max(0.0, float(raw))
+        wait = float(raw)
     except (TypeError, ValueError):
-        pass
-    when = _http_date(raw)
-    if when is None:
-        return None
-    # Its date is on its own clock: one that runs behind here would ask too soon.
-    now = _http_date(response.headers.get("date")) or time.time()
-    return max(0.0, round(when - now, 3))
+        when = _http_date(raw)
+        if when is None:
+            return None
+        # Its date is on its own clock: one that runs behind here would ask too soon.
+        now = _http_date(response.headers.get("date")) or time.time()
+        wait = round(when - now, 3)
+    return max(0.0, wait) if wait <= _LONGEST_WAIT_S else None
 
 
 def _http_date(raw: str | None) -> float | None:
     from email.utils import parsedate_to_datetime
 
     try:
-        when = parsedate_to_datetime(raw) if raw else None
-    except (TypeError, ValueError, IndexError):
+        return parsedate_to_datetime(raw).timestamp() if raw else None
+    except (TypeError, ValueError, IndexError, OverflowError, OSError):
         return None
-    return when.timestamp() if when is not None else None
 
 
 def _request_id(response: httpx.Response, payload: Any = None) -> str | None:

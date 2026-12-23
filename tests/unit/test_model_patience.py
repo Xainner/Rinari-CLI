@@ -138,6 +138,19 @@ def test_a_moment_is_counted_on_the_clock_of_who_gave_it() -> None:
     assert error.retry_after == 90.0
 
 
+@pytest.mark.parametrize(
+    "raw",
+    ["1766500000000", "1e400", "nan", "Fri, 31 Dec 9999 23:59:59 GMT"],
+)
+def test_what_is_no_wait_is_not_taken_for_one(services, lists, waits, raw) -> None:
+    """A moment in milliseconds was kept as a wait of thousands of years: the model
+    failed in every call from then on, without being asked, until a restart."""
+    busy = httpx.Response(503, headers={"Retry-After": raw}, json={"error": {"message": "busy"}})
+    lists.says = Answers(busy, _said("OK"))
+    assert _ask(services).content == "OK" and _ask(services).content == "OK"
+    assert waits == [1.0] and len(lists.calls) == 3
+
+
 def test_a_wait_told_to_a_corrected_request_is_not_lost(services, lists, waits) -> None:
     """The refusal it was corrected for would end the call at once."""
     refused = httpx.Response(400, json={"error": {"message": "no"}})
