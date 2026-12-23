@@ -705,6 +705,7 @@ class SessionService:
         record.updated_at = self._now()
         with self._ctx.db.transaction():
             self._ctx.session_repo.update(record)
+            self._ctx.memory_repo.episodic_move(record.id, record.project_root_snapshot or "")
             if project is not None and project.rinari_profile_id != record.rinari_profile_id:
                 # A project's conversations always share its profile.
                 self._ctx.session_repo.set_rinari_profile([record.id], project.rinari_profile_id)
@@ -759,6 +760,7 @@ class SessionService:
             record.updated_at = now
             record.last_active_at = now
             self._ctx.session_repo.update(record)
+            self._ctx.memory_repo.episodic_move(record.id, str(root))
             self._append_event(
                 record.id,
                 EVENT_SESSION_PROMOTED,

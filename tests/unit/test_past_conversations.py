@@ -138,3 +138,30 @@ def test_as_many_as_asked_for_come_back_whatever_was_left_out(server) -> None:
         _noted(server, chat, f"Recipe {index}")
         _noted(server, writer, f"Story {index}")
     assert _found(server, chat, limit=3)[0] == {"Recipe 3", "Recipe 2", "Recipe 1"}
+
+
+def test_a_conversation_takes_its_past_turns_with_it_when_it_moves(server, owners) -> None:
+    sessions, moved, other = server._services.sessions, _chat(server), _chat(server)
+    _noted(server, moved, "Closed the tax plan")
+    _noted(server, agent_session(moved, "agt_001"), "Read the tax forms")
+    taxes = {"Closed the tax plan", "Read the tax forms"}
+
+    for root in (owners.shop, owners.blog, None):
+        project = sessions._projects.upsert(root).id if root else None
+        sessions.move(moved, project)
+
+        assert _found(server, moved, root, query="tax")[0] == taxes
+        if root is not None:
+            assert _found(server, other, query="tax")[0] == set()
+    assert _found(server, other, query="tax")[0] == taxes
+
+
+def test_a_promoted_chat_takes_its_past_turns_to_its_project(server, owners, tmp_path) -> None:
+    moved, other, root = _chat(server), _chat(server), tmp_path / "taxes"
+    root.mkdir()
+    _noted(server, moved, "Closed the tax plan")
+
+    server._services.sessions.promote(moved, root)
+
+    assert _found(server, moved, root.resolve(), query="tax")[0] == {"Closed the tax plan"}
+    assert _found(server, other, query="tax")[0] == set()

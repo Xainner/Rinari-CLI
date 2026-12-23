@@ -577,6 +577,14 @@ class MemoryRepository:
             ),
         )
 
+    def episodic_move(self, session_id: str, project_root: str) -> None:
+        """A conversation's past turns, its subagents' too, are where it is now."""
+        self._db.execute(
+            "UPDATE episodic_memory SET project_root = ? "
+            "WHERE session_ref = ? OR session_ref GLOB ?",
+            (project_root, session_id, f"{session_id}-*"),
+        )
+
     def episodic_match(self, session_id, project_root, summary, outcome):
         row = self._db.query_one(
             "SELECT id FROM episodic_memory WHERE session_ref = ? AND project_root = ? "
