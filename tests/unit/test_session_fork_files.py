@@ -199,13 +199,21 @@ def test_what_a_branch_shows_opens_whatever_happens_to_the_source(
 def test_a_file_of_two_conversations_is_there_once_and_goes_with_the_last(
     services, server, source
 ) -> None:
-    before = media_bytes(services.artifacts)
+    video = services.artifacts.create(source, "media", "film.mp4", b"0" * 3 * 1024**2)
+    _say(services, source, "turn_c", "assistant", f"made {video.uri()}")
+
+    def used() -> int:
+        sections = _call(server, "storage.usage")["result"]["sections"]
+        return next(s["bytes"] for s in sections if s["id"] == "artifacts")
+
+    before, on_disk = media_bytes(services.artifacts), used()
     branch = _branch(server, source)
     photo, copy = (_folder(services, ref) / "media" / PHOTO for ref in (source, branch))
 
     assert os.path.samefile(photo, copy)
     listed = _call(server, "artifact.media_list", {"session_id": branch})["result"]
-    assert (listed["count"], listed["used_bytes"]) == (1, before)
+    assert (listed["count"], listed["used_bytes"]) == (2, before)
+    assert used() - on_disk < 1024
     for ref in (source, branch):
         _delete("protocol", server, ref, cascade=True)
     assert not list(services.ctx.layout.artifacts_dir.glob("ses_*"))
