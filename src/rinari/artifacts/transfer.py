@@ -16,6 +16,18 @@ from rinari.shared.clock import now_iso
 _lock = threading.RLock()
 
 
+def media_bytes(store) -> int:
+    """What the media of every conversation take on disk. A file that a branch shares
+    with the one it came from is there once."""
+    sizes = {}
+    for path in store._root().glob("*/media/*"):
+        if path.is_file():
+            info = path.stat()
+            shared = info.st_nlink > 1
+            sizes[(info.st_dev, info.st_ino) if shared else path] = info.st_size
+    return sum(sizes.values())
+
+
 def import_file(
     store,
     session_id,
@@ -40,7 +52,7 @@ def import_file(
         if not folder.resolve().is_relative_to(store._root().resolve()):
             raise ValueError("Artifact directory escaped storage")
         folder.mkdir(parents=True, exist_ok=True)
-        used = sum(p.stat().st_size for p in store._root().glob("*/media/*") if p.is_file())
+        used = media_bytes(store)
         if maximum is not None and source.stat().st_size > maximum:
             raise ValueError("File exceeds import limit")
         if used + source.stat().st_size > quota:

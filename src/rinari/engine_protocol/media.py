@@ -6,7 +6,7 @@ import io
 from pathlib import Path
 
 from rinari.artifacts.attachments import AttachmentPreparationJobs, prepare_attachments
-from rinari.artifacts.transfer import import_file
+from rinari.artifacts.transfer import import_file, media_bytes
 from rinari.cli.agent_runtime import _caller_for
 from rinari.engine_protocol.errors import INVALID_PARAMS, EngineProtocolError
 from rinari.models.images import ImageReference
@@ -37,14 +37,11 @@ def register_media(dispatcher, services):
             "WHERE namespace='media' AND session_ref=?",
             (session_id,),
         )[0]
-        used = services.ctx.db.query(
-            "SELECT COALESCE(SUM(byte_count),0) AS bytes FROM artifacts WHERE namespace='media'"
-        )[0]["bytes"]
         return {
             "files": [_record_from_row(r).to_dict() for r in rows],
             "bytes": total["bytes"],
             "count": total["count"],
-            "used_bytes": used,
+            "used_bytes": media_bytes(services.artifacts),
             "quota_bytes": limit("quota_bytes", 10 * 1024**3),
             "next_offset": offset + len(rows) if offset + len(rows) < total["count"] else None,
         }

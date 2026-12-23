@@ -1142,6 +1142,16 @@ on an answer, 0.4.6; an unknown turn → `NOT_FOUND`, and a compact state that
 covers later messages is not copied) → independent copy of conversation +
 compact state + checkpoints with `branched_from` ancestry; task graphs not
 copied).
+A branch (0.4.6) keeps the whole of each message: its pictures, attachments, the
+text that was shown and its turn, under a new `turn_id`, so it can be branched
+again from any answer. The files that its messages name are its own: each is one
+file on disk with a name in each conversation, and goes with the last of them.
+Its pins and documents come too, a document as a draft to check again. It opens
+what the copied turns showed or changed elsewhere, from the folder each of them
+worked in. What was checked and approved, permissions, questions, checklists,
+goals, scheduled and watched things stay with the original, and nothing made after
+the chosen answer comes, checkpoints included. A branch made before keeps working
+as it was, and its files stay while it names them.
 Post-v1 projects: `project.list_recent` (`limit` 1..100 default 20,
 ordered by shared session activity, never a second store;
 `last_opened_at` falls back to record recency; `active_session_id` binds

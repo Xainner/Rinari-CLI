@@ -34,6 +34,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from rinari.application.branch_files import EVENT_SESSION_FORKED
 from rinari.application.context import AppContext
 from rinari.artifacts.store import RETENTION_SESSION, named_outputs
 from rinari.shared.clock import now_iso
@@ -399,6 +400,11 @@ def folders_in_use(ctx: AppContext, names: Collection[str], *, besides: str = ""
             (besides,),
         )
     )
+    # A branch opens the files of the turns it copied where they worked.
+    rows += ctx.db.query(
+        "SELECT payload_json AS said FROM session_events WHERE type = ? AND session_id != ?",
+        (EVENT_SESSION_FORKED, besides),
+    )
     for table, columns in _NAMED_IN:
         said = " || ' ' || ".join(f"coalesce({column}, '')" for column in columns)
         rows += ctx.db.query(
@@ -452,7 +458,8 @@ def files_of_others(ctx: AppContext, names: Collection[str], *, besides: str = "
 
     found: set[str] = set()
     for row in rows(
-        "SELECT payload_json FROM session_events WHERE type = 'file.presented' AND session_id != ?",
+        "SELECT payload_json FROM session_events "
+        f"WHERE type IN ('file.presented', '{EVENT_SESSION_FORKED}') AND session_id != ?",
         "payload_json",
     ):
         for item in json.loads(row["payload_json"]).get("items") or []:

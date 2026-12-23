@@ -17,11 +17,11 @@ from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from rinari.application.branch_files import EVENT_SESSION_FORKED, BranchFiles
 from rinari.application.context import AppContext
 from rinari.application.project_service import ProjectService, default_permission
 from rinari.application.provider_service import ProviderService
 from rinari.application.reconcile import Finding, ResumeReconciler, trust_warning
-from rinari.context.compact_state import remap_compact_state
 from rinari.policy.engine import PermissionProfile, named_profile, normalize_profile
 from rinari.policy.session_grants import hand_on_copies
 from rinari.presence import is_presence
@@ -57,7 +57,6 @@ logger = logging.getLogger(__name__)
 
 EVENT_SESSION_STARTED = "SessionStarted"
 EVENT_SESSION_PROMOTED = "SessionPromotedToProject"
-EVENT_SESSION_FORKED = "SessionForked"
 EVENT_SESSION_CLOSED = "SessionClosed"
 EVENT_SESSION_RENAMED = "SessionRenamed"
 EVENT_SESSION_TITLE_FAILED = "SessionTitleFailed"
@@ -518,13 +517,14 @@ class SessionService:
         """Create an independent session continuing from `ref`.
 
         Fork state: kind, project identity, cwd, provider/model/profile,
-        mode, compact state, stored branch, and the full conversation are
-        copied. With `until_turn_id` the conversation is copied up to the end
-        of that turn: the owner forks from an answer, and the copy goes on
-        from there. Preserve provenance: the new row keeps `forked_from` and a
+        mode, compact state, stored branch, pins, documents and the full
+        conversation, with the files it names, are copied. With
+        `until_turn_id` the conversation is copied up to the end of that turn:
+        the owner forks from an answer, and the copy goes on from there.
+        Preserve provenance: the new row keeps `forked_from` and a
         `SessionForked` event. Independent continuation: the copy has its
-        own id, message seq space, and active state; the source session is
-        not modified in any way.
+        own id, message seq space, turn ids, and active state; the source
+        session is not modified in any way.
         """
         source = self._resolve(ref)
         if getattr(source, "agent_id", None) and not child:
@@ -555,6 +555,7 @@ class SessionService:
         now = self._now()
         originals = self._ctx.message_repo.list(source.id)
         compact_state = source.compact_state
+        until = None
         if until_turn_id is not None:
             last = max(
                 (i for i, message in enumerate(originals) if message.turn_id == until_turn_id),
@@ -562,6 +563,8 @@ class SessionService:
             )
             if last is None:
                 raise NotFoundError(f"Turn not found in this conversation: {until_turn_id}")
+            if last + 1 < len(originals):
+                until = self._began(originals[last + 1])
             originals = originals[: last + 1]
             kept = {message.id for message in originals}
             covered = (compact_state or {}).get("covered_message_ids")
@@ -571,64 +574,65 @@ class SessionService:
                 compact_state = None
         # New ids for the copies, and the summary covers the copies: with the old
         # ids it covered nothing, and the fork sent the summary and the whole
-        # history it summarizes.
+        # history it summarizes. A turn has the same one in all its rows, so the
+        # branch can be branched again from any of its answers.
         new_ids = {message.id: self._ctx.ids.new("msg") for message in originals}
-        record = SessionRecord(
-            id=self._ctx.ids.new("ses"),
-            kind=source.kind,
-            title=title or f"{source.title or source.id} (fork)",
-            project_id=source.project_id,
-            project_root_snapshot=source.project_root_snapshot,
-            created_cwd=source.current_cwd,
-            current_cwd=source.current_cwd,
-            provider_id=source.provider_id,
-            model_id=source.model_id,
-            profile_id=source.profile_id,
-            mode=source.mode,
-            state=SESSION_STATE_ACTIVE,
-            compact_state=remap_compact_state(compact_state, new_ids),
-            created_at=now,
-            updated_at=now,
-            last_active_at=now,
-            git_branch=source.git_branch,
-            forked_from=source.id,
-            parent_session_id=source.id,
-            lineage_kind="fork",
-            brief={"title": source.title or source.id},
-            active_skills=source.active_skills,
-            permission_profile=source.permission_profile,
-            soul_id=source.soul_id,
-            rinari_profile_id=source.rinari_profile_id,
-        )
-        messages = [
-            SessionMessageRecord(
-                id=new_ids[message.id],
-                session_id=record.id,
-                seq=0,
-                role=message.role,
-                content=message.content,
-                tool_calls=message.tool_calls,
-                tool_call_id=message.tool_call_id,
-                name=message.name,
-                created_at=message.created_at,
-                # Provenance survives the fork: a peer delivery stays marked
-                # as untrusted data in the copy.
-                origin=message.origin,
-                continuation=message.continuation,
+        for turn in dict.fromkeys(message.turn_id for message in originals if message.turn_id):
+            new_ids[turn] = self._ctx.ids.new("turn")
+        record_id = self._ctx.ids.new("ses")
+        with BranchFiles(self._ctx, source, record_id, new_ids, until) as files:
+            # Provenance survives the fork: a peer delivery stays marked as
+            # untrusted data in the copy.
+            messages = [files.message(message) for message in originals]
+            record = SessionRecord(
+                id=record_id,
+                kind=source.kind,
+                title=title or f"{source.title or source.id} (fork)",
+                project_id=source.project_id,
+                project_root_snapshot=source.project_root_snapshot,
+                created_cwd=source.current_cwd,
+                current_cwd=source.current_cwd,
+                provider_id=source.provider_id,
+                model_id=source.model_id,
+                profile_id=source.profile_id,
+                mode=source.mode,
+                state=SESSION_STATE_ACTIVE,
+                compact_state=files.summary(compact_state),
+                created_at=now,
+                updated_at=now,
+                last_active_at=now,
+                git_branch=source.git_branch,
+                forked_from=source.id,
+                parent_session_id=source.id,
+                lineage_kind="fork",
+                brief={"title": source.title or source.id},
+                active_skills=source.active_skills,
+                permission_profile=source.permission_profile,
+                soul_id=source.soul_id,
+                rinari_profile_id=source.rinari_profile_id,
             )
-            for message in originals
-        ]
-        with self._ctx.db.transaction():
-            self._ctx.session_repo.insert(record)
-            if messages:
-                self._ctx.message_repo.append_many(record.id, messages)
-            self._append_event(record.id, EVENT_SESSION_FORKED, {"from": source.id})
-            inherit_agency(self._ctx, source, record)
-            # The copy goes on in the same folder: what the source's turns
-            # edited there is not the owner's work from before it.
-            self._ctx.worktree_repo.copy(source.id, record.id)
+            with self._ctx.db.transaction():
+                self._ctx.session_repo.insert(record)
+                if messages:
+                    self._ctx.message_repo.append_many(record.id, messages)
+                files.save()
+                came = {"from": source.id, "until": until, **files.opens(originals)}
+                came = {key: value for key, value in came.items() if value}
+                self._append_event(record.id, EVENT_SESSION_FORKED, came)
+                inherit_agency(self._ctx, source, record)
+                # The copy goes on in the same folder: what the source's turns
+                # edited there is not the owner's work from before it.
+                self._ctx.worktree_repo.copy(source.id, record.id)
         self._announce_created(record)
         return StartedSession(session=record, created=True)
+
+    def _began(self, message: SessionMessageRecord) -> str | None:
+        """When the turn of that message did: its rows are saved as it ends."""
+        row = self._ctx.db.query_one(
+            "SELECT MIN(created_at) AS at FROM session_events WHERE session_id = ? AND turn_id = ?",
+            (message.session_id, message.turn_id),
+        )
+        return min(filter(None, (message.created_at, row and row["at"])), default=None)
 
     # -- promotion ----------------------------------------------------------
 

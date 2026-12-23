@@ -13,6 +13,7 @@ them.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import shutil
@@ -72,6 +73,14 @@ def os_path(path: Path) -> Path:
     if text.startswith("\\\\"):
         return Path("\\\\?\\UNC\\" + text[2:])
     return Path("\\\\?\\" + text)
+
+
+def _set_apart(target: Path) -> None:
+    """Before a file is written again: a branch may have it too, by another name
+    (`BranchFiles`), and what it shows stays as it was."""
+    with contextlib.suppress(FileNotFoundError):
+        if target.stat().st_nlink > 1:
+            target.unlink()
 
 
 class ArtifactURIError(ValidationFailureError):
@@ -181,6 +190,7 @@ class ArtifactStore:
         storage_path = f"{session_id.strip()}/{namespace}/{name}"
         target = self._storage_path(storage_path)
         target.parent.mkdir(parents=True, exist_ok=True)
+        _set_apart(target)
         target.write_bytes(data)
         return self._save(
             session_id,
@@ -226,6 +236,7 @@ class ArtifactStore:
         storage_path = f"{session_id.strip()}/{namespace}/{name}"
         target = self._storage_path(storage_path)
         target.parent.mkdir(parents=True, exist_ok=True)
+        _set_apart(target)
         shutil.move(str(source), str(target))
         return self._save(
             session_id,

@@ -1397,8 +1397,8 @@ class EngineServer:
         Task graphs are project-scoped (shared across sessions) and are
         not copied. With checkpoint_id, only checkpoints at-or-before it
         are copied (branch point in checkpoint history). With until_turn_id,
-        the conversation is copied up to the end of that turn (forking from
-        an answer).
+        the conversation and its checkpoints are copied up to the end of that
+        turn (forking from an answer).
         """
         ref = params.get("ref")
         if not isinstance(ref, str) or not ref:
@@ -1424,20 +1424,15 @@ class EngineServer:
                 INVALID_PARAMS, f"Checkpoint not found in session: {checkpoint_id}"
             )
         started = self._services.sessions.fork(ref, title, until_turn_id=until_turn_id)
+        forked = self._services.ctx.event_repo.list(
+            started.session.id, types=[EVENT_SESSION_FORKED]
+        )[0]
         copied = self._services.checkpoints.duplicate_for_session(
-            record.id, started.session.id, checkpoint_id
-        )
-        fork_seq = next(
-            (
-                row.seq
-                for row in self._services.ctx.event_repo.list(started.session.id)
-                if row.type == EVENT_SESSION_FORKED
-            ),
-            0,
+            record.id, started.session.id, checkpoint_id, before=forked.payload.get("until")
         )
         return {
             "session": session_to_dict(started.session),
-            "branched_from": {"session_id": record.id, "event_seq": fork_seq},
+            "branched_from": {"session_id": record.id, "event_seq": forked.seq},
             "checkpoints_copied": copied,
         }
 

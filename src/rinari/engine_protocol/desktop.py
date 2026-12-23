@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from rinari.application.branch_files import EVENT_SESSION_FORKED
 from rinari.engine_protocol.errors import INVALID_PARAMS, TURN_RUNNING, EngineProtocolError
 from rinari.engine_protocol.messages import event
 from rinari.engine_protocol.snapshots import session_to_dict
@@ -382,6 +383,15 @@ class DesktopWorkspace:
                     root = Path(row.payload["project_root"])
                 if row.type == "session.moved":
                     root = Path(row.payload["cwd"])
+                if row.type == EVENT_SESSION_FORKED:
+                    # The turns that a branch copied have no events in it: this one
+                    # says where each of them worked.
+                    worked = row.payload.get("turns") or {}
+                    folder = next((at for at, ids in worked.items() if turn_id in ids), None)
+                    if folder is not None:
+                        root = Path(folder)
+                        turn_found = True
+                        break
                 if row.turn_id == turn_id or row.payload.get("turn_id") == turn_id:
                     root = Path(row.payload.get("workspace_root") or root)
                     turn_found = True
@@ -538,8 +548,10 @@ class DesktopWorkspace:
         return self._external_change({"files": [latest]}, path) if latest else None
 
     def _presented(self, session_id: str, path: Path) -> dict[str, Any] | None:
-        """The file, if this session presented it to the owner (file.present)."""
-        for row in self.services.ctx.event_repo.list(session_id, types=["file.presented"]):
+        """The file, if this session presented it to the owner (file.present), or the
+        one it was branched from did, or changed it there."""
+        said_in = ["file.presented", EVENT_SESSION_FORKED]
+        for row in self.services.ctx.event_repo.list(session_id, types=said_in):
             for item in row.payload.get("items") or []:
                 presented = item.get("path") if isinstance(item, dict) else None
                 if isinstance(presented, str) and _same_path(Path(presented), path):

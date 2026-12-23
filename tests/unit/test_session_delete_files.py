@@ -167,15 +167,19 @@ def _uri(services, output: Path) -> str:
 
 @pytest.mark.parametrize("cascade", [False, True])
 @both_clients
-def test_a_saved_output_stays_while_a_branch_names_it(client, cascade, services, server) -> None:
+def test_a_saved_output_stays_while_an_old_branch_names_it(
+    client, cascade, services, server
+) -> None:
     source, _ = _chat(server)
     runtime = _artifacts(services, source) / "runtime"
     early, late, unnamed = (_write(runtime / f"call-{n}.txt") for n in ("1", "2", "3"))
     helper = _artifacts(services, agent_session(source, "agt_001")) / "runtime" / "call-4.txt"
-    _said(services, source, "turn_a", early, _write(helper))
-    _said(services, source, "turn_b", late)
-    child = services.sessions.fork(source, until_turn_id="turn_a").session.id
+    child = services.sessions.fork(source).session.id
     grandchild = services.sessions.fork(child).session.id
+    # Branches made before 0.4.6: what they copied names the files of the source.
+    for branch in (source, child, grandchild):
+        _said(services, branch, "turn_a", early, _write(helper))
+    _said(services, source, "turn_b", late)
 
     for gone in (child, source):
         _delete(client, server, gone, cascade=cascade)

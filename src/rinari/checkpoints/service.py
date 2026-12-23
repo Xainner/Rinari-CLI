@@ -90,13 +90,19 @@ class CheckpointService:
         return [row["id"] for row in rows]
 
     def duplicate_for_session(
-        self, source_id: str, target_id: str, checkpoint_id: str | None = None
+        self,
+        source_id: str,
+        target_id: str,
+        checkpoint_id: str | None = None,
+        *,
+        before: str | None = None,
     ) -> int:
         """Copy a session's checkpoints (with file rows) onto another session.
 
         With checkpoint_id, only checkpoints at-or-before it are copied
-        (branch point in checkpoint history). Unknown or foreign ids fail
-        before anything is copied.
+        (branch point in checkpoint history), and with `before`, those made
+        before that moment. Unknown or foreign ids fail before anything is
+        copied.
         """
         ids = self.ids_for_session(source_id)
         if checkpoint_id is not None:
@@ -108,7 +114,7 @@ class CheckpointService:
         copied = 0
         for cid in ids:
             row = self.repo.get(cid)
-            if row is None:
+            if row is None or (before is not None and row["created_at"] >= before):
                 continue
             new_id = self._ctx.ids.new(CHECKPOINT_ID_PREFIX)
             self._ctx.db.execute(
