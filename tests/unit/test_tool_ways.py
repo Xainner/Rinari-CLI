@@ -67,6 +67,7 @@ def test_a_refused_call_with_no_way_is_told_which_there_are(tmp_path, name):
         assert f"Ways to call it: {'; '.join(WITH_WAYS[name])}." in result.error.message
 
 
+@pytest.mark.fake_answers
 def test_a_call_the_handler_accepts_is_not_refused_for_its_ways(tmp_path):
     from rinari.tools.definition import ToolResult
 

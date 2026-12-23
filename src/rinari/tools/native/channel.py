@@ -135,7 +135,6 @@ def channel_tools(host, granted=None):
                 "required": required,
                 "additionalProperties": False,
             },
-            output_schema={"type": "object"},
             handler=lambda args, ctx, name=name: host(name, args, ctx),
             namespace="channel",
             always_loaded=False,

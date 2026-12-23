@@ -7,6 +7,10 @@ outer ToolResult envelope.
 
 from __future__ import annotations
 
+import logging
+
+logger = logging.getLogger(__name__)
+
 FIELDS = {
     "artifact.read": (
         "uri:s text:s start_byte:i end_byte:i size_bytes:i next_start_byte:i? truncated:b"
@@ -29,18 +33,19 @@ FIELDS = {
     "spreadsheets.recalculate": "job_id:s status:s phase:s? result:o? error:o?",
     "pdf.redact": "job_id:s status:s phase:s? result:o? error:o?",
     "documents.finalize": "finalized:b revision:o report:o state:s? blocked_by:a? saved_to:s?",
-    "fs.read": "path:s text:s size_bytes:i sha256:s? truncated:b unchanged:b? note:s?",
+    "fs.read": "files:a? path:s text:s size_bytes:i sha256:s? truncated:b unchanged:b? note:s?",
     "fs.read_image": "uri:s sha256:s name:s path:s width:i height:i mime_type:s size_bytes:i",
     "fs.read_pdf_pages": "uri:s name:s page_count:i pages:a",
     "fs.read_lines": (
-        "path:s text:s start_line:i end_line:i? total_lines:i? next_line:i? unchanged:b? note:s?"
+        "files:a? path:s text:s start_line:i end_line:i? total_lines:i? next_line:i? "
+        "unchanged:b? note:s?"
     ),
     "fs.write": "path:s bytes_written:i sha256:s line_endings:s?",
-    "fs.patch": "path:s replacements:i sha256:s line_endings:s?",
+    "fs.patch": "files:a? path:s replacements:i sha256:s line_endings:s?",
     "fs.list": "path:s entries:a total_entries:i revision:s next_offset:i?",
     "fs.glob": "root:s pattern:s matches:a truncated:b next_offset:i?",
     "fs.search_text": "root:s pattern:s matches:a files_searched:i truncated:b",
-    "fs.stat": "path:s type:s size_bytes:i modified:s executable:b",
+    "fs.stat": "files:a? path:s type:s size_bytes:i modified:s executable:b",
     "fs.diff": "a:s b:s diff:s truncated:b changes:i",
     "git.status": "branch:s? dirty:b files:a total_files:i truncated:b is_repo:b?",
     "git.diff": "diff:s truncated:b is_repo:b?",
@@ -143,9 +148,7 @@ FIELDS = {
     "capability.activate": "in_list:a outside_list:a note:s",
     "capability.deactivate": "deactivated:a note:s",
     "agent.spawn": "agent_id:s agent:s state:s limits:o",
-    "agent.wait": (
-        "agent_id:s? agent:s? state:s? status:s? summary:s? timed_out:b? agents:a?"
-    ),
+    "agent.wait": ("agent_id:s? agent:s? state:s? status:s? summary:s? timed_out:b? agents:a?"),
     "agent.result": "agent_id:s? agent:s? state:s? status:s? summary:s?",
     "agent.message": "agent_id:s accepted:b delivery:s note:s",
     "agent.cancel": "agent_id:s cancelled:b",
@@ -183,8 +186,8 @@ FIELDS = {
     "verify.evaluate": "outcome:s reasons:a",
     "ssh.inspect": "target_id:s section:s revision:s output:s sections:o",
     "ssh.run": "target_id:s revision:s shell:s exit_code:i stdout:s stderr:s truncated:b",
-    "web.search": "query:s results:a",
-    "web.fetch": "url:s text:s sha256:s truncated:b",
+    "web.search": "query:s results:a searches:a?",
+    "web.fetch": "url:s text:s sha256:s truncated:b binary:b?",
     "web.open": "url:s title:s description:s text:s links:a provenance:o",
     "web.links": "url:s links:a total:i",
     "web.find": "url:s pattern:s hits:a truncated:b",
@@ -224,18 +227,241 @@ FIELDS = {
     "browser.set_cookie": "set:s",
     "browser.upload": "selector:s file:s",
     "browser.download": "path:s bytes:i sha256:s",
+    # What has no entry above answers in one of these shapes.
+    "artifact.import": "uri:s name:s byte_count:i",
+    "tool.call": "",
+    "channel.info": "",
+    "channel.delivery_get": "",
+    "channel.reply": "",
+    "channel.send": "",
+    "channel.send_attachment": "",
+    "channel.react": "",
+    "channel.edit": "",
+    "channel.poll": "",
+    "session.start": "child_session_id:s",
+    "session.children": "children:a",
+    "session.message": "child_session_id:s delivery:s",
+    "session.offer": "decision:s",
+    "office.say": "posted:o team:s",
+    "office.wait": "waiting_for:s",
+    "office.read": "team:s messages:a",
+    "board.list": "team:s errands:a",
+    "team.members": "team:s members:a",
+    "team.routines": "team:s routines:a",
+    "team.routine.create": "routine:s agent:s",
+    "flow.list": "team:s flows:a",
+    "flow.save": "flow:s steps:i",
+    "flow.start": "run:s",
+    "job.watch": "watch_id:s? cancelled:b? watches:a?",
+    "desktop.snapshot": "capture:o? controls:s? count:i?",
+    "desktop.click": "did:s",
+    "desktop.key": "did:s",
+    "desktop.type": "did:s",
+    "desktop.scroll": "did:s",
+    "desktop.drag": "did:s",
+    "desktop.clipboard": "did:s? text:s?",
+    "mcp.resources.list": "servers:a",
+    "mcp.resources.read": "server:s uri:s contents:a",
+}
+# The few fields without which an answer is useless: an id to ask again, the
+# state, the content, where it was written. `|` separates the shapes a tool has
+# (running or finished, found or not a repository). A missing one is reported,
+# never a failure.
+_NEEDS = {
+    "uri": (
+        "artifact.export artifact.import artifact.metadata audio.speak fs.read_image "
+        "fs.read_pdf_pages"
+    ),
+    "text": "artifact.read audio.transcribe skills.read web.extract_text web.open",
+    "capabilities": "documents.capabilities",
+    "revision": "documents.inspect",
+    "revision_id": "documents.read",
+    "job_id status": (
+        "documents.create documents.edit documents.job.cancel documents.job.get "
+        "documents.render pdf.redact spreadsheets.recalculate"
+    ),
+    "pptx|xlsx|docx|pdf": "documents.templates",
+    "status checks": "documents.validate",
+    "status": (
+        "chat.stop documents.review errand.review followup.suggest http.request memory.propose "
+        "schedule.propose"
+    ),
+    "before after": "documents.diff",
+    "job_id status|datasets": "spreadsheets.query",
+    "finalized": "documents.finalize",
+    "path sha256": "browser.download fs.write web.download",
+    "entries": "fs.list git.log",
+    "matches": (
+        "fs.glob fs.search_text search.files search.hybrid search.references search.regex "
+        "search.symbols"
+    ),
+    "diff": "fs.diff",
+    "dirty files|is_repo": "git.status",
+    "diff|is_repo": "git.diff",
+    "stat": "git.show",
+    "branches": "git.branch",
+    "exit_code stdout|handle": "shell.exec",
+    "handle": "process.start process.stop pty.start",
+    "handle timed_out": "process.wait",
+    "handle stdout cursor": "process.output",
+    "handle signal|handle state": "process.signal",
+    "processes": "process.list",
+    "handle lines": "process.logs",
+    "state": "browser.status goal.update wait.for",
+    "handle output": "pty.read",
+    "handle written": "pty.write",
+    "handle rows columns": "pty.resize",
+    "handle exit_code": "pty.terminate",
+    "contents": "lsp.hover mcp.resources.read",
+    "signatures": "lsp.signature",
+    "changes|document_changes": "lsp.rename",
+    "id|candidate": "memory.remember",
+    "records": "memory.recall",
+    "id": "memory.episodic memory.update rinari.turn verify.record",
+    "forgotten": "memory.forget",
+    "results": "capability.search context.retrieve",
+    "ref": "context.pin",
+    "unpinned": "context.unpin",
+    "pins": "context.list_pins",
+    "skills": "skills.list",
+    "body": "skills.show",
+    "valid issues": "skills.validate_draft",
+    "name status": "skills.propose",
+    "name active": "skills.activate skills.deactivate",
+    "tasks": "schedule.list",
+    "status id": "schedule.cancel schedule.update",
+    "engine": "rinari.status",
+    "sessions": "rinari.sessions",
+    "days": "rinari.diary",
+    "session turns": "rinari.session",
+    "projects": "chat.projects",
+    "session_id": "chat.open chat.send chat.watch",
+    "order": "orders.create orders.update",
+    "orders": "orders.list",
+    "deleted": "orders.cancel",
+    "noted": "autonomy.note",
+    "paused": "autonomy.pause",
+    "messages": "messages.setup office.read",
+    "may_send": "messages.check",
+    "proposal status": "messages.propose",
+    "reply": "messages.sent",
+    "opened": "desktop.open",
+    "action|windows|window": "desktop.media desktop.windows",
+    "capture|controls": "desktop.snapshot",
+    "did": "desktop.click desktop.drag desktop.key desktop.scroll desktop.type",
+    "did|text": "desktop.clipboard",
+    "teams": "teams.list",
+    "errand_id status|status reason": "errand.create",
+    "outcome": "verify.evaluate",
+    "test_commands risk": "verify.plan",
+    "in_list outside_list": "capability.activate",
+    "deactivated": "capability.deactivate",
+    "agent_id": "agent.spawn",
+    "status|agents": "agent.wait",
+    "status|state": "agent.result",
+    "agent_id accepted": "agent.message",
+    "agent_id cancelled": "agent.cancel",
+    "conflicts": "agent.synthesize",
+    "request_id status": "user.ask",
+    "revision counts": "checklist.update",
+    "presented items": "file.present",
+    "delivered|delivery_id": "owner.deliver",
+    "errand_id state": "environment.errand",
+    "output": "environment.use ssh.inspect",
+    "proposal_id status": "project.instructions.propose",
+    "finished": "turn.finish",
+    "images": "image.edit image.generate image.remove_background image.upscale image.variations",
+    "exit_code stdout": "ssh.run",
+    "markdown": "web.extract_markdown",
+    "title|meta": "web.extract_metadata",
+    "links": "web.links",
+    "hits": "web.find",
+    "citation": "web.cite",
+    "sources": "web.sources",
+    "events": "browser.console http.sse",
+    "launched|endpoint": "browser.launch",
+    "connected": "browser.connect",
+    "closed": "browser.close browser.tabs_close",
+    "tabs": "browser.tabs",
+    "target_id|url": "browser.open",
+    "url": "browser.navigate",
+    "html": "browser.snapshot",
+    "nodes": "browser.a11y",
+    "sha256": "browser.screenshot",
+    "width": "browser.viewport",
+    "clicked": "browser.click",
+    "filled": "browser.fill",
+    "typed": "browser.type",
+    "selected": "browser.select",
+    "checked": "browser.check",
+    "scrolled": "browser.scroll",
+    "from to": "browser.drag",
+    "value|truncated": "browser.evaluate",
+    "requests|events": "browser.network",
+    "cookies": "browser.cookies",
+    "set": "browser.set_cookie",
+    "file": "browser.upload",
+    "watch_id|cancelled": "job.watch",
+    "child_session_id": "session.start",
+    "children": "session.children",
+    "child_session_id delivery": "session.message",
+    "decision": "session.offer",
+    "posted": "office.say",
+    "waiting_for": "office.wait",
+    "errands": "board.list",
+    "members": "team.members",
+    "routines": "team.routines",
+    "routine": "team.routine.create",
+    "flows": "flow.list",
+    "flow": "flow.save",
+    "run": "flow.start",
+    "servers": "mcp.resources.list",
+    "text|unchanged|files": "fs.read fs.read_lines",
+    "type|files": "fs.stat",
+    "path sha256|files": "fs.patch",
+    "text|binary": "web.fetch",
+    "results|searches": "web.search",
+}
+REQUIRED = {
+    name: tuple(tuple(shape.split()) for shape in needs.split("|"))
+    for needs, names in _NEEDS.items()
+    for name in names.split()
+}
+#: The only contracts that accept `{}`, and why.
+OPEN = {
+    "tool.call": "never answers: the loop runs the tool it carries",
+    **dict.fromkeys(
+        (
+            "channel.info",
+            "channel.delivery_get",
+            "channel.reply",
+            "channel.send",
+            "channel.send_attachment",
+            "channel.react",
+            "channel.edit",
+            "channel.poll",
+        ),
+        "the chat host answers, in its own shape",
+    ),
 }
 ARRAY_RESULTS = {"lsp.definition", "lsp.references", "lsp.symbols", "lsp.diagnostics"}
 TYPES = {"s": "string", "i": "integer", "n": "number", "b": "boolean", "a": "array", "o": "object"}
 
 
 def output_schema(name: str) -> dict | None:
+    needs = REQUIRED.get(name, ())
     if name == "lsp.diagnostics":
-        return {"type": ["array", "object"]}
+        return {
+            "type": ["array", "object"],
+            "anyOf": [{"type": "array"}, {"type": "object", "required": ["diagnostics"]}],
+        }
     if name in ARRAY_RESULTS:
         return {"type": "array", "items": {"type": "object"}}
     if name == "agent.status":
-        return {"type": ["object", "array"]}
+        return {
+            "type": ["object", "array"],
+            "anyOf": [{"type": "array"}, {"type": "object", "required": ["id", "state"]}],
+        }
     if name not in FIELDS:
         return None
     props = {}
@@ -243,4 +469,40 @@ def output_schema(name: str) -> dict | None:
         key, kind = field.split(":")
         typ = TYPES[kind.rstrip("?")]
         props[key] = {"type": [typ, "null"] if kind.endswith("?") else typ}
-    return {"type": "object", "properties": props, "additionalProperties": True}
+    schema = {"type": "object", "properties": props, "additionalProperties": True}
+    if len(needs) == 1:
+        schema["required"] = list(needs[0])
+    elif needs:
+        schema["anyOf"] = [{"required": list(shape)} for shape in needs]
+    return schema
+
+
+def types_only(schema: dict) -> dict:
+    """The contract without what it requires: the types still decide a result's fate."""
+    return {k: v for k, v in schema.items() if k not in ("required", "anyOf")}
+
+
+#: (tool, field) already logged by this process.
+reported: set[tuple[str, str]] = set()
+
+
+def missing_fields(name: str, data: object) -> list[str]:
+    """What an answer lacks of the nearest shape its tool declares."""
+    if name == "agent.status" or name == "lsp.diagnostics":
+        needs = (("diagnostics",),) if name == "lsp.diagnostics" else (("id", "state"),)
+        if isinstance(data, list):
+            return []
+    else:
+        needs = REQUIRED.get(name, ())
+    if not needs:
+        return []
+    present = data if isinstance(data, dict) else {}
+    return min(([k for k in shape if k not in present] for shape in needs), key=len)
+
+
+def report_missing(name: str, data: object) -> None:
+    """Log each missing field once per tool; the turn goes on unchanged."""
+    for field in missing_fields(name, data):
+        if (name, field) not in reported:
+            reported.add((name, field))
+            logger.warning("tool %s answered without %r", name, field)

@@ -60,7 +60,6 @@ def owner_tools() -> list[ToolDefinition]:
             ways=(("text",), ("files",)),
             description=DESCRIPTION,
             input_schema=SCHEMA,
-            output_schema={"type": "object"},
             handler=_handler,
             namespace="owner",
             always_loaded=False,

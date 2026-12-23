@@ -866,6 +866,12 @@ class ToolDefinition:
     namespace: str = "core"
     manifest: dict[str, Any] = field(default_factory=dict, compare=False)
 
+    @property
+    def is_extension(self) -> bool:
+        """A plugin, MCP or OpenAPI tool: its schemas are its author's."""
+        source = self.manifest.get("source")
+        return source in {"plugin", "mcp", "openapi"} and not self.manifest.get("mcp_resources")
+
     def to_model_schema(self) -> ToolSchema:
         return ToolSchema(
             name=self.name,

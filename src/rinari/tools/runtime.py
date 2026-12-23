@@ -54,6 +54,8 @@ from rinari.tools.definition import (
     TurnState,
     work_path,
 )
+from rinari.tools.output_contracts import output_schema as output_contract
+from rinari.tools.output_contracts import report_missing, types_only
 from rinari.tools.registry import ToolRegistry
 from rinari.tools.schema import (
     coerce_types,
@@ -1015,7 +1017,7 @@ class ToolRuntime:
         tool with side effects: it ran, and a failure would be read as a reason
         to run it again. Only a read with nothing usable fails.
         """
-        is_mcp = tool.manifest.get("source") == "mcp"
+        is_mcp = tool.manifest.get("source") == "mcp" and tool.is_extension
         data = result.data if isinstance(result.data, dict) else {}
         if is_mcp:
             subject = data.get("structuredContent")
@@ -1024,8 +1026,13 @@ class ToolRuntime:
                 if subject is None
                 else validate_against(tool.output_schema, subject)
             )
-        else:
+        elif tool.output_schema != output_contract(tool_name):
             errors = validate_against(tool.output_schema, result.data)
+        else:
+            # A missing field of a built-in is our fault: said in the log, not
+            # to the turn.
+            report_missing(tool_name, result.data)
+            errors = validate_against(types_only(tool.output_schema), result.data)
         if not errors:
             return result
         summary = "; ".join(errors[:5])

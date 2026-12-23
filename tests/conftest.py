@@ -30,6 +30,22 @@ def titles_in_order(monkeypatch, request):
 
 
 def pytest_configure(config):
+    config.addinivalue_line("markers", "fake_answers: a real tool name answers with a stub")
     config.addinivalue_line(
         "markers", "background_title: ask the conversation title beside the turn (V2-4)"
     )
+
+
+@pytest.fixture(autouse=True)
+def built_in_answers_keep_their_contract(request):
+    """A built-in that answers without a field its contract requires fails the
+    test that saw it (at run time it is only logged). Cases marked
+    `fake_answers` replace a real tool's handler with a stub."""
+    from rinari.tools.output_contracts import reported
+
+    reported.clear()
+    yield
+    missing = sorted(reported)
+    reported.clear()
+    if missing and request.node.get_closest_marker("fake_answers") is None:
+        pytest.fail(f"answers without a required field: {missing}", pytrace=False)
