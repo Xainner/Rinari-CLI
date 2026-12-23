@@ -5695,6 +5695,8 @@ standing order of the owner's asks for it. Without an order she never acts.
   - her own conversation's;
   - those of a chat she watches with `chat.watch`, whose report wakes her
     already;
+  - for the chat categories, those of an Agency agent's direct chat, unless an
+    active order's categories and words take them;
   - for the chat categories, those of a conversation that reports elsewhere
     (a child, an errand, a scheduled run, an Agency post), and those of a turn
     her own message started (`chat.open`, `chat.send`): her work never wakes

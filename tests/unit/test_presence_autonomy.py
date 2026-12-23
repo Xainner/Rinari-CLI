@@ -773,3 +773,22 @@ def test_the_owner_manages_orders_and_marks_the_inbox_seen(server) -> None:
     _ok(_call(server, "presence.inbox.seen", {"ids": [item["id"]]}))
     assert _inbox(server, unseen=True) == []
     assert _inbox(server)[0]["status"] == "seen"
+
+
+def test_an_agents_direct_chat_is_no_news_of_hers_unless_she_was_asked(server) -> None:
+    _presence(server)
+    made = _ok(_call(server, "agency.agent.create", {"agent": {"name": "Writer"}}))["agent"]
+    got = _ok(_call(server, "agency.agent.get", {"agent_id": made["id"]}))["agent"]
+    direct, chat = got["session_id"], _chat(server)
+    autonomy = server._turns.autonomy
+
+    for session_id in (direct, chat):
+        _emit(server, "turn.failed", {"session_id": session_id, "error": {"message": "boom"}})
+        _emit(server, "approval.requested", {"session_id": session_id})
+    autonomy.tick()
+    assert {item["session_id"] for item in _inbox(server)} == {chat}
+
+    _order(server, text="Tell me when the writer fails", categories=["chat_failed"], words=["boom"])
+    _emit(server, "turn.failed", {"session_id": direct, "error": {"message": "boom"}})
+    autonomy.tick()
+    assert direct in {item["session_id"] for item in _inbox(server)}

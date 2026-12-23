@@ -299,6 +299,12 @@ class Autonomy:
         ):
             return
         title, detail = self._describe(name, payload, session)
+        # What the owner says to an agent is between them: only what an order of
+        # theirs asks for reaches her (a chat.watch reports by itself).
+        if about_a_chat and self._agent_chat(session):
+            row = {"category": category, "event": name, "title": title, "detail": detail}
+            if not any(_names(order, {**row, "data_json": None}) for order in self._orders()):
+                return
         self._record(name, category, attention, session, title, detail, now, outcome)
 
     def _skip_session(self, session_id: str) -> bool:
@@ -318,6 +324,14 @@ class Autonomy:
         if getattr(record, "team_id", None):
             return True
         return getattr(record, "lineage_kind", None) in REPORTS_ELSEWHERE
+
+    def _agent_chat(self, session_id: str) -> bool:
+        """The direct chat of an Agency agent (a post has a team, and is skipped)."""
+        try:
+            record = self._services.sessions.show(session_id)
+        except Exception:
+            return False
+        return bool(getattr(record, "agent_id", None))
 
     def _her_turn(self, session_id: str, turn_id: Any) -> bool:
         """A turn her own message started (`chat.open`, `chat.send`): what it
@@ -666,12 +680,7 @@ class Autonomy:
         self._changed("inbox")
 
     def _meets(self, order: dict[str, Any], row: dict[str, Any]) -> bool:
-        if row["category"] not in order["categories"]:
-            return False
-        haystack = _fold(" ".join((row["event"], _outcome(row), row["title"], row["detail"])))
-        if not all(_fold(word) in haystack for word in order["words"]):
-            return False
-        return self._judge(order, [row])
+        return _names(order, row) and self._judge(order, [row])
 
     def _judge(self, order: dict[str, Any], rows: list[dict[str, Any]]) -> bool:
         """The auxiliary model confirms that the events meet the order's text.
@@ -1320,6 +1329,14 @@ def _outcome(row: dict[str, Any]) -> str:
     if row.get("event") != RUN_EVENT:
         return ""
     return str(_loads(row.get("data_json"), {}).get("outcome") or "")
+
+
+def _names(order: dict[str, Any], row: dict[str, Any]) -> bool:
+    """Whether the order's categories and words take the event."""
+    if row["category"] not in order["categories"]:
+        return False
+    haystack = _fold(" ".join((row["event"], _outcome(row), row["title"], row["detail"])))
+    return all(_fold(word) in haystack for word in order["words"])
 
 
 def _meaning(row: dict[str, Any]) -> str:
