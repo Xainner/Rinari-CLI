@@ -6549,8 +6549,8 @@ another PC. Conversations live in one; devices and chats are only windows.
     (`read` or `send`) of a request; `declared_effect` of an action on this PC
     that cannot be undone, the one thing here the model declares.
   - `resource`: `kind` and `values`. `paths`; `command` with the `folder` it runs
-    in; `host` with the `address` and `method`; `page` with its address (empty
-    when the browser cannot say which one for certain), its `title`, the
+    in; `host` with the `method`; `page` with its origin (scheme, host and port;
+    empty when it has none or the browser cannot say which one for certain), the
     `element`, the `script` it would run and the `files` it would upload; `app`
     with the `control` it presses or writes in; `tool` of a connector; `service`;
     `unknown`.

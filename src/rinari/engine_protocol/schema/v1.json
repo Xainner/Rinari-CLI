@@ -3880,7 +3880,7 @@
         },
         "resource": {
           "type": "object",
-          "description": "What it touches. `kind` says what `values` are: paths, command (run in `folder`; none for the tool that runs it wholly on another machine), host (`address` and `method` of the request), page (its address; empty when the browser could not say which one; `title`, the `element` as the call names it, the `script` it would run, the local `files` it would upload), app (`control`: what it presses or writes in; empty when the app is not known), tool (a connector's), service (what it creates and its cost) or unknown.",
+          "description": "What it touches. `kind` says what `values` are: paths, command (run in `folder`; none for the tool that runs it wholly on another machine), host (and the `method` of the request), page (its origin: scheme, host and port; empty when it has none or the browser could not say which one; the `element` as the call names it, the `script` it would run, the local `files` it would upload), app (`control`: what it presses or writes in; empty when the app is not known), tool (a connector's), service (what it creates and its cost) or unknown.",
           "required": [
             "kind",
             "values"
@@ -3911,13 +3911,7 @@
                 "null"
               ]
             },
-            "address": {
-              "type": "string"
-            },
             "method": {
-              "type": "string"
-            },
-            "title": {
               "type": "string"
             },
             "element": {

@@ -267,15 +267,33 @@ def test_the_published_card_names_this_computer_as_the_one_that_acts(
     assert card["operation"]["reaches"] == ["demo.example.com"]
 
 
-def test_a_request_says_its_address_and_that_it_sends(tmp_path) -> None:
+def test_a_request_says_its_host_and_that_it_sends(tmp_path) -> None:
     card = _Owner(tmp_path).card(*_calls(tmp_path)["request"])
     assert card["action"]["mode"] == "send"
     assert card["resource"] == {
         "kind": "host",
         "values": ["api.example.com"],
-        "address": "https://api.example.com/v1/orders",
         "method": "POST",
     }
+
+
+def test_nothing_of_an_address_beyond_the_host_is_published(tmp_path) -> None:
+    """A webhook's secret is its path, a page's ticket its query or its title."""
+    owner = _Owner(tmp_path)
+    hook = "https://hooks.example.com/services/T0/B0/private-path?sid=private-query"
+    sent = owner.card("http.request", {"url": hook, "method": "POST", "body": "x"})
+    ticket = {
+        "target_id": "t1",
+        "title": "Inbox - ana@example.com",
+        "url": "https://ana:private@app.example.com:8443/reset?ticket=private-query",
+    }
+    owner.ctx = replace(owner.ctx, browser=_browser(ticket))
+    clicked = owner.card("browser.click", {"selector": "e1"})
+    assert "private" not in str(sent["resource"]) + str(clicked["resource"])
+    assert clicked["resource"]["values"] == ["https://app.example.com:8443"]
+    assert "ana@" not in str(clicked["resource"])
+    owner.ctx = replace(owner.ctx, browser=_browser({**ticket, "url": "about:blank"}))
+    assert owner.card("browser.click", {"selector": "e2"})["resource"]["values"] == []
 
 
 def _browser(*pages: dict, connected: bool = True) -> SimpleNamespace:
@@ -289,9 +307,9 @@ MAIL = {"target_id": "t2", "title": "Mail", "url": "https://mail.example.com/"}
 @pytest.mark.parametrize(
     ("browser", "arguments", "values"),
     [
-        (_browser(SHOP), {}, [SHOP["url"]]),
-        (_browser(SHOP, MAIL), {"target_id": "t2"}, [MAIL["url"]]),
-        (_browser({**SHOP, "active": False}, {**MAIL, "active": True}), {}, [MAIL["url"]]),
+        (_browser(SHOP), {}, ["https://shop.example.com"]),
+        (_browser(SHOP, MAIL), {"target_id": "t2"}, ["https://mail.example.com"]),
+        (_browser({**SHOP, "active": False}, {**MAIL, "active": True}), {}, ["https://mail.example.com"]),
         # Which one it acts on is not certain, or nobody can say: not guessed.
         (_browser(SHOP, MAIL), {}, []),
         (_browser(SHOP), {"target_id": "gone"}, []),
@@ -315,8 +333,7 @@ def test_uploading_says_the_file_that_leaves(tmp_path) -> None:
     card = owner.card("browser.upload", {"selector": "e1", "path": "bill.pdf"})
     assert card["resource"] == {
         "kind": "page",
-        "values": [SHOP["url"]],
-        "title": "Shop",
+        "values": ["https://shop.example.com"],
         "element": "e1",
         "files": [str(owner.ctx.cwd / "bill.pdf")],
     }

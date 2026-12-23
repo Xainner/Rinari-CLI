@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from typing import Any
+from urllib.parse import urlsplit
 
 from rinari.policy.approvals import (
     _EXACT,
@@ -113,19 +114,21 @@ def _resource(action, request, arguments, folder, files, page) -> dict[str, Any]
         here = {} if getattr(action, "shell", None) == REMOTE_SCRIPT else {"folder": folder}
         return {"kind": "command", "values": shown, **here}
     if capability == "network.outbound":
-        address, method = str(action.target or ""), arguments.get("method")
+        # Host and method, as the card's text: a full address may carry a secret
+        # in its path or query (a webhook's is its path).
+        method = arguments.get("method")
         return {
             "kind": "host",
             "values": shown,
-            **({"address": address} if address and address != target else {}),
             **({"method": method.upper()} if isinstance(method, str) and method else {}),
         }
     if capability.startswith("browser."):
         where, element = page() or {}, arguments.get("selector")
         return {
             "kind": "page",
-            "values": [where["url"]] if where.get("url") else [],
-            **({"title": where["title"]} if where.get("title") else {}),
+            # Which site, never which page of it: its address and its title
+            # carry what the card's text does not (tickets, an account).
+            "values": _site(str(where.get("url") or "")),
             **({"element": element} if isinstance(element, str) and element else {}),
             **({"script": target} if target else {}),
             **({"files": list(files)} if files else {}),
@@ -145,6 +148,16 @@ def _resource(action, request, arguments, folder, files, page) -> dict[str, Any]
     if capability == "media.generate":
         return {"kind": "service", "values": shown}
     return {"kind": "unknown", "values": shown}
+
+
+def _site(address: str) -> list[str]:
+    """The origin (scheme, host, port) of an address; nothing when it has none."""
+    try:
+        parts = urlsplit(address)
+    except ValueError:
+        return []
+    host = parts.netloc.rpartition("@")[2]
+    return [f"{parts.scheme}://{host}"] if parts.scheme and host else []
 
 
 def _reaches(action: Any, request: ApprovalRequest) -> list[str]:
