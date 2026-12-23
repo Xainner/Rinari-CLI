@@ -10,7 +10,6 @@ so they cannot modify the working tree.
 
 from __future__ import annotations
 
-import os
 import subprocess
 import sys
 import time
@@ -21,11 +20,20 @@ from rich.markdown import Markdown
 from rich.text import Text
 
 from rinari.cli import agent_runtime, render, repl
-from rinari.cli.deps import get_params, is_json, services, with_error_handling
+from rinari.cli.deps import (
+    get_params,
+    is_json,
+    project_folder,
+    services,
+    with_error_handling,
+)
 from rinari.cli.output import emit_json, success_envelope
 from rinari.policy.engine import PermissionProfile
 from rinari.shared.clock import now_iso
+from rinari.shared.copies import work_tree
 from rinari.shared.errors import InvalidUsageError, NotFoundError
+
+from .sandbox import run_program
 
 app = typer.Typer(help="One-shot work commands.", no_args_is_help=True)
 
@@ -175,10 +183,10 @@ def _one_shot(ctx: typer.Context, command: str, target: list[str] | None) -> Non
             "completion": result.completion,
             "usage": result.usage,
         }
+        answered = result.kind in ("answer", "truncated")
         if json_mode:
             emit_json(success_envelope(f"{command}", data))
-            return
-        if result.kind in ("answer", "truncated"):
+        elif answered:
             # A `turn.finish` answer never streamed: it travels in the tool call.
             if (not streamed["any"] or result.handed_in) and result.content:
                 if tty:
@@ -188,12 +196,13 @@ def _one_shot(ctx: typer.Context, command: str, target: list[str] | None) -> Non
                     typer.echo(result.content)
             if result.kind == "truncated":
                 typer.echo("(output stopped at the model's max tokens)", err=True)
+            if result.completion:
+                typer.echo(_completion_line(result), err=True)
+            typer.echo(f"(session {record.id})", err=True)
         else:
             typer.echo(f"[{result.kind}] {result.content}", err=True)
-            raise typer.Exit(1 if result.kind not in ("cancelled",) else 130)
-        if result.completion:
-            typer.echo(_completion_line(result), err=True)
-        typer.echo(f"(session {record.id})", err=True)
+        if not answered:
+            raise typer.Exit(130 if result.kind == "cancelled" else 1)
 
 
 def _completion_line(result) -> str:
@@ -243,25 +252,19 @@ def run(ctx: typer.Context, target: list[str] = typer.Argument(None)) -> None:
 @app.command()
 @with_error_handling("stop")
 def stop(ctx: typer.Context, session: str = typer.Argument(None)) -> None:
-    """Stop the latest session's current turn (no model call)."""
+    """Mark the latest session (or that one) as stopped (no model call)."""
     with services(ctx) as s:
-        if session:
-            record = s.sessions.show(session)
-        else:
+        if not session:
             records = s.sessions.list(limit=1)
             if not records:
                 raise NotFoundError("No sessions to stop")
-            record = records[0]
-        record.state = "stopped"
-        from rinari.shared.clock import now_iso
-
-        record.updated_at = now_iso(s.ctx.clock)
-        s.ctx.session_repo.update(record)
+            session = records[0].id
+        record = s.sessions.stop(session)
         data = {"session": record.id, "state": record.state}
         if is_json(ctx):
             emit_json(success_envelope("stop", data))
             return
-        typer.echo(f"session {record.id} marked {record.state}")
+        typer.echo(f"session {record.id} is {record.state}")
 
 
 @app.command()
@@ -275,53 +278,62 @@ def verify(
     """Run a verification command and record the result (no model call)."""
     with services(ctx) as s:
         root = Path.cwd()
+        # Where who works here looks for what was checked: the project, or its copy.
+        tree = work_tree(project_folder(s), root) or root
         cmd = [c for c in (command or []) if c]
         if not cmd:
             cmd = _default_verify_command(root, s)
         if not cmd:
+            root, cmd = tree, _default_verify_command(tree, s)
+        if not cmd:
             raise InvalidUsageError(
                 "No verification command given and none detected",
-                hint="Pass a command: rinari verify pytest -q",
+                hint="Pass a command: rinari verify -- pytest -q",
             )
         from rinari.shared.output_text import program_text
-        from rinari.tools.native.shell import resolve_argv
         from rinari.tools.native.verify import command_meta
 
-        env = dict(os.environ)
-        result = subprocess.run(
-            resolve_argv(cmd, env), cwd=root, env=env, capture_output=True, timeout=600
-        )
-        stdout, stderr = program_text(result.stdout), program_text(result.stderr)
+        try:
+            run = run_program(cmd, root, timeout_s=600)
+            code, result, ended = run.returncode, "failed", f"exit {run.returncode}"
+            if code == 0:
+                result = "passed"
+        except subprocess.TimeoutExpired as exc:
+            # Kept as shell.exec keeps it: it proves nothing either way.
+            run, code, result, ended = exc, None, "error", f"timed out after {exc.timeout}s"
+        stdout, stderr = program_text(run.stdout or b""), program_text(run.stderr or b"")
         record = s.verification.record(
-            root,
+            tree,
             kind="test",
-            result="passed" if result.returncode == 0 else "failed",
+            result=result,
             command=" ".join(cmd),
-            summary=f"exit {result.returncode}",
+            summary=ended,
             detail=stdout[-4000:],
             # The same run as shell.exec `verifies`: only a later pass of this
             # command in this folder, or of a broader run of it, resolves its
             # failure (2026-12 review).
-            meta=command_meta(" ".join(cmd), root),
+            meta=command_meta(
+                " ".join(cmd), root, **({"unfinished": True} if code is None else {})
+            ),
         )
         data = {
             "command": " ".join(cmd),
-            "result": "passed" if result.returncode == 0 else "failed",
-            "exit": result.returncode,
+            "result": result,
+            "exit": code,
             "stdout": stdout[-4000:],
             "stderr": stderr[-4000:],
             "record": record,
         }
         if is_json(ctx):
             emit_json(success_envelope("verify", data))
-            return
-        if stdout.rstrip():
-            typer.echo(stdout.rstrip())
-        if stderr.rstrip():
-            typer.echo(stderr.rstrip(), err=True)
-        status = "PASS" if result.returncode == 0 else "FAIL"
-        typer.echo(f"[{status}] {' '.join(cmd)} (exit {result.returncode})")
-        if result.returncode != 0:
+        else:
+            if stdout.rstrip():
+                typer.echo(stdout.rstrip())
+            if stderr.rstrip():
+                typer.echo(stderr.rstrip(), err=True)
+            status = {"passed": "PASS", "failed": "FAIL"}.get(result, "NOT FINISHED")
+            typer.echo(f"[{status}] {' '.join(cmd)} ({ended})")
+        if code != 0:
             raise typer.Exit(1)
 
 

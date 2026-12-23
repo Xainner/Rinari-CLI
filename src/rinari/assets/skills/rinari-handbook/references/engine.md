@@ -11,7 +11,7 @@
 - `config.toml`: configuration (`rinari config`). `context-policy.json`: summarizer model and manual context windows.
 - `credentials/`: file-backed secrets (fallback). Secrets normally live in the OS store (`keyring://`); records hold references, never values.
 - `artifacts/<session>/<namespace>/<name>`: large outputs and media, addressed as `artifact://<session>/<namespace>/<name>`.
-- `workspaces/chat_…`: the working folder of a CHAT session. `souls/`, `skills/`: user souls and skills. `active_soul`: the global soul.
+- `workspaces/chat_…`: the working folder of a CHAT session; deleting the session leaves it when it has files, unless it was asked to delete them too. `souls/`, `skills/`: user souls and skills. `active_soul`: the global soul.
 - Model tools cannot read this folder; use `rinari.*`.
 
 ## Sessions and turns

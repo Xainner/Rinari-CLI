@@ -4,8 +4,13 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from . import test_engine_turns as base
 from .test_engine_turns import _req
+from .test_removal import _write, open_elsewhere
+from .test_session_delete import _insert
+from .test_session_delete_files import _chat, _show
 
 services = base.services
 server = base.server
@@ -99,6 +104,51 @@ def test_storage_usage_measures_each_part_of_the_home(server) -> None:
     assert sections["logs"]["bytes"] >= 300
     assert sections["cache"]["files"] >= 1
     assert got["result"]["total"] == sum(row["bytes"] for row in got["result"]["sections"])
+
+
+def _reclaimable(server) -> int:
+    sections = _call(server, "storage.usage")["result"]["sections"]
+    return next(row["reclaimable"] for row in sections if row["id"] == "workspaces")
+
+
+@pytest.mark.parametrize("use", ["conversation", "connector", "file", "owner", "nothing"])
+def test_storage_clean_leaves_a_chat_folder_that_anything_uses(use, server) -> None:
+    """One went, with all it had, when no conversation worked right in it, whoever
+    used what was inside."""
+    services = server._services
+    made_it, folder = _chat(server)
+    made = _write(folder / "app" / "main.py", "print()")
+    if use == "conversation":
+        services.sessions.new(made.parent, title="Goes on with it", forced_chat=True)
+    elif use == "connector":
+        _insert(services.ctx.db, "mcp_servers", "command", f"python {made}")
+    elif use == "file":
+        _show(services, _chat(server)[0], made)
+    elif use == "owner":
+        folder = made.parent.parent.rename(folder.with_name("my scripts"))
+    assert _call(server, "session.delete", {"ref": made_it})["ok"]
+
+    reclaimable = _reclaimable(server)
+    done = _call(server, "storage.clean", {"section": "workspaces"})["result"]
+
+    gone = use == "nothing"
+    assert reclaimable == done["freed"] == (7 if gone else 0)
+    assert (done["removed"], done["kept"]) == (int(gone), 0)
+    assert (folder / "app" / "main.py").exists() is not gone and folder.exists() is not gone
+
+
+def test_storage_clean_frees_what_it_can_of_a_folder_with_a_file_in_use(
+    server, monkeypatch
+) -> None:
+    session_id, folder = _chat(server)
+    held = _write(folder / "a.txt", "1234")
+    _write(folder / "deep" / "b.txt", "12345")
+    assert _call(server, "session.delete", {"ref": session_id})["ok"]
+
+    with open_elsewhere(held, monkeypatch):
+        done = _call(server, "storage.clean", {"section": "workspaces"})["result"]
+    assert (done["freed"], done["removed"], done["kept"]) == (5, 0, 1)
+    assert [path.name for path in folder.iterdir()] == ["a.txt"]
 
 
 def test_storage_clean_removes_only_what_is_safe(server) -> None:

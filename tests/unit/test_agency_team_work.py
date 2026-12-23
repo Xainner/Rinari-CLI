@@ -628,3 +628,23 @@ def test_the_chief_is_told_an_errand_it_passed_is_the_teammates_work(server) -> 
     team, writer, image, _ = _studio(server)
     assert "do not edit the same files yourself" in _place(server, team, writer)
     assert "do not edit the same files yourself" not in _place(server, team, image)
+
+
+def test_a_routines_last_run_says_why_it_ended_so(server) -> None:
+    team, _writer, _image, _video = _studio(server)
+    params = {
+        "team_id": team["id"],
+        "agent_id": "Image",
+        "name": "News",
+        "schedule": EVERY_MINUTE,
+        "prompt": "Read the news",
+    }
+    routine = _ok(_call(server, "agency.routine.create", params))["routine"]
+    repo = server._services.ctx.schedule_repo
+    for reason in ("not delivered: no channel", None):
+        run = {"status": "completed", "reason": reason}
+        repo.last_run = lambda _task_id, run=run: run
+        listed = _ok(_call(server, "agency.routine.list", {"team_id": team["id"]}))["routines"]
+        seen = _ok(_call(server, "agency.team.overview", {"team_id": team["id"]}))["routines"]
+        assert listed[0]["id"] == routine["id"]
+        assert listed[0]["last"]["reason"] == seen[0]["last"]["reason"] == reason

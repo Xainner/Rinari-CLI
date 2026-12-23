@@ -36,12 +36,10 @@ class RinariStateHost:
 
 
 def rinari_state_tools(host: RinariStateHost) -> list[ToolDefinition]:
-    def view():
+    def run(ctx, call, *, searched=False):
+        """`call` gets the views of what the conversation that asks may read."""
         from rinari.application.introspection import Introspection
 
-        return Introspection(host.services)
-
-    def run(call):
         if host.services is None:
             return ToolResult(
                 ok=False,
@@ -52,7 +50,14 @@ def rinari_state_tools(host: RinariStateHost) -> list[ToolDefinition]:
                 origin=ORIGIN,
             )
         try:
-            data = call()
+            view = Introspection(host.services, getattr(ctx, "session_id", None))
+            data = call(view)
+        except PermissionError as exc:
+            return ToolResult(
+                ok=False,
+                error=ToolErrorInfo(ToolErrorCode.PERMISSION_DENIED, str(exc)),
+                origin=ORIGIN,
+            )
         except LookupError as exc:
             return ToolResult(
                 ok=False,
@@ -68,7 +73,12 @@ def rinari_state_tools(host: RinariStateHost) -> list[ToolDefinition]:
                 error=ToolErrorInfo(ToolErrorCode.INVALID_ARGUMENT, str(exc)),
                 origin=ORIGIN,
             )
-        return ToolResult(ok=True, data={**data, "note": DATA_NOTE}, origin=ORIGIN)
+        return ToolResult(
+            ok=True,
+            data={**data, "note": DATA_NOTE},
+            origin=ORIGIN,
+            notes=(f"searched {view.whose} conversations",) if searched else (),
+        )
 
     def session_id(arguments, ctx) -> str:
         value = str((arguments or {}).get("session_id") or "").strip()
@@ -77,40 +87,47 @@ def rinari_state_tools(host: RinariStateHost) -> list[ToolDefinition]:
     def status(arguments, ctx):
         args = arguments or {}
         return run(
-            lambda: view().status(
+            ctx,
+            lambda view: view.status(
                 host.project,
                 include_models=bool(args.get("include_models")),
                 provider=args.get("provider"),
-            )
+            ),
         )
 
     def sessions(arguments, ctx):
         args = arguments or {}
         return run(
-            lambda: view().sessions(
+            ctx,
+            lambda view: view.sessions(
                 query=args.get("query"),
                 limit=args.get("limit") or 20,
                 kind=args.get("kind"),
                 since=args.get("since"),
                 model=args.get("model"),
-            )
+            ),
+            searched=True,
         )
 
     def session(arguments, ctx):
         args = arguments or {}
         return run(
-            lambda: view().session(session_id(args, ctx), turns_limit=args.get("turns_limit") or 10)
+            ctx,
+            lambda view: view.session(
+                session_id(args, ctx), turns_limit=args.get("turns_limit") or 10
+            ),
         )
 
     def turn(arguments, ctx):
         args = arguments or {}
         return run(
-            lambda: view().turn(
+            ctx,
+            lambda view: view.turn(
                 str(args.get("turn_id") or ""),
                 session_id=args.get("session_id") or None,
                 detail=args.get("detail") or "summary",
                 limit=args.get("limit") or 100,
-            )
+            ),
         )
 
     def diary(arguments, ctx):
@@ -118,12 +135,13 @@ def rinari_state_tools(host: RinariStateHost) -> list[ToolDefinition]:
 
         args = arguments or {}
         return run(
-            lambda: read(
+            ctx,
+            lambda _view: read(
                 host.services.ctx,
                 day=args.get("day"),
                 until=args.get("until"),
                 query=args.get("query"),
-            )
+            ),
         )
 
     def tool(name, description, properties, handler, required=()):

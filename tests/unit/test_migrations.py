@@ -199,6 +199,7 @@ def test_migrate_fresh_database_applies_all(db):
         81,
         82,
         83,
+        84,
         86,
         88,
         89,
@@ -410,6 +411,7 @@ def test_a_home_migrated_by_the_voice_branch_gets_the_missing_migrations(db, tmp
         81,
         82,
         83,
+        84,
         86,
         88,
         89,
@@ -475,6 +477,7 @@ def test_a_home_that_applied_the_old_numbers_is_not_migrated_twice(db, tmp_path)
         81,
         82,
         83,
+        84,
         86,
         88,
         89,
@@ -562,6 +565,7 @@ def test_stored_runtime_notes_are_marked_as_harness_not_as_the_owner(db, tmp_pat
         81,
         82,
         83,
+        84,
         86,
         88,
         89,
@@ -728,7 +732,7 @@ def test_lineage_is_filled_for_forks_notes_and_scheduled_runs(db, tmp_path):
         "VALUES ('run_1', 'tsk_1', 'done', 'schedule', 'ses_run')"
     )
 
-    assert MigrationRunner(db, FakeClock()).migrate() == [*range(53, 84), 86, 88, 89]
+    assert MigrationRunner(db, FakeClock()).migrate() == [*range(53, 85), 86, 88, 89]
     repo = SessionRepository(db)
     fork, note, run, plain = (repo.get(i) for i in ("ses_fork", "ses_note", "ses_run", "ses_plain"))
     assert (fork.parent_session_id, fork.lineage_kind) == ("ses_mother", "fork")

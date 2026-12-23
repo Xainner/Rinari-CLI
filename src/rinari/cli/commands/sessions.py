@@ -136,13 +136,11 @@ def session_rename(
 ) -> None:
     """Rename a session's title."""
     with services(ctx) as s:
-        record = s.sessions.show(ref)
-        record.title = title
-        s.ctx.session_repo.update(record)
+        record = s.sessions.rename(ref, title)
         if is_json(ctx):
             emit_json(success_envelope("session.rename", session_dict(record)))
             return
-        typer.echo(f"renamed {record.id} -> {title}")
+        typer.echo(f"renamed {record.id} -> {record.title}")
 
 
 @session_app.command("pin")
@@ -172,29 +170,25 @@ def _set_pinned(ctx: typer.Context, ref: str, pinned: bool) -> None:
 @session_app.command("stop")
 @with_error_handling("session.stop")
 def session_stop(ctx: typer.Context, ref: str = typer.Argument(...)) -> None:
-    """Mark a session as stopped (no further turns accepted)."""
+    """Mark a session as stopped (its folder starts another; resumable by ID)."""
     with services(ctx) as s:
-        record = s.sessions.show(ref)
-        record.state = "stopped"
-        s.ctx.session_repo.update(record)
+        record = s.sessions.stop(ref)
         if is_json(ctx):
             emit_json(success_envelope("session.stop", session_dict(record)))
             return
-        typer.echo(f"{record.id} stopped")
+        typer.echo(f"{record.id} is {record.state}")
 
 
 @session_app.command("cancel")
 @with_error_handling("session.cancel")
 def session_cancel(ctx: typer.Context, ref: str = typer.Argument(...)) -> None:
-    """Mark a session's last turn as cancelled/interrupted."""
+    """Mark a session as interrupted (its folder starts another; resumable by ID)."""
     with services(ctx) as s:
-        record = s.sessions.show(ref)
-        record.state = "interrupted"
-        s.ctx.session_repo.update(record)
+        record = s.sessions.interrupt(ref)
         if is_json(ctx):
             emit_json(success_envelope("session.cancel", session_dict(record)))
             return
-        typer.echo(f"{record.id} marked interrupted")
+        typer.echo(f"{record.id} is {record.state}")
 
 
 @session_app.command("archive")
@@ -202,9 +196,7 @@ def session_cancel(ctx: typer.Context, ref: str = typer.Argument(...)) -> None:
 def session_archive(ctx: typer.Context, ref: str = typer.Argument(...)) -> None:
     """Archive a session (hidden from default lists, still resumable by ID)."""
     with services(ctx) as s:
-        record = s.sessions.show(ref)
-        record.state = "archived"
-        s.ctx.session_repo.update(record)
+        record = s.sessions.archive(ref)
         if is_json(ctx):
             emit_json(success_envelope("session.archive", session_dict(record)))
             return
@@ -217,8 +209,19 @@ def session_delete(
     ctx: typer.Context,
     ref: str = typer.Argument(...),
     yes: bool = typer.Option(False, "--yes", help="Skip confirmation."),
+    cascade: bool = typer.Option(
+        False,
+        "--cascade",
+        help="Also delete its checkpoints and its artifacts (what it downloaded or captured).",
+    ),
+    files: bool = typer.Option(
+        False,
+        "--files",
+        help="Also delete what is in its chat folder, your files and the ones made for you. "
+        "What something else uses stays.",
+    ),
 ) -> None:
-    """Delete a session and its messages/events (irreversible)."""
+    """Delete a session and all that is only its own (irreversible)."""
     with services(ctx) as s:
         record = s.sessions.show(ref)
         if not yes:
@@ -226,13 +229,24 @@ def session_delete(
             if answer not in ("y", "yes"):
                 typer.echo("cancelled")
                 return
-        s.ctx.db.execute("DELETE FROM session_events WHERE session_id = ?", (record.id,))
-        s.ctx.db.execute("DELETE FROM session_messages WHERE session_id = ?", (record.id,))
-        s.ctx.db.execute("DELETE FROM sessions WHERE id = ?", (record.id,))
+        deleted = s.sessions.delete(record.id, cascade=cascade, delete_files=files)
         if is_json(ctx):
-            emit_json(success_envelope("session.delete", {"id": record.id}))
+            emit_json(success_envelope("session.delete", deleted))
             return
         typer.echo(f"deleted {record.id}")
+        kept = [
+            f"{count} {name}{'' if count == 1 else 's'}"
+            for name in ("checkpoint", "artifact")
+            if (count := deleted["cascade"][f"{name}s_kept"])
+        ]
+        if kept:
+            typer.echo(f"kept: {', '.join(kept)}")
+        report = deleted["files"]
+        for place in report["kept"]:
+            used = " (something else uses them)" if place["in_use"] else ""
+            typer.echo(f"kept files: {place['path']}{used}")
+        if count := report["pending"]:
+            typer.echo(f"{count} file{'' if count == 1 else 's'} could not be removed now: later")
 
 
 @session_app.command("export")

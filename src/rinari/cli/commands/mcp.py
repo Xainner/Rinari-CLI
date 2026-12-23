@@ -7,13 +7,13 @@ Per docs/commands.md section 46. Project-scope servers require project trust;
 from __future__ import annotations
 
 import time
-from pathlib import Path
 from typing import Any
 
 import typer
 
-from rinari.cli.deps import is_json, services, with_error_handling
+from rinari.cli.deps import is_json, project_folder, services, with_error_handling, working_project
 from rinari.cli.output import emit_json, success_envelope
+from rinari.mcp.service import unbound, unbound_message
 from rinari.shared.errors import (
     AuthenticationRequiredError,
     CancelledError,
@@ -23,18 +23,6 @@ from rinari.shared.errors import (
 from rinari.shared.redaction import REDACTED, redact_text, redact_value
 
 app = typer.Typer(help="Manage MCP servers (stdio and remote HTTP).", no_args_is_help=True)
-
-
-def _project() -> Path | None:
-    from rinari.projects.detector import detect_project
-
-    return detect_project(Path.cwd(), Path.home()).project_root
-
-
-def _folder() -> Path:
-    """The folder a project's server belongs to from here: the project's root,
-    or the current folder when no marker makes it part of one."""
-    return _project() or Path.cwd()
 
 
 def _safe_argv(argv: list[str]) -> list[str]:
@@ -73,34 +61,26 @@ def _safe_row(services_ctx, row: dict) -> dict:
     return data
 
 
-def _of_folder(row: dict, folder: str | Path) -> bool:
-    """Whether a project's server is this folder's; one tied to none is every folder's."""
-    from rinari.mcp.service import canonical_root
-
-    root = row.get("project_root")
-    return not root or root == canonical_root(folder)
-
-
 def _saved(services_ctx, name: str, scope: str | None, project: str | None) -> dict | None:
     """The server a command acts on: a global one, unless --scope or --project says a project's.
 
-    A project's is the one of --project, else of the current folder.
+    A project's is the one of --project, else of the current folder; one saved without
+    its folder is any's, so that it can be removed.
     """
     if scope not in (None, "global", "project"):
         raise InvalidUsageError("--scope must be global or project")
     scope = scope or ("project" if project else "global")
-    row = services_ctx.mcp.show(name, scope)
-    if row is not None and scope == "project" and not _of_folder(row, project or _folder()):
-        return None
-    return row
+    folder = project_folder(services_ctx, project) if scope == "project" else None
+    return services_ctx.mcp.show(name, scope, folder)
 
 
-def _not_here(name: str, scope: str | None, project: str | None) -> str:
+def _not_here(services_ctx, name: str, scope: str | None, project: str | None) -> str:
     """What to say when `_saved` found nothing."""
     scope = scope or ("project" if project else "global")
     if scope == "global":
         return f"MCP server not found: {name} (global)"
-    return f"MCP server not found: {name} (in the project {project or _folder()})"
+    folder = project_folder(services_ctx, project)
+    return f"MCP server not found: {name} (in the project {folder})"
 
 
 def _say_missing(what: str, partial: str | None, left_out: list[dict] | None = None) -> None:
@@ -139,6 +119,9 @@ def mcp_list(ctx: typer.Context) -> None:
                 f"{row['name']:<18} {row['scope']:<8} {row['transport']:<8} "
                 f"{'yes' if row['enabled'] else 'no':<8} {target}"
             )
+        for row in rows:
+            if unbound(row):
+                typer.echo(f"warning: {unbound_message(row['name'])}")
 
 
 @app.command("add")
@@ -264,11 +247,12 @@ def mcp_add(
                 auth["client_metadata_url"] = client_metadata_url
     elif bearer or bearer_env or header or secret_header or use_oauth:
         raise InvalidUsageError("--bearer/--header/--secret-header/--oauth apply to --url servers")
-    project = _folder() if scope == "project" else None
     with services(ctx) as s:
+        # The server is this folder's project's: saved without it, it is nobody's.
+        project = project_folder(s) if scope == "project" else None
         if project is not None:
             other = s.mcp.show(name, "project")
-            if other is not None and not _of_folder(other, project):
+            if other is not None and s.mcp.show(name, "project", project) is None:
                 # One name per scope: saving here would replace that folder's.
                 raise RinariError(
                     f"{name} is the MCP server of another project ({other['project_root']}); "
@@ -307,11 +291,12 @@ def mcp_remove(
     """Remove a configured MCP server."""
     with services(ctx) as s:
         row = _saved(s, name, scope, project)
-        removed = row is not None and s.mcp.remove(name, row["scope"])
+        if row is None or not s.mcp.remove(name, row["scope"]):
+            raise RinariError(_not_here(s, name, scope, project))
         if is_json(ctx):
-            emit_json(success_envelope("mcp.remove", {"removed": removed}))
+            emit_json(success_envelope("mcp.remove", {"removed": True}))
             return
-        typer.echo(f"removed {name}" if removed else _not_here(name, scope, project))
+        typer.echo(f"removed {name}")
 
 
 @app.command("enable")
@@ -326,7 +311,7 @@ def mcp_enable(
     with services(ctx) as s:
         row = _saved(s, name, scope, project)
         if row is None:
-            raise RinariError(_not_here(name, scope, project))
+            raise RinariError(_not_here(s, name, scope, project))
         row = s.mcp.enable(name, row["scope"])
         if is_json(ctx):
             emit_json(success_envelope("mcp.enable", _safe_row(s, row)))
@@ -346,7 +331,7 @@ def mcp_disable(
     with services(ctx) as s:
         row = _saved(s, name, scope, project)
         if row is None:
-            raise RinariError(_not_here(name, scope, project))
+            raise RinariError(_not_here(s, name, scope, project))
         row = s.mcp.disable(name, row["scope"])
         if is_json(ctx):
             emit_json(success_envelope("mcp.disable", _safe_row(s, row)))
@@ -387,6 +372,8 @@ def mcp_show(ctx: typer.Context, name: str = typer.Argument(...)) -> None:
             typer.echo(f"env:       {e['name']}={source}")
         for warning in view["warnings"]:
             typer.echo(f"warning:   {warning}")
+        if unbound(row):
+            typer.echo(f"warning:   {unbound_message(row['name'])}")
 
 
 def _show_oauth(s, row: dict, auth: dict) -> None:
@@ -415,8 +402,8 @@ def _oauth_row(s, name: str) -> tuple[dict, Any, str | None]:
     from rinari.mcp.config import AUTH_OAUTH, TRANSPORT_HTTP, OAuthConfig, draft_from_row
 
     row = _row(s, name)
-    if row is not None and row["scope"] == "project" and not _of_folder(row, _folder()):
-        row = None
+    if row is not None and row["scope"] == "project":
+        row = s.mcp.show(name, "project", project_folder(s))
     if row is None:
         raise RinariError(f"MCP server not found: {name}")
     draft = draft_from_row(row)
@@ -514,7 +501,7 @@ def mcp_logout(ctx: typer.Context, name: str = typer.Argument(...)) -> None:
 def mcp_connect(ctx: typer.Context, name: str = typer.Argument(...)) -> None:
     """Connect to the server (initialize handshake) and report serverInfo."""
     with services(ctx) as s:
-        data = s.mcp.connect(name, _project())
+        data = s.mcp.connect(name, working_project(s))
         if is_json(ctx):
             emit_json(success_envelope("mcp.connect", data))
             return
@@ -539,7 +526,7 @@ def mcp_disconnect(ctx: typer.Context, name: str = typer.Argument(...)) -> None:
 def mcp_tools(ctx: typer.Context, name: str = typer.Argument(...)) -> None:
     """List the tools the server exposes (connected, normalized)."""
     with services(ctx) as s:
-        rows = s.mcp.tools(name, _project())
+        rows = s.mcp.tools(name, working_project(s))
         row = _row(s, name)
         catalog = (s.mcp.status(row)["connection"]["catalog"] if row is not None else None) or {}
         partial, left_out = catalog.get("partial"), catalog.get("left_out") or []
@@ -575,7 +562,7 @@ def mcp_tools(ctx: typer.Context, name: str = typer.Argument(...)) -> None:
 def mcp_resources(ctx: typer.Context, name: str = typer.Argument(...)) -> None:
     """List resources the server exposes."""
     with services(ctx) as s:
-        client = s.mcp.client(name, _project())
+        client = s.mcp.client(name, working_project(s))
         rows = client.list_resources()
         if is_json(ctx):
             data = {"name": name, "resources": rows, "partial": rows.partial}
@@ -591,7 +578,7 @@ def mcp_resources(ctx: typer.Context, name: str = typer.Argument(...)) -> None:
 def mcp_prompts(ctx: typer.Context, name: str = typer.Argument(...)) -> None:
     """List prompts the server exposes."""
     with services(ctx) as s:
-        client = s.mcp.client(name, _project())
+        client = s.mcp.client(name, working_project(s))
         rows = client.list_prompts()
         if is_json(ctx):
             data = {"name": name, "prompts": rows, "partial": rows.partial}
@@ -607,11 +594,10 @@ def mcp_prompts(ctx: typer.Context, name: str = typer.Argument(...)) -> None:
 def mcp_test(ctx: typer.Context, name: str = typer.Argument(...)) -> None:
     """Connect and count tools (health check)."""
     with services(ctx) as s:
-        data = s.mcp.test(name, _project())
+        data = s.mcp.test(name, working_project(s))
         if is_json(ctx):
             emit_json(success_envelope("mcp.test", data))
-            return
-        if data.get("ok"):
+        elif data.get("ok"):
             typer.echo(f"OK: {data['tools']} tool(s) available ({data.get('latency_ms')} ms)")
             for what, why in data["partial"].items():
                 _say_missing(what, why)
@@ -620,6 +606,8 @@ def mcp_test(ctx: typer.Context, name: str = typer.Argument(...)) -> None:
             typer.echo(f"FAIL [{data.get('code')}{status}]: {data.get('message')}")
             if data.get("hint"):
                 typer.echo(f"hint: {data['hint']}")
+        if not data.get("ok"):
+            raise typer.Exit(1)
 
 
 @app.command("logs")

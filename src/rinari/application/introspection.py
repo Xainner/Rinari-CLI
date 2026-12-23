@@ -4,7 +4,9 @@ Model tools cannot read the engine home, so questions such as "what happened in
 session X" had no direct path: the model had to improvise shell and SQL over
 several calls. These views answer in one call each, with bounded, redacted,
 presentation-safe data built from what the engine already persists. What the
-owner had forgotten in a conversation is not in them (memory/forgotten.py).
+owner had forgotten in a conversation is not in them (memory/forgotten.py), and
+a conversation that looks finds only the ones it may read: a Rinari Agency
+agent's, or team's, are only theirs (`MemoryService.conversations_for`).
 
 Turns are rebuilt from both event layers: the desktop activity events
 (`turn.*`, `model.*`, `tool.*`, `usage.updated`) carry a turn id; the harness
@@ -17,6 +19,7 @@ from __future__ import annotations
 import importlib.metadata
 import json
 import platform
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -153,11 +156,20 @@ class _Turn:
 
 
 class Introspection:
-    """Views over one Rinari home; every returned string is redacted."""
+    """Views over one Rinari home; every returned string is redacted.
 
-    def __init__(self, services) -> None:
+    `reader` is the id of the conversation that looks; None is the owner, who
+    reads them all.
+    """
+
+    def __init__(self, services, reader: str | None = None) -> None:
         self._services = services
         self._ctx = services.ctx
+        #: Whose conversations are in the views, in words.
+        self.whose = "all the"
+        self._reads: Callable[[str], bool] = lambda _session_id: True
+        if reader:
+            self.whose, self._reads = services.memory.conversations_for(reader)
 
     # -- status ------------------------------------------------------------
 
@@ -287,7 +299,12 @@ class Introspection:
         model: str | None = None,
     ) -> dict[str, Any]:
         limit = max(1, min(MAX_SESSIONS, int(limit or 20)))
-        records = self._ctx.session_repo.list(kind=kind.upper() if kind else None)
+        records = [
+            record
+            for record in self._ctx.session_repo.list(kind=kind.upper() if kind else None)
+            # The owner's, which any may read, need no asking.
+            if not record.agent_id or self._reads(record.id)
+        ]
         aliases = {m.id: m.alias for m in self._services.models.list()}
         if since:
             records = [r for r in records if (r.last_active_at or "") >= since]
@@ -439,9 +456,15 @@ class Introspection:
     # -- turn reconstruction -------------------------------------------------
 
     def _record(self, session_id: str):
-        record = self._ctx.session_repo.get(session_id)
+        # A subagent works by an id of its own: its "current" one is the one it
+        # works for.
+        record = self._ctx.session_repo.conversation_of(session_id)
         if record is None:
             raise LookupError(f"Unknown session: {session_id}")
+        if not self._reads(record.id):
+            raise PermissionError(
+                f"Session {record.id} is a Rinari Agency agent's or team's: only they read it."
+            )
         return record
 
     def _session_of_turn(self, turn_id: str) -> str | None:

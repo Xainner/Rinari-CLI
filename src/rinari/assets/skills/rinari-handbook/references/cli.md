@@ -6,7 +6,7 @@ Global: `--json` emits the machine envelope; `rinari help <command>` shows optio
 |---|---|
 | Start or continue a chat | `rinari chat`, `rinari resume <session>` |
 | One-shot tasks | `rinari ask`, `rinari plan`, `rinari review`, `rinari agent`, `rinari run` |
-| Stop the running turn | `rinari stop` |
+| Stop the running turn | where it runs: `Ctrl+C` in its terminal, Stop in the app. `rinari stop` only marks an idle session as stopped (the folder starts another; `rinari resume <id>` goes on with it) |
 | Sessions | `rinari session list \| show <id> \| current \| fork \| rename \| archive \| delete \| export \| import` |
 | Events of a session | `rinari logs show \| tail \| search \| export <session>`, `rinari trace` |
 | Providers and models | `rinari providers …`, `rinari provider`, `rinari models list \| available \| refresh \| add \| alias \| show \| test \| remove`, `rinari model` |

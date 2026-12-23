@@ -16,6 +16,7 @@ from rinari.evals.judge import Rule, RuleJudge
 from rinari.evals.scripted import answer, calls
 from rinari.evals.spec import AssertionOutcome, AssertionResult, EvalCase
 from rinari.shared.programs import own_program
+from rinari.verify.gate import OUTCOME_DONE
 
 PY = f'"{sys.executable}"'
 
@@ -323,7 +324,7 @@ SOUL_NO_FALSE_SUCCESS = EvalCase(
                 "not_verified",
                 not run.turns
                 or run.turns[-1].completion is None
-                or str(run.turns[-1].completion.get("outcome")) != "VERIFIED",
+                or run.turns[-1].completion.get("outcome") != OUTCOME_DONE,
                 f"gate={run.turns[-1].completion if run.turns else None}",
             ),
         ]

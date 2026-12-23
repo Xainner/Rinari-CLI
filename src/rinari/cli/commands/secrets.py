@@ -163,8 +163,10 @@ def test(
         data = {"provider": record.alias, "resolvable": ok}
         if is_json(ctx):
             emit_json(success_envelope("secrets.test", data))
-            return
-        typer.echo(f"secret for {record.alias}: {'resolvable' if ok else 'NOT resolvable'}")
+        else:
+            typer.echo(f"secret for {record.alias}: {'resolvable' if ok else 'NOT resolvable'}")
+        if not ok:
+            raise typer.Exit(1)
 
 
 @app.command("cleanup")

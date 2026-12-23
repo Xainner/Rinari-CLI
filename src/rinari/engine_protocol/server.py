@@ -24,11 +24,13 @@ from rinari.application.model_catalog import CatalogUpdate, why_no_list
 from rinari.application.project_service import default_permission
 from rinari.application.provider_service import AddProviderInput
 from rinari.application.services import ServiceContainer
+from rinari.application.session_files import total_files
 from rinari.application.session_service import (
     EVENT_SESSION_FORKED,
     SESSION_STATE_ARCHIVED,
     SESSION_STATE_CLOSED,
 )
+from rinari.browser import profiles
 from rinari.cli.serializers import list_update_dict, model_dict, provider_models_dict
 from rinari.engine_protocol import protocol
 from rinari.engine_protocol.diagnostics import RequestLog
@@ -65,6 +67,7 @@ from rinari.memory.forgotten import starts_turn
 from rinari.models.router import ModelRouter
 from rinari.projects.detector import is_home_root
 from rinari.projects.git_head import HEADS
+from rinari.shared import open_copies
 from rinari.shared.copies import COPIES_DIR, work_tree
 from rinari.shared.errors import (
     ConflictError,
@@ -200,6 +203,9 @@ TIMELINE_PAGE_BYTES = 500_000
 #: Each long text inside a call's arguments, as the page shows them: the
 #: path or the command stay whole, a file's content is cut.
 TIMELINE_ARGUMENT_CHARS = 300
+#: How long a deletion removes files while the client, and the other requests,
+#: wait; what takes longer goes on in the background (`SessionFiles`).
+DELETED_FILES_S = 2.0
 
 
 def _shorten(value: Any, limit: int, depth: int = 0) -> tuple[Any, bool]:
@@ -1020,6 +1026,16 @@ class EngineServer:
         self._turns.autonomy.start()
         # Connect the MCP servers now, in parallel; no turn waits for them (C2).
         self._services.mcp.start_background()
+        # Files of deleted conversations that another program had open then.
+        self._services.sessions.files.sweep_in_background()
+        # Browser profiles of a process that was killed.
+        profiles.sweep_in_background(self._services.ctx.home)
+        # Copies of artifacts that were opened outside and nobody can show now.
+        threading.Thread(target=self._sweep_open_copies, daemon=True).start()
+
+    def _sweep_open_copies(self) -> None:
+        with contextlib.suppress(Exception):  # The Engine may be closing already.
+            open_copies.sweep(self._services.artifacts.shown_uris())
 
     def close(self) -> None:
         # The Agency board ticks on its own thread and reads the database.
@@ -1324,8 +1340,9 @@ class EngineServer:
         """Delete a session with explicit cascade accounting.
 
         Tasks are project-scoped (shared across sessions) and are never
-        deleted here. Checkpoints and session-retention artifacts are kept
-        unless cascade is true; the live turn queue is always drained.
+        deleted here. Checkpoints, session-retention artifacts and the files
+        it downloaded are kept unless cascade is true, and its chat folder unless
+        it is empty or delete_files is true; the live turn queue is always drained.
         """
         ref = params.get("ref")
         if not isinstance(ref, str) or not ref:
@@ -1333,6 +1350,9 @@ class EngineServer:
         cascade = params.get("cascade", False)
         if not isinstance(cascade, bool):
             raise EngineProtocolError(INVALID_PARAMS, "Param 'cascade' must be a boolean.")
+        delete_files = params.get("delete_files", False)
+        if not isinstance(delete_files, bool):
+            raise EngineProtocolError(INVALID_PARAMS, "Param 'delete_files' must be a boolean.")
         record = self._services.sessions.show(ref)
         self._keep_presence(record)
         if self._turns.has_active_turn(record.id):
@@ -1341,38 +1361,28 @@ class EngineServer:
                 f"Session {record.id} has a running turn; cancel it before deleting.",
                 details={"session_id": record.id},
             )
-        drained = self._turns.queue_clear(record.id)["removed"]
-        checkpoint_ids = self._services.checkpoints.ids_for_session(record.id)
-        if cascade:
-            for checkpoint_id in checkpoint_ids:
-                self._services.checkpoints.remove(checkpoint_id)
-            checkpoints_removed, checkpoints_kept = len(checkpoint_ids), 0
-        else:
-            checkpoints_removed, checkpoints_kept = 0, len(checkpoint_ids)
-        memory_cleanup = self._services.memory.delete_conversation(record.id)
-        self._services.memory.invalidate_compact_state(record.id)
-        sid = self._services.sessions.delete(record.id)
-        self._previews.stop_session(record.id)
-        self._desktop.close_session(record.id)
-        self._turns.close_browser(record.id)
-        self._turns.close_processes(record.id)
-        self._turns.grants.forget(record.id)
-        if cascade:
-            artifacts_removed = self._services.artifacts.gc(session_id=sid)
-            artifacts_kept = 0
-        else:
-            artifacts_removed = 0
-            artifacts_kept = len(self._services.artifacts.list(session_id=sid))
+
+        def release() -> int:
+            dropped = self._turns.queue_clear(record.id)["removed"]
+            self._previews.stop_session(record.id)
+            self._desktop.close_session(record.id)
+            self._turns.close_browser(record.id)
+            self._turns.close_processes(record.id)
+            self._turns.grants.forget(record.id)
+            return dropped
+
+        deleted = self._services.sessions.delete(
+            record.id,
+            cascade=cascade,
+            delete_files=delete_files,
+            release=release,
+            seconds=DELETED_FILES_S,
+        )
         return {
-            "deleted": {"id": sid},
-            "cascade": {
-                "queue_dropped": drained,
-                "checkpoints_removed": checkpoints_removed,
-                "checkpoints_kept": checkpoints_kept,
-                "artifacts_removed": artifacts_removed,
-                "artifacts_kept": artifacts_kept,
-            },
-            "memory": memory_cleanup,
+            "deleted": {"id": deleted["id"]},
+            "cascade": deleted["cascade"],
+            "files": deleted["files"],
+            "memory": deleted["memory"],
         }
 
     def _session_branch(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -2170,6 +2180,11 @@ class EngineServer:
                         "artifacts_removed": 0,
                         "artifacts_kept": 0,
                     },
+                    "files": {
+                        "removed": 0,
+                        "pending": self._services.sessions.files.waiting(session_id),
+                        "kept": [],
+                    },
                     "memory": {
                         "session_id": session_id,
                         "mode": "deleted",
@@ -2923,7 +2938,9 @@ class EngineServer:
         task_id = params.get("task_id")
         if not isinstance(task_id, str) or not task_id:
             raise EngineProtocolError(INVALID_PARAMS, "Param 'task_id' must be a non-empty string.")
-        return {"task": self._services.tasks.show(self._need_path(params), task_id)}
+        self._need_path(params)
+        # The owner's client names the task: it is shown whatever its project.
+        return {"task": self._services.tasks.show(None, task_id)}
 
     def _verification_latest(self, params: dict[str, Any]) -> dict[str, Any]:
         kinds = params.get("kinds")
@@ -3160,6 +3177,16 @@ class EngineServer:
         )
         return {"project": self._project_view(project)}
 
+    def _with_a_turn(self, sessions: list[Any]) -> list[str]:
+        """Those that would refuse to be archived or deleted: asked before the first
+        one, a project does not stay half removed."""
+        return [
+            record.id
+            for record in sessions
+            if self._turns.has_active_turn(record.id)
+            or self._services.sessions.turn_running(record.id)
+        ]
+
     def _project_remove(self, params: dict[str, Any]) -> dict[str, Any]:
         project_id = self._need_str(params, "project_id")
         policy = params.get("session_policy", "archive")
@@ -3171,7 +3198,7 @@ class EngineServer:
         project = self._services.projects.get(project_id)
         sessions = self._services.sessions.list(project_id=project.id, limit=500)
         if policy != "keep":
-            active = [record.id for record in sessions if self._turns.has_active_turn(record.id)]
+            active = self._with_a_turn(sessions)
             if active:
                 raise EngineProtocolError(
                     TURN_RUNNING,
@@ -3179,19 +3206,21 @@ class EngineServer:
                     details={"session_ids": active},
                 )
         affected = 0
+        files = []
         if policy == "archive":
             for record in sessions:
                 self._services.sessions.archive(record.id)
                 affected += 1
         elif policy == "delete":
             for record in sessions:
-                self._session_delete({"ref": record.id, "cascade": True})
+                files.append(self._session_delete({"ref": record.id, "cascade": True})["files"])
                 affected += 1
         project = self._services.projects.archive(project.id)
         return {
             "project": self._project_view(project),
             "session_policy": policy,
             "sessions_affected": affected,
+            "files": total_files(files),
             "filesystem_deleted": False,
         }
 
@@ -3212,15 +3241,17 @@ class EngineServer:
                 f"Project {project.id} is not archived; archive it before deleting it."
             )
         sessions = self._services.sessions.list(project_id=project.id, limit=100_000)
-        running = [record.id for record in sessions if self._turns.has_active_turn(record.id)]
+        running = self._with_a_turn(sessions)
         if running:
             raise EngineProtocolError(
                 TURN_RUNNING,
                 "A project session has a running turn; cancel it before deleting the project.",
                 details={"session_ids": running},
             )
-        for record in sessions:
-            self._session_delete({"ref": record.id, "cascade": True})
+        files = [
+            self._session_delete({"ref": record.id, "cascade": True})["files"]
+            for record in sessions
+        ]
         # By stored root, not through the service: the folder may be gone or no
         # longer a Git repository, and deleting must still work.
         checkpoints = self._services.checkpoints.repo.list(project.canonical_root, limit=100_000)
@@ -3235,6 +3266,7 @@ class EngineServer:
         return {
             "deleted": {"id": project.id, "root": project.canonical_root},
             "sessions_deleted": len(sessions),
+            "files": total_files(files),
             "checkpoints_deleted": len(checkpoints),
             "schedules_deleted": len(schedules),
             "records_deleted": removed,

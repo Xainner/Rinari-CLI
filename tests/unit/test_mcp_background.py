@@ -775,7 +775,7 @@ def test_an_untrusted_project_server_keeps_its_reason_and_waits(services, tmp_pa
 
     project = tmp_path / "proj"
     project.mkdir()
-    services.mcp.add("local-db", ["fake"], scope="project")
+    services.mcp.add("local-db", ["fake"], scope="project", project_root=project)
     services.mcp._transport_for = FakeServer().transport
     services.mcp.start(project)  # untrusted: nothing starts
     assert _status(services, "local-db") == "idle"

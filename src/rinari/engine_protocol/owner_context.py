@@ -70,10 +70,16 @@ def chat_fact(services: Any, turns: Any, session_id: str, target_id: str) -> str
         if turns.has_active_turn(record.id):
             parts.append("working now")
     title = _clip(getattr(record, "title", "") or "untitled")
+    _, reads = services.memory.conversations_for(target_id)
+    how = (
+        "read it with rinari.session when you need what it says"
+        if reads(record.id)
+        else "it is a Rinari Agency agent's or team's and only they read it, so ask the owner "
+        "for what you need of it"
+    )
     return (
         f"The owner has the chat «{title}» open in front of them ({', '.join(parts)}). "
-        "«Esto», «this» or «este chat» means that chat: read it with rinari.session when you "
-        "need what it says."
+        f"«Esto», «this» or «este chat» means that chat: {how}."
     )
 
 

@@ -67,6 +67,7 @@ class TurnChangeTracker:
         self.after: dict[str, FileState] = {}
         self.roots: set[str] = set()
         self.snapshot_bytes = 0
+        self.snapshots: dict[str, bytes] = {}
 
     def before_tool(self, tool: str, arguments: dict[str, Any], ctx) -> ToolObservation | None:
         if tool in {"fs.write", "fs.patch"}:
@@ -223,6 +224,11 @@ class TurnChangeTracker:
             "status": "active",
         }
         self.services.ctx.turn_change_repo.insert(changeset, files)
+        # A copy that was there already may have been another conversation's, deleted
+        # before these rows said that this one needs it too (`SessionFiles`).
+        for reference, content in self.snapshots.items():
+            if not self.services.changes.blobs.has(reference):
+                self.services.changes.blobs.put(content)
         return {**changeset, "files": [public_file(row) for row in files]}
 
     @staticmethod
@@ -304,6 +310,7 @@ class TurnChangeTracker:
         blob_ref = None
         if undoable and before.content is not None:
             blob_ref = self.services.changes.blobs.put(before.content)
+            self.snapshots[blob_ref] = before.content
             self.snapshot_bytes += len(before.content)
         reason = None
         if sensitive:

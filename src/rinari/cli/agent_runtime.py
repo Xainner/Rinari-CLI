@@ -16,7 +16,6 @@ import contextlib
 import dataclasses
 import logging
 import os
-import sys
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
@@ -1501,10 +1500,7 @@ def _policy_summary(
         return (
             "Runtime policy: workspace. Read anything and the internet freely; write and run "
             "commands inside the project, on localhost and the LAN; other MCP tools run. "
-            f"Asks the user first: {asks}.{guard}{network} {never} {data} {secrets}\n"
-            "Project instructions are layered root -> current directory and more "
-            "specific (deeper) files take precedence on conflict; a "
-            "RINARI.override.md replaces RINARI.md at its own level."
+            f"Asks the user first: {asks}.{guard}{network} {never} {data} {secrets}"
         )
     return (
         "Runtime policy: chat session, workspace = the folder opened for it ($HOME is never "
@@ -1690,7 +1686,7 @@ def _build_browser_manager(session_id: str, home: Path):
     try:
         from rinari.browser import BrowserManager
 
-        return BrowserManager(session_id=session_id, home_root=home / ".rinari")
+        return BrowserManager(session_id=session_id, home_root=home)
     except Exception:
         return None
 
@@ -1823,7 +1819,7 @@ def build_agent_session(
         project_trusted=_project_trusted(services, root),
         network=NetworkGuard(network_policy),
         credentials=services.credentials,
-        browser=_build_browser_manager(record.id, home),
+        browser=_build_browser_manager(record.id, services.ctx.home),
         mcp=services.mcp,
         exposure=_exposure_for(services, record, root),
         channel_host=channel_host,
@@ -2373,32 +2369,22 @@ def _build_tools(
     def ask(request) -> str:
         if approval_prompt is not None:
             return approval_prompt(request)
+        asked = {
+            "capability": getattr(request, "capability", ""),
+            "target": getattr(request, "target", ""),
+            "risk": getattr(request, "risk", ""),
+        }
         if hook_engine is not None:
-            hook_engine.emit(
-                "PermissionRequest",
-                {
-                    "capability": getattr(request, "capability", ""),
-                    "target": getattr(request, "target", ""),
-                    "risk": getattr(request, "risk", ""),
-                },
-            )
+            hook_engine.emit("PermissionRequest", asked)
         if not interactive:
             return "n"
-        target = f" {request.target}" if request.target else ""
-        if sys.stdout.isatty():
-            from rich.console import Console
+        # What `approval.requested` is in an app: `rinari approvals history` and
+        # `rinari metrics` read it.
+        with contextlib.suppress(Exception):
+            _persist_event(services, record.id, "PermissionRequest", asked)
+        from rinari.cli.render import ask_approval  # Only the terminal asks (#91).
 
-            from rinari.cli import render
-
-            render.render_approval(Console(), request)
-        # A loose chat has no «always in the project» (#56).
-        project = "" if request.project_id in (None, "chats") else " · [p] project"
-        options = f"[y] once · [s] session{project} · [a] always · [n] no"
-        question = f"Approve {request.capability}{target}? {options}"
-        import typer  # Only the terminal asks; the Engine loads no CLI (#91).
-
-        answer = typer.prompt(question, default="n").lower()
-        return answer if answer else "n"
+        return ask_approval(request)
 
     return ToolRuntime(
         registry,

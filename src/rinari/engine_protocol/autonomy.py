@@ -109,7 +109,8 @@ CATALOG: dict[str, tuple[str, str, bool]] = {
     "question.requested": ("chat_waiting", "later", False),
     "schedule.run.completed": ("schedule", "log", False),
     "schedule.run.needs_you": ("schedule", "now", False),
-    "channel.requested": ("channel", "now", False),
+    # The Engine asking a host to run a tool: no message came in.
+    "channel.requested": ("system", "log", False),
     "repo.pr.created": ("repo", "log", False),
     "repo.pr.failed": ("repo", "now", False),
     "repo.status.updated": ("repo", "log", True),
@@ -257,6 +258,8 @@ class Autonomy:
                     self._take(name, payload, now)
                 except Exception:
                     logger.exception("autonomy could not take %s", name)
+            # Before she is told of anything: what was answered meanwhile leaves.
+            self._drop_answered(now)
             self._sort_new(now)
             self._wake_matched(now)
             self.messages.tick(now)
@@ -264,6 +267,37 @@ class Autonomy:
             if now - self._last_prune > 3600:
                 self._last_prune = now
                 self._prune(now)
+
+    def _drop_answered(self, now: float) -> None:
+        """What told that a chat waits for a permission or an answer is seen once
+        that chat no longer does: answered anywhere, expired, its turn over or
+        the chat deleted. Read from who waits now, so nothing has to announce it."""
+        rows = self._ctx.db.query(
+            "SELECT id, event, session_id FROM presence_inbox WHERE event IN "
+            "('approval.requested', 'question.requested') AND status != 'seen' "
+            "AND session_id IS NOT NULL"
+        )
+        if not rows:
+            return
+        waiting = self._turns.waiting_counts()
+        gone = []
+        for row in rows:
+            session = row["session_id"]
+            kind = "approvals" if row["event"] == "approval.requested" else "questions"
+            # A subagent's request is its conversation's.
+            if not any(
+                counts[kind]
+                for who, counts in waiting.items()
+                if who == session or who.startswith(f"{session}-")
+            ):
+                gone.append(row["id"])
+        for item_id in gone:
+            self._ctx.db.execute(
+                "UPDATE presence_inbox SET status = 'seen', updated_at = ? WHERE id = ?",
+                (iso_utc(now), item_id),
+            )
+        if gone:
+            self._changed("inbox")
 
     def _recover(self) -> None:
         """An action left running by the last process did not finish, and a
@@ -305,6 +339,12 @@ class Autonomy:
         ):
             return
         title, detail = self._describe(name, payload, session)
+        # What the owner says to an agent is between them: only what an order of
+        # theirs asks for reaches her (a chat.watch reports by itself).
+        if about_a_chat and self._agent_chat(session):
+            row = {"category": category, "event": name, "title": title, "detail": detail}
+            if not any(_names(order, {**row, "data_json": None}) for order in self._orders()):
+                return
         self._record(name, category, attention, session, title, detail, now, outcome)
 
     def _skip_session(self, session_id: str) -> bool:
@@ -324,6 +364,14 @@ class Autonomy:
         if getattr(record, "team_id", None):
             return True
         return getattr(record, "lineage_kind", None) in REPORTS_ELSEWHERE
+
+    def _agent_chat(self, session_id: str) -> bool:
+        """The direct chat of an Agency agent (a post has a team, and is skipped)."""
+        try:
+            record = self._services.sessions.show(session_id)
+        except Exception:
+            return False
+        return bool(getattr(record, "agent_id", None))
 
     def _her_turn(self, session_id: str, turn_id: Any) -> bool:
         """A turn her own message started (`chat.open`, `chat.send`): what it
@@ -369,6 +417,8 @@ class Autonomy:
                 if isinstance(value, str) and value.strip():
                     detail = value
                     break
+        if name == "channel.requested":
+            detail = str(payload.get("tool") or "")
         if not detail and isinstance(payload.get("approval"), dict):
             approval = payload["approval"]
             detail = str(approval.get("summary") or approval.get("tool") or "")
@@ -674,12 +724,7 @@ class Autonomy:
         self._changed("inbox")
 
     def _meets(self, order: dict[str, Any], row: dict[str, Any]) -> bool:
-        if row["category"] not in order["categories"]:
-            return False
-        haystack = _fold(" ".join((row["event"], _outcome(row), row["title"], row["detail"])))
-        if not all(_fold(word) in haystack for word in order["words"]):
-            return False
-        return self._judge(order, [row])
+        return _names(order, row) and self._judge(order, [row])
 
     def _judge(self, order: dict[str, Any], rows: list[dict[str, Any]]) -> bool:
         """The auxiliary model confirms that the events meet the order's text.
@@ -1379,7 +1424,28 @@ def _outcome(row: dict[str, Any]) -> str:
     return str(_loads(row.get("data_json"), {}).get("outcome") or "")
 
 
+def _names(order: dict[str, Any], row: dict[str, Any]) -> bool:
+    """Whether the order's categories and words take the event."""
+    if row["category"] not in order["categories"]:
+        return False
+    haystack = _fold(" ".join((row["event"], _outcome(row), row["title"], row["detail"])))
+    return all(_fold(word) in haystack for word in order["words"])
+
+
+def _request_kind(tool: str) -> str:
+    """What a `channel.requested` of that tool asks for."""
+    if tool == "owner.deliver":
+        what = "to hand something to the owner"
+    elif tool.startswith("environment."):
+        what = "for work on another of the owner's computers"
+    else:
+        what = "to run a tool for it"
+    return f"a chat asked an app of the owner's {what}; no message came in"
+
+
 def _meaning(row: dict[str, Any]) -> str:
+    if row["event"] == "channel.requested":
+        return _request_kind(row["detail"])
     ended = RUN_ENDED.get(_outcome(row))
     if ended:
         return f"a scheduled task, and {ended}"
@@ -1407,6 +1473,8 @@ def _verdict(response: Any) -> bool | None:
 
 def _event_line(row: dict[str, Any]) -> str:
     parts = [f"- {row['event']}"]
+    if row["event"] == "channel.requested":
+        parts.append(f"({_request_kind(row['detail'] or '')})")
     ended = RUN_ENDED.get(_outcome(row))
     if ended:
         parts.append(f"({ended})")

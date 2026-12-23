@@ -11,7 +11,7 @@ from pathlib import Path
 
 import typer
 
-from rinari.cli.deps import is_json, services, with_error_handling
+from rinari.cli.deps import is_json, project_folder, services, with_error_handling
 from rinari.cli.output import emit_json, success_envelope
 from rinari.shared.errors import InvalidUsageError, RinariError
 
@@ -116,7 +116,7 @@ def plugins_install(
     with services(ctx) as s:
         root = None
         if source == "project":
-            root = Path.cwd()
+            root = project_folder(s)
             if s.trust.status(root).state != "trusted":
                 typer.echo(
                     f"warning: {root} is not trusted; the plugin will stay inert "
@@ -142,7 +142,7 @@ def plugins_update(
     """Update an installed plugin in place from a local directory."""
     _require_source(source)
     with services(ctx) as s:
-        root = Path.cwd() if source == "project" else None
+        root = project_folder(s) if source == "project" else None
         row = s.plugins.update(Path(path), name, source=source, project=root)
         if is_json(ctx):
             emit_json(success_envelope("plugins.update", row))
@@ -198,12 +198,14 @@ def plugins_remove(
     """Remove a plugin (record + files)."""
     _require_source(source)
     with services(ctx) as s:
-        root = Path.cwd() if source == "project" else None
+        root = project_folder(s) if source == "project" else None
         removed = s.plugins.remove(name, source=source, project=root)
+        if not removed:
+            raise RinariError(f"no such plugin: {name} ({source})")
         if is_json(ctx):
             emit_json(success_envelope("plugins.remove", {"removed": removed}))
             return
-        typer.echo(f"removed {name}" if removed else f"no such plugin: {name} ({source})")
+        typer.echo(f"removed {name}")
 
 
 @app.command("permissions")
@@ -234,17 +236,20 @@ def plugins_permissions(
 def plugins_doctor(ctx: typer.Context) -> None:
     """Diagnose load problems for every installed plugin."""
     with services(ctx) as s:
-        report = s.plugins.doctor(project=Path.cwd())
+        report = s.plugins.doctor(project=project_folder(s))
         if is_json(ctx):
             emit_json(success_envelope("plugins.doctor", {"plugins": report}))
-            return
-        if not report:
+        elif not report:
             typer.echo("No plugins installed.")
-            return
-        for entry in report:
-            typer.echo(f"{entry['name']}  [{entry['source']}]")
-            for diag in entry["diagnostics"]:
-                typer.echo(f"  {diag['code']:<20} {diag['message']}")
+        else:
+            for entry in report:
+                typer.echo(f"{entry['name']}  [{entry['source']}]")
+                for diag in entry["diagnostics"]:
+                    typer.echo(f"  {diag['code']:<20} {diag['message']}")
+        # Waiting for the project's trust is not a fault of the plugin.
+        codes = {diag["code"] for entry in report for diag in entry["diagnostics"]}
+        if codes - {"OK", "TRUST_REQUIRED"}:
+            raise typer.Exit(1)
 
 
 __all__ = ["app"]

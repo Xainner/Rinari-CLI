@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import typer
 
-from rinari.cli.deps import is_json, services, with_error_handling
+from rinari.cli.deps import is_json, project_folder, services, with_error_handling
 from rinari.cli.output import emit_json, success_envelope
+from rinari.shared.errors import NotFoundError
 
 app = typer.Typer(help="Inspect and manage durable memory (user, project, episodic, pattern).")
 
@@ -17,6 +20,11 @@ def _emit(ctx: typer.Context, command: str, data, *, line: str | None = None) ->
         emit_json(success_envelope(command, data))
         return
     typer.echo(line if line is not None else "")
+
+
+def _root(s, project: str | None) -> str | None:
+    """--project as what is remembered of a project is kept: by its root."""
+    return str(project_folder(s, project)) if project else None
 
 
 def _format_row(row: dict, *, scope: str) -> str:
@@ -45,7 +53,7 @@ def memory_list(
         typer.echo(f"invalid scope: {scope}", err=True)
         raise typer.Exit(2)
     with services(ctx) as s:
-        memory = s.memory
+        memory, project = s.memory, _root(s, project)
         scopes = [scope] if scope else list(_SCOPES)
         rows: dict[str, list[dict]] = {}
         for current in scopes:
@@ -121,7 +129,7 @@ def memory_show(
 ) -> None:
     """Show one memory record (user or project scope requires --scope)."""
     with services(ctx) as s:
-        memory = s.memory
+        memory, project = s.memory, _root(s, project)
         row = None
         if scope == "user":
             row = memory.get_user(memory_id)
@@ -154,7 +162,9 @@ def memory_add(
 ) -> None:
     """Add one memory record (explicit and durable)."""
     with services(ctx) as s:
-        memory = s.memory
+        memory, project = s.memory, _root(s, project)
+        if project and not Path(project).is_dir():
+            raise NotFoundError(f"Folder not found: {project}")
         try:
             if scope == "user":
                 result = memory.remember_user(
@@ -208,7 +218,7 @@ def memory_edit(
 ) -> None:
     """Edit one memory record (at least one field is required)."""
     with services(ctx) as s:
-        memory = s.memory
+        memory, project = s.memory, _root(s, project)
         if text is None and topic is None and confidence is None and provenance is None:
             typer.echo(
                 "nothing to update: pass --text, --topic, --confidence or --provenance", err=True
@@ -256,7 +266,7 @@ def memory_forget(
 ) -> None:
     """Forget (delete) one memory record. Deletion always requires an explicit scope."""
     with services(ctx) as s:
-        memory = s.memory
+        memory, project = s.memory, _root(s, project)
         try:
             if scope == "user":
                 forgotten = memory.forget_user(memory_id)

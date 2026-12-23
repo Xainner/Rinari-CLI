@@ -161,16 +161,17 @@ class VerificationService:
         project_root = str(self._root(path))
         tasks = None
         if task_ids:
+            from rinari.tasks import TaskService
             from rinari.tasks.core import done_when_report
 
             tasks = []
             for task_id in task_ids:
                 task = self._ctx.task_repo.get(task_id)
-                if task is None:
+                if task is None or not TaskService(self._ctx).in_project(project_root, task):
                     raise InvalidUsageError(
-                        f"Task not found: {task_id}. task_ids are task ids (task_…); the "
-                        "ids verify.record returns (val_…) go in record_ids, and the "
-                        "conversation's checklist items are read from checklist.update."
+                        f"Task not found in this project: {task_id}. task_ids are task ids "
+                        "(task_…); the ids verify.record returns (val_…) go in record_ids, "
+                        "and the conversation's checklist items are read from checklist.update."
                     )
                 report = done_when_report(task)
                 report["title"] = task.get("title") or task_id

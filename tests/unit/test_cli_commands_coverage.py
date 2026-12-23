@@ -6,14 +6,22 @@ Typer app with an isolated RINARI_HOME and working directory.
 
 from __future__ import annotations
 
+import contextlib
 import json
+import re
 import subprocess
+import sys
+from pathlib import Path
 
 import pytest
+from typer.main import get_command
 from typer.testing import CliRunner
 
+from rinari.application.context import build_app_context
 from rinari.cli.main import app
 from rinari.shared.paths import ENV_HOME
+from rinari.storage.records import SessionEventRecord
+from rinari.verify.gate import evaluate_gate
 
 runner = CliRunner()
 
@@ -228,6 +236,20 @@ def test_session_export_import_roundtrip(env):
     assert imported in res.output
 
 
+def test_the_docs_name_the_session_commands_that_exist():
+    """They listed a `session resume`: going on with one is `rinari resume`."""
+    root = get_command(app)
+    docs = (Path(__file__).parents[2] / "docs" / "commands.md").read_text("utf-8")
+    listed = docs.split("\n# 30. `session`\n")[1].split("```")[1]
+    assert set(re.findall(r"^session (\S+)$", listed, re.M)) == set(
+        root.commands["session"].commands
+    )
+    assert set(re.findall(r"rinari session ([a-z]+)", docs)) <= set(
+        root.commands["session"].commands
+    )
+    assert "resume" in root.commands
+
+
 def test_session_rename_and_stop(env):
     _provider()
     res = _call("session", "new", "--name", "alpha")
@@ -324,7 +346,8 @@ def test_agents_definitions(env):
 
     res = _call("agents", "show", "explore")
     assert res.exit_code == 0
-    assert "read-only" in res.output
+    # Asked, not promised: it inherits the session's permissions.
+    assert "do not change anything" in res.output
 
     res = _call("agents", "validate")
     assert res.exit_code == 0
@@ -425,6 +448,46 @@ def test_trace_logs_metrics_on_session(env):
     assert "task_success" in success and "human_intervention" in success
 
 
+def test_the_success_rate_counts_what_the_completion_gate_writes(env):
+    """It looked for a word no turn closes with, so it was always 0."""
+    _provider()
+    session_id = json.loads(_call("--json", "session", "new", "--chat").output)["data"]["id"]
+    verdicts = [
+        evaluate_gate(records=records).to_dict()
+        for records in (
+            [{"kind": "test", "result": "passed"}],
+            [{"kind": "test", "result": "failed"}],
+            [],
+        )
+    ]
+    stored = [
+        *(("CompletionGateEvaluated", payload) for payload in verdicts),
+        ("CompletionGateEvaluated", {"outcome": "VERIFIED"}),
+        ("approval.requested", {"capability": "shell.exec"}),
+    ]
+    with contextlib.closing(build_app_context()) as ctx:
+        for name, payload in stored:
+            seq = ctx.event_repo.next_seq(session_id)
+            ctx.event_repo.insert(
+                SessionEventRecord(
+                    id=f"evt-{seq}",
+                    session_id=session_id,
+                    seq=seq,
+                    type=name,
+                    payload=payload,
+                    created_at="2026-01-01T00:00:00Z",
+                )
+            )
+
+    success = json.loads(_call("--json", "metrics", "success").output)["data"]
+    # An old event's word still counts.
+    assert success["task_success"]["verified_gate_evaluations"] == 2
+    assert success["task_success"]["gate_evaluations"] == 4
+    assert success["task_success"]["rate"] == 0.5
+    assert success["human_intervention"]["approval_requests"] == 1
+    assert "2/4 verified (rate=0.5)" in _call("metrics", "success").output
+
+
 # --- secrets ----------------------------------------------------------------
 
 
@@ -485,6 +548,75 @@ def test_commands_of_the_terminal_find_a_cmd_script(env, tmp_path, monkeypatch):
     assert res.exit_code == 0 and "ran test" in res.output, res.output
     res = _call("verify", "fake-npm", "test")
     assert res.exit_code == 0, res.output
+
+
+RUNS_A_PROGRAM = (["verify", "--"], ["sandbox", "exec", "--yes", "--"])
+
+
+def _validations():
+    ctx = build_app_context()
+    try:
+        rows = ctx.db.query("SELECT result, summary, detail FROM validation_records")
+        return [(row["result"], row["summary"], row["detail"]) for row in rows]
+    finally:
+        ctx.close()
+
+
+def test_the_command_verify_suggests_is_one_it_takes(env):
+    """`rinari verify pytest -q` was refused: «No such option: -q»."""
+    res = _call("verify")
+    assert res.exit_code == 2 and "rinari verify -- pytest -q" in res.output, res.output
+
+
+@pytest.mark.parametrize("command", RUNS_A_PROGRAM)
+@pytest.mark.parametrize("program", ["no-such-program", "./no-such-program"])
+def test_a_program_that_does_not_exist_is_named_in_one_line(env, command, program):
+    """Both ended in a FileNotFoundError traceback."""
+    res = _call(*command, program, "test")
+    assert res.exit_code == 7, res.output
+    assert res.output.strip() == f"error: Program not found: {program}"
+    assert _validations() == []  # nothing ran, so nothing was checked
+
+
+@pytest.mark.parametrize("command", RUNS_A_PROGRAM)
+def test_a_program_that_does_not_start_says_why_in_one_line(env, command, monkeypatch):
+    def refuse(*_args, **_kwargs):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(subprocess, "run", refuse)
+    res = _call(*command, sys.executable, "--version")
+    assert res.exit_code == 12, res.output
+    assert res.output.strip() == f"error: {sys.executable} did not start: Permission denied"
+
+
+def test_a_folder_that_does_not_exist_is_not_a_missing_program(env, tmp_path):
+    gone = tmp_path / "gone"
+    res = _call(
+        "sandbox", "exec", "--yes", "--project", str(gone), "--", sys.executable, "--version"
+    )
+    assert res.exit_code == 7, res.output
+    assert res.output.strip() == f"error: Folder not found: {gone}"
+
+
+def test_a_check_that_runs_out_of_time_is_kept_as_unfinished(env, monkeypatch):
+    """It ended in a traceback after ten minutes, with no record of the run."""
+    run = subprocess.run
+
+    def never_ends(command, **kwargs):
+        if sys.executable not in command:
+            return run(command, **kwargs)
+        raise subprocess.TimeoutExpired(command, kwargs["timeout"], output=b"3 passed so far\n")
+
+    monkeypatch.setattr(subprocess, "run", never_ends)
+    res = _call("verify", "--", sys.executable, "-m", "pytest")
+    assert res.exit_code == 1, res.output
+    assert res.output.splitlines() == [
+        "3 passed so far",
+        f"[NOT FINISHED] {sys.executable} -m pytest (timed out after 600s)",
+    ]
+    ((result, summary, detail),) = _validations()
+    assert (result, summary) == ("error", "timed out after 600s")
+    assert '"unfinished": true' in detail  # as shell.exec keeps it: it proves nothing
 
 
 # --- update: tests/unit/test_update_rework.py ------------------------------

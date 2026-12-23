@@ -241,14 +241,14 @@ def eval_compare(
     diff = compare(None, ra, rb)
     if is_json(ctx):
         emit_json(success_envelope("eval.compare", diff))
-        return
-    typer.echo(f"{diff['a']} -> {diff['b']}")
-    for row in diff["rows"]:
-        typer.echo(f"  {row['case_id']}: {row['a']} -> {row['b']} ({row['delta']})")
-    if diff["regressions"]:
-        typer.echo("regressions: " + ", ".join(diff["regressions"]))
-    if diff["fixes"]:
-        typer.echo("fixes: " + ", ".join(diff["fixes"]))
+    else:
+        typer.echo(f"{diff['a']} -> {diff['b']}")
+        for row in diff["rows"]:
+            typer.echo(f"  {row['case_id']}: {row['a']} -> {row['b']} ({row['delta']})")
+        if diff["regressions"]:
+            typer.echo("regressions: " + ", ".join(diff["regressions"]))
+        if diff["fixes"]:
+            typer.echo("fixes: " + ", ".join(diff["fixes"]))
     raise typer.Exit(1 if diff["regressions"] else 0)
 
 

@@ -340,7 +340,9 @@ CAPABILITIES: dict[str, bool] = {
     # errand of a run carries production_run_id and flow_step; office notices
     # {kind: flow, state: started | step | done, flow, step?, run_id}); and
     # agency.team.overview {team_id}: members, routines, flows and runs, the
-    # board's counts, recent activity and spend today and over 7 days.
+    # board's counts, recent activity and spend today and over 7 days. A routine's
+    # `last` is its newest run: status, `reason` (string or null, the run's own:
+    # why it ended so, «not delivered: …» too), finished_at, summary, session_id.
     # Since 0.4.6 a run keeps the flow as it was when it started (its name,
     # steps, doers and approvals: editing or re-saving the flow reaches only
     # later runs), and a step saved with no approval is the chief's to approve.
@@ -477,6 +479,14 @@ CAPABILITIES: dict[str, bool] = {
     # reads what it had. Every change: session.unread.changed {items:
     # [{session_id, read_seq, result_seq, unread}]}, for every window.
     "session_read_v1": True,
+    # A deleted conversation leaves no file that nobody can reach. session.delete
+    # and conversation.delete say in `files` how many went (`removed`), how many
+    # could not go now and go later (`pending`: one open in a program), and where
+    # some stay (`kept` [{path, in_use}]): its downloads, unless `cascade`, a chat
+    # folder with something in it, unless session.delete's `delete_files` (never
+    # implied by `cascade`), and what something else uses (`in_use`). Deleting an
+    # agent, a team or a project keeps those folders and says so in `files`.
+    "session_delete_files_v1": True,
     # Plan «Entornos» E6a (D16-D20): errands between environments. host.declare
     # takes `environments` [{id, name, online}], and then a turn may call
     # environment.errand (on demand): the Engine keeps it and asks its host with

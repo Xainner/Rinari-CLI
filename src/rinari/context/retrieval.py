@@ -79,6 +79,20 @@ class ContextRetrievalService:
         self.pins.pin(**row)
         return self.pins.list(session_id)[-1]
 
+    def reaches_artifact(self, session_id: str, uri: str) -> bool:
+        """Whether that artifact is of the conversation that asks, or of the mother
+        it is a child of. A pin puts it in the prompt, so no other one's."""
+        from rinari.artifacts.store import parse_uri
+
+        sessions = self._ctx.session_repo
+        mine = sessions.conversation_of(session_id)
+        theirs = sessions.conversation_of(parse_uri(uri)[0])
+        if mine is None or theirs is None:
+            return False
+        # A branch has a parent too, and it is not its mother's child.
+        child_of = mine.parent_session_id if mine.lineage_kind != "fork" else None
+        return theirs.id in (mine.id, child_of)
+
     def unpin(self, session_id: str, source: str, ref: str) -> bool:
         return self.pins.unpin(session_id, source, ref.strip())
 

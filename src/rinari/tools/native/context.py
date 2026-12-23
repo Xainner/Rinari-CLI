@@ -111,6 +111,16 @@ def context_pin(input: dict, ctx: ToolContext) -> ToolResult:
         if not path.is_file():
             return _fail(ToolErrorCode.NOT_FOUND, "Cannot pin a missing file")
         ref = str(path)
+    if source == "artifact":
+        try:
+            own = service.reaches_artifact(ctx.session_id, ref.strip())
+        except ValueError as exc:
+            return _fail(ToolErrorCode.INVALID_ARGUMENT, str(exc))
+        if not own:
+            return _fail(
+                ToolErrorCode.PERMISSION_DENIED,
+                "Only an artifact of this conversation, or of the one it works for, can be pinned.",
+            )
     label = input.get("label", "")
     if not isinstance(label, str):
         return _fail(ToolErrorCode.INVALID_ARGUMENT, "label must be a string")

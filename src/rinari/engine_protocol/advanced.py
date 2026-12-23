@@ -23,8 +23,10 @@ from rinari.application.config.writer import (
     unset_dotted,
     write_user_data,
 )
+from rinari.application.session_files import unused_folders
 from rinari.engine_protocol.errors import INVALID_PARAMS, EngineProtocolError
 from rinari.shared.errors import ConfigurationError
+from rinari.shared.removal import remove
 
 # (key, type, minimum, maximum): the ranges are the schema's.
 LIMITS: tuple[tuple[str, str, float | None, float | None], ...] = (
@@ -165,9 +167,10 @@ def storage_usage(services: Any) -> dict[str, Any]:
         bucket = totals[section or "other"]
         bucket["bytes"] += size
         bucket["files"] += files
+    cleanable = {section: _cleanable(services, section) for section in CLEANABLE}
+    sizes = {path: _size_of(path) for paths in cleanable.values() for path in paths}
     reclaimable = {
-        section: sum(_size_of(path) for path in _cleanable(services, section))
-        for section in CLEANABLE
+        section: sum(sizes[path] for path in paths) for section, paths in cleanable.items()
     }
     rows = [
         {
@@ -178,6 +181,12 @@ def storage_usage(services: Any) -> dict[str, Any]:
         }
         for key, value in totals.items()
     ]
+    for row in rows:
+        if row["id"] == "workspaces":
+            # They may hold files of the owner: which ones, before «Limpiar».
+            row["folders"] = [
+                {"path": str(path), "bytes": sizes[path]} for path in cleanable["workspaces"]
+            ]
     return {"home": str(home), "sections": rows, "total": sum(r["bytes"] for r in rows)}
 
 
@@ -196,22 +205,7 @@ def _cleanable(services: Any, section: str) -> list[Path]:
 
     home = Path(services.ctx.home)
     if section == "workspaces":
-        # A loose chat's folder whose conversation no longer exists (deleted).
-        used: set[str] = set()
-        for row in services.ctx.db.query("SELECT created_cwd, current_cwd FROM sessions"):
-            for value in (row["created_cwd"], row["current_cwd"]):
-                if value:
-                    used.add(os.path.normcase(str(Path(value).resolve())))
-        root = home / "workspaces"
-        if not root.is_dir():
-            return []
-        return [
-            path
-            for path in root.iterdir()
-            if path.is_dir()
-            and not path.is_symlink()
-            and os.path.normcase(str(path.resolve())) not in used
-        ]
+        return unused_folders(services.ctx)
     if section == "cache":
         paths = (
             [
@@ -264,9 +258,8 @@ def _size_of(path: Path) -> int:
 
 
 def storage_clean(services: Any, params: dict[str, Any]) -> dict[str, Any]:
-    """«Limpiar» one section; a file in use stays and is counted as kept."""
-    import shutil
-
+    """«Limpiar» one section; what has a file in use stays, with it, and is counted
+    as kept."""
     section = params.get("section")
     if section not in CLEANABLE:
         raise EngineProtocolError(
@@ -275,13 +268,9 @@ def storage_clean(services: Any, params: dict[str, Any]) -> dict[str, Any]:
     freed = removed = kept = 0
     for path in _cleanable(services, section):
         size = _size_of(path)
-        try:
-            if path.is_dir() and not path.is_symlink():
-                shutil.rmtree(path)
-            else:
-                path.unlink()
-        except OSError:
+        if remove(path).left:
             kept += 1
+            freed += size - _size_of(path)
             continue
         freed += size
         removed += 1

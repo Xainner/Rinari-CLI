@@ -128,6 +128,12 @@ def _interactive() -> bool:
     return sys.stdin.isatty() and sys.stdout.isatty()
 
 
+def _exit_as_a_run(kind: str) -> None:
+    """A prompt given to be run ends as `rinari run` does: a script reads the code."""
+    if kind not in ("answer", "truncated"):
+        raise typer.Exit(130 if kind == "cancelled" else 1)
+
+
 def start_flow(
     ctx: typer.Context,
     prompt: str | None,
@@ -182,6 +188,8 @@ def _run_session(
                 if session.promoted_root is not None:
                     data["promoted_root"] = str(session.promoted_root)
             emit_json(success_envelope(command, data, warnings=started.warnings))
+            if prompt:
+                _exit_as_a_run(data["turn"]["kind"])
             return None
 
         if not params.no_banner:
@@ -207,6 +215,7 @@ def _run_session(
                 typer.echo(completion)
             if session.promoted_root is not None:
                 typer.echo(f"*** session promoted to PROJECT — root: {session.promoted_root} ***")
+            _exit_as_a_run(result.kind)
             return None
         try:
             return repl.run_repl(

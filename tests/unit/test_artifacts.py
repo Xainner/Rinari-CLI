@@ -1,7 +1,17 @@
 import pytest
 
-from rinari.artifacts.store import ArtifactStore, ArtifactURIError, build_uri, parse_uri
+from rinari.agents.orchestrator import agent_session
+from rinari.artifacts.store import (
+    DESCRIBED_IN,
+    ArtifactStore,
+    ArtifactURIError,
+    build_uri,
+    parse_uri,
+)
 from rinari.shared.errors import NotFoundError
+from rinari.shared.removal import Removal
+from tests.unit.test_removal import _write, open_elsewhere
+from tests.unit.test_session_delete import _insert
 
 
 def test_uri_roundtrip():
@@ -70,17 +80,14 @@ def test_lines_and_export(app_ctx, tmp_path):
     assert dest.read_bytes() == b"1\n2\n3\n4\n"
 
 
-def test_remove_and_gc(app_ctx):
-    store = ArtifactStore(app_ctx)
-    live = store.create("ses_live", "x", "a.txt", b"a")
-    store.create("ses_gone", "x", "b.txt", b"b")
-    # keep ses_live as an active session row
+def _session(app_ctx, session_id):
+    """A session that exists, whatever else it says."""
     from rinari.storage.records import SessionRecord
 
     now = "2026-01-01T00:00:00Z"
     app_ctx.session_repo.insert(
         SessionRecord(
-            id="ses_live",
+            id=session_id,
             kind="CHAT",
             title="t",
             project_id=None,
@@ -98,14 +105,68 @@ def test_remove_and_gc(app_ctx):
             last_active_at=now,
         )
     )
+
+
+def test_remove_and_gc(app_ctx):
+    store = ArtifactStore(app_ctx)
+    live = store.create("ses_live", "x", "a.txt", b"a")
+    store.create("ses_gone", "x", "b.txt", b"b")
+    _session(app_ctx, "ses_live")
     # gc keeps the live session's artifact, drops the gone one
-    assert store.gc() == 1
+    assert store.gc() == Removal(removed=1)
     assert store.meta(live.uri()).byte_count == 1
     with pytest.raises(NotFoundError):
         store.meta("artifact://ses_gone/x/b.txt")
 
     assert store.remove(live.uri()) is True
     assert store.remove(live.uri()) is False
+
+
+def test_gc_leaves_what_the_subagents_of_a_living_session_made(app_ctx):
+    """They work by an id of their own, which is in no row: theirs went as nobody's."""
+    store = ArtifactStore(app_ctx)
+    _session(app_ctx, "ses_live")
+    made = store.create(agent_session("ses_live", "agt_001"), "x", "report.md", b"found it")
+    gone = store.create(agent_session("ses_gone", "agt_001"), "x", "report.md", b"found it")
+    saved = _write(store._root() / "ses_live-agt_001" / "runtime" / "call.txt")
+
+    store.gc()
+
+    assert store.get(made.uri()) == b"found it" and saved.exists()
+    assert not (store._root() / gone.session_ref).exists()
+
+
+def test_gc_goes_on_past_a_file_in_use(app_ctx, monkeypatch):
+    store = ArtifactStore(app_ctx)
+    first, *_others = [store.create("ses_gone", "x", f"{n}.txt", b"x") for n in range(3)]
+    with open_elsewhere(store._root() / first.storage_path, monkeypatch):
+        assert store.gc() == Removal(removed=2, left=1, kept=1)
+        assert [r.uri() for r in store.list(session_id="ses_gone")] == [first.uri()]
+    assert store.gc() == Removal(removed=1)
+    assert not (store._root() / "ses_gone").exists()
+
+
+def test_gc_takes_all_that_a_deleted_session_left_and_what_is_to_be_kept_stays(app_ctx):
+    """Deleted without its files, they and what describes its documents have no other end."""
+    store = ArtifactStore(app_ctx)
+    _session(app_ctx, "ses_live")
+    for ref in ("ses_live", "ses_gone"):
+        _write(store._root() / ref / "report.pdf")
+        for table in DESCRIBED_IN:
+            _insert(app_ctx.db, table, "session_id", ref, id=ref)
+    kept = store.create("ses_gone", "packs", "photos.zip", b"zip", retention="permanent")
+    shared = store.create("library", "packs", "photos.zip", b"zip", retention="permanent")
+    of_the_store = _write(store._root() / "library" / "index.json")
+
+    assert store.gc(session_id="ses_other") == Removal()
+    assert store.gc(session_id="ses_gone") == Removal(removed=1, kept=1)
+
+    assert [path.name for path in (store._root() / "ses_gone").iterdir()] == ["packs"]
+    assert store.get(kept.uri()) == store.get(shared.uri()) == b"zip" and of_the_store.exists()
+    assert (store._root() / "ses_live" / "report.pdf").exists()
+    for table in DESCRIBED_IN:
+        rows = app_ctx.db.query(f"SELECT session_id FROM {table}")
+        assert [row["session_id"] for row in rows] == ["ses_live"]
 
 
 def test_long_artifact_paths_are_readable_and_writable(app_ctx, tmp_path):

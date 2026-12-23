@@ -1,7 +1,7 @@
 """Task graph + done-when contract (phase 3).
 
 Regression contract:
-- tasks are project-scoped;
+- tasks are project-scoped: from one project, another's is neither seen nor changed;
 - a task cannot start while its dependencies are not done;
 - dependencies cannot form cycles;
 - a task can be marked done only when its done-when contract is satisfied
@@ -46,6 +46,13 @@ def project(tmp_path) -> Path:
     return root
 
 
+@pytest.fixture
+def other(tmp_path) -> Path:
+    root = tmp_path / "other"
+    root.mkdir()
+    return root
+
+
 def test_add_and_list(services, project) -> None:
     task = services.tasks.add(
         project, "Patch auth callback", acceptance=ACCEPTANCE, validation=VALIDATION
@@ -66,6 +73,56 @@ def test_add_is_project_scoped(services, project, tmp_path) -> None:
     services.tasks.add(project, "Scoped task", acceptance=ACCEPTANCE)
     assert services.tasks.list(other) == []
     assert len(services.tasks.list(project)) == 1
+
+
+def test_another_projects_task_is_neither_seen_nor_changed_from_this_one(
+    services, project, other
+) -> None:
+    """Its id was enough to read it, cancel it or write in it from any project."""
+    task = services.tasks.add(project, "Call the bank", acceptance=ACCEPTANCE)
+    services.tasks.update(project, task["id"], status="blocked", blocker="their answer")
+    before = services.tasks.show(project, task["id"])
+
+    for call in (
+        lambda: services.tasks.show(other, task["id"]),
+        lambda: services.tasks.update(other, task["id"], title="Mine now"),
+        lambda: services.tasks.cancel(other, task["id"]),
+        lambda: services.tasks.retry(other, task["id"]),
+        lambda: services.tasks.update(other, task["id"], evidence="a reference"),
+    ):
+        with pytest.raises(NotFoundError) as refused:
+            call()
+        assert refused.value.message == f"Task {task['id']} is not in this project."
+        assert "bank" not in refused.value.hint and str(project) not in refused.value.hint
+    assert services.tasks.show(project, task["id"]) == before
+
+
+def test_a_task_depends_only_on_tasks_of_its_project(services, project, other) -> None:
+    """Another project's could be named, and the task could then never start."""
+    foreign = services.tasks.add(project, "Call the bank")
+    with pytest.raises(InvalidUsageError):
+        services.tasks.add(other, "Pay", depends_on=foreign["id"])
+    mine = services.tasks.add(other, "Pay")
+    with pytest.raises(InvalidUsageError):
+        services.tasks.update(other, mine["id"], depends_on=foreign["id"])
+    assert [task["depends_on"] for task in services.tasks.list(other)] == [""]
+
+
+def test_a_task_is_reached_from_anywhere_in_its_project(services, project, other) -> None:
+    services.projects.create(name="Site", folders=[str(project), str(other)])
+    task = services.tasks.add(project, "Publish it")
+    copy = project / ".rinari-worktrees" / "rinari" / "fix"
+    for folder in (project / "docs", copy, other / "assets"):
+        folder.mkdir(parents=True)
+        changed = services.tasks.update(folder, task["id"], description=folder.name)
+        assert changed["description"] == folder.name
+
+    # A project inside its folder is another one.
+    nested = project / "vendor"
+    nested.mkdir()
+    services.projects.upsert(nested)
+    with pytest.raises(NotFoundError):
+        services.tasks.show(nested, task["id"])
 
 
 def test_in_progress_requires_done_dependencies(services, project) -> None:
@@ -162,6 +219,27 @@ def test_block_cancel_retry_cycle(services, project) -> None:
         services.tasks.retry(project, task["id"])
 
 
+def test_evidence_is_added_alone_and_with_the_rest_or_nothing_is(
+    services, project, monkeypatch
+) -> None:
+    from rinari.cli.main import app
+
+    task_id = services.tasks.add(project, "Patch auth callback")["id"]
+    monkeypatch.chdir(project)
+
+    def update(*options) -> tuple[int, str, str]:
+        done = runner.invoke(app, ["tasks", "update", task_id, *options])
+        task = services.tasks.show(project, task_id)
+        return done.exit_code, task["title"], task["evidence"]
+
+    assert update("--evidence", "run 12") == (0, "Patch auth callback", "run 12")
+    assert update("--evidence", "log.txt", "-t", "Patch it") == (0, "Patch it", "run 12;log.txt")
+    # What is refused leaves nothing half done.
+    assert update("--evidence", " ", "-t", "Lost") == (2, "Patch it", "run 12;log.txt")
+    refused = runner.invoke(app, ["tasks", "update", task_id])
+    assert refused.exit_code == 2 and "--evidence" in refused.output
+
+
 def test_show_missing_task_raises(services, project) -> None:
     with pytest.raises(NotFoundError):
         services.tasks.show(project, "task_missing")
@@ -175,6 +253,26 @@ def test_tree_depths(services, project) -> None:
     assert depths[a["id"]] == 0
     assert depths[b["id"]] == 1
     assert depths[c["id"]] == 2
+
+
+def test_the_terminal_in_another_project_has_to_name_it(
+    services, project, other, monkeypatch
+) -> None:
+    import rinari.cli.deps as cli_deps
+    from rinari.cli.main import app as cli_app
+
+    task = services.tasks.add(project, "Call the bank")
+    monkeypatch.setattr(cli_deps, "_global_json", True)
+    monkeypatch.chdir(other)
+    refused = runner.invoke(cli_app, ["tasks", "cancel", task["id"]])
+    assert refused.exit_code == 7
+    assert json.loads(refused.output)["error"]["code"] == "NOT_FOUND"
+    assert "bank" not in refused.output
+    assert services.tasks.show(project, task["id"])["status"] == "pending"
+
+    named = runner.invoke(cli_app, ["tasks", "cancel", task["id"], "--project", str(project)])
+    assert named.exit_code == 0
+    assert services.tasks.show(project, task["id"])["status"] == "cancelled"
 
 
 def test_cli_tasks_lifecycle(tmp_path, monkeypatch) -> None:

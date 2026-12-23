@@ -137,8 +137,9 @@ def clear(
             if answer not in ("y", "yes"):
                 typer.echo("cancelled")
                 return
-        s.ctx.db.execute("DELETE FROM session_events WHERE session_id = ?", (record.id,))
-        s.ctx.session_repo.reset_read(record.id)
+        with s.sessions.at_rest(record, "clearing its events"):
+            s.ctx.db.execute("DELETE FROM session_events WHERE session_id = ?", (record.id,))
+            s.ctx.session_repo.reset_read(record.id)
         if is_json(ctx):
             emit_json(success_envelope("logs.clear", {"session": record.id}))
         else:

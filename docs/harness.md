@@ -3299,6 +3299,18 @@ memory.propose
   (accent- and case-folded, stopwords dropped; distinct terms hit, then field
   weight, then recency), with or without a project. No FTS index: the bundled
   SQLite build is not guaranteed to ship FTS5 and the corpus is small.
+- Past conversations (`memory.recall` with `scope=episodic`): a conversation
+  finds those of its project or, without one, only those without one; Presencia
+  reaches all the owner's. Those of a Rinari Agency agent or team come out only
+  for that agent or team, as with their memory, and those of a deleted
+  conversation for none. The result says which were searched. The owner's
+  `rinari memory search --scope episodic` reaches every one.
+- The state views (`rinari.sessions`, `rinari.session`, `rinari.turn`) read by
+  the same rule, whatever the project: the owner's conversations for any, a
+  Rinari Agency agent's or team's only for them. The list says whose were
+  searched, and another's is refused with `PERMISSION_DENIED`. `rinari.diary`
+  tells what the owner's chats did, never the agents'. The terminal and the app
+  are the owner's: they reach every one.
 
 ## 73.2 Portable memory (`memory.export` / `memory.import`, `memory_portability_v1`)
 
@@ -7084,9 +7096,13 @@ Approval screens should visually interrupt the normal flow because user action i
 │ Risk     high • remote repository mutation
 │ Scope    origin / feature/oauth
 │
-│ [1] Allow once   [2] Allow for session   [3] Deny
+│ [y] once · [s] this session · [n] no
 └──────────────────────────────────────────────────────────────
 ```
+
+The options are the ones the request allows (`ApprovalRequest.choices`, what the
+protocol publishes in `approval.requested`), with what is typed for each. Another
+answer is refused and asked again.
 
 ASCII fallback uses `+---+` borders.
 

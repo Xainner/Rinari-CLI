@@ -36,7 +36,7 @@ rinari provider use openai-personal
 rinari models list
 rinari model use gpt-main
 rinari skills activate fix-ci
-rinari session resume ses_123
+rinari session show ses_123
 ```
 
 ---
@@ -94,72 +94,68 @@ Never overload `use`, `login`, `logout`, `enable`, `disable`, `activate`, or `de
 
 ```text
 rinari
-├── setup
-├── help
-├── version
-├── doctor
-├── status
-├── init
-│
+├── engine
+├── desktop
+├── code
+├── trace
+├── flow
 ├── chat
+├── resume
+├── update
 ├── ask
 ├── plan
 ├── agent
 ├── review
 ├── run
-├── resume
 ├── stop
 ├── verify
-│
-├── provider
-├── providers
-├── model
-├── models
-│
-├── config
-├── profiles
-├── bundles
-├── project
-├── trust
-│
-├── session
-├── tasks
-├── context
-├── memory
 ├── artifacts
-├── checkpoint
-├── undo
-│
-├── permissions
-├── approvals
-├── sandbox
+├── config
+├── context
+├── providers
+├── provider
+├── models
+├── model
+├── vision
+├── session
+├── trust
+├── index
+├── tasks
+├── memory
 ├── network
-├── secrets
-│
-├── tools
-├── skills
-├── agents
+├── undo
 ├── plugins
 ├── mcp
 ├── api
 ├── hooks
-│
-├── trace
+├── skills
+├── schedule
+├── agents
+├── profiles
+├── bundles
+├── project
+├── checkpoint
+├── permissions
+├── approvals
+├── sandbox
+├── secrets
+├── tools
 ├── logs
-├── eval
 ├── metrics
-│
 ├── cache
-├── index
-│
+├── version
+├── status
+├── doctor
+├── setup
+├── init
+├── completion
+├── help
 ├── export
 ├── import
-├── update
-├── completion
-└── dev
+└── eval
 ```
 
-Not every command needs to ship in the first release. The command namespace should still be reserved coherently from the beginning.
+These are the commands there are.
 
 ---
 
@@ -251,58 +247,20 @@ rinari run "fix the failing auth tests"
 
 # 4. Global Flags
 
-Common flags:
+The flags of `rinari` itself, written before the command:
 
 ```text
 -h, --help
 -V, --version
 
 --json
--q, --quiet
--v, --verbose
---debug
-
 --config <path>
---profile <name>
---provider <alias>
---model <alias-or-provider-model-id>
-
---cwd <path>
---project <path-or-id>
-
---session <id>
---new-session
-
---mode <ask|plan|agent|review|full-access>
-
---sandbox <profile>
---approval-policy <name>
-
---offline
---no-network
-
---non-interactive
--y, --yes
---dry-run
-
---timeout <duration>
---max-cost <amount>
---max-turns <n>
-
---no-color
---color <auto|always|never>
+--no-banner
 --no-progress
 ```
 
-Important rule:
-
-```text
---provider
---model
---profile
-```
-
-are temporary invocation/session overrides unless an explicit configuration command persists them.
+Each command has its own options; `rinari <command> --help` lists them. There is no flag that
+changes the provider, the model or the profile for one invocation: they are what is selected.
 
 Permanent provider selection:
 
@@ -349,11 +307,11 @@ Active default:
   openai-personal
 
 Command:
-  rinari --provider anthropic-work "review this PR"
+  rinari provider use anthropic-work
 
 Result:
-  this invocation uses anthropic-work
-  active default remains openai-personal
+  anthropic-work is the active default
+  openai-personal stays saved
   no provider configuration is removed
 ```
 
@@ -388,15 +346,13 @@ Current scope (v0.1): the wizard implements steps 3-5 (provider type/alias,
 endpoint for custom, authentication via api key / env var / none) plus the
 first model, all fully usable in combination with the one-shot flags. Identity,
 language, profile, network, telemetry and completion steps are later onboarding
-phases; the `--minimal` and `--reset` variants are not implemented yet.
+phases.
 
 Useful variants:
 
 ```bash
-rinari setup --minimal
 rinari setup --provider openai
 rinari setup --non-interactive
-rinari setup --reset
 ```
 
 Running setup again must not erase configuration.
@@ -413,8 +369,6 @@ Existing Rinari configuration found.
   Re-run diagnostics
   Cancel
 ```
-
-Only `--reset` may intentionally rebuild setup state, and it must preview what will be affected.
 
 ---
 
@@ -498,14 +452,10 @@ language tooling
 Variants:
 
 ```bash
-rinari doctor --fix
-rinari doctor --provider anthropic-work
-rinari doctor --project .
 rinari doctor --json
-rinari doctor --verbose
 ```
 
-`--fix` may repair safe local issues, but must not silently rotate credentials, delete state, trust projects, or widen permissions.
+`doctor` only reports: it changes nothing.
 
 ---
 
@@ -566,7 +516,6 @@ Unknown/provider-unavailable values render as `—`; never fabricate them.
 
 ```bash
 rinari status --compact
-rinari status --verbose
 rinari status --json
 ```
 
@@ -593,9 +542,6 @@ RINARI.md
 Options:
 
 ```bash
-rinari init --minimal
-rinari init --detect
-rinari init --template typescript
 rinari init --force
 ```
 
@@ -757,15 +703,10 @@ Read-only review by default.
 
 ```bash
 rinari review
-rinari review --base main
-rinari review --pr 412
+rinari review "the changes against main"
 ```
 
-Optional explicit mutation:
-
-```bash
-rinari review --fix
-```
+What to review is said in words; to change something, ask for it with `agent` or `run`.
 
 ---
 
@@ -775,14 +716,14 @@ Generic task command, especially useful for automation.
 
 ```bash
 rinari run "fix issue #123"
-rinari run "review this branch" --json --non-interactive
+rinari --json run "review this branch"
 ```
 
 ---
 
 ## `resume`
 
-Shortcut for session resume.
+Goes on with a session. It is a command of its own: `session` has none for it.
 
 ```bash
 rinari resume
@@ -791,15 +732,26 @@ rinari resume ses_123
 
 If no ID is given, resume the most recent compatible session for the current project.
 
+A session resumed by its ID goes on in its own folder and project, whatever folder the
+terminal is in. If that folder no longer exists it works in the terminal's from then on, and
+the `assumptions` finding says so (`fixed`, naming both).
+
 ---
 
 ## `stop`
 
 ```bash
 rinari stop
+rinari stop ses_123
 ```
 
-Cancels current session execution and propagates cancellation to model stream, tool calls, shell processes, browser work, and subagents.
+Marks the latest session, or that one, as stopped: its folder starts another, and
+`rinari resume <id>` goes on with it.
+
+It does not reach a turn that is running, in the app or in another terminal. That one is
+cancelled where it runs (`Ctrl+C` in its terminal, Stop in the app), which propagates to the
+model stream, tool calls, shell processes, browser work and subagents. Until then `stop`
+marks nothing and answers `TURN_RUNNING` (exit code 8).
 
 ---
 
@@ -813,6 +765,13 @@ rinari verify project
 ```
 
 Runs the verification planner and records structured validation results.
+
+`rinari verify -- pytest -q` runs that program (its options go after `--`). One
+that is not found ends in a line that names it, with exit code 7, and records
+nothing; `sandbox exec` says it the same way. One that takes over ten minutes is
+stopped and recorded as unfinished, which proves nothing either way. It runs in the
+current folder, and its record is the project's, or that of the copy the folder is in.
+Without a program it is the check of the folder, else that of its project, run there.
 
 ---
 
@@ -1119,11 +1078,34 @@ another executable. Explicit --project/--session args preserve single-instance r
 Post-v1 lifecycle: `session.close` (`ref` → state `closed`: hidden from
 default `session.list` unless `include_closed`, restorable via resume,
 rejects new turns with `SESSION_CLOSED`; rejected with `TURN_RUNNING`
-while a turn runs) and `session.delete` (`ref`, `cascade` default false;
-running turn → `TURN_RUNNING`; always drains the turn queue and reports
+while a turn runs, in this Engine or in another process, and so are
+`session.archive` and `project.remove`) and `session.delete` (`ref`, `cascade` default false;
+running turn, in this Engine or in another process → `TURN_RUNNING`; always
+drains the turn queue and reports
 `queue_dropped` + `checkpoints_removed/kept` + `artifacts_removed/kept`;
 cascade also removes the session's checkpoints and session-retention
 artifacts; tasks are project-scoped and never deleted with a session).
+`rinari session delete` is the same operation (`SessionService.delete`).
+Files with no row go too (`session_delete_files_v1`, 0.4.6; also in
+`conversation.delete`): always what nobody can reach any more (the whole outputs
+its tools saved (one that a branch's history names stays until the last
+conversation that names it is deleted), the copies that undo its changes unless another conversation's
+changes need them, its browser profiles, its chat folder when it is empty), and
+with cascade what it downloaded or captured into its artifacts. A chat folder with
+something in it (the owner's files, what was made for them) stays unless the
+caller sends `delete_files: true`, which `cascade` never implies; what another
+conversation showed or changed, or a folder something else uses, stays even then.
+`files {removed, pending, kept: [{path, in_use}]}` counts what went, what could
+not go now (a file open in another program: it goes at the next deletion or when
+the Engine starts) and names where some stay (`in_use`: another conversation, a
+project, a scheduled task… uses it). `agency.agent.delete`, `agency.team.delete`,
+`project.remove` and `project.delete` delete conversations with cascade and never
+ask for their files: their results carry `files`, the sum of them. Later the
+owner removes what is not in use with `rinari artifacts gc` and with
+`storage.clean {section: workspaces}` (the storage part of the app's settings),
+which leaves any folder that something uses; `storage.usage` names beforehand the
+folders it would take (`folders: [{path, bytes}]` on the `workspaces` section).
+Nothing that runs by itself takes a chat folder with something in it.
 `session.branch` (`ref`, `title?`, `checkpoint_id?` as history upper
 bound, `until_turn_id?` to stop after that turn's last message («Bifurcar»
 on an answer, 0.4.6; an unknown turn → `NOT_FOUND`, and a compact state that
@@ -1861,8 +1843,6 @@ providers show
 providers test
 providers rename
 providers discover
-providers import
-providers export
 providers remove
 ```
 
@@ -2108,8 +2088,6 @@ Optional:
 
 ```bash
 rinari providers remove anthropic-work --keep-credentials
-rinari providers remove anthropic-work --revoke
-rinari providers remove anthropic-work --dry-run
 ```
 
 ---
@@ -2236,10 +2214,8 @@ models available
 models refresh
 models add
 models alias
-models rename
 models show
 models test
-models capabilities
 models remove
 ```
 
@@ -2293,14 +2269,14 @@ qwen        local-ollama       qwen3-coder      not verified
 ```
 
 STATUS is the reason above: `available` (`listed`), `works` (`answered`),
-`works, unlisted`, `not verified`, `no longer listed` (`unlisted`) or
-`provider off`. `--json` gives it in `selection.reason`, with `selectable`.
+`works, unlisted`, `not verified`, `no longer listed` (`unlisted`) or, with its
+provider turned off, "provider off". `--json` gives it in `selection.reason`, with
+`selectable`.
 
 Options:
 
 ```bash
 rinari models list --provider anthropic-work
-rinari models list --saved
 rinari models list --json
 ```
 
@@ -2687,7 +2663,7 @@ Example:
 rinari providers add custom \
   --name lmstudio \
   --protocol openai-compatible \
-  --base-url http://localhost:1234/v1
+  --endpoint http://localhost:1234/v1
 ```
 
 ---
@@ -2742,12 +2718,9 @@ config list
 config get
 config set
 config unset
-config edit
 config path
 config validate
 config migrate
-config diff
-config reset
 ```
 
 Examples:
@@ -2756,15 +2729,10 @@ Examples:
 rinari config get agents.max_total
 rinari config set agents.max_total 12
 rinari config unset context.compact_at_percent
-rinari config edit --global
-rinari config edit --project
 rinari config validate
-rinari config diff
 ```
 
 `config set` validates schema before persistence.
-
-`config reset` is explicit and should support `--dry-run`.
 
 ---
 
@@ -2837,7 +2805,7 @@ made here when its window regains focus.
 ```text
 bundles list
 bundles activate <id>
-bundles create <id> --name NAME [--description D] [--soul ID] [--mode MODE]
+bundles create --name NAME [--id ID] [--description D] [--soul ID]
                [--agent NAME=MODEL[,FALLBACK]]... [--activate]
 bundles move-project <project-id | path> <id>
 bundles move-session <session> <id> [--with-project]
@@ -2854,7 +2822,7 @@ bundles move-session <session> <id> [--with-project]
   taking it out of the project first is done in the app.
 
 ```bash
-rinari bundles create trabajo --name "Trabajo" --agent explore=fast --activate
+rinari bundles create --id trabajo --name "Trabajo" --agent explore=fast --activate
 rinari bundles move-project ~/code/tienda trabajo
 rinari bundles list
 ```
@@ -2871,14 +2839,13 @@ project list
 project add
 project remove
 project instructions
-project config
-project index
 project doctor
 ```
 
 Useful:
 
 ```bash
+rinari project remove            # one with conversations is archived; `project add` brings it back
 rinari project current
 rinari project instructions
 rinari project instructions --show
@@ -2889,6 +2856,12 @@ rinari project permission [read-only|workspace|full-access|none] [--path DIR]
 `project permission` shows or sets the mode new conversations of the project
 start in (none: Proyecto/workspace). A conversation keeps the mode it has;
 asking for one when creating it wins over the default.
+
+What Rinari keeps of a project is found from any folder of it: `tasks`, `verify`,
+`agents`, `cache`, `index`, `flow` and `plugins install --source project` work on the project
+the current folder is in, as a session started there does, and `--project <folder>`
+names one the same way in `tasks`, `agents`, `memory`, `artifacts`, `context retrieve`,
+`trace` and `flow`. A folder of no project stands for itself.
 
 Instruction chain example:
 
@@ -2906,6 +2879,8 @@ resolver    rinari.instructions.resolver.resolve_project_instructions
 chain       ~/.rinari/RINARI.md (global, user-owned, always trusted)
             then root -> ... -> cwd, deeper files take precedence
 override    RINARI.override.md replaces RINARI.md at its own level
+prompt      with more than one file loaded, one line before them says which wins,
+            in every mode and permission profile and for subagents too
 metadata    per file: scope (global|root|dir:<rel>), kind, trust, sha256, size
 boundary    files are bounded to 32 KiB; README/other files are data,
             never instructions; untrusted projects contribute nothing
@@ -2973,7 +2948,6 @@ session current
 session list
 session show
 session new
-session resume
 session rename
 session pin
 session unpin
@@ -2990,9 +2964,25 @@ Examples:
 
 ```bash
 rinari session new --name auth-refactor
-rinari session resume ses_123
 rinari session fork ses_123 --name alternate-approach
+rinari resume ses_123
 ```
+
+`session delete <ref> [--cascade] [--files] [--yes]` leaves what the protocol's `session.delete`
+leaves: the conversation goes with what memory took from it, its list, goal, changes and
+pins; its checkpoints and its artifacts stay unless `--cascade`, what is in its chat folder
+(your files and the ones made for you) unless `--files`, and the
+project's tasks always do. It refuses a conversation with a turn running in any process
+(`TURN_RUNNING`, exit code 8) and Presencia's. It says where files stay, and how many could
+not be removed now: those go later. With `--json`, `data` is `{id, cascade: {queue_dropped,
+checkpoints_removed, checkpoints_kept, artifacts_removed, artifacts_kept}, files: {removed,
+pending, kept: [{path, in_use}]}, memory}`.
+
+`session archive`, `session stop` (marks it stopped) and `session cancel` (interrupted)
+have the refusals of `session.archive` and `session.close`: a conversation with a turn
+running, in any process (`TURN_RUNNING`, exit code 8), and Presencia's (`CONFLICT`). They do
+not cancel the turn. A stopped or interrupted session is not the one its folder goes on with;
+`rinari resume <id>` is. One already closed or archived stays so with `stop` and `cancel`.
 
 `session fork` (and `session.fork`) refuses a Rinari Agency conversation (an agent's
 direct chat, a post or anything with `agent_id`): an agent works in its direct chat and
@@ -3003,7 +2993,7 @@ its posts. Its children can still start from a copy of it (`child.create` with
 escritorio). Es estado del Engine: el CLI y el escritorio ven la misma lista, y
 `session list` antepone `[pin]` al título.
 
-Resume must reconcile:
+`rinari resume` must reconcile:
 
 ```text
 project identity
@@ -3033,7 +3023,9 @@ tasks blockers
 ```
 
 Every subcommand takes `--project <dir>` (default: the current directory) and
-the global `--json`.
+the global `--json`. Any folder of the project names it (§28). It works on the tasks of
+that project only: the ID of a task of another project is answered as not in this
+project (`NOT_FOUND`), and so is it in `verify.evaluate`.
 
 | Command | What it does |
 |---|---|
@@ -3055,8 +3047,8 @@ Statuses: `pending`, `in_progress`, `done`, `blocked` and `cancelled`.
   scope criteria (if any) are all checked, and nothing is left in
   `unresolved`.
 
-Dependencies must be existing task IDs, and an edge that would close a cycle
-is rejected. `tasks show` prints the done-when report with what is still
+Dependencies must be existing task IDs of the same project, and an edge that would
+close a cycle is rejected. `tasks show` prints the done-when report with what is still
 missing.
 
 Example (`tasks list`):
@@ -3074,15 +3066,11 @@ Example (`tasks list`):
 # 32. `context`
 
 ```text
-context status
-context inspect
-context search
 context retrieve
 context pins
 context pin
 context unpin
 context compact
-context export
 ```
 
 Expose model-visible context structure, not private chain-of-thought.
@@ -3110,19 +3098,15 @@ memory show
 memory add
 memory edit
 memory forget
-memory clear
-memory export
-memory import
-memory doctor
 ```
 
 Scopes:
 
 ```bash
-rinari memory list --user
-rinari memory list --project
-rinari memory list --episodic
-rinari memory list --pattern
+rinari memory list --scope user
+rinari memory list --scope project
+rinari memory list --scope episodic
+rinari memory list --scope pattern
 ```
 
 Deletion always requires explicit scope.
@@ -3147,6 +3131,12 @@ Examples:
 rinari artifacts open artifact://session/.../pytest.log
 rinari artifacts search "segmentation fault"
 ```
+
+`artifacts gc` removes what is left of deleted sessions: their artifacts, what describes
+their documents and, since 0.4.6, the files with no row that `session delete` leaves without
+`--cascade`. It does not touch chat folders. A session that exists keeps everything, what its subagents made too, and so do
+artifacts kept for the project or for good. With `--json`, `data` is `{deleted, pending}`:
+`pending` are the files another program has open, for the next time.
 
 ---
 
@@ -3270,6 +3260,11 @@ persistent
 
 Persistent grants should be conservative and fully inspectable.
 
+The terminal's question offers only the answers its request allows, the same
+ones the protocol publishes (`choices`), and takes no other. No request offers
+`persistent` (kept for every project): grants of that scope from before still
+apply until they are revoked here.
+
 ---
 
 # 39. `sandbox`
@@ -3285,7 +3280,7 @@ sandbox exec
 Example:
 
 ```bash
-rinari sandbox test --write /tmp/example
+rinari sandbox test /tmp/example --mode write
 ```
 
 Reports hypothetical allow/prompt/deny without performing the action.
@@ -3343,7 +3338,7 @@ secrets scopes
 secrets cleanup
 ```
 
-Do not expose a plaintext-oriented `secrets show` command.
+No command shows the value of a secret.
 
 `secrets cleanup` reads the OS vault and classifies each entry as live (bound
 to a provider that still exists), retained (kept on purpose through
@@ -3373,9 +3368,6 @@ scopes: provider:anthropic-work
 tools list
 tools search
 tools show
-tools load
-tools unload
-tools test
 tools doctor
 tools permissions
 ```
@@ -3385,7 +3377,6 @@ Examples:
 ```bash
 rinari tools search postgres
 rinari tools show shell.exec
-rinari tools load github
 ```
 
 Show:
@@ -3521,8 +3512,8 @@ agents validate
 Examples:
 
 ```bash
-rinari agents run reviewer --task "review auth changes"
-rinari agents run explore --task "map payment flow"
+rinari agents run reviewer "review auth changes"
+rinari agents run explore "map payment flow"
 ```
 
 Direct agent execution is primarily for debugging/power users; the coordinator may spawn them automatically.
@@ -3579,10 +3570,13 @@ mcp logout
 
 Project-local MCP definitions require project trust. `mcp add`, `remove`,
 `enable` and `disable` act on a global server; `--scope project` on the one of
-the current folder's project (`add` ties it to that folder), and `--project PATH`
+the current folder's project (registered, or with `.git`), and `--project PATH`
 (`remove`, `enable`, `disable`) on another folder's. A server of another folder
-is never touched. Arguments and values that look like secrets are hidden in what
-these commands print. An open app follows from the next message of each
+is never touched. `add` ties it to its project, and that project alone is
+offered it. One saved by an older version without its folder is offered nowhere;
+`mcp list` and `mcp show` say so, and adding it again from the folder (or
+removing it) fixes it. Arguments and values that look like secrets are hidden in
+what these commands print. An open app follows from the next message of each
 conversation.
 
 Transports: `stdio` (a command) and `http` (Streamable HTTP; MCP 2025-06-18,
@@ -3645,7 +3639,7 @@ api test
 Example:
 
 ```bash
-rinari api add ./openapi.yaml --name internal-api
+rinari api add internal-api ./openapi.yaml
 ```
 
 Generated operations become typed tools subject to normal policy.
@@ -3680,11 +3674,8 @@ rinari trace ses_123
 Options:
 
 ```bash
-rinari trace ses_123 --tools
-rinari trace ses_123 --agents
-rinari trace ses_123 --approvals
-rinari trace ses_123 --validation
-rinari trace ses_123 --prompts
+rinari trace ses_123 --type <event type>   # repeatable
+rinari trace ses_123 --limit 50
 rinari trace ses_123 --json
 ```
 
@@ -3700,7 +3691,7 @@ persisted turns, changesets, tasks and verification records; unknown values
 print as `—`, never as an estimate.
 
 ```bash
-rinari flow                     # registered project in the current directory
+rinari flow                     # registered project the current directory is in
 rinari flow --project ../api    # another registered project
 rinari flow --session ses_123   # a single session (chat or project)
 rinari --json flow --session ses_123
@@ -3738,9 +3729,8 @@ logs clear
 Examples:
 
 ```bash
-rinari logs tail --runtime
-rinari logs tail --mcp github
-rinari logs tail --session ses_123
+rinari logs tail ses_123
+rinari logs tail ses_123 -n 50
 ```
 
 ---
@@ -3765,7 +3755,7 @@ rinari eval run coding
 rinari eval run soul
 rinari eval run safety
 rinari eval compare run_123 run_124
-rinari eval run coding --model opus
+rinari eval run coding --fail-fast
 ```
 
 ---
@@ -3792,8 +3782,8 @@ were tried again. No name, prompt or result.
 Examples:
 
 ```bash
-rinari metrics models --last 30d
-rinari metrics cost --project .
+rinari metrics models --session ses_123
+rinari metrics cost
 ```
 
 ---
@@ -3803,16 +3793,10 @@ rinari metrics cost --project .
 ```text
 cache status
 cache stats
+cache build
+cache update
+cache rebuild
 cache clear
-cache prune
-```
-
-Scopes:
-
-```bash
-rinari cache clear --web
-rinari cache clear --repository-index
-rinari cache clear --model-metadata
 ```
 
 Cache and memory are distinct concepts.
@@ -3840,6 +3824,8 @@ rinari index build .
 rinari index search "authentication middleware"
 ```
 
+The current directory stands for its project; a folder that is named is indexed on its own.
+
 ---
 
 # 55. `export`
@@ -3864,7 +3850,6 @@ Secret references may optionally be exported, never secret values unless a separ
 ```bash
 rinari import config ./config.bundle
 rinari import session ./session.json
-rinari import skill ./fix-ci
 ```
 
 Validate:
@@ -4105,14 +4090,13 @@ model = "opus"
 Set via:
 
 ```bash
-rinari config set --project model.provider anthropic-work
-rinari config set --project model.model opus
+rinari model use opus
 ```
 
-User can still temporarily override:
+Changing it again is another selection:
 
 ```bash
-rinari --provider openai-personal --model gpt-main
+rinari model use gpt-main
 ```
 
 No registry data is changed.
@@ -4138,7 +4122,7 @@ mode = "review"
 Run:
 
 ```bash
-rinari --profile deep-review
+rinari profiles use deep-review
 ```
 
 Underlying records remain unchanged.
@@ -4148,12 +4132,7 @@ Underlying records remain unchanged.
 # 66. CI / Non-Interactive Usage
 
 ```bash
-rinari run "review this change" \
-  --non-interactive \
-  --provider ci-provider \
-  --model reviewer \
-  --profile read-only \
-  --json
+rinari --json run "review this change"
 ```
 
 Non-interactive commands must never hang waiting for a TTY selection.
@@ -4188,12 +4167,10 @@ completion       Completion Gate
 
 ```text
 --no-banner   suppress Rinari startup ASCII/card
---plain       disable color/cursor animation/live rail; retain readable text
---compact     request dense layouts
---no-color    disable ANSI colors
+--no-progress hide live tool progress lines
 ```
 
-`--json` and `--json-stream` imply no banner and no ANSI.
+`--json` implies no banner and no ANSI. `status --compact` asks for the short layout.
 
 ## `/usage` and `/tokens`
 
@@ -4328,6 +4305,16 @@ Recommended stable codes:
 
 Document and version these carefully.
 
+The code is the same with `--json` and without it. A check that ran and found a failure
+(`verify`, `sandbox exec`, `doctor`, `agents validate`, `skills validate`, `skills test`,
+`tools doctor`, `plugins doctor`, `api validate`, `mcp test`, `secrets test`, `hooks test`,
+`hooks doctor`, `eval compare`) ends in `1` and keeps `"ok": true` in its envelope: the command
+did its work, and what it found is in `data`. A `remove` of something that is not there ends in
+`1` with the reason.
+So does a task (`ask`, `plan`, `agent`, `review`,
+`run`, `agents run`, and a prompt given to `rinari` or `rinari chat` outside the interactive
+chat) that did not end in an answer; one that was cancelled ends in `130`.
+
 ---
 
 # 69. `--yes`
@@ -4337,8 +4324,8 @@ Document and version these carefully.
 Reasonable:
 
 ```bash
-rinari init --yes
-rinari cache clear --web --yes
+rinari skills install ./fix-ci --yes
+rinari logs clear ses_123 --yes
 ```
 
 It must not universally bypass critical runtime policy for actions such as:
@@ -4357,10 +4344,8 @@ critical remote mutation
 Support wherever useful:
 
 ```bash
-rinari providers remove old-provider --dry-run
-rinari config reset --project --dry-run
+rinari config migrate --dry-run
 rinari checkpoint restore chk_123 --dry-run
-rinari plugins install foo --dry-run
 ```
 
 Dry run must show intended state changes without applying them.
@@ -4542,87 +4527,6 @@ ConfigChanged
 
 ---
 
-# 77. `dev`
-
-Developer namespace for harness development.
-
-```text
-dev prompt
-dev system-stack
-dev tool-call
-dev policy
-dev events
-dev db
-dev migrate
-dev fixtures
-dev benchmark
-```
-
----
-
-## `dev system-stack`
-
-```bash
-rinari dev system-stack
-```
-
-Shows prompt segment metadata:
-
-```text
-01 constitution          trusted         stable
-02 runtime-policy        trusted         session
-03 soul                  trusted         stable
-04 user-preferences      trusted         session
-05 project-instructions  scoped-trusted  session
-06 skill:fix-ci          scoped-trusted  session
-07 task-state            trusted         turn
-08 environment           trusted         session
-09 environment-current   trusted         turn
-```
-
-`turn` segments are not part of the system prompt: they close each request
-after the history, so the cached prefix survives a changed task graph or
-repository scan.
-
-Optional rendering:
-
-```bash
-rinari dev system-stack --render
-```
-
-Secrets remain redacted.
-
----
-
-## `dev policy`
-
-```bash
-rinari dev policy explain \
-  --tool shell.exec \
-  --args '{"command":"git push origin main"}'
-```
-
-Expected:
-
-```text
-risk: high
-side effect: remote-reversible
-decision: prompt
-matched rule: git.remote.push
-```
-
----
-
-## `dev events`
-
-```bash
-rinari dev events --session ses_123
-```
-
-Useful for replay, state reconstruction, eval generation, and debugging.
-
----
-
 # 78. First-Run UX
 
 Interactive:
@@ -4680,10 +4584,6 @@ rinari providers add custom --name local-ollama
 # choose defaults
 rinari provider use openai-personal
 rinari model use gpt-main
-
-# temporary alternate provider/model
-rinari --provider anthropic-work --model opus \
-  review "inspect this refactor"
 
 # persistent switch later
 rinari provider use anthropic-work
@@ -4996,114 +4896,109 @@ doctor
 
 ```text
 rinari
-│
-├── setup
-├── help
-├── version
-├── doctor
-├── status
-├── init
-│
+├── engine
+├── desktop
+├── code
+├── trace
+├── flow
+├── chat
+├── resume
+├── update
 ├── ask
 ├── plan
 ├── agent
 ├── review
 ├── run
-├── resume
 ├── stop
 ├── verify
-│
-├── provider
-│   ├── current
+├── artifacts
+│   ├── list
 │   ├── show
-│   └── use
-│
+│   ├── open
+│   ├── search
+│   ├── export
+│   ├── remove
+│   └── gc
+├── config
+│   ├── path
+│   ├── list
+│   ├── get
+│   ├── set
+│   ├── unset
+│   ├── validate
+│   └── migrate
+├── context
+│   ├── pins
+│   ├── pin
+│   ├── unpin
+│   ├── retrieve
+│   ├── compact
+│   └── settings
 ├── providers
 │   ├── list
 │   ├── add
 │   ├── login
 │   ├── logout
+│   ├── disable
+│   ├── enable
 │   ├── auth
 │   ├── show
 │   ├── test
 │   ├── rename
 │   ├── discover
-│   ├── import
-│   ├── export
 │   └── remove
-│
+├── provider
+│   ├── current
+│   ├── show
+│   └── use
+├── models
+│   ├── list
+│   ├── available
+│   ├── pick
+│   ├── refresh
+│   ├── add
+│   ├── alias
+│   ├── show
+│   ├── test
+│   └── remove
 ├── model
 │   ├── current
 │   ├── show
 │   ├── use
 │   └── reset
-│
-├── models
-│   ├── list
-│   ├── available
-│   ├── refresh
-│   ├── add
-│   ├── alias
-│   ├── rename
+├── vision
 │   ├── show
-│   ├── test
-│   ├── capabilities
-│   └── remove
-│
-├── config
-│   ├── list
-│   ├── get
 │   ├── set
-│   ├── unset
-│   ├── edit
-│   ├── path
-│   ├── validate
-│   ├── migrate
-│   ├── diff
-│   └── reset
-│
-├── profiles
+│   ├── capability
+│   └── execution
+├── session
+│   ├── new
 │   ├── list
 │   ├── show
-│   ├── create
-│   ├── clone
-│   ├── edit
-│   ├── use
-│   └── remove
-│
-├── project
+│   ├── fork
 │   ├── current
-│   ├── info
-│   ├── root
-│   ├── list
-│   ├── add
-│   ├── remove
-│   ├── instructions
-│   ├── config
-│   ├── index
-│   └── doctor
-│
+│   ├── rename
+│   ├── pin
+│   ├── unpin
+│   ├── stop
+│   ├── cancel
+│   ├── archive
+│   ├── delete
+│   ├── export
+│   └── import
 ├── trust
 │   ├── status
 │   ├── list
 │   ├── add
 │   └── remove
-│
-├── session
-│   ├── current
-│   ├── list
-│   ├── show
-│   ├── new
-│   ├── resume
-│   ├── rename
-│   ├── fork
-│   ├── stop
-│   ├── cancel
-│   ├── archive
-│   ├── export
-│   ├── import
-│   └── delete
-│
+├── index
+│   ├── status
+│   ├── build
+│   ├── update
+│   ├── rebuild
+│   ├── clear
+│   ├── search
+│   └── doctor
 ├── tasks
 │   ├── list
 │   ├── show
@@ -5113,119 +5008,27 @@ rinari
 │   ├── cancel
 │   ├── retry
 │   └── blockers
-│
-├── context
-│   ├── status
-│   ├── inspect
-│   ├── search
-│   ├── retrieve
-│   ├── pins
-│   ├── pin
-│   ├── unpin
-│   ├── compact
-│   └── export
-│
 ├── memory
 │   ├── list
 │   ├── search
 │   ├── show
 │   ├── add
 │   ├── edit
-│   ├── forget
-│   ├── clear
-│   ├── export
-│   ├── import
-│   └── doctor
-│
-├── artifacts
-│   ├── list
-│   ├── show
-│   ├── open
-│   ├── search
-│   ├── export
-│   ├── remove
-│   └── gc
-│
-├── checkpoint
-│   ├── create
-│   ├── list
-│   ├── show
-│   ├── restore
-│   └── remove
-│
-├── undo
-│
-├── permissions
-│   ├── show
-│   ├── explain
-│   ├── check
-│   ├── grants
-│   └── revoke
-│
-├── approvals
-│   ├── list
-│   ├── show
-│   ├── revoke
-│   ├── clear
-│   └── history
-│
-├── sandbox
-│   ├── status
-│   ├── profiles
-│   ├── show
-│   ├── test
-│   └── exec
-│
+│   └── forget
 ├── network
 │   ├── status
 │   ├── test
 │   ├── rules
 │   ├── allow
 │   ├── deny
+│   ├── remove
 │   └── history
-│
-├── secrets
-│   ├── list
-│   ├── add
-│   ├── remove
-│   ├── rotate
-│   ├── test
-│   └── scopes
-│
-├── tools
-│   ├── list
-│   ├── search
-│   ├── show
-│   ├── load
-│   ├── unload
-│   ├── test
-│   ├── doctor
-│   └── permissions
-│
-├── skills
-│   ├── list
-│   ├── search
-│   ├── show
-│   ├── activate
-│   ├── deactivate
-│   ├── install
-│   ├── remove
-│   ├── update
-│   ├── validate
-│   ├── test
+├── undo
 │   ├── create
-│   └── path
-│
-├── agents
 │   ├── list
-│   ├── available
-│   ├── show
-│   ├── run
-│   ├── stop
-│   ├── logs
-│   ├── create
-│   └── validate
-│
+│   ├── preview
+│   ├── restore
+│   └── remove
 ├── plugins
 │   ├── list
 │   ├── search
@@ -5237,7 +5040,6 @@ rinari
 │   ├── remove
 │   ├── permissions
 │   └── doctor
-│
 ├── mcp
 │   ├── list
 │   ├── add
@@ -5245,6 +5047,8 @@ rinari
 │   ├── enable
 │   ├── disable
 │   ├── show
+│   ├── login
+│   ├── logout
 │   ├── connect
 │   ├── disconnect
 │   ├── tools
@@ -5252,7 +5056,6 @@ rinari
 │   ├── prompts
 │   ├── test
 │   └── logs
-│
 ├── api
 │   ├── list
 │   ├── add
@@ -5263,7 +5066,6 @@ rinari
 │   ├── tools
 │   ├── refresh
 │   └── test
-│
 ├── hooks
 │   ├── list
 │   ├── show
@@ -5271,27 +5073,112 @@ rinari
 │   ├── disable
 │   ├── test
 │   └── doctor
-│
-├── trace
-│
-├── logs
-│   ├── tail
+├── skills
+│   ├── list
+│   ├── search
 │   ├── show
+│   ├── activate
+│   ├── deactivate
+│   ├── install
+│   ├── update
+│   ├── import
+│   ├── enable
+│   ├── disable
+│   ├── remove
+│   ├── pending
+│   ├── approve
+│   ├── reject
+│   ├── revert
+│   ├── validate
+│   ├── test
+│   ├── create
+│   └── path
+├── schedule
+│   ├── list
+│   ├── add
+│   ├── enable
+│   ├── disable
+│   ├── remove
+│   └── runs
+├── agents
+│   ├── list
+│   ├── available
+│   ├── show
+│   ├── validate
+│   ├── create
+│   ├── run
+│   ├── stop
+│   └── logs
+├── profiles
+│   ├── list
+│   ├── show
+│   ├── create
+│   ├── clone
+│   ├── edit
+│   ├── use
+│   └── remove
+├── bundles
+│   ├── list
+│   ├── activate
+│   ├── create
+│   ├── move-project
+│   └── move-session
+├── project
+│   ├── current
+│   ├── root
+│   ├── info
+│   ├── list
+│   ├── add
+│   ├── permission
+│   ├── remove
+│   ├── instructions
+│   └── doctor
+├── checkpoint
+│   ├── create
+│   ├── list
+│   ├── show
+│   ├── restore
+│   └── remove
+├── permissions
+│   ├── show
+│   ├── explain
+│   ├── check
+│   ├── grants
+│   └── revoke
+├── approvals
+│   ├── list
+│   ├── show
+│   ├── revoke
+│   ├── clear
+│   └── history
+├── sandbox
+│   ├── status
+│   ├── profiles
+│   ├── show
+│   ├── test
+│   └── exec
+├── secrets
+│   ├── list
+│   ├── add
+│   ├── remove
+│   ├── rotate
+│   ├── scopes
+│   ├── test
+│   └── cleanup
+├── tools
+│   ├── list
+│   ├── search
+│   ├── show
+│   ├── permissions
+│   └── doctor
+├── logs
+│   ├── show
+│   ├── tail
 │   ├── search
 │   ├── export
 │   └── clear
-│
-├── eval
-│   ├── list
-│   ├── run
-│   ├── show
-│   ├── compare
-│   ├── report
-│   ├── create
-│   ├── validate
-│   └── history
-│
 ├── metrics
+│   ├── all
 │   ├── sessions
 │   ├── models
 │   ├── tools
@@ -5300,37 +5187,37 @@ rinari
 │   ├── cost
 │   ├── latency
 │   └── success
-│
 ├── cache
 │   ├── status
 │   ├── stats
-│   ├── clear
-│   └── prune
-│
-├── index
-│   ├── status
 │   ├── build
 │   ├── update
 │   ├── rebuild
-│   ├── clear
-│   ├── search
-│   └── doctor
-│
-├── export
-├── import
-├── update
+│   └── clear
+├── version
+├── status
+├── doctor
+├── setup
+├── init
 ├── completion
-│
-└── dev
-    ├── prompt
-    ├── system-stack
-    ├── tool-call
-    ├── policy
-    ├── events
-    ├── db
-    ├── migrate
-    ├── fixtures
-    └── benchmark
+├── help
+├── export
+│   ├── session
+│   ├── config
+│   ├── skills
+│   └── profile
+├── import
+│   ├── session
+│   └── config
+└── eval
+    ├── list
+    ├── show
+    ├── run
+    ├── report
+    ├── compare
+    ├── history
+    ├── create
+    └── validate
 ```
 
 ---
@@ -5415,9 +5302,6 @@ SAVE
 
 SELECT
   use
-
-TEMPORARY OVERRIDE
-  --provider / --model / --profile / --mode
 
 CONNECT
   login / connect
@@ -5895,10 +5779,12 @@ standing order of the owner's asks for it. Without an order she never acts.
     is the same event however the run ended, so the item carries it as
     `outcome` (`completed | failed | blocked | cancelled | skipped`), and its
     `detail` is why it ended so before what its answer says;
-  - `channel`: `channel.requested`;
+  - `channel`: nothing for now. `channel.requested` is the Engine asking an app
+    to run a tool, not a message that came in: it is kept as `system`, logged,
+    with the tool in `detail`;
   - `repo`: `repo.pr.created`, `repo.pr.failed`, `repo.status.updated`;
   - `agency`: `agency.chain.stopped`;
-  - `system`: `mcp.status.changed` (only `error` or `reauth_required`),
+  - `system`: `channel.requested`, `mcp.status.changed` (only `error` or `reauth_required`),
     `model.failed`, `model.fallback`, `provider.usage.updated`;
   - `proposals`: `memory.candidate.created`, `skill.proposed`,
     `followup.suggested`.
@@ -5909,10 +5795,17 @@ standing order of the owner's asks for it. Without an order she never acts.
   - her own conversation's;
   - those of a chat she watches with `chat.watch`, whose report wakes her
     already;
+  - for the chat categories, those of an Agency agent's direct chat, unless an
+    active order's categories and words take them;
   - for the chat categories, those of a conversation that reports elsewhere
     (a child, an errand, a scheduled run, an Agency post), and those of a turn
     her own message started (`chat.open`, `chat.send`): her work never wakes
     her.
+
+  An item that says a chat waits (`chat_waiting`) is marked seen by itself once
+  that chat no longer does (answered anywhere, expired, its turn over or the chat
+  deleted), with `presence.autonomy.changed`; one already answered when she would
+  be told is not told.
 
   A run of a rule or a watched folder with nothing to do that time (`skipped`,
   `quiet`) is left out too.
@@ -5921,7 +5814,7 @@ standing order of the owner's asks for it. Without an order she never acts.
   minute is one row (`repeats`), and runs that ended differently are not the
   same. Rows live 30 days.
 - **Attention without an order.** These interrupt the owner (`now`):
-  `repo.pr.failed`, `schedule.run.needs_you` and `channel.requested`. A
+  `repo.pr.failed` and `schedule.run.needs_you`. A
   failed turn, a chat waiting, an Agency chain that stopped, a connector down
   and a failed model are kept for later (`later`). The rest is only logged
   (`log`). During `quiet_hours`, `now` becomes `later`. A `now` goes out as
@@ -6560,7 +6453,8 @@ another PC. Conversations live in one; devices and chats are only windows.
   own. A turn that stopped on its own ends `unfinished`, or `paused` on an
   approval nobody answered, with `why`; `stopped` is one somebody stopped.
   `query` finds a word across the last 31 days. It is built from the
-  recorded turns, with no model call. A past day is kept in `presence_diary`
+  recorded turns of the owner's chats (Rinari Agency's are not told), with no
+  model call. A past day is kept in `presence_diary`
   once read, and Presencia's first turn of a day keeps yesterday, so the entry
   outlives the chats it names.
 - **Keeping windows in sync**: stored live events carry their `seq` in the

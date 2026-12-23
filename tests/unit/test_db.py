@@ -1,4 +1,5 @@
 import sqlite3
+import threading
 
 import pytest
 
@@ -15,6 +16,20 @@ def db(tmp_path):
 def test_wal_mode_enabled(db):
     row = db.query_one("PRAGMA journal_mode")
     assert row["journal_mode"].lower() == "wal"
+
+
+def test_a_new_file_that_another_one_is_writing_is_waited_for(tmp_path):
+    """The switch to WAL failed at once with «database is locked»."""
+    other = sqlite3.connect(tmp_path / "state.db", isolation_level=None, check_same_thread=False)
+    other.execute("BEGIN IMMEDIATE")
+    ends = threading.Timer(0.2, other.execute, ("COMMIT",))
+    ends.start()
+    try:
+        with Database(tmp_path / "state.db") as db:
+            assert db.query_one("PRAGMA journal_mode")["journal_mode"] == "wal"
+    finally:
+        ends.join()
+        other.close()
 
 
 def test_foreign_keys_enforced(db):

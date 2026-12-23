@@ -13,10 +13,11 @@ where safe, re-establish them. Subsystems checked:
     skills         active (name, version) pairs vs the discovered skill catalog
     assumptions    recorded cwd still exists
 
-The only automatic fix is re-registering a missing project identity row, or
-re-linking the session to the row that exists for its recorded root. Nothing
-here mutates the working tree, and no stale assumption is silently dropped:
-anything but state "ok" surfaces as a warning the user can act on.
+The only automatic fixes are re-registering a missing project identity row,
+re-linking the session to the row that exists for its recorded root, and, when
+the caller has a folder to offer, working there once the recorded one is gone.
+Nothing here mutates the working tree, and no stale assumption is silently
+dropped: anything but state "ok" surfaces as a warning the user can act on.
 """
 
 from __future__ import annotations
@@ -99,7 +100,9 @@ class ResumeReconciler:
         self._projects = projects
         self._trust = trust
 
-    def reconcile(self, record: SessionRecord) -> tuple[SessionRecord, ReconciliationReport]:
+    def reconcile(
+        self, record: SessionRecord, *, fallback_cwd: Path | None = None
+    ) -> tuple[SessionRecord, ReconciliationReport]:
         findings: list[Finding] = []
         root = (
             Path(record.project_root_snapshot).resolve() if record.project_root_snapshot else None
@@ -119,7 +122,8 @@ class ResumeReconciler:
         findings.append(self._model(record))
         findings.append(self._trust_finding(updated, root, root_exists))
         findings.append(self._skills(record, root, root_exists))
-        findings.append(self._assumptions(record))
+        finding, updated = self._assumptions(updated, fallback_cwd)
+        findings.append(finding)
 
         if updated is not record:
             self._ctx.session_repo.update(updated)
@@ -289,15 +293,17 @@ class ResumeReconciler:
     def _skill_catalog(self, root: Path | None, root_exists: bool) -> dict[str, SkillManifest]:
         return SkillService(self._ctx, self._trust).discover(root if root_exists else None)
 
-    def _assumptions(self, record: SessionRecord) -> Finding:
+    def _assumptions(
+        self, record: SessionRecord, fallback: Path | None
+    ) -> tuple[Finding, SessionRecord]:
         if not record.current_cwd:
-            return Finding("assumptions", OK, "no recorded cwd")
-        cwd = Path(record.current_cwd)
-        if not cwd.exists():
-            return Finding(
-                "assumptions",
-                MISSING,
-                f"session cwd no longer exists: {cwd}",
-                "warned",
-            )
-        return Finding("assumptions", OK, "recorded cwd still exists")
+            return Finding("assumptions", OK, "no recorded cwd"), record
+        if Path(record.current_cwd).is_dir():
+            return Finding("assumptions", OK, "recorded cwd still exists"), record
+        gone = f"session cwd no longer exists: {record.current_cwd}"
+        if fallback is None:
+            return Finding("assumptions", MISSING, gone, "warned"), record
+        return (
+            Finding("assumptions", FIXED, f"{gone}; it works in {fallback} now", "fixed"),
+            replace(record, current_cwd=str(fallback)),
+        )

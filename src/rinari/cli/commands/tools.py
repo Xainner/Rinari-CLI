@@ -173,10 +173,11 @@ def doctor(ctx: typer.Context) -> None:
         emit_json(
             success_envelope("tools.doctor", {"tools": len(registry.names()), "problems": problems})
         )
-        return
-    if problems:
+    elif problems:
         for p in problems:
             typer.echo(f"  [x] {p}", err=True)
         typer.echo(f"{len(problems)} problem(s) in {len(registry.names())} tools", err=True)
+    else:
+        typer.echo(f"OK: {len(registry.names())} tools, schemas valid")
+    if problems:
         raise typer.Exit(1)
-    typer.echo(f"OK: {len(registry.names())} tools, schemas valid")

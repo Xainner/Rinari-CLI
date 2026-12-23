@@ -266,7 +266,9 @@ def main() -> int:
     from rinari.cli import deps as _deps
 
     raw = list(_sys.argv[1:])
-    argv = [a for a in raw if a != "--json"]
+    # Rinari's own wherever it is written; what follows `--` is another program's.
+    own = raw[: raw.index("--")] if "--" in raw else raw
+    argv = [a for a in own if a != "--json"] + raw[len(own) :]
     if len(argv) != len(raw):
         _deps.set_global_json(True)
     typo = mistyped_command(argv)

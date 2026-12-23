@@ -414,8 +414,10 @@ class MemoryRepository:
         self._db.execute("DELETE FROM memory_candidates WHERE session_id = ?", (session_id,))
 
     def delete_episodic_for_session(self, session_id: str) -> int:
+        """Its episodes, its subagents' too: they go by `<session>-<agent>`."""
         cursor = self._db.execute(
-            "DELETE FROM episodic_memory WHERE session_ref = ?", (session_id,)
+            "DELETE FROM episodic_memory WHERE session_ref = ? OR session_ref GLOB ?",
+            (session_id, f"{session_id}-*"),
         )
         return int(cursor.rowcount)
 
@@ -575,6 +577,14 @@ class MemoryRepository:
             ),
         )
 
+    def episodic_move(self, session_id: str, project_root: str) -> None:
+        """A conversation's past turns, its subagents' too, are where it is now."""
+        self._db.execute(
+            "UPDATE episodic_memory SET project_root = ? "
+            "WHERE session_ref = ? OR session_ref GLOB ?",
+            (project_root, session_id, f"{session_id}-*"),
+        )
+
     def episodic_match(self, session_id, project_root, summary, outcome):
         row = self._db.query_one(
             "SELECT id FROM episodic_memory WHERE session_ref = ? AND project_root = ? "
@@ -598,13 +608,14 @@ class MemoryRepository:
         return [dict(r) for r in rows]
 
     def episodic_window(self, project_root: str | None, *, limit: int = 2000) -> list[dict]:
-        """The newest episodic rows, for ranking in Python.
+        """The newest episodic rows, for ranking in Python: of a project, of no
+        project ("") or all of them (None).
 
         Summaries are short (400 chars) and the store grows by a few rows a
         day, so scoring a bounded recent window beats a full-text index that
         depends on how the bundled SQLite was compiled.
         """
-        if project_root:
+        if project_root is not None:
             rows = self._db.query(
                 "SELECT * FROM episodic_memory WHERE project_root = ? "
                 "ORDER BY created_at DESC, id LIMIT ?",

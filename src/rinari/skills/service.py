@@ -391,7 +391,7 @@ class SkillService:
     def validate(self, name: str | None = None, project: Path | None = None) -> list[dict]:
         known = self._known_tools()
         found = self.discover(project)
-        targets = [found[name]] if name else list(found.values())
+        targets = [self.get(name, project)] if name else list(found.values())
         report: list[dict] = []
         for m in targets:
             issues = validate_skill(m, known)

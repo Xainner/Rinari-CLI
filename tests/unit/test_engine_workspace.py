@@ -80,6 +80,10 @@ def test_task_tree_lists_seeded_tasks(server, services, tmp_path) -> None:
     )
     assert detail["task"]["title"] == "First"
     assert "done_when" in detail["task"]
+    # The owner's client names the task: the folder it sends does not hide it.
+    elsewhere = {"path": str(tmp_path / "home"), "task_id": first["id"]}
+    shown = _ok(server.handle_line(_req("w5", "task.get", elsewhere)))
+    assert shown == detail
 
 
 def test_verification_latest_empty_and_plan_shape(server, tmp_path) -> None:

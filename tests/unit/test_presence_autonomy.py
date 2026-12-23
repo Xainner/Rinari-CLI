@@ -351,10 +351,10 @@ def test_what_interrupts_without_an_order_and_quiet_hours(server) -> None:
             },
         )
     )
-    _emit(server, "channel.requested", {"channel": "telegram", "summary": "a message"})
+    _emit(server, "repo.pr.failed", {"message": "no remote"})
     autonomy.tick(now)
-    channel = next(i for i in _inbox(server) if i["event"] == "channel.requested")
-    assert channel["attention"] == "later"
+    failed = next(i for i in _inbox(server) if i["event"] == "repo.pr.failed")
+    assert failed["attention"] == "later"
     assert len(seen) == 1
 
 
@@ -1172,3 +1172,75 @@ def test_the_pulse_does_not_show_as_new_what_an_order_of_hers_already_took(serve
     autonomy.tick(now + 17 * MINUTE)
 
     assert _told(started) == [["Panel"]]
+
+
+def test_an_agents_direct_chat_is_no_news_of_hers_unless_she_was_asked(server) -> None:
+    _presence(server)
+    made = _ok(_call(server, "agency.agent.create", {"agent": {"name": "Writer"}}))["agent"]
+    got = _ok(_call(server, "agency.agent.get", {"agent_id": made["id"]}))["agent"]
+    direct, chat = got["session_id"], _chat(server)
+    autonomy = server._turns.autonomy
+
+    for session_id in (direct, chat):
+        _emit(server, "turn.failed", {"session_id": session_id, "error": {"message": "boom"}})
+        _emit(server, "approval.requested", {"session_id": session_id})
+    autonomy.tick()
+    assert {item["session_id"] for item in _inbox(server)} == {chat}
+
+    _order(server, text="Tell me when the writer fails", categories=["chat_failed"], words=["boom"])
+    _emit(server, "turn.failed", {"session_id": direct, "error": {"message": "boom"}})
+    autonomy.tick()
+    assert direct in {item["session_id"] for item in _inbox(server)}
+
+
+@pytest.mark.parametrize(
+    ("tool", "kind"),
+    [
+        ("owner.deliver", "hand something to the owner"),
+        ("environment.errand", "another of the owner's computers"),
+        ("message.send", "run a tool"),
+    ],
+)
+def test_a_request_to_an_app_is_not_told_as_a_message_that_came_in(server, tool, kind) -> None:
+    _presence(server)
+    chat = _chat(server)
+    starts = _record_starts(server)
+    _order(server, text="Tell me about requests", categories=["channel", "system"])
+    payload = {"session_id": chat, "binding_id": "b1", "tool": tool, "arguments": {}}
+    _emit(server, "channel.requested", payload)
+    server._turns.autonomy.tick()
+
+    item = next(i for i in _inbox(server) if i["event"] == "channel.requested")
+    assert (item["category"], item["detail"]) == ("system", tool)
+    _wait(lambda: starts, tick=server._turns.autonomy.tick)
+    assert kind in starts[0]["message"] and "no message came in" in starts[0]["message"]
+
+
+def test_what_waits_for_the_owner_leaves_once_the_chat_no_longer_does(server, monkeypatch) -> None:
+    _presence(server)
+    chat = _chat(server)
+    starts = _record_starts(server)
+    waiting: dict[str, dict[str, int]] = {chat: {"approvals": 1, "questions": 1}}
+    monkeypatch.setattr(server._turns, "waiting_counts", lambda: waiting)
+    autonomy, said = server._turns.autonomy, []
+    monkeypatch.setattr(autonomy, "_emit", lambda name, payload: said.append((name, payload)))
+    for name in ("approval.requested", "question.requested", "turn.failed"):
+        _emit(server, name, {"session_id": chat})
+
+    def unseen() -> set[str]:
+        autonomy.tick()
+        return {item["event"] for item in _inbox(server, unseen=True)}
+
+    assert unseen() == {"approval.requested", "question.requested", "turn.failed"}
+    waiting[chat] = {"approvals": 0, "questions": 1}
+    said.clear()
+    assert unseen() == {"question.requested", "turn.failed"}
+    assert ("presence.autonomy.changed", {"what": "inbox"}) in said
+    waiting.clear()
+    assert unseen() == {"turn.failed"}
+
+    # Answered before she was told: an order of theirs does not wake her.
+    _order(server, text="Tell me when a chat waits", categories=["chat_waiting"])
+    _emit(server, "approval.requested", {"session_id": _chat(server)})
+    autonomy.tick()
+    assert starts == []

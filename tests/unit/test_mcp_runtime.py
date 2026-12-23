@@ -371,7 +371,7 @@ def test_project_scope_requires_trust(app_ctx, tmp_path):
     services = build_services(app_ctx)
     project = tmp_path / "proj"
     project.mkdir()
-    services.mcp.add("proj-srv", ["e"], scope="project")
+    services.mcp.add("proj-srv", ["e"], scope="project", project_root=project)
     _install_fake_transport(services.mcp)
     with pytest.raises(McpError) as excinfo:
         services.mcp.connect("proj-srv", project)

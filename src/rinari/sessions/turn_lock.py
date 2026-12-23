@@ -9,6 +9,9 @@ from typing import BinaryIO
 
 from rinari.shared.errors import ConflictError
 
+#: No process reaches a turn that runs in another one.
+CANCEL_WHERE_IT_RUNS = "cancel it where it runs: Ctrl+C in its terminal, Stop in the app."
+
 
 class SessionTurnLock:
     def __init__(self, path: Path, session_id: str) -> None:
@@ -29,7 +32,7 @@ class SessionTurnLock:
             handle.close()
             raise ConflictError(
                 f"Session {self.session_id} already has an active turn.",
-                hint="Wait for it to finish or use `rinari stop` before starting another turn.",
+                hint=f"Wait for it to finish, or {CANCEL_WHERE_IT_RUNS}",
             ) from exc
         self._handle = handle
         return self
@@ -50,6 +53,21 @@ LOCK_SUFFIX = ".turn.lock"
 
 def lock_path(sessions_dir: Path, session_id: str) -> Path:
     return sessions_dir / f"{session_id}{LOCK_SUFFIX}"
+
+
+def is_held(path: Path, session_id: str) -> bool:
+    """Whether a process holds it right now: a turn runs in that session.
+
+    A missing file means nobody ever ran a turn there from this home: probing
+    must not create one (stale lock files are their own problem).
+    """
+    if not path.exists():
+        return False
+    try:
+        with SessionTurnLock(path, session_id):
+            return False
+    except (ConflictError, OSError):
+        return True  # Unknown: leave the turn alone rather than guess.
 
 
 def discard_lock(path: Path, session_id: str) -> bool:
@@ -118,4 +136,11 @@ else:
         fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
-__all__ = ["SessionTurnLock", "discard_lock", "lock_path", "sweep_orphan_locks"]
+__all__ = [
+    "CANCEL_WHERE_IT_RUNS",
+    "SessionTurnLock",
+    "discard_lock",
+    "is_held",
+    "lock_path",
+    "sweep_orphan_locks",
+]

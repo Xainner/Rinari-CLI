@@ -7,6 +7,8 @@ model is called: the model tells it in its own words. A past day is kept once
 it is read, or when Presencia starts her first turn of a new day, so the entry
 outlives the chats it names. Today is always read live. What the owner had
 forgotten is not told: neither live nor in the days kept before (`drop_forgotten`).
+Nor is what Rinari Agency's agents did: any conversation may read the diary, and
+theirs are read only by them (`MemoryService.conversations_for`).
 """
 
 from __future__ import annotations
@@ -106,7 +108,10 @@ def build(ctx: Any, day: date) -> dict[str, Any]:
         "LEFT JOIN projects p ON p.id = s.project_id "
         "WHERE e.type IN ('turn.started', 'turn.completed', 'turn.failed', 'turn.cancelled', "
         "'turn.stopped') "
-        "AND e.created_at >= ? AND e.created_at < ? AND s.parent_session_id IS NULL "
+        "AND e.created_at >= ? AND e.created_at < ? AND s.agent_id IS NULL "
+        # A child's work is told by the chat it reports to; a branch is a chat of
+        # the owner's like any other.
+        "AND (s.parent_session_id IS NULL OR s.lineage_kind = 'fork') "
         "ORDER BY e.created_at, e.seq",
         [start, end],
     )
@@ -183,13 +188,21 @@ def entry(ctx: Any, day: date) -> dict[str, Any]:
     row = ctx.db.query_one("SELECT entry_json FROM presence_diary WHERE day = ?", [day.isoformat()])
     if row is not None:
         try:
-            return {**json.loads(row["entry_json"]), "kept": True}
+            return {**_without_agents(ctx, json.loads(row["entry_json"])), "kept": True}
         except ValueError:
             pass
     value = build(ctx, day)
     if value["chats"] or value["alone"]:
         _keep(ctx, day, value)
     return {**value, "kept": True}
+
+
+def _without_agents(ctx: Any, value: dict[str, Any]) -> dict[str, Any]:
+    """A kept day without the agents' chats, which the first ones kept told too."""
+    theirs = {
+        row["id"] for row in ctx.db.query("SELECT id FROM sessions WHERE agent_id IS NOT NULL", [])
+    }
+    return {**value, "chats": [c for c in value["chats"] if c["session_id"] not in theirs]}
 
 
 def _keep(ctx: Any, day: date, value: dict[str, Any]) -> None:
