@@ -176,9 +176,16 @@ def test_a_change_says_it_reaches_the_turn_that_is_running(server, tmp_path, mon
         reply = ask(server, "session.permission.set", ref=sid, permission_profile="read-only")
         said.append(reply["permissions"]["applies"])
 
+    def at_its_end(sent: dict) -> None:
+        # Whoever reads the end event may ask before the turn lets go.
+        if sent["event"] == "turn.completed":
+            now = ask(server, "session.permission.get", ref=sid)["permissions"]
+            said.append(now["applies"])
+
+    server.turns.add_observer(at_its_end)
     script = Scripted(write(out / "a"), write(out / "b"), before={2: restrict})
     play(server, monkeypatch, sid, script, "allow_session")
-    assert said == ["next_tool"]
+    assert said == ["next_tool", "now"]
     assert [path.name for path in out.iterdir()] == ["a"]
     after = ask(server, "session.permission.get", ref=sid)["permissions"]
     assert (after["effective"], after["applies"]) == ("read-only", "now")

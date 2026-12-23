@@ -3703,10 +3703,13 @@ class TurnManager:
         chosen = normalize_profile(record.permission_profile)
         effective = profile_for_session(record)
         with self._lock:
+            # One that sent its end event judges nothing more, though it lets go
+            # of the conversation a moment later.
             running = [
                 turn
                 for turn in self._turns.values()
-                if turn.session_id == record.id and not turn.done.is_set()
+                if turn.session_id == record.id
+                and not (turn.terminal_emitted or turn.done.is_set())
             ]
         applies = "next_tool" if running else "now"
         if any(turn.read_only for turn in running):
