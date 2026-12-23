@@ -3787,10 +3787,9 @@ class TurnManager:
                         errors.INVALID_PARAMS,
                         f"Decision {decision!r} is not available for this approval.",
                     )
-                if not pending.decided.is_set():
-                    # A stop that the waiting turn has not noticed yet.
-                    if getattr(pending.token, "cancelled", False):
-                        pending.lapsed = "turn_cancelled"
+                # A stop that the waiting turn has not noticed yet.
+                if not pending.decided.is_set() and getattr(pending.token, "cancelled", False):
+                    pending.lapsed = "turn_cancelled"
                 if not pending.decided.is_set() and pending.lapsed is None:
                     pending.decision = decision
                     pending.decided.set()

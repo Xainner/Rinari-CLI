@@ -363,7 +363,7 @@ def test_a_reused_read_only_chief_keeps_its_card_and_works_in_its_post(server) -
 
 
 def test_a_chief_stored_with_the_former_name_of_read_only_works_in_its_post_too(server) -> None:
-    reader, other, raw = _reader_elsewhere(server)
+    reader, _other, raw = _reader_elsewhere(server)
     server._services.ctx.db.execute(
         "UPDATE agency_agents SET permission_profile = 'safe' WHERE id = ?", (reader["id"],)
     )

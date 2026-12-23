@@ -309,7 +309,11 @@ MAIL = {"target_id": "t2", "title": "Mail", "url": "https://mail.example.com/"}
     [
         (_browser(SHOP), {}, ["https://shop.example.com"]),
         (_browser(SHOP, MAIL), {"target_id": "t2"}, ["https://mail.example.com"]),
-        (_browser({**SHOP, "active": False}, {**MAIL, "active": True}), {}, ["https://mail.example.com"]),
+        (
+            _browser({**SHOP, "active": False}, {**MAIL, "active": True}),
+            {},
+            ["https://mail.example.com"],
+        ),
         # Which one it acts on is not certain, or nobody can say: not guessed.
         (_browser(SHOP, MAIL), {}, []),
         (_browser(SHOP), {"target_id": "gone"}, []),
