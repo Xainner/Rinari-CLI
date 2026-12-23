@@ -52,6 +52,17 @@ def observe_checkout(root: Path) -> Checkout | None:
     return Checkout(worktree=worktree, branch=None if branch == "HEAD" else branch, head=head)
 
 
+def _moved_from(last: dict[str, Any], checkout: Checkout) -> Checkout | None:
+    """Where the last work was, when the checkout is not there any more."""
+    previous = Checkout(last["worktree"], last["branch"], last["head"] or "")
+    same = (
+        previous.branch == checkout.branch
+        if previous.branch or checkout.branch
+        else previous.head == checkout.head
+    )
+    return None if same else previous
+
+
 class BranchTracker:
     def __init__(self, db: Database, clock: Clock) -> None:
         self._db = db
@@ -94,6 +105,18 @@ class BranchTracker:
         )
         return checkout
 
+    def since_work(self, root: Path, session_id: str) -> dict[str, Any] | None:
+        """The same change for the conversation that worked there last, without counting it as
+        reported. When another one did, nothing says on which branch this one was."""
+        checkout = observe_checkout(root)
+        last = self.last(checkout.worktree) if checkout is not None else None
+        if last is None or last["session_id"] != session_id:
+            return None
+        previous = _moved_from(last, checkout)
+        if previous is None:
+            return None
+        return {"from": previous.label, "to": checkout.label, "turn_id": last["turn_id"]}
+
     def transition(self, root: Path) -> dict[str, Any] | None:
         """The change since the last observation, reported once per target.
 
@@ -118,13 +141,8 @@ class BranchTracker:
                 ),
             )
             return None
-        previous = Checkout(last["worktree"], last["branch"], last["head"] or "")
-        same = (
-            previous.branch == checkout.branch
-            if previous.branch or checkout.branch
-            else previous.head == checkout.head
-        )
-        if same or last["notified"] == checkout.label:
+        previous = _moved_from(last, checkout)
+        if previous is None or last["notified"] == checkout.label:
             return None
         self._db.execute(
             "UPDATE worktree_branches SET notified = ? WHERE worktree = ?",

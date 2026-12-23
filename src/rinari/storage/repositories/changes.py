@@ -87,6 +87,17 @@ class TurnChangeRepository:
         )
         return [self._hydrate(dict(row)) for row in rows]
 
+    def left_by(self, session_id: str, limit: int) -> list[dict[str, Any]]:
+        """The files that the turns of a session changed as each left them, the last ones
+        first, without the changes themselves."""
+        rows = self._db.query(
+            "SELECT f.path, f.absolute_path, f.after_exists, f.after_hash, f.after_size, "
+            "c.turn_id FROM turn_changesets c JOIN turn_changed_files f ON f.changeset_id = c.id "
+            "WHERE c.session_id = ? ORDER BY c.completed_at DESC, c.rowid DESC, f.path LIMIT ?",
+            (session_id, limit),
+        )
+        return [dict(row) for row in rows]
+
     def get(self, changeset_id: str) -> dict[str, Any] | None:
         row = self._db.query_one("SELECT * FROM turn_changesets WHERE id = ?", (changeset_id,))
         return self._hydrate(dict(row)) if row is not None else None

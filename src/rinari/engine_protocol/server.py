@@ -558,6 +558,7 @@ class EngineServer:
         self._dispatcher.register("session.checklist.clear", self._session_checklist_clear)
         self._dispatcher.register("session.checklist.complete", self._session_checklist_complete)
         self._dispatcher.register("session.goal.get", self._session_goal_get)
+        self._dispatcher.register("session.resume_view.get", self._session_resume_view_get)
         self._dispatcher.register("session.goal.set", self._session_goal_set)
         self._dispatcher.register("session.goal.pause", self._session_goal_pause)
         self._dispatcher.register("session.goal.resume", self._session_goal_resume)
@@ -2640,6 +2641,15 @@ class EngineServer:
         if turn is not None:
             reply["turn"] = {"turn_id": turn.get("turn_id")}
         return reply
+
+    def _session_resume_view_get(self, params: dict[str, Any]) -> dict[str, Any]:
+        """What the next turn would be told that it goes on with; None when nothing was left."""
+        from rinari.context.resume_view import resume_view
+
+        record = self._services.sessions.show(self._need_str(params, "session_id"))
+        if self._turns.has_active_turn(record.id):
+            return {"view": None}  # Also while it is being prepared, before it takes its lock.
+        return {"view": resume_view(self._services, record)}
 
     def _session_goal_get(self, params: dict[str, Any]) -> dict[str, Any]:
         session_id = self._services.sessions.show(self._need_str(params, "session_id")).id

@@ -3438,6 +3438,8 @@ def run_turn(
             raise ConflictError(
                 "Session workspace changed in another client. Resume the session before continuing."
             )
+        # Before the branch of this turn takes the place of the one the work was left on.
+        left = _resume_note(session, turn_id)
         _record_branch(session, turn_id, "turn.start")
         try:
             return _run_turn_unlocked(
@@ -3447,11 +3449,29 @@ def run_turn(
                 on_tool=on_tool,
                 turn_id=turn_id,
                 memory_origin=memory_origin,
+                left=left,
             )
         finally:
             # Also after a failure or a cancel: a checkout the turn made
             # is where the next work starts, whatever the outcome.
             _record_branch(session, turn_id, "turn.end")
+
+
+def _resume_note(session: AgentSession, turn_id: str) -> ChatMessage | None:
+    """What a turn goes on with, when the work before it was left in the middle.
+
+    Once: the turn that takes it is the last one for the next. A scheduled task's turn does
+    its own work and leaves it for the one that goes on with the owner's.
+    """
+    if (session.context.pending_origin or {}).get("kind") == "schedule":
+        return None
+    from rinari.context.resume_view import render, resume_view
+
+    try:
+        view = resume_view(session.services, session.record, running=turn_id)
+        return ChatMessage.harness(render(view), "resume") if view is not None else None
+    except Exception:  # context is best effort, never a failed turn
+        return None
 
 
 def _record_branch(session: AgentSession, turn_id: str, source: str) -> None:
@@ -3508,6 +3528,7 @@ def _run_turn_unlocked(
     on_tool=None,
     turn_id: str | None = None,
     memory_origin: str = "interactive",
+    left: ChatMessage | None = None,
 ) -> TurnResult:
     services = session.services
     # The panel or another Engine client can forget a source while this
@@ -3550,7 +3571,7 @@ def _run_turn_unlocked(
         *_host_tools(services, session.context.tool_ctx),
     )
     session.next_turn_tools = ()
-    notes = [_clock_note(services)]
+    notes = [_clock_note(services), *([left] if left is not None else [])]
     with contextlib.suppress(Exception):
         sender = _schedule_note(session)
         if sender is not None:

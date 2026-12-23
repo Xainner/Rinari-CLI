@@ -406,6 +406,7 @@
         "session.checklist.clear",
         "session.checklist.complete",
         "session.goal.get",
+        "session.resume_view.get",
         "session.goal.set",
         "session.goal.pause",
         "session.goal.resume",

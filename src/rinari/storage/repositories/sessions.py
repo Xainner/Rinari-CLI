@@ -492,7 +492,8 @@ class SessionEventRepository:
         marks = ", ".join("?" for _ in types)
         return self._db.query(
             "SELECT type, payload_json FROM session_events "
-            f"WHERE session_id = ? AND turn_id = ? AND type IN ({marks}) ORDER BY seq",
+            # `+`: the turn's events are looked for by their turn, not in the order of all.
+            f"WHERE session_id = ? AND turn_id = ? AND type IN ({marks}) ORDER BY +seq",
             (session_id, turn_id, *types),
         )
 
@@ -564,14 +565,32 @@ class SessionEventRepository:
         )
         return int(getattr(cursor, "rowcount", 0) or 0)
 
-    def latest(self, session_id: str, types: Sequence[str]) -> SessionEventRecord | None:
-        """The most recent event of these types, if any; a subagent's do not count."""
+    def latest(
+        self, session_id: str, types: Sequence[str], besides: str | None = None
+    ) -> SessionEventRecord | None:
+        """The most recent event of these types, if any; a subagent's do not count, nor
+        those of the turn `besides`."""
         marks = ", ".join("?" for _ in types)
+        other = "AND turn_id IS NOT ? " if besides else ""
         row = self._db.query_one(
             f"SELECT * FROM session_events WHERE session_id = ? AND type IN ({marks}) "
-            "AND json_extract(payload_json, '$.agent_session') IS NULL "
+            f"AND json_extract(payload_json, '$.agent_session') IS NULL {other}"
             "ORDER BY seq DESC LIMIT 1",
-            [session_id, *types],
+            [session_id, *types, *([besides] if besides else [])],
+        )
+        return _event_to_record(row) if row else None
+
+    def started_since(
+        self, session_id: str, since: str, besides: str | None
+    ) -> SessionEventRecord | None:
+        """The last turn that started in a session from then on, if any, but for that one."""
+        row = self._db.query_one(
+            # `+`: by when it was. A long session has many events, and most start no turn.
+            "SELECT * FROM session_events WHERE type = 'turn.started' AND created_at >= ? "
+            "AND +session_id = ? AND turn_id IS NOT ? "
+            "AND json_extract(payload_json, '$.agent_session') IS NULL "
+            "ORDER BY created_at DESC, seq DESC LIMIT 1",
+            (since, session_id, besides),
         )
         return _event_to_record(row) if row else None
 
@@ -765,6 +784,41 @@ class SessionMessageRepository:
             (session_id,),
         )
         return [row["turn_id"] for row in rows]
+
+    def last_worked(self, session_id: str, besides: str | None) -> str | None:
+        """The last turn, but for that one, that no scheduled task started."""
+        row = self._db.query_one(
+            "SELECT turn_id FROM session_messages WHERE session_id = ? AND turn_id IS NOT ? "
+            "AND role = 'user' AND COALESCE(json_extract(origin_json, '$.kind'), 'user') "
+            "NOT IN ('schedule', 'harness') ORDER BY seq DESC LIMIT 1",
+            (session_id, besides),
+        )
+        return row["turn_id"] if row is not None else None
+
+    def shape(self, session_id: str, turn_id: str) -> list[Any]:
+        """The messages of a turn without what they say: role, how many calls, who (`kind`,
+        empty for the model and its tools) and when."""
+        return self._db.query(
+            "SELECT role, created_at, COALESCE(json_array_length(tool_calls_json), 0) AS calls, "
+            "COALESCE(json_extract(origin_json, '$.kind'), '') AS kind FROM session_messages "
+            "WHERE session_id = ? AND turn_id = ? ORDER BY seq",
+            (session_id, turn_id),
+        )
+
+    def by_owner(
+        self, session_id: str, besides: str | None, limit: int
+    ) -> list[SessionMessageRecord]:
+        """The last messages that the owner wrote, or ordered with a plan's buttons, oldest
+        first; not those of that turn. What others send as the user says its `source`."""
+        rows = self._db.query(
+            "SELECT * FROM session_messages WHERE session_id = ? AND turn_id IS NOT ? "
+            "AND role = 'user' AND COALESCE(json_extract(origin_json, '$.kind'), 'user') = 'user' "
+            "AND (json_extract(origin_json, '$.source') IS NULL "
+            "OR json_extract(origin_json, '$.plan_turn_id') IS NOT NULL) "
+            "ORDER BY seq DESC LIMIT ?",
+            (session_id, besides, limit),
+        )
+        return [_message_to_record(r) for r in reversed(rows)]
 
     def without_turn(self, session_id: str) -> bool:
         """Whether some message of it does not say its turn."""

@@ -636,6 +636,9 @@ CAPABILITIES: dict[str, bool] = {
     # and when it was not the `reason` (answered, timeout, turn_cancelled,
     # permission_changed, engine_restarted), also for one of an Engine that ended.
     "approval_late_v1": True,
+    # session.resume_view.get: what a conversation goes on with after an interruption or a
+    # long pause with work left, as codes and data; null when nothing was left.
+    "session_resume_view_v1": True,
 }
 
 

@@ -5520,6 +5520,32 @@ card per turn (`checklist:{turn_id}`). The engine keeps it true:
 `session.checklist.clear {session_id}` dismisses it; `TURN_RUNNING` while a
 turn works on it. The CLI prints the list instead.
 
+## What a conversation goes on with (`session_resume_view_v1`)
+
+When a turn goes on with work that was left in the middle, the model gets one note after the
+message that started it (harness source `resume`, 3 000 characters at most): what the owner
+asked, what was done and has its result, the calls whose end is not known, what changed
+since, the next step and what to check before repeating anything. It is built from what is
+stored and from the disk, without a model call, and only when:
+
+- the last turn was cut: its process went down, or nothing stored says that it ended (`cut`);
+- it ended with a call whose result is not known (`unknown_results`);
+- or it is 4 hours old and left work: an open checklist, a pursued goal, or a turn that
+  failed or was stopped by a limit (`long_pause`).
+
+A scheduled task's run neither gets it nor counts as the turn that was left. Any other turn
+sends what it sent before.
+
+`session.resume_view.get {session_id}` → `{view|null}` reads the same, and writes nothing;
+null when nothing was left or a turn runs now. `view`: `turn_id`, `ended` (`cut`, `failed`,
+`cancelled`, `stopped`, `completed`), `reasons`, `last_at`, `requests` (the owner's, the last
+one counts: `{turn_id, message_id|null, at, text, whole}`), `done` (`{turn_id, files, more}`
+or `{turn_id, tool_call_id, tool, target}`), `unknown` (calls), `changes` (`code`:
+`file_changed`, `file_gone`, `file_back`, `file_unknown`, `branch_changed`, `folder_gone`,
+`moved_here`), `checks` (`applies`: whether it is of the files as they are; null, not known),
+`next` (`source`: `checklist` or `goal`; null when none is stored) and `check_first` (`code`,
+`id`). Clients write their own texts.
+
 ## The turn's answer (`turn.finish`, 0.4.6)
 
 After work with tools the model hands its final answer in with the core tool
