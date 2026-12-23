@@ -254,7 +254,7 @@ def test_a_file_that_is_not_compared_says_no_numbers(changes_runtime, monkeypatc
     lines = [f'  "key_{n % 300}": true,' for n in range(30_000)]
     data.write_text("\n".join(lines), encoding="utf-8")
     monkeypatch.setattr("rinari.changes.tracker.MAX_SNAPSHOT_BYTES", 2 * data.stat().st_size)
-    large.write_text("x\n" * data.stat().st_size, encoding="utf-8")
+    large.write_bytes(b"x\n" * (data.stat().st_size + 1))
     small.write_text("one\n", encoding="utf-8")
     tracker = services.changes.begin(services, record, "turn_data")
     seen = tracker.before_tool("shell.exec", {"command": "touch data.json"}, context)
