@@ -21,12 +21,10 @@ PROFILES = {p.value: p for p in PermissionProfile}
 
 
 def _sandbox_for_path(s, project: str | None) -> FilesystemSandbox:
-    from rinari.application.session_service import detect_project
-
     if project:
         root = Path(project).resolve()
     else:
-        detection = detect_project(Path.cwd(), Path.home())
+        detection = s.sessions.project_detection(Path.cwd())
         root = detection.project_root or Path.cwd().resolve()
     home = Path.home().resolve()
     write_roots: tuple[Path, ...] = () if root == home else (root,)

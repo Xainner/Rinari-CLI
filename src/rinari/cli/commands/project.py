@@ -15,18 +15,12 @@ from ..output import emit_json, success_envelope
 app = typer.Typer(help="Inspect project state and instructions.", no_args_is_help=True)
 
 
-def _detect(cwd: Path, home: Path):
-    from rinari.application.session_service import detect_project
-
-    return detect_project(cwd, home)
-
-
 @app.command("current")
 @with_error_handling("project.current")
 def current(ctx: typer.Context) -> None:
     """Show the detected project root for the current directory."""
-    with services(ctx) as _:
-        det = _detect(Path.cwd(), Path.home())
+    with services(ctx) as s:
+        det = s.sessions.project_detection(Path.cwd())
         data = {
             "root": str(det.project_root) if det.project_root else None,
             "marker": det.marker,
@@ -46,8 +40,8 @@ def current(ctx: typer.Context) -> None:
 @with_error_handling("project.root")
 def root_cmd(ctx: typer.Context) -> None:
     """Print only the detected project root."""
-    with services(ctx) as _:
-        det = _detect(Path.cwd(), Path.home())
+    with services(ctx) as s:
+        det = s.sessions.project_detection(Path.cwd())
         if is_json(ctx):
             emit_json(
                 success_envelope(
@@ -66,7 +60,7 @@ def info(ctx: typer.Context) -> None:
     cwd = Path.cwd()
     home = Path.home()
     with services(ctx) as s:
-        det = _detect(cwd, home)
+        det = s.sessions.project_detection(cwd)
         root = det.project_root
         git = git_state(root) if root else None
         trust = s.trust.status(root) if root else None
@@ -148,7 +142,7 @@ def permission(
     from rinari.shared.errors import InvalidUsageError
 
     with services(ctx) as s:
-        det = _detect(Path(path).resolve(), Path.home())
+        det = s.sessions.project_detection(Path(path))
         if det.project_root is None:
             raise InvalidUsageError("No project here: pass --path to one of its folders.")
         record = s.projects.upsert(det.project_root)
@@ -208,7 +202,7 @@ def instructions(
     cwd = Path.cwd()
     home = Path.home()
     with services(ctx) as s:
-        det = _detect(cwd, home)
+        det = s.sessions.project_detection(cwd)
         trusted = True
         if det.project_root:
             trusted = s.trust.is_trusted(det.project_root)
@@ -249,7 +243,7 @@ def doctor(ctx: typer.Context) -> None:
     cwd = Path.cwd()
     home = Path.home()
     with services(ctx) as s:
-        det = _detect(cwd, home)
+        det = s.sessions.project_detection(cwd)
         root = det.project_root
         checks = {}
         checks["detected"] = root is not None

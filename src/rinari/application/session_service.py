@@ -259,6 +259,16 @@ class SessionService:
     def detect(self, cwd: Path) -> ProjectDetection:
         return detect_project(Path(cwd), self._home())
 
+    def project_detection(self, cwd: Path) -> ProjectDetection:
+        """`detect` as a session started in `cwd` takes it: a registered project
+        is one also when its folder has no marker."""
+        cwd = Path(cwd).expanduser().resolve()
+        detection = self.detect(cwd)
+        root = self._project_root_for(cwd, detection)
+        if root == detection.project_root:
+            return detection
+        return ProjectDetection(root, "registered", detection.secondary_markers)
+
     # -- start / resume ----------------------------------------------------
 
     def start(

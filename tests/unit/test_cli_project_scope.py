@@ -121,3 +121,25 @@ def test_adding_an_archived_project_brings_it_back(work, services) -> None:
     services().projects.archive(project)
     assert _terminal("project", "add", ".").exit_code == 0
     assert _projects() == [(project, False)]
+
+
+@pytest.mark.parametrize("inside", [".", "sub"])
+def test_a_registered_project_without_git_is_seen_as_one(work, monkeypatch, inside) -> None:
+    monkeypatch.chdir(work / inside)
+    root = str(work.resolve())
+
+    def told(*command) -> dict:
+        result = _terminal(*command, as_json=True)
+        return json.loads(result.stdout)["data"]
+
+    status = told("status")
+    assert (status["kind"], status["project_root"]) == ("PROJECT", root)
+    assert told("project", "current")["root"] == root
+    assert told("project", "root")["root"] == root
+    info = told("project", "info")
+    assert (info["root"], info["trust"]["state"]) == (root, "trusted")
+    assert told("project", "doctor")["checks"]["detected"] is True
+    assert told("project", "permission")["id"] == _projects()[0][0]
+    for command in (("permissions", "show"), ("sandbox", "status")):
+        said = _terminal(*command)
+        assert said.exit_code == 0 and root in said.output, said.output

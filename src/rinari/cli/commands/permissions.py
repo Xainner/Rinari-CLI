@@ -40,15 +40,15 @@ _CAPABILITIES = (
 
 
 def _scope_for(s, project: str | None) -> SessionScope:
-    from rinari.application.session_service import detect_project
     from rinari.projects.git import git_state
 
     if project:
         root: Path | None = Path(project).resolve()
+        known = s.projects.folders.owner_of(root) is not None or git_state(root).available
     else:
-        detection = detect_project(Path.cwd(), Path.home())
-        root = detection.project_root
-    kind = "PROJECT" if (root is not None and git_state(root).available) else "CHAT"
+        root = s.sessions.project_detection(Path.cwd()).project_root
+        known = root is not None
+    kind = "PROJECT" if known else "CHAT"
     # Match the runtime's scope derivation (tools.runtime.scope_from_context):
     # PROJECT scopes to the project root; CHAT scopes to the working directory.
     effective_root = root if kind == "PROJECT" else Path.cwd()

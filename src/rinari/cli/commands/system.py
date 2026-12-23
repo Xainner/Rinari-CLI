@@ -67,7 +67,7 @@ def status_cmd(ctx: typer.Context, compact: bool = typer.Option(False, "--compac
     """Fast operational overview of the current context."""
     with services(ctx) as s:
         cwd = Path.cwd()
-        detection = s.sessions.detect(cwd)
+        detection = s.sessions.project_detection(cwd)
         selection = s.providers.current()
         data: dict = {
             "version": __version__,
