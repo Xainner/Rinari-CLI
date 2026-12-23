@@ -578,6 +578,11 @@ class _SubagentRunner:
         cancellation = _LinkedToken(spec.token, self._config.parent_token)
 
         class InheritedApprovals:
+            def still_allows(self, request, grant):
+                return parent.approvals.still_allows(
+                    replace(request, session_id=spec.session_id), grant
+                )
+
             def check(self, request):
                 return parent.approvals.check(
                     replace(

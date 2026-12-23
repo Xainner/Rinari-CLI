@@ -10,21 +10,24 @@ from __future__ import annotations
 import logging
 import re
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass
 from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from rinari.application.branch_files import EVENT_SESSION_FORKED, BranchFiles
 from rinari.application.context import AppContext
 from rinari.application.project_service import ProjectService, default_permission
 from rinari.application.provider_service import ProviderService
 from rinari.application.reconcile import Finding, ResumeReconciler, trust_warning
-from rinari.context.compact_state import remap_compact_state
-from rinari.policy.engine import PermissionProfile, normalize_profile
-from rinari.presence import is_presence
+from rinari.policy.engine import PermissionProfile, named_profile, normalize_profile
+from rinari.policy.session_grants import hand_on_copies
+from rinari.presence import LINEAGE_PRESENCE, is_presence
 from rinari.projects.detector import ProjectDetection, detect_project
+from rinari.runtime.durable_history import whole_conversation
+from rinari.runtime.turn_ends import to_tell
 from rinari.sessions.turn_lock import (
     CANCEL_WHERE_IT_RUNS,
     SessionTurnLock,
@@ -56,7 +59,6 @@ logger = logging.getLogger(__name__)
 
 EVENT_SESSION_STARTED = "SessionStarted"
 EVENT_SESSION_PROMOTED = "SessionPromotedToProject"
-EVENT_SESSION_FORKED = "SessionForked"
 EVENT_SESSION_CLOSED = "SessionClosed"
 EVENT_SESSION_RENAMED = "SessionRenamed"
 EVENT_SESSION_TITLE_FAILED = "SessionTitleFailed"
@@ -160,6 +162,18 @@ def _inside_folder(path: str | None, root: Path) -> bool:
     except (OSError, RuntimeError, ValueError):
         return False
     return resolved == root or root in resolved.parents
+
+
+def chosen_profile(name: str) -> str:
+    """The profile someone asks for by name. An unknown one is refused: taken as
+    another, a conversation would have permissions nobody chose. (What is already
+    stored goes through `normalize_profile`, which refuses nothing.)"""
+    profile = named_profile(name)
+    if profile is None:
+        raise InvalidUsageError(
+            f"Unknown permission profile: {name!r}. Valid profiles: {', '.join(PermissionProfile)}."
+        )
+    return profile.value
 
 
 def profile_for_session(record: SessionRecord) -> PermissionProfile:
@@ -306,22 +320,20 @@ class SessionService:
             match = next(
                 (
                     s
-                    for s in self._ctx.session_repo.list(kind=SESSION_KIND_PROJECT, limit=100)
-                    if s.project_root_snapshot == root_str
-                    and s.state == SESSION_STATE_ACTIVE
+                    for s in self._newest(kind=SESSION_KIND_PROJECT, project_root=root_str)
                     # Who opens this folder does not mean a copy a child works in.
-                    and own_copy(root_str, s.current_cwd) is None
+                    if own_copy(root_str, s.current_cwd) is None
                 ),
                 None,
             )
         else:
+            # An agent's chat and Presencia's are not one of the owner's.
             match = next(
-                (
-                    s
-                    for s in self._ctx.session_repo.list(
-                        kind=SESSION_KIND_CHAT, limit=100, rinari_profile_id=active_profile
-                    )
-                    if s.state == SESSION_STATE_ACTIVE
+                self._newest(
+                    kind=SESSION_KIND_CHAT,
+                    rinari_profile_id=active_profile,
+                    exclude_agents=True,
+                    exclude_lineage=LINEAGE_PRESENCE,
                 ),
                 None,
             )
@@ -505,13 +517,14 @@ class SessionService:
         """Create an independent session continuing from `ref`.
 
         Fork state: kind, project identity, cwd, provider/model/profile,
-        mode, compact state, stored branch, and the full conversation are
-        copied. With `until_turn_id` the conversation is copied up to the end
-        of that turn: the owner forks from an answer, and the copy goes on
-        from there. Preserve provenance: the new row keeps `forked_from` and a
+        mode, compact state, stored branch, pins, documents and the full
+        conversation, with the files it names, are copied. With
+        `until_turn_id` the conversation is copied up to the end of that turn:
+        the owner forks from an answer, and the copy goes on from there.
+        Preserve provenance: the new row keeps `forked_from` and a
         `SessionForked` event. Independent continuation: the copy has its
-        own id, message seq space, and active state; the source session is
-        not modified in any way.
+        own id, message seq space, turn ids, and active state; the source
+        session is not modified in any way.
         """
         source = self._resolve(ref)
         if getattr(source, "agent_id", None) and not child:
@@ -523,12 +536,92 @@ class SessionService:
                 "Rinari Agency conversations cannot be forked: an agent works in "
                 "its direct chat and its posts."
             )
-        # A fork copies message content into a new session with new message
-        # identifiers.  Copying a privacy-retired source would otherwise
-        # bypass its source tombstones and let the new session extract it
-        # again.  Until source-to-fork mappings are persisted, fail closed for
-        # this case and for any privacy-retired ancestor.
-        ancestor = source
+        self._refuse_forgotten(source)
+        now = self._now()
+        originals, compact_state = whole_conversation(self._ctx, source)
+        # Before the cut: only the last turn of the source may be running.
+        ends = to_tell(self._ctx, source, originals)
+        until = None
+        if until_turn_id is not None:
+            last = max(
+                (i for i, message in enumerate(originals) if message.turn_id == until_turn_id),
+                default=None,
+            )
+            if last is None:
+                raise NotFoundError(f"Turn not found in this conversation: {until_turn_id}")
+            if last + 1 < len(originals):
+                until = self._began(originals[last + 1])
+            originals = originals[: last + 1]
+            kept = {message.id for message in originals}
+            covered = (compact_state or {}).get("covered_message_ids")
+            if isinstance(covered, list) and any(str(item) not in kept for item in covered):
+                # The summary tells of what came after the cut: the copy goes
+                # without it, on the messages themselves.
+                compact_state = None
+        # New ids for the copies, and the summary covers the copies: with the old
+        # ids it covered nothing, and the fork sent the summary and the whole
+        # history it summarizes. A turn has the same one in all its rows, so the
+        # branch can be branched again from any of its answers.
+        new_ids = {message.id: self._ctx.ids.new("msg") for message in originals}
+        for turn in dict.fromkeys(message.turn_id for message in originals if message.turn_id):
+            new_ids[turn] = self._ctx.ids.new("turn")
+        record_id = self._ctx.ids.new("ses")
+        with BranchFiles(self._ctx, source, record_id, new_ids, until) as files:
+            # Provenance survives the fork: a peer delivery stays marked as
+            # untrusted data in the copy.
+            messages = [files.message(message) for message in originals]
+            record = SessionRecord(
+                id=record_id,
+                kind=source.kind,
+                title=title or f"{source.title or source.id} (fork)",
+                project_id=source.project_id,
+                project_root_snapshot=source.project_root_snapshot,
+                created_cwd=source.current_cwd,
+                current_cwd=source.current_cwd,
+                provider_id=source.provider_id,
+                model_id=source.model_id,
+                profile_id=source.profile_id,
+                mode=source.mode,
+                state=SESSION_STATE_ACTIVE,
+                compact_state=files.summary(compact_state),
+                created_at=now,
+                updated_at=now,
+                last_active_at=now,
+                git_branch=source.git_branch,
+                forked_from=source.id,
+                parent_session_id=source.id,
+                lineage_kind="fork",
+                brief={"title": source.title or source.id},
+                active_skills=source.active_skills,
+                permission_profile=source.permission_profile,
+                soul_id=source.soul_id,
+                rinari_profile_id=source.rinari_profile_id,
+            )
+            with self._ctx.db.transaction():
+                # Another window may have done it while the files were linked.
+                self._refuse_forgotten(source)
+                self._ctx.session_repo.insert(record)
+                if messages:
+                    self._ctx.message_repo.append_many(record.id, messages)
+                files.save()
+                came = {"from": source.id, "until": until, **files.opens(originals)}
+                came["ends"] = {new_ids[turn]: how for turn, how in ends.items() if turn in new_ids}
+                came = {key: value for key, value in came.items() if value}
+                self._append_event(record.id, EVENT_SESSION_FORKED, came)
+                inherit_agency(self._ctx, source, record)
+                # The copy goes on in the same folder: what the source's turns
+                # edited there is not the owner's work from before it.
+                self._ctx.worktree_repo.copy(source.id, record.id)
+        self._announce_created(record)
+        return StartedSession(session=record, created=True)
+
+    def _refuse_forgotten(self, source: SessionRecord) -> None:
+        """A fork copies message content into a new session with new message
+        identifiers.  Copying a privacy-retired source would otherwise bypass its
+        source tombstones and let the new session extract it again.  Until
+        source-to-fork mappings are persisted, fail closed for this case and for
+        any privacy-retired ancestor."""
+        ancestor: SessionRecord | None = source
         while ancestor is not None:
             control = self._ctx.memory_repo.control(ancestor.id)
             if (control is not None and control.get("mode") != "auto") or (
@@ -539,83 +632,14 @@ class SessionService:
                 )
             parent_id = ancestor.forked_from
             ancestor = self._ctx.session_repo.get(parent_id) if parent_id else None
-        now = self._now()
-        originals = self._ctx.message_repo.list(source.id)
-        compact_state = source.compact_state
-        if until_turn_id is not None:
-            last = max(
-                (i for i, message in enumerate(originals) if message.turn_id == until_turn_id),
-                default=None,
-            )
-            if last is None:
-                raise NotFoundError(f"Turn not found in this conversation: {until_turn_id}")
-            originals = originals[: last + 1]
-            kept = {message.id for message in originals}
-            covered = (compact_state or {}).get("covered_message_ids")
-            if isinstance(covered, list) and any(str(item) not in kept for item in covered):
-                # The summary tells of what came after the cut: the copy goes
-                # without it, on the messages themselves.
-                compact_state = None
-        # New ids for the copies, and the summary covers the copies: with the old
-        # ids it covered nothing, and the fork sent the summary and the whole
-        # history it summarizes.
-        new_ids = {message.id: self._ctx.ids.new("msg") for message in originals}
-        record = SessionRecord(
-            id=self._ctx.ids.new("ses"),
-            kind=source.kind,
-            title=title or f"{source.title or source.id} (fork)",
-            project_id=source.project_id,
-            project_root_snapshot=source.project_root_snapshot,
-            created_cwd=source.current_cwd,
-            current_cwd=source.current_cwd,
-            provider_id=source.provider_id,
-            model_id=source.model_id,
-            profile_id=source.profile_id,
-            mode=source.mode,
-            state=SESSION_STATE_ACTIVE,
-            compact_state=remap_compact_state(compact_state, new_ids),
-            created_at=now,
-            updated_at=now,
-            last_active_at=now,
-            git_branch=source.git_branch,
-            forked_from=source.id,
-            parent_session_id=source.id,
-            lineage_kind="fork",
-            brief={"title": source.title or source.id},
-            active_skills=source.active_skills,
-            permission_profile=source.permission_profile,
-            soul_id=source.soul_id,
-            rinari_profile_id=source.rinari_profile_id,
+
+    def _began(self, message: SessionMessageRecord) -> str | None:
+        """When the turn of that message did: its rows are saved as it ends."""
+        row = self._ctx.db.query_one(
+            "SELECT MIN(created_at) AS at FROM session_events WHERE session_id = ? AND turn_id = ?",
+            (message.session_id, message.turn_id),
         )
-        messages = [
-            SessionMessageRecord(
-                id=new_ids[message.id],
-                session_id=record.id,
-                seq=0,
-                role=message.role,
-                content=message.content,
-                tool_calls=message.tool_calls,
-                tool_call_id=message.tool_call_id,
-                name=message.name,
-                created_at=message.created_at,
-                # Provenance survives the fork: a peer delivery stays marked
-                # as untrusted data in the copy.
-                origin=message.origin,
-                continuation=message.continuation,
-            )
-            for message in originals
-        ]
-        with self._ctx.db.transaction():
-            self._ctx.session_repo.insert(record)
-            if messages:
-                self._ctx.message_repo.append_many(record.id, messages)
-            self._append_event(record.id, EVENT_SESSION_FORKED, {"from": source.id})
-            inherit_agency(self._ctx, source, record)
-            # The copy goes on in the same folder: what the source's turns
-            # edited there is not the owner's work from before it.
-            self._ctx.worktree_repo.copy(source.id, record.id)
-        self._announce_created(record)
-        return StartedSession(session=record, created=True)
+        return min(filter(None, (message.created_at, row and row["at"])), default=None)
 
     # -- promotion ----------------------------------------------------------
 
@@ -786,9 +810,7 @@ class SessionService:
     def find_promotable_chat_session(self, candidate_root: Path) -> SessionRecord | None:
         """Most recent active CHAT session whose cwd lives under candidate_root."""
         root = Path(candidate_root).expanduser().resolve()
-        for session in self._ctx.session_repo.list(kind=SESSION_KIND_CHAT, limit=100):
-            if session.state != SESSION_STATE_ACTIVE:
-                continue
+        for session in self._newest(kind=SESSION_KIND_CHAT):
             cwd = Path(session.created_cwd)
             if cwd == root or root in cwd.parents:
                 return session
@@ -809,6 +831,8 @@ class SessionService:
         exclude_lineage: str | None = None,
         changed_since: str | None = None,
         before: tuple[str, str] | None = None,
+        exclude_states: Sequence[str] = (),
+        query: str | None = None,
     ) -> list[SessionRecord]:
         records = self._ctx.session_repo.list(
             kind=kind,
@@ -821,6 +845,8 @@ class SessionService:
             exclude_lineage=exclude_lineage,
             changed_since=changed_since,
             before=before,
+            exclude_states=exclude_states,
+            query=query,
         )
         # Older Windows transports decoded UTF-8 titles with the ANSI locale.
         # Repair only the known generated title; never guess at user-authored text.
@@ -907,9 +933,8 @@ class SessionService:
         turn has already stored this message.
         """
         record = self._resolve(ref)
-        renames = [
-            e for e in self._ctx.event_repo.list(record.id) if e.type == EVENT_SESSION_RENAMED
-        ]
+        events = self._ctx.event_repo
+        renames = events.list(record.id, types=(EVENT_SESSION_RENAMED,))
         if not renames:
             # A CHAT promoted to PROJECT keeps its `chat in …` default: both
             # kinds' defaults are still "untouched".
@@ -925,34 +950,20 @@ class SessionService:
             if record.title not in defaults:
                 return record
             earlier = (
-                had_messages
-                if had_messages is not None
-                else bool(self._ctx.message_repo.list(record.id))
+                had_messages if had_messages is not None else self._ctx.message_repo.any(record.id)
             )
-            if earlier:
-                # Earlier messages had no topic ("Hola"): name it from this one.
-                deferred = sum(
-                    1
-                    for e in self._ctx.event_repo.list(record.id)
-                    if e.type == EVENT_SESSION_TITLE_DEFERRED
-                )
-                if not deferred:
-                    return record
+            # Earlier messages had no topic ("Hola"): name it from this one.
+            if earlier and not events.count(record.id, EVENT_SESSION_TITLE_DEFERRED):
+                return record
             source_text = message
         else:
             last = renames[-1].payload or {}
             if last.get("source") != TITLE_SOURCE_FALLBACK or record.title != last.get("title"):
                 return record
-            failures = sum(
-                1
-                for e in self._ctx.event_repo.list(record.id)
-                if e.type == EVENT_SESSION_TITLE_FAILED
-            )
+            failures = events.count(record.id, EVENT_SESSION_TITLE_FAILED)
             if failures >= TITLE_ATTEMPTS or title_factory is None:
                 return record
-            first = next(
-                (m for m in self._ctx.message_repo.list(record.id) if m.role == "user"), None
-            )
+            first = self._ctx.message_repo.first_of(record.id, "user")
             source_text = (first.display_content or first.content or "") if first else message
             # A first message without a topic ("Holi") retried forever from
             # itself (#61e): the retry also reads the latest request.
@@ -971,11 +982,7 @@ class SessionService:
                     generated.strip().strip('"').strip() if isinstance(generated, str) else ""
                 )
                 if generated.upper().rstrip(".") == TITLE_NO_TOPIC and not renames:
-                    deferrals = sum(
-                        1
-                        for e in self._ctx.event_repo.list(record.id)
-                        if e.type == EVENT_SESSION_TITLE_DEFERRED
-                    )
+                    deferrals = events.count(record.id, EVENT_SESSION_TITLE_DEFERRED)
                     if deferrals < TITLE_ATTEMPTS:
                         # A greeting is not a topic: "Hola" made a poor title
                         # for most sessions. Keep the default until one comes.
@@ -996,10 +1003,8 @@ class SessionService:
                     "Session title generation failed (%s)%s", failure, _title_failure_detail(exc)
                 )
         latest = self._resolve(ref)
-        current = [
-            e for e in self._ctx.event_repo.list(record.id) if e.type == EVENT_SESSION_RENAMED
-        ]
-        if latest.title != record.title or len(current) != len(renames):
+        current = events.count(record.id, EVENT_SESSION_RENAMED)
+        if latest.title != record.title or current != len(renames):
             return latest
         if failure is not None:
             with self._ctx.db.transaction():
@@ -1129,6 +1134,7 @@ class SessionService:
                 memory = MemoryService(self._ctx).delete_conversation(record.id)
                 for table, column in (_OWN_ROWS + described) if cascade else _OWN_ROWS:
                     db.execute(f"DELETE FROM {table} WHERE {column} = ? OR {column} GLOB ?", ids)
+                hand_on_copies(db, record.id)
                 # The rest goes with this row (ON DELETE CASCADE).
                 db.execute("DELETE FROM sessions WHERE id = ?", (record.id,))
         # After the rows: no turn can start in a session that is gone. A lock
@@ -1171,10 +1177,19 @@ class SessionService:
     def latest_for_root(self, root: str | Path) -> SessionRecord | None:
         """Latest active session bound to a project root (or None)."""
         canonical = str(Path(root).expanduser().resolve())
-        for session in self._ctx.session_repo.list(limit=500):
-            if session.project_root_snapshot == canonical and session.state == SESSION_STATE_ACTIVE:
-                return session
-        return None
+        return next(self._newest(project_root=canonical), None)
+
+    def _newest(self, **wanted: Any) -> Iterator[SessionRecord]:
+        """The active conversations that are so, the latest first: all of them, however
+        old, read as they are asked for."""
+        page: list[SessionRecord] = []
+        while page := self._ctx.session_repo.list(
+            state=SESSION_STATE_ACTIVE,
+            limit=50,
+            before=(page[-1].last_active_at, page[-1].id) if page else None,
+            **wanted,
+        ):
+            yield from page
 
     def touch(self, ref: str) -> SessionRecord:
         """Refresh activity timestamps (e.g. the root was opened again)."""
@@ -1203,12 +1218,7 @@ class SessionService:
 
     def set_permission(self, ref: str, profile: str) -> SessionRecord:
         record = self._resolve(ref)
-        if profile not in {item.value for item in PermissionProfile}:
-            raise InvalidUsageError(
-                f"Unknown permission profile: {profile!r}. "
-                "Valid profiles: read-only, workspace, full-access."
-            )
-        normalized = normalize_profile(profile).value
+        normalized = chosen_profile(profile)
         if record.permission_profile != normalized:
             record.permission_profile = normalized
             record.updated_at = self._now()
@@ -1259,7 +1269,7 @@ class SessionService:
         record = self._ctx.session_repo.get(ref)
         if record is not None:
             return record
-        prefixes = [s for s in self._ctx.session_repo.list(limit=500) if s.id.startswith(ref)]
+        prefixes = self._ctx.session_repo.list(limit=6, id_prefix=ref)
         if len(prefixes) == 1:
             return prefixes[0]
         if len(prefixes) > 1:

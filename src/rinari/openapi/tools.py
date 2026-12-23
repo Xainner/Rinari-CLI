@@ -173,6 +173,7 @@ def spec_tool_definitions(
                 "method": operation.method,
                 "path": operation.path,
                 "operation_id": operation.operation_id,
+                "tags": list(operation.tags),
                 "auth": auth,
             },
             # Nivel C (Etapa B): OpenAPI tools are on-demand.

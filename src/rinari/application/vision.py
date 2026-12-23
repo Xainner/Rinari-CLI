@@ -214,12 +214,34 @@ def reset_model_vision(services, model_id):
     return settings(services)
 
 
+def observation_origin(message, images):
+    """What an observation is kept by: the message, and its images as (address, hash)."""
+    question = (
+        message.display_content
+        if message.display_content is not None
+        else message.content or "Describe these images"
+    )
+    return hashlib.sha256(
+        json.dumps(
+            {
+                "role": message.role,
+                "tool": message.tool_call_id,
+                "question": question if message.role != "tool" else "",
+                "images": images,
+            },
+            sort_keys=True,
+        ).encode()
+    ).hexdigest()
+
+
 class VisionCaller:
     """Route pixels once, retain canonical references, cache task-specific analysis."""
 
     def __init__(self, services, record, main):
         self.services, self.record, self.main = services, record, main
         self.router, self.provider, self.model_id = main.router, main.provider, main.model_id
+        # Whether it calls tools, for who knows more than its capabilities say.
+        self.calls_tools: bool | None = None
         self.activity_sink = None
         self.event_sink = None
         self.token = None
@@ -282,24 +304,8 @@ class VisionCaller:
 
     @staticmethod
     def _origin(message):
-        question = (
-            message.display_content
-            if message.display_content is not None
-            else message.content or "Describe these images"
-        )
-        return hashlib.sha256(
-            json.dumps(
-                {
-                    "role": message.role,
-                    "tool": message.tool_call_id,
-                    "question": question if message.role != "tool" else "",
-                    "images": [
-                        (i.uri, i.sha256) for i in (message.images or message.retired_images)
-                    ],
-                },
-                sort_keys=True,
-            ).encode()
-        ).hexdigest()
+        images = message.images or message.retired_images
+        return observation_origin(message, [(i.uri, i.sha256) for i in images])
 
     def _historical_observation(self, message):
         origin = self._origin(message)

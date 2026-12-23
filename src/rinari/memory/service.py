@@ -29,6 +29,7 @@ from typing import Any
 
 from rinari.application.context import AppContext
 from rinari.memory.forgotten import Readable, readable, visible_messages
+from rinari.policy.session_grants import hand_on_copies
 from rinari.presence import is_presence
 from rinari.shared.clock import now_iso
 from rinari.shared.errors import ConflictError, InvalidUsageError, NotFoundError
@@ -1276,10 +1277,7 @@ class MemoryService:
         )
         if not has_candidate and self.repo.sources_for_message(session_id, message_id):
             return None
-        source_message = next(
-            (row for row in self._ctx.message_repo.list(session_id) if row.id == message_id),
-            None,
-        )
+        source_message = self._ctx.message_repo.get(session_id, message_id)
         if (
             source_message is None
             or source_message.role != "user"
@@ -1948,12 +1946,31 @@ class MemoryService:
             "episodic_removed": episodic,
         }
 
-    def redact_history(self, records: list) -> tuple[list, int]:
+    def redact_history(self, records: list, running: str | None = None) -> tuple[list, int]:
+        """`running`: the turn that reads it, which keeps its own (`visible_messages`)."""
         suppressed = self.repo.suppressed_message_ids(records[0].session_id) if records else set()
         if not suppressed:
             return records, 0
-        kept = visible_messages(records, suppressed)
+        kept = visible_messages(records, suppressed, running)
         return kept, len(records) - len(kept)
+
+    def shown_rows(self, session_id: str, running: str | None = None) -> dict[int, bool] | None:
+        """Whether each row of a conversation (its `seq`) is left by `redact_history`,
+        without reading what they say. None when nothing of it was forgotten."""
+        forgotten = self.repo.suppressed_message_ids(session_id)
+        if not forgotten:
+            return None
+        rows = self._ctx.message_repo.outline(session_id)
+        kept = {row.seq for row in visible_messages(rows, forgotten, running)}
+        return {row.seq: row.seq in kept for row in rows}
+
+    def hidden_turns(self, session_id: str) -> frozenset[str]:
+        """The turns that said something the owner had forgotten: what they did (a file, a
+        check) repeats it."""
+        if not self.repo.suppressed_message_ids(session_id):
+            return frozenset()
+        rows = self._ctx.message_repo.outline(session_id)
+        return self.without_forgotten(session_id, rows).hidden_turns
 
     def without_forgotten(
         self, session_id: str, records: list, events: list = (), title: str | None = None
@@ -1994,6 +2011,21 @@ class MemoryService:
             return
         # Only these: the owner may be changing the rest of it meanwhile.
         self._ctx.session_repo.update_fields(session_id, compact_state=None, updated_at=self._now())
+
+    def retire_summary(self, session_id: str) -> None:
+        """Drop the summary of a conversation when it was made of something forgotten: a
+        turn that asks to forget what it says itself keeps its own messages until it ends
+        (`visible_messages`), and one made in the meantime has their words."""
+        forgotten = self.repo.suppressed_message_ids(session_id)
+        record = self._ctx.session_repo.get(session_id) if forgotten else None
+        state = (record.compact_state if record is not None else None) or {}
+        covered = set(state.get("covered_message_ids") or ())
+        if not covered:
+            return
+        rows = self._ctx.message_repo.outline(session_id)
+        kept = {row.id for row in visible_messages(rows, forgotten)}
+        if any(row.id in covered and row.id not in kept for row in rows):
+            self.invalidate_compact_state(session_id)
 
     # -- backup/recovery privacy ledger ---------------------------------------
 
@@ -2155,6 +2187,7 @@ class MemoryService:
                         self.repo._db.execute(
                             "DELETE FROM session_messages WHERE session_id = ?", (session_id,)
                         )
+                        hand_on_copies(self.repo._db, session_id)
                         self.repo._db.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
                     source_sessions_to_refresh.add(session_id)
             # A stale backup can contain a forgotten live or superseded row.

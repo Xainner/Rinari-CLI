@@ -22,6 +22,7 @@ reason instead of a generic failure.
 
 from __future__ import annotations
 
+import math
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -233,6 +234,15 @@ class BudgetMeter:
 
     def elapsed_s(self) -> float:
         return max(0.0, self.clock.now() - self.started_at)
+
+    def time_left_s(self) -> float:
+        """Until the nearest wall-time ceiling of the chain; endless without one."""
+        left, meter = math.inf, self
+        while meter is not None:
+            if meter.limits.max_wall_time_s is not None:
+                left = min(left, meter.limits.max_wall_time_s - meter.elapsed_s())
+            meter = meter.parent
+        return left
 
     def estimated_cost(self) -> float | None:
         if self.unpriced_model_usage:

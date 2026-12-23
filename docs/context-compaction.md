@@ -54,6 +54,8 @@ additively with `projection_version`, cumulative `summary`, `revision`,
 `history_revision` and `covered_message_ids`. Persistence precedes replacement of the
 active projection. Reload excludes exactly those covered IDs, retaining newer messages
 and the latest owner message. Tool calls and their results remain complete blocks.
+A compaction that takes several calls checks before each one that no message was added or
+forgotten since it began; if so it ends there and is tried again with what is left.
 
 Each compaction carries the previous structured state forward instead of re-deriving it
 from the active tail: the goal persists until the user sets a new one explicitly (a

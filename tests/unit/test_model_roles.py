@@ -2,15 +2,26 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from types import SimpleNamespace
 
 import pytest
 
-from rinari.models.types import ModelRequest, ModelResponse, ProviderCapabilities, StopReason
+from rinari.context.preparation import ContextPreparationError
+from rinari.models.types import (
+    ChatMessage,
+    ModelRequest,
+    ModelResponse,
+    ProviderCapabilities,
+    StopReason,
+)
 from rinari.providers.errors import ProviderError, ProviderErrorCode, classify_stream_error
-from rinari.runtime.agent import AgentLoop
-from rinari.runtime.model_caller import SessionModelGateway
+from rinari.runtime.agent import AgentLoop, _cannot_take
+from rinari.runtime.budget import BudgetMeter, TurnBudgetLimits
+from rinari.runtime.model_caller import SessionModelGateway, Unfit
+from rinari.shared.errors import CancelledError
 from tests.unit import test_agent_loop as base
+from tests.unit.test_visual_context import image
 
 env = base.env
 
@@ -207,3 +218,160 @@ def test_roles_are_set_by_alias_and_cleared(app_ctx, tmp_path) -> None:
     assert _auxiliary_caller(services, sentinel) is sentinel
     set_roles(app_ctx, services.models, auxiliary="cheap")
     assert _auxiliary_caller(services, sentinel).model_id == model.id
+
+
+# -- a fallback that can go on with the turn (2026-12 review, phase 4) ------------
+
+
+@dataclass
+class Able(Scripted):
+    """A model that says what it can do."""
+
+    tools: bool = True
+    vision: bool = False
+
+    def capabilities(self) -> ProviderCapabilities:
+        return replace(super().capabilities(), tool_calls=self.tools, vision=self.vision)
+
+
+def _told(activity: list) -> list[dict]:
+    return [payload for name, payload in activity if name == "model.fallback"]
+
+
+@pytest.mark.parametrize(
+    "code", [ProviderErrorCode.SERVER_ERROR, ProviderErrorCode.QUOTA_EXHAUSTED]
+)
+@pytest.mark.parametrize(
+    ("backup", "why"),
+    [
+        (Able("backup", [], tools=False), "tools"),
+        (Able("backup", []), "images"),
+        (Unfit("backup", "unlisted"), "unlisted"),
+    ],
+    ids=["tools", "images", "unlisted"],
+)
+def test_a_fallback_that_cannot_go_on_is_skipped_and_the_failure_stays(
+    env, code, backup, why
+) -> None:
+    ctx, down = env["ctx"], _error(code)
+    ctx.model_ref = "main"
+    primary = Able("main", [down, down], vision=True)
+    loop, activity, gateway = _loop(env, primary, backup)
+    for turn in (1, 2):
+        ctx.pending_images = (image(0),) if why == "images" else ()
+        with pytest.raises(ProviderError) as failed:
+            loop.turn(ctx, "hola")
+        # What failed is the model of the conversation, and it says so.
+        assert failed.value is down and not gateway.on_fallback
+        # Once in each turn that would have needed it.
+        assert len(_told(activity)) == turn
+    told = _told(activity)[0]
+    assert (told["skipped"], told["skipped_model"], told["skip_reason"]) == (True, "backup", why)
+    # The one the turn stays with, for who reads only where it went.
+    assert told["from_model"] == told["to_model"] == ctx.model_ref == "main"
+    assert told["reason"] == code and getattr(backup, "requests", []) == []
+
+
+@pytest.mark.parametrize("proxy", [False, True], ids=["it sees", "another model sees for it"])
+def test_a_fallback_goes_on_with_pictures_that_can_be_seen(env, proxy) -> None:
+    primary = Able("main", [_error(ProviderErrorCode.SERVER_ERROR)], vision=True)
+    backup = Able("backup", [_answer("A cat.")], vision=not proxy)
+    if proxy:
+        backup.visual_decision = lambda: SimpleNamespace(available=True, reason=None)
+    loop, activity, _ = _loop(env, primary, backup)
+    env["ctx"].pending_images = (image(0),)
+    assert loop.turn(env["ctx"], "what is it?").content == "A cat."
+    assert "skipped" not in _told(activity)[0]
+
+
+def test_tools_only_matter_to_a_turn_that_has_them() -> None:
+    backup = Able("backup", [], tools=False)
+    asked = ModelRequest(model="main", messages=(ChatMessage.user("hi"),))
+    assert _cannot_take(backup, asked) is None
+
+
+@pytest.mark.parametrize("compacts", [True, False])
+def test_what_the_fallback_gets_fits_its_window(env, compacts) -> None:
+    ctx, down = env["ctx"], _error(ProviderErrorCode.SERVER_ERROR)
+    ctx.model_ref = "main"
+    prepared: list[str] = []
+
+    def prepare(ctx, request, caller, rebuild, emit, cancel):
+        prepared.append(caller.current.model_id)
+        if caller.current.model_id == "main":
+            return request
+        if not compacts:
+            raise ContextPreparationError("It does not fit, compacted or not.")
+        return replace(request, messages=request.messages[-1:])
+
+    primary, backup = Able("main", [down]), Able("backup", [_answer("Smaller.")])
+    gateway = SessionModelGateway(primary)
+    gateway.fallback_factory = lambda: backup
+    activity: list = []
+    loop = AgentLoop(
+        gateway,
+        env["runtime"],
+        env["assembler"],
+        activity_sink=lambda name, payload: activity.append((name, payload)),
+        prepare_context=prepare,
+    )
+    if compacts:
+        assert loop.turn(ctx, "hola").content == "Smaller."
+        assert [len(request.messages) for request in backup.requests] == [1]
+        assert backup.requests[0].model == "backup" and "skipped" not in _told(activity)[0]
+    else:
+        with pytest.raises(ProviderError) as failed:
+            loop.turn(ctx, "hola")
+        assert failed.value is down and backup.requests == []
+        assert [told["skip_reason"] for told in _told(activity)] == ["window"]
+        assert gateway.current is primary and ctx.model_ref == "main"
+    assert prepared == ["main", "backup"]
+
+
+def _summarizing(call):
+    """The conversation does not fit the fallback, which is asked to summarize it."""
+
+    def prepare(ctx, request, caller, rebuild, emit, cancel):
+        if caller.current.model_id == "backup":
+            call()
+        return request
+
+    return prepare
+
+
+def _wrong_key(env) -> None:
+    raise _error(ProviderErrorCode.AUTH)
+
+
+def _nothing_left(env) -> None:
+    BudgetMeter(TurnBudgetLimits(max_model_calls=0), env["clock"]).reserve_model_call()
+
+
+@pytest.mark.parametrize(
+    ("call", "said"),
+    [(_wrong_key, "provider failed: AUTH"), (_nothing_left, "budget exhausted")],
+)
+def test_a_fallback_that_fails_before_it_answers_says_why(env, call, said) -> None:
+    """It was told as a window too small, or took the place of what had failed."""
+    ctx, down = env["ctx"], _error(ProviderErrorCode.SERVER_ERROR)
+    ctx.model_ref = "main"
+    loop, activity, gateway = _loop(env, Able("main", [down]), Able("backup", []))
+    loop._prepare_context = _summarizing(lambda: call(env))
+    with pytest.raises(ProviderError) as failed:
+        loop.turn(ctx, "hola")
+    assert failed.value is down and not gateway.on_fallback and ctx.model_ref == "main"
+    (told,) = _told(activity)
+    assert told["skipped"] and told["skip_reason"] == "failed" and said in told["skip_message"]
+
+
+def test_a_turn_stopped_while_the_fallback_gets_ready_is_stopped(env) -> None:
+    def stopped() -> None:
+        raise CancelledError("Stopped.")
+
+    ctx, down = env["ctx"], _error(ProviderErrorCode.SERVER_ERROR)
+    ctx.model_ref = "main"
+    loop, activity, gateway = _loop(env, Able("main", [down]), Able("backup", []))
+    loop._prepare_context = _summarizing(stopped)
+    with pytest.raises(CancelledError):
+        loop.turn(ctx, "hola")
+    assert _told(activity) == [] and not gateway.on_fallback and ctx.model_ref == "main"

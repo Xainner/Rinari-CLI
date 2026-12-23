@@ -27,6 +27,8 @@ from rinari.children.store import OPENED_BY_RINARI, SUMMARY_CHARS
 from rinari.engine_protocol import errors
 from rinari.engine_protocol.errors import EngineProtocolError
 from rinari.engine_protocol.messages import event
+from rinari.policy.operations import reaches_children
+from rinari.policy.session_grants import PARENT, stored_grants
 from rinari.shared.errors import ConflictError, InvalidUsageError, NotFoundError
 
 logger = logging.getLogger(__name__)
@@ -283,33 +285,36 @@ class ChildSessions:
     def _inherit_grants(
         self, parent_id: str, child_id: str, root: Path | None, worktree: dict | None
     ) -> None:
-        """The mother's «in this session» approvals as they are now (A-2)."""
+        """The mother's «in this session» approvals as they are now (A-2).
+
+        Each copy says which one it is of: taking that one back takes the copy
+        too. In one transaction, so one taken back meanwhile leaves none."""
         db = self._services.ctx.db
-        rows = db.query(
-            "SELECT capability, rule_id, target, project_id, granted_at "
-            "FROM session_approval_grants WHERE session_id = ? AND capability != 'session.message'",
-            (parent_id,),
-        )
-        for row in rows:
-            target = row["target"]
-            if worktree is not None and root is not None and target:
-                # A folder of the mother is the same folder in the worktree.
-                with contextlib.suppress(ValueError, OSError):
-                    relative = Path(target).resolve().relative_to(root.resolve())
-                    target = str(Path(worktree["cwd"]) / relative)
-            db.execute(
-                "INSERT INTO session_approval_grants "
-                "(session_id, capability, rule_id, target, project_id, granted_at) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (
-                    child_id,
-                    row["capability"],
-                    row["rule_id"],
-                    target,
-                    row["project_id"],
-                    row["granted_at"],
-                ),
-            )
+        with db.transaction():
+            for grant in stored_grants(db, parent_id):
+                if not reaches_children(grant.capability):
+                    continue
+                target = grant.target
+                if worktree is not None and root is not None and target:
+                    # A folder of the mother is the same folder in the worktree.
+                    with contextlib.suppress(ValueError, OSError):
+                        relative = Path(target).resolve().relative_to(root.resolve())
+                        target = str(Path(worktree["cwd"]) / relative)
+                db.execute(
+                    "INSERT INTO session_approval_grants "
+                    "(session_id, capability, rule_id, target, project_id, granted_at, source, "
+                    "copied_from) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        child_id,
+                        grant.capability,
+                        grant.rule_id,
+                        target,
+                        grant.project_id,
+                        grant.granted_at,
+                        PARENT,
+                        grant.grant_id,
+                    ),
+                )
         # A cached grant list of the child would miss these.
         self._turns.grants.forget(child_id)
 

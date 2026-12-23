@@ -11,7 +11,13 @@ import pytest
 
 from rinari.children import ChildRecord, ChildStore
 from rinari.cli import agent_runtime
-from rinari.models.types import ModelRequest, ModelResponse, ProviderCapabilities, StopReason
+from rinari.models.types import (
+    ModelRequest,
+    ModelResponse,
+    ProviderCapabilities,
+    StopReason,
+    ToolCall,
+)
 
 from . import test_engine_turns as base
 from .test_engine_turns import _collect_until, _create_chat, _req
@@ -100,6 +106,30 @@ def routed(monkeypatch):
     model = Routed()
     monkeypatch.setattr(agent_runtime, "_caller_for", lambda services, rec: model.caller(rec.id))
     return model
+
+
+def test_a_child_that_knows_the_conversation_does_not_take_up_its_mothers_turn(
+    server, tmp_path, routed
+) -> None:
+    """She opens it in the middle of her turn, which is in the copy that the child gets."""
+    mother = _create_chat(server, tmp_path, tag="fork")
+    brief = {"title": "Limpiar logs", "prompt": "Borra logs/.", "context": "fork"}
+    routed.scripts[mother] = [
+        ModelResponse(
+            content="Lo abro aparte.", tool_calls=(ToolCall("c1", "session.start", brief),)
+        ),
+    ]
+    asked = {"session_id": mother, "message": "publica la web, y limpia los logs aparte"}
+    assert server.handle_line(_req("t-fork", "session.turn.start", asked))["ok"]
+    _collect_until(server, mother)
+    [opened] = ChildStore(server._services.ctx.db).of(mother)
+    child = opened.child_session_id
+    assert _wait(lambda: routed.requests.get(child))
+    assert _wait(lambda: _idle(server, child) and _idle(server, mother))
+
+    first = routed.requests[child][0]
+    assert "publica la web" in _text(first) and "Borra logs/" in _text(first)
+    assert [m for m in first.messages if (m.origin or {}).get("source") == "resume"] == []
 
 
 def test_a_child_reports_and_a_free_mother_goes_on_once(server, tmp_path, routed) -> None:

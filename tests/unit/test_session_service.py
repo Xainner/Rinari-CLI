@@ -1,3 +1,4 @@
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,7 @@ from rinari.application.session_service import (
 from rinari.shared.errors import (
     AuthenticationRequiredError,
     ConflictError,
+    InvalidUsageError,
     NotFoundError,
     PermissionDeniedError,
 )
@@ -531,3 +533,68 @@ def test_provisional_titles_skip_greetings_and_lead_ins():
     assert provisional_title("Can you please fix the login bug") == "Fix the login bug"
     assert provisional_title("Arregla el bug del login") == "Arregla el bug del login"
     assert len(provisional_title("palabra " * 40)) <= 72
+
+
+def _crowd(app_ctx, model, count: int = 600, **more) -> None:
+    """That many conversations like `model`, all of them later than it."""
+    with app_ctx.db.transaction():
+        for n in range(count):
+            newer = replace(
+                model,
+                id=app_ctx.ids.new("ses"),
+                last_active_at=f"2099-01-01T00:00:00.{n:03d}Z",
+                **more,
+            )
+            app_ctx.session_repo.insert(newer)
+
+
+def test_a_folder_goes_on_with_its_conversation_however_many_came_after(
+    app_ctx, services, home
+) -> None:
+    _configure(services, home)
+    root, other, plain = (home / name for name in ("demo", "other", "notes"))
+    for folder in (root, other):
+        (folder / ".git").mkdir(parents=True)
+    plain.mkdir()
+    of_project = services.sessions.start(root).session
+    chat = services.sessions.start(plain).session
+    _crowd(app_ctx, services.sessions.start(other).session)
+    _crowd(app_ctx, chat, state="archived")
+
+    assert services.sessions.start(root).session.id == of_project.id
+    assert services.sessions.start(plain).session.id == chat.id
+
+
+def test_one_is_found_by_its_folder_or_the_start_of_its_id_among_many(
+    app_ctx, services, home
+) -> None:
+    _configure(services, home)
+    root, plain = home / "demo", home / "notes"
+    (root / ".git").mkdir(parents=True)
+    plain.mkdir()
+    of_project = services.sessions.start(root).session
+    chat = services.sessions.start(plain).session
+    _crowd(app_ctx, chat, created_cwd=str(home / "elsewhere"))
+
+    assert services.sessions.latest_for_root(root).id == of_project.id
+    [recent] = services.projects.list_recent()
+    assert recent["active_session_id"] == of_project.id
+    assert recent["last_opened_at"] == of_project.last_active_at
+    assert services.sessions.find_promotable_chat_session(plain).id == chat.id
+    assert services.sessions.show(of_project.id[:-1]).id == of_project.id
+    with pytest.raises(InvalidUsageError, match="Ambiguous"):
+        services.sessions.show("ses_")
+
+
+def test_a_folder_without_a_project_does_not_go_on_with_an_agents_chat(
+    app_ctx, services, home
+) -> None:
+    _configure(services, home)
+    chat = services.sessions.start(home).session
+    _crowd(app_ctx, chat, 1, lineage_kind="presence")
+    _crowd(app_ctx, chat, 1)
+    app_ctx.db.execute(
+        "UPDATE sessions SET agent_id = 'agt_demo' WHERE id != ? AND lineage_kind IS NULL",
+        (chat.id,),
+    )
+    assert services.sessions.start(home).session.id == chat.id

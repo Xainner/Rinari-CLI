@@ -178,21 +178,29 @@ class CompactState:
         return "\n".join(lines)
 
 
-def _change_target(name: str, arguments: dict[str, Any]) -> str | None:
-    """The file a call changes, also when it went through the tool door."""
+def as_called(name: str, arguments: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """The tool a call ran and its arguments, also when it went through the tool door."""
     from rinari.tools.exposure import DOOR_TOOL
 
-    if name == DOOR_TOOL:
-        name, inner = arguments.get("name"), arguments.get("arguments")
-        if isinstance(inner, str):
-            try:
-                inner = json.loads(inner)
-            except ValueError:
-                inner = None
-        arguments = inner if isinstance(inner, dict) else {}
-    arg_name = _CHANGE_TOOLS.get(name) if isinstance(name, str) else None
-    path = arguments.get(arg_name) if arg_name else None
-    return path if isinstance(path, str) and path else None
+    if name != DOOR_TOOL:
+        return name, arguments
+    inner = arguments.get("arguments")
+    if isinstance(inner, str):
+        try:
+            inner = json.loads(inner)
+        except ValueError:
+            inner = None
+    return str(arguments.get("name") or name), inner if isinstance(inner, dict) else {}
+
+
+def changed_paths(tool: str, arguments: dict[str, Any]) -> list[str]:
+    """The files a call changes: the one it names, or those of its list."""
+    if (arg_name := _CHANGE_TOOLS.get(tool)) is None:
+        return []
+    listed = arguments.get("files")
+    rows = listed if isinstance(listed, list) else [arguments]
+    paths = [row.get(arg_name) for row in rows if isinstance(row, dict)]
+    return [path for path in paths if isinstance(path, str) and path]
 
 
 def _did_its_work(result: str | None) -> bool:
@@ -247,13 +255,14 @@ def extract_from_history(
                 constraints.append(text[:CONSTRAINT_MAX_CHARS])
         if message.role == ROLE_ASSISTANT:
             for call in message.tool_calls:
-                path = _change_target(call.name, call.arguments)
-                if path is None or call.id not in results or not _did_its_work(results[call.id]):
+                paths = changed_paths(*as_called(call.name, call.arguments))
+                if not paths or call.id not in results or not _did_its_work(results[call.id]):
                     continue
-                if path not in seen_files:
-                    seen_files.add(path)
-                    if len(changed) < MAX_LIST_ITEMS:
-                        changed.append(path)
+                for path in paths:
+                    if path not in seen_files:
+                        seen_files.add(path)
+                        if len(changed) < MAX_LIST_ITEMS:
+                            changed.append(path)
 
     return CompactState(
         # In a conversation of its own the task's is the only goal there is.

@@ -4,6 +4,7 @@ from dataclasses import replace
 import httpx
 import pytest
 
+from rinari.application.model_selection import uses
 from rinari.application.provider_service import AddProviderInput
 from rinari.application.services import build_services
 from rinari.models.router import ModelRouter
@@ -924,6 +925,33 @@ def test_copilot_discovery_selects_route_and_subscription_headers(app_ctx, endpo
     assert seen[-1].headers["x-initiator"] == "user"
     assert seen[-1].headers["x-interaction-id"] == "test-session"
     assert router.capabilities(p, m.id).max_context_tokens == 200000
+
+
+def test_a_copilot_model_its_list_has_not_named_is_offered_and_goes_by_the_usual_route(app_ctx):
+    # Its route comes with the list. Added by hand, or before the first list, it
+    # was taken as one without a route: no picker offered it and no call left.
+    seen = []
+
+    def handler(req):
+        seen.append(req)
+        return httpx.Response(
+            200, json={"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]}
+        )
+
+    s, p = setup(app_ctx, handler, product="github-copilot", auth="oauth")
+    s.providers.set_oauth(p.id, {"access_token": "copilot-token", "expires_at": 9999999999})
+    m = s.models.add(p.id, "by-hand", "by-hand")
+    assert uses(p, m)["chat"] is not False
+    ModelRouter(s.providers, s.models, s.providers._client).invoke(
+        p, m.id, ModelRequest(model="by-hand", messages=(ChatMessage.user("hello"),))
+    )
+    assert seen[-1].url.path == "/chat/completions"
+
+    # One that the list names with no route that Rinari speaks stays out.
+    refused = s.models.add(
+        p.id, "elsewhere", "elsewhere", capabilities={"transport": "unsupported-copilot-route"}
+    )
+    assert uses(p, refused)["chat"] is False
 
 
 def test_chatgpt_catalog_asks_as_a_current_client_and_drops_hidden_models():

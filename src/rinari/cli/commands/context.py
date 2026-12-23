@@ -117,7 +117,7 @@ def context_compact(ctx: typer.Context, session: str = typer.Option(..., "--sess
 
     with services(ctx) as s:
         record = s.sessions.show(session)
-        runtime = build_agent_session(s, record, interactive=not is_json(ctx))
+        runtime = build_agent_session(s, record, interactive=not is_json(ctx), with_history=False)
         try:
             result = compact_session(runtime)
             if is_json(ctx):

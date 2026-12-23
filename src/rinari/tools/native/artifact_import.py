@@ -73,7 +73,6 @@ def artifact_import_tools(store, *, remote_target=None):
                 "required": ["path"],
                 "additionalProperties": False,
             },
-            output_schema={"type": "object"},
             namespace="artifact",
             always_loaded=False,
             side_effects="local-reversible",

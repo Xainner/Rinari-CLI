@@ -262,17 +262,14 @@ class WebPreviews:
         no tiene proyecto). Sin sondear cada servidor: solo lo que se conoce.
         """
         session = self.desktop.services.sessions.show(params["session_id"])
+        with self._lock:
+            items = list(self._items.values())
         if session.project_id:
-            mates = {
-                record.id
-                for record in self.desktop.services.sessions.list(
-                    project_id=session.project_id, limit=500
-                )
-            }
+            known = map(self.desktop.services.ctx.session_repo.get, {i.session_id for i in items})
+            mates = {mate.id for mate in known if mate and mate.project_id == session.project_id}
         else:
             mates = {session.id}
-        with self._lock:
-            items = [item for item in self._items.values() if item.session_id in mates]
+        items = [item for item in items if item.session_id in mates]
         return {
             "previews": [
                 {

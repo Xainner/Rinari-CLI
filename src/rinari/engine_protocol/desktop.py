@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from rinari.application.branch_files import EVENT_SESSION_FORKED
 from rinari.engine_protocol.errors import INVALID_PARAMS, TURN_RUNNING, EngineProtocolError
 from rinari.engine_protocol.messages import event
 from rinari.engine_protocol.snapshots import session_to_dict
@@ -377,15 +378,36 @@ class DesktopWorkspace:
             # Replay historical workspace transitions for paths relative to an
             # old turn. Exact external provenance can still stand on its own.
             root = Path(record.created_cwd)
-            for row in self.services.ctx.event_repo.list(record.id):
-                if row.type == "SessionPromotedToProject" and row.payload.get("project_root"):
-                    root = Path(row.payload["project_root"])
-                if row.type == "session.moved":
-                    root = Path(row.payload["cwd"])
-                if row.turn_id == turn_id or row.payload.get("turn_id") == turn_id:
-                    root = Path(row.payload.get("workspace_root") or root)
-                    turn_found = True
+            # A turn of the terminal, or one that came from another computer, has no
+            # events that name it: its messages say when it was.
+            said = self.services.ctx.message_repo.list_for_turns(record.id, [turn_id])
+            turn_found = bool(said)
+            events = self.services.ctx.event_repo
+            first = events.first_of(record.id, turn_id)
+            moves = ("SessionPromotedToProject", "session.moved", EVENT_SESSION_FORKED)
+            for row in events.list(record.id, types=moves):
+                if first is not None and row.seq > first.seq:
                     break
+                moved_to = None
+                if row.type == "SessionPromotedToProject":
+                    moved_to = row.payload.get("project_root")
+                if row.type == "session.moved":
+                    moved_to = row.payload["cwd"]
+                if moved_to and said and row.created_at > said[0].created_at:
+                    break
+                root = Path(moved_to or root)
+                if row.type == EVENT_SESSION_FORKED:
+                    # The turns that a branch copied have no events in it: this one
+                    # says where each of them worked.
+                    worked = row.payload.get("turns") or {}
+                    folder = next((at for at, ids in worked.items() if turn_id in ids), None)
+                    if folder is not None:
+                        root = Path(folder)
+                        turn_found = True
+                        break
+            if first is not None:
+                root = Path(first.payload.get("workspace_root") or root)
+                turn_found = True
             changeset = self.services.ctx.turn_change_repo.get_by_turn(turn_id)
             if changeset is not None and changeset["session_id"] != record.id:
                 raise EngineProtocolError(
@@ -538,8 +560,10 @@ class DesktopWorkspace:
         return self._external_change({"files": [latest]}, path) if latest else None
 
     def _presented(self, session_id: str, path: Path) -> dict[str, Any] | None:
-        """The file, if this session presented it to the owner (file.present)."""
-        for row in self.services.ctx.event_repo.list(session_id, types=["file.presented"]):
+        """The file, if this session presented it to the owner (file.present), or the
+        one it was branched from did, or changed it there."""
+        said_in = ["file.presented", EVENT_SESSION_FORKED]
+        for row in self.services.ctx.event_repo.list(session_id, types=said_in):
             for item in row.payload.get("items") or []:
                 presented = item.get("path") if isinstance(item, dict) else None
                 if isinstance(presented, str) and _same_path(Path(presented), path):

@@ -342,8 +342,11 @@ def test_in_the_terminal_what_is_asked_every_time_gets_no_lasting_grant(
     assert [tool["ok"] for tool in fixture.tools()] == [False]
     assert ApprovalStore(store_path_for(fixture.layout)).load() == {}
     # The question is kept too, once (`rinari approvals history`, `rinari metrics`).
-    kept = [event.type for event in fixture.events()]
-    assert kept.count("PermissionRequest") == kept.count("ApprovalDenied") == 1
+    kept = {event.type: event.payload for event in fixture.events()}
+    counted = [event.type for event in fixture.events()]
+    assert counted.count("PermissionRequest") == counted.count("ApprovalDenied") == 1
+    # By the rule that asked, like an app's card.
+    assert kept["PermissionRequest"]["rule_id"] == "git_force_push"
     fixture.close()
 
 

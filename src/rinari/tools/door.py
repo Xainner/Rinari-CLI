@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import difflib
 import json
+import logging
 from typing import Any
 
 from rinari.models.types import ToolCall
@@ -76,35 +77,270 @@ def door_tool() -> ToolDefinition:
     )
 
 
-def _example(schema: dict[str, Any]) -> dict[str, Any]:
-    """The required arguments with an empty value of their type, in schema order."""
-    placeholders = {"string": "", "integer": 0, "number": 0, "boolean": False, "array": []}
-    properties = schema.get("properties") or {}
-    example: dict[str, Any] = {}
-    for key in schema.get("required") or ():
-        spec = properties.get(key) or {}
-        kind = spec.get("type")
-        if isinstance(kind, list):
-            kind = next((k for k in kind if k != "null"), None)
-        if spec.get("enum"):
-            example[key] = spec["enum"][0]
+_LOG = logging.getLogger(__name__)
+
+# How far into a schema a template goes: a `$ref` that points back to itself
+# would otherwise never end.
+_MAX_DEPTH = 6
+# Choices longer than this are not repeated in the blank: the schema beside it
+# has them.
+_MAX_CHOICES = 60
+# A list that demands more elements than this is one blank: repeating the
+# element 1,536 times says nothing more and fills the history.
+_MAX_SHOWN = 4
+# Objects that hold each other eight ways multiply into megabytes; past this an
+# example shows nothing and the schema beside it is the help.
+_MAX_EXAMPLE = 8_000
+_COMBINATORS = ("allOf", "anyOf", "oneOf")
+
+
+def _deref(node: Any, root: dict[str, Any]) -> dict[str, Any]:
+    """The schema a local `$ref` points to; connector schemas often use them."""
+    for _ in range(_MAX_DEPTH):
+        if not isinstance(node, dict):
+            return {}
+        ref = node.get("$ref")
+        if not isinstance(ref, str) or not ref.startswith("#/"):
+            return node
+        target: Any = root
+        for part in ref[2:].split("/"):
+            part = part.replace("~1", "/").replace("~0", "~")
+            if isinstance(target, dict):
+                target = target.get(part)
+            elif isinstance(target, list) and part.isdecimal() and int(part) < len(target):
+                target = target[int(part)]
+            else:
+                target = None
+        # `true`, a list or nothing says nothing about the value: any will do.
+        target = target if isinstance(target, dict) else {}
+        node = {**target, **{k: v for k, v in node.items() if k != "$ref"}}
+    return {}
+
+
+def _required(node: Any) -> list[str]:
+    keys = node.get("required") if isinstance(node, dict) else None
+    return [k for k in keys if isinstance(k, str)] if isinstance(keys, list) else []
+
+
+def _properties(node: dict[str, Any]) -> dict[str, Any]:
+    found = node.get("properties")
+    return found if isinstance(found, dict) else {}
+
+
+def _merge(node: dict[str, Any], branch: dict[str, Any]) -> dict[str, Any]:
+    """A schema and one branch of it, read as one schema."""
+    merged = {**node, **branch}
+    required = list(dict.fromkeys([*_required(node), *_required(branch)]))
+    if required:
+        merged["required"] = required
+    properties = dict(_properties(node))
+    for key, sub in _properties(branch).items():
+        old = properties.get(key)
+        both = isinstance(old, dict) and isinstance(sub, dict)
+        properties[key] = {**old, **sub} if both else sub
+    if properties:
+        merged["properties"] = properties
+    return merged
+
+
+def _pinned(branch: dict[str, Any]) -> dict[str, Any]:
+    """The values a branch fixes, which tell two branches apart."""
+    return {
+        key: sub.get("const", sub.get("enum"))
+        for key, sub in _properties(branch).items()
+        if isinstance(sub, dict) and ("const" in sub or "enum" in sub)
+    }
+
+
+def _choose(node: dict[str, Any], keyword: str, branches: list[dict[str, Any]]) -> dict[str, Any]:
+    """The branch the template shows: the first that can be sent.
+
+    Under `oneOf` a branch whose keys already complete another one would be
+    refused, so a narrower one is shown instead.
+    """
+    usable = [b for b in branches if b.get("type") != "null"] or branches
+    if keyword != "oneOf":
+        return usable[0]
+    for branch in usable:
+        sent = set(_required(node)) | set(_required(branch))
+        if not any(
+            other is not branch
+            and _required(other)
+            and set(_required(other)) <= sent
+            and _pinned(other) == _pinned(branch)
+            for other in branches
+        ):
+            return branch
+    return usable[0]
+
+
+def _form(schema: Any, root: dict[str, Any], depth: int = 0) -> dict[str, Any]:
+    """One way of satisfying `schema`, with its alternatives already chosen."""
+    node = _deref(schema, root)
+    if depth >= _MAX_DEPTH:
+        return node
+    for keyword in _COMBINATORS:
+        clauses = node.get(keyword)
+        if not isinstance(clauses, list) or not clauses:
+            continue
+        node = {k: v for k, v in node.items() if k != keyword}
+        branches = [_deref(clause, root) for clause in clauses]
+        picked = branches if keyword == "allOf" else [_choose(node, keyword, branches)]
+        for branch in picked:
+            node = _merge(node, _form(branch, root, depth + 1))
+    return node
+
+
+def _blank(key: str, kind: str, node: dict[str, Any]) -> str:
+    """What goes in a place the model has to fill, never a value it could send.
+
+    Angle brackets, so it does not pass for a path, a name or a command.
+    """
+    if kind == "string":
+        return f"<{key}>"
+    least = node.get("minimum")
+    bound = f", min {least}" if isinstance(least, (int, float)) and least > 0 else ""
+    return f"<{key}: {kind}{bound}>"
+
+
+def copied_blanks(value: Any, key: str = "") -> list[str]:
+    """The arguments whose text is their own blank, `<text>` for `text`."""
+    if isinstance(value, dict):
+        return [name for k, item in value.items() for name in copied_blanks(item, k)]
+    if isinstance(value, list):
+        return [name for item in value for name in copied_blanks(item, key)]
+    return [key] if key and value == _blank(key, "string", {}) else []
+
+
+def _value(schema: Any, root: dict[str, Any], key: str, depth: int = 0) -> Any:
+    """A literal where the schema allows only one, else a blank of its type."""
+    node = _form(schema, root)
+    if "const" in node:
+        return node["const"]
+    kind = node.get("type")
+    if isinstance(kind, list):
+        kind = next((k for k in kind if k != "null"), "null")
+    enum = node.get("enum")
+    if isinstance(enum, list) and enum:
+        choices = [item for item in enum if item is not None] or enum
+        if len(choices) == 1:
+            return choices[0]
+        listed = "|".join(str(item) for item in choices)
+        return f"<{listed}>" if len(listed) <= _MAX_CHOICES else f"<{key}: one of its enum>"
+    if kind is None:
+        if node.get("properties") or node.get("required"):
+            kind = "object"
         else:
-            example[key] = placeholders.get(kind, {})
+            kind = "array" if "items" in node else "string"
+    if kind == "null":
+        return None
+    if depth < _MAX_DEPTH:
+        if kind == "object" and _required(node):
+            return _fields(node, root, depth + 1)
+        if kind == "array":
+            if node.get("maxItems") == 0:
+                return []
+            # One element even where none is demanded: an empty list does not
+            # say what goes in it.
+            least = node.get("minItems")
+            count = max(1, least) if isinstance(least, int) else 1
+            if count > _MAX_SHOWN:
+                items = _form(node.get("items"), root).get("type")
+                of = f" of {items}" if isinstance(items, str) else ""
+                return f"<{key}: array{of}, at least {count}>"
+            return [_value(node.get("items"), root, key, depth + 1) for _ in range(count)]
+    return _blank(key, str(kind), node)
+
+
+def _fields(node: dict[str, Any], root: dict[str, Any], depth: int) -> dict[str, Any]:
+    properties = _properties(node)
+    return {key: _value(properties.get(key), root, key, depth) for key in _required(node)}
+
+
+def _example(schema: dict[str, Any]) -> dict[str, Any]:
+    """The arguments a call cannot do without, in schema order, ready to fill."""
+    return _fields(_form(schema, schema), schema, 0)
+
+
+_IN_LIST = "[]."
+
+
+def _arguments_of(tool: ToolDefinition) -> dict[str, Any]:
+    """The example arguments of `tool`: the required ones and its first way."""
+    schema = tool.input_schema or {}
+    example = _example(schema)
+    properties = _properties(_form(schema, schema))
+    for name in [n for group in (tool.ways, tool.and_ways) if group for n in group[0]]:
+        parent, inside, child = name.partition(_IN_LIST)
+        if not inside:
+            example[name] = _value(properties.get(name), schema, name)
+            continue
+        items = _form(properties.get(parent), schema).get("items")
+        field = _properties(_form(items, schema)).get(child)
+        example[parent] = [{child: _value(field, schema, child)}]
     return example
+
+
+def _named(way: tuple[str, ...]) -> str:
+    return " + ".join(way)
+
+
+def _complete(way: tuple[str, ...], arguments: dict) -> bool:
+    for name in way:
+        parent, inside, child = name.partition(_IN_LIST)
+        if inside:
+            rows = arguments.get(parent)
+            rows = rows if isinstance(rows, list) else []
+            found = any(isinstance(row, dict) and row.get(child) for row in rows)
+        else:
+            value = arguments.get(name)
+            # A coordinate of 0 and `enabled: false` came; an empty text did not.
+            found = value is not None and value not in ("", [])
+        if not found:
+            return False
+    return True
+
+
+def _other_ways(tool: ToolDefinition) -> list[str]:
+    return [_named(way) for group in (tool.ways, tool.and_ways) for way in group[1:]]
+
+
+def ways_missed(tool: ToolDefinition, arguments: dict) -> str | None:
+    """What to add to the refusal of a call that completes none of the tool's ways."""
+    groups = [group for group in (tool.ways, tool.and_ways) if group]
+    if all(any(_complete(way, arguments) for way in group) for group in groups):
+        return None
+    listed = ["; ".join(_named(way) for way in group) for group in groups]
+    return "Ways to call it: " + ", and with any of: ".join(listed) + "."
 
 
 def exact_call(tool: ToolDefinition) -> dict[str, Any]:
     """The `tool.call` arguments that run `tool`, ready to fill."""
-    return {"name": tool.name, "arguments": _example(tool.input_schema or {})}
+    return {"name": tool.name, "arguments": _arguments_of(tool)}
+
+
+def _example_of(tool: ToolDefinition) -> dict[str, Any] | None:
+    """The example of `tool`, or None: a schema written by somebody else must
+    never take the card, or the whole search, down with it."""
+    try:
+        example = _arguments_of(tool)
+        size = len(json.dumps(example, ensure_ascii=False))
+        return example if size <= _MAX_EXAMPLE else None
+    except Exception:
+        _LOG.warning("no example for %s", tool.name, exc_info=True)
+        return None
 
 
 def how_to_call(tool: ToolDefinition) -> dict[str, Any]:
     """Schema and exact call of one tool outside the list: deterministic, no ids."""
+    example = _example_of(tool)
+    filled = {} if example is None else {"arguments": example}
     return {
         "name": tool.name,
         "description": tool.description,
         "parameters": tool.input_schema,
-        "call": {"tool": DOOR_TOOL, "arguments": exact_call(tool)},
+        "call": {"tool": DOOR_TOOL, "arguments": {"name": tool.name, **filled}},
+        **({"other_ways": others} if (others := _other_ways(tool)) else {}),
     }
 
 
@@ -112,12 +348,18 @@ def door_text(tools: list[ToolDefinition]) -> str:
     """The same block for the same tools, every time: it lives in the history."""
     blocks = []
     for tool in tools:
-        example = json.dumps(_example(tool.input_schema or {}), ensure_ascii=False)
+        arguments = _example_of(tool)
+        example = "" if arguments is None else json.dumps(arguments, ensure_ascii=False)
         schema = json.dumps(tool.input_schema or {}, ensure_ascii=False, sort_keys=True)
+        fill = " (fill each <...>)" if '"<' in example else ""
+        others = "; ".join(_other_ways(tool))
+        if others:
+            example += f" (or instead: {others})"
         # In words, not as call syntax a model could copy into its text (C1, C2).
         blocks.append(
             f"- {tool.name}: {tool.description}\n  parameters: {schema}\n"
-            f"  run it with {DOOR_TOOL}: name {tool.name}, arguments such as {example}"
+            f"  run it with {DOOR_TOOL}: name {tool.name}"
+            + (f", arguments{fill} {example}" if example else "")
         )
     return "\n".join(blocks)
 
@@ -241,13 +483,13 @@ def _carries_call(inner: dict[str, Any], registry) -> bool:
 
 def _required_met(schema: dict[str, Any], keys: set[str]) -> bool:
     """Whether `keys` hold every key the schema requires, alternatives included."""
-    if not set(schema.get("required") or ()) <= keys:
+    if not set(_required(schema)) <= keys:
         return False
     for keyword in ("oneOf", "anyOf", "allOf"):
         clauses = [c for c in schema.get(keyword) or () if isinstance(c, dict)]
         if not clauses:
             continue
-        met = sum(set(c.get("required") or ()) <= keys for c in clauses)
+        met = sum(set(_required(c)) <= keys for c in clauses)
         if keyword == "allOf" and met != len(clauses):
             return False
         if keyword == "anyOf" and met == 0:

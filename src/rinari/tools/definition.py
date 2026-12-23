@@ -853,6 +853,13 @@ class ToolDefinition:
     # value: anything ambiguous is left for validation to reject.
     normalize: Callable[[dict], tuple[dict, list[str]]] | None = None
     always_loaded: bool = True
+    # For a tool that needs one of several optional arguments: each way of
+    # calling it, as the names it takes ("items[].path" for one inside a list).
+    # The input schema cannot say it (some providers refuse a top-level anyOf).
+    ways: tuple[tuple[str, ...], ...] = ()
+    # A second choice, made whatever the first was (where a drag ends, apart
+    # from where it starts): a call takes one of `ways` and one of these.
+    and_ways: tuple[tuple[str, ...], ...] = ()
     # Keeping the record of the work, not doing it: the checklist, a note, a
     # file shown, a check recorded, memory. Such calls may go with
     # `turn.finish` in one response, and text written after the last real
@@ -861,6 +868,12 @@ class ToolDefinition:
     concurrency: str = "serial"
     namespace: str = "core"
     manifest: dict[str, Any] = field(default_factory=dict, compare=False)
+
+    @property
+    def is_extension(self) -> bool:
+        """A plugin, MCP or OpenAPI tool: its schemas are its author's."""
+        source = self.manifest.get("source")
+        return source in {"plugin", "mcp", "openapi"} and not self.manifest.get("mcp_resources")
 
     def to_model_schema(self) -> ToolSchema:
         return ToolSchema(

@@ -283,6 +283,10 @@ def storage_clean(services: Any, params: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+#: A file that is looked at twice, not to count it once for each of its names.
+_LARGE = 1024 * 1024
+
+
 def _size(entry: os.DirEntry[str]) -> tuple[int, int]:
     try:
         if entry.is_symlink():
@@ -294,6 +298,7 @@ def _size(entry: os.DirEntry[str]) -> tuple[int, int]:
     except OSError:
         return 0, 0
     size = files = 0
+    shared: set[tuple[int, int]] = set()
     stack = [entry.path]
     while stack:
         try:
@@ -307,7 +312,16 @@ def _size(entry: os.DirEntry[str]) -> tuple[int, int]:
                 if child.is_dir():
                     stack.append(child.path)
                 elif child.is_file():
-                    size += child.stat().st_size
+                    info = child.stat()
+                    if info.st_size >= _LARGE:
+                        # On Windows only this says whether the file has more names: a
+                        # branch and its conversation have the same one (`BranchFiles`).
+                        info = os.stat(child.path)
+                    if info.st_nlink > 1:
+                        if (info.st_dev, info.st_ino) in shared:
+                            continue
+                        shared.add((info.st_dev, info.st_ino))
+                    size += info.st_size
                     files += 1
             except OSError:
                 continue

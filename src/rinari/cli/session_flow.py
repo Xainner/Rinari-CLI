@@ -173,7 +173,9 @@ def _run_session(
 
         if is_json(ctx):
             if prompt:
-                session = agent_runtime.build_agent_session(s, started.session, interactive=False)
+                session = agent_runtime.build_agent_session(
+                    s, started.session, interactive=False, with_history=False
+                )
                 session.pending_attachments.extend(attachments)
                 try:
                     data["turn"] = _turn_dict(
@@ -194,9 +196,12 @@ def _run_session(
 
         if not params.no_banner:
             _print_header(data, started.created, started.warnings)
-        session = agent_runtime.build_agent_session(s, started.session, interactive=True)
+        one_turn = prompt is not None and not _interactive()
+        session = agent_runtime.build_agent_session(
+            s, started.session, interactive=True, with_history=not one_turn
+        )
         session.pending_attachments.extend(attachments)
-        if prompt is not None and not _interactive():
+        if one_turn:
             try:
                 result = agent_runtime.run_turn(
                     session, agent_runtime.prepare_attachment_message(session, prompt)

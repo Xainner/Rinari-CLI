@@ -111,6 +111,56 @@ class Reach:
             "read-only conversation", _READ_ONLY_SAYS.format(what="call the tools of a connector")
         )
 
+    def forbids(self, tool: Any) -> Refusal | None:
+        """Why no call of one of Rinari's own tools would be allowed now, or None.
+
+        Judged with the most harmless arguments a call can have, a file in the
+        conversation's folder and a public address: what depends on the arguments
+        is for the call to say."""
+        from rinari.policy.engine import CAPABILITY_NETWORK, PolicyAction, PolicyEngine
+        from rinari.policy.network import MODE_OFF
+        from rinari.tools.runtime import (
+            PEER_ORIGIN_DENIED_CAPABILITIES,
+            PEER_ORIGIN_DENIED_TOOLS,
+        )
+
+        if self._scope is None:
+            return None
+        try:
+            actions = tool.classify_actions({})
+        except (KeyError, TypeError, ValueError):
+            return None  # it cannot be judged without its arguments
+        if self._ctx.origin_kind == "peer" and (
+            tool.name in PEER_ORIGIN_DENIED_TOOLS
+            or any(action.capability in PEER_ORIGIN_DENIED_CAPABILITIES for action in actions)
+        ):
+            return Refusal(
+                "Not in a turn started by another agent's message",
+                "This turn was started by another agent's message, and those only read: the "
+                "owner has to ask for it as their own task.",
+            )
+        # The owner's own setting for the network, which the plain one has not.
+        network = getattr(self._ctx.network, "policy", None)
+        policy = PolicyEngine(network=network) if network is not None else _policy()
+        for action in actions:
+            decision = policy.decide(
+                action.capability,
+                self._scope,
+                path=self._scope.cwd / "file",
+                host="example.com",
+                risk=tool.risk,
+                risk_class=tool.side_effects,
+            )
+            if decision.action is PolicyAction.DENY:
+                reason = f"{str(decision.reason).rstrip('.')}."
+                off = network is not None and network.mode == MODE_OFF
+                if off and action.capability == CAPABILITY_NETWORK:
+                    reason += " The owner can turn it on in the settings."
+                elif "The owner" not in reason:
+                    reason += " The owner can change the permissions of this conversation."
+                return Refusal("Not allowed here", reason)
+        return None
+
     def _judged(self, tool: Any) -> tuple[Refusal | None, str | None]:
         """(what refuses every call, why the owner would be asked), as the call
         itself is judged: a connector's tool is judged without its arguments."""
@@ -174,7 +224,7 @@ def _said(available: bool | None, reason: str, *requires: str) -> dict[str, Any]
     return {"available": available, "reason": reason, "requires": list(requires)}
 
 
-def _connectors(registry: Any) -> dict[str, Mapping[str, Any]]:
+def connectors_of(registry: Any) -> dict[str, Mapping[str, Any]]:
     """The connectors of the conversation `registry` belongs to, by name."""
     service = getattr(getattr(registry, "context", None), "mcp", None)
     if service is None or not hasattr(service, "connectors_for"):
@@ -193,7 +243,7 @@ def turned_off(registry: Any, named: Callable[[str], bool]) -> list[str]:
 
     return [
         str(unavailable_reason(name, "disabled"))
-        for name, row in _connectors(registry).items()
+        for name, row in connectors_of(registry).items()
         if row.get("status") == "disabled" and named(name)
     ]
 
@@ -206,7 +256,7 @@ def absent_server(name: str, registry: Any) -> tuple[Mapping[str, Any], str] | N
 
     if not name.startswith("mcp."):
         return None
-    rows = _connectors(registry)
+    rows = connectors_of(registry)
     server = server_of(name, rows)
     if server is None:
         return None
@@ -227,5 +277,6 @@ __all__ = [
     "Refusal",
     "absent_server",
     "call_meets",
+    "connectors_of",
     "turned_off",
 ]

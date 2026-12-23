@@ -557,7 +557,7 @@ def test_a_copy_is_no_part_of_the_project(services, repo, copy) -> None:
     assert not [path for path in scan(repo)[0] if ".rinari-worktrees" in path]
     assert _git(repo, "status", "--porcelain") == ""  # nor does git list it there
     # A command run in the copy is followed there.
-    record = SimpleNamespace(id="ses_x", project_id=None)
+    record = services.sessions.new(repo)
     tracker = TurnChangeTracker(services, record, "turn_x")
     ctx = replace(_parent_ctx(repo, FakeClock()), kind="PROJECT", cwd=copy)
     seen = tracker.before_tool("shell.exec", {"command": "touch made.txt"}, ctx)

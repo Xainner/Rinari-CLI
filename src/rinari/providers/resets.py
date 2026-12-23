@@ -55,8 +55,8 @@ def _from_epoch_or_iso(value: Any, now: datetime) -> datetime | None:
     return None
 
 
-def _duration(value: str) -> timedelta | None:
-    """`6m0s`, `1s`, `20ms`, `1h2m` (OpenAI's x-ratelimit-reset-*)."""
+def _duration(value: str) -> float | None:
+    """`6m0s`, `1s`, `20ms`, `1h2m` (OpenAI's x-ratelimit-reset-*), in seconds."""
     parts = _DURATION.findall(value.strip())
     if not parts or "".join(f"{n}{u}" for n, u in parts) != value.strip():
         return None
@@ -64,7 +64,12 @@ def _duration(value: str) -> timedelta | None:
     for number, unit in parts:
         amount = float(number)
         total += {"ms": amount / 1000, "s": amount, "m": amount * 60, "h": amount * 3600}[unit]
-    return timedelta(seconds=total)
+    return total
+
+
+def _after(now: datetime, seconds: float) -> datetime | None:
+    """So long from `now`; None for what is no wait, which may not even be a date."""
+    return now + timedelta(seconds=seconds) if 0 <= seconds <= _HORIZON.total_seconds() else None
 
 
 def from_body(payload: Any, now: datetime) -> datetime | None:
@@ -77,35 +82,30 @@ def from_body(payload: Any, now: datetime) -> datetime | None:
         if moment is not None:
             return moment
         seconds = holder.get("resets_in_seconds")
-        if isinstance(seconds, (int, float)) and not isinstance(seconds, bool) and seconds >= 0:
-            return now + timedelta(seconds=float(seconds))
+        if isinstance(seconds, (int, float)) and not isinstance(seconds, bool):
+            moment = _after(now, seconds)
+            if moment is not None:
+                return moment
     return None
 
 
 def from_headers(headers: Mapping[str, str], now: datetime) -> datetime | None:
-    moments: list[datetime] = []
+    moments: list[datetime | None] = []
     lowered = {str(key).lower(): str(value) for key, value in headers.items()}
     for key, value in lowered.items():
         if key.startswith("x-ratelimit-reset"):
             span = _duration(value)
-            if span is not None:
-                moments.append(now + span)
-                continue
-            moment = _from_epoch_or_iso(value, now)
-            if moment is not None:
-                moments.append(moment)
+            moments.append(_from_epoch_or_iso(value, now) if span is None else _after(now, span))
         elif key.startswith("anthropic-ratelimit-") and key.endswith("-reset"):
-            moment = _from_epoch_or_iso(value, now)
-            if moment is not None:
-                moments.append(moment)
+            moments.append(_from_epoch_or_iso(value, now))
     retry = lowered.get("retry-after")
     if retry:
         try:
-            moments.append(now + timedelta(seconds=max(0.0, float(retry))))
+            moments.append(_after(now, max(0.0, float(retry))))
         except ValueError:
-            with contextlib.suppress(TypeError, ValueError):
+            with contextlib.suppress(TypeError, ValueError, OverflowError):
                 moments.append(parsedate_to_datetime(retry).astimezone(UTC))
-    return max(moments) if moments else None
+    return max((moment for moment in moments if moment is not None), default=None)
 
 
 def from_cli_text(text: str, now: datetime) -> datetime | None:

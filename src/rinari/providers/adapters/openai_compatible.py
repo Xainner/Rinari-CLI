@@ -41,6 +41,7 @@ from rinari.providers.adapters.http import (
     stream_timeout_error,
 )
 from rinari.providers.adapters.listing import openai_listing
+from rinari.providers.patience import may_ask_again
 from rinari.shared.errors import InvalidUsageError, NetworkError, ProviderModelError
 from rinari.tools.schema import wire_input_schema
 
@@ -191,7 +192,7 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         try:
             return self._chat_once(request, secret, url, tool_aliases, fold_system=fold)
         except ProviderModelError as exc:
-            if fold or not _may_refuse_system(exc, request, key):
+            if fold or not _may_refuse_system(exc, request, key) or not may_ask_again(request, exc):
                 raise
             if _passing_error(exc):
                 # A 500 is also what a busy server says: one plain try first,
@@ -199,12 +200,16 @@ class OpenAICompatibleAdapter(ProviderAdapter):
                 try:
                     return self._chat_once(request, secret, url, tool_aliases, fold_system=False)
                 except ProviderModelError as again:
-                    if not _may_refuse_system(again, request, key):
+                    if not (
+                        _may_refuse_system(again, request, key) and may_ask_again(request, again)
+                    ):
                         raise
                     exc = again
             try:
                 response = self._chat_once(request, secret, url, tool_aliases, fold_system=True)
-            except ProviderModelError:
+            except ProviderModelError as folded:
+                if _busy(folded):
+                    raise
                 _SYSTEM_FOLD[key] = False
                 raise exc from None
             _SYSTEM_FOLD[key] = True
@@ -300,6 +305,8 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         except ProviderModelError as exc:
             if fold or sent or not _may_refuse_system(exc, request, key):
                 raise
+            if not may_ask_again(request, exc):
+                raise
             if _passing_error(exc):
                 # A 500 is also what a busy server says: one plain try first,
                 # and only the same refusal again means the template.
@@ -310,12 +317,16 @@ class OpenAICompatibleAdapter(ProviderAdapter):
                 except ProviderModelError as again:
                     if sent or not _may_refuse_system(again, request, key):
                         raise
+                    if not may_ask_again(request, again):
+                        raise
                     exc = again
             try:
                 response = self._chat_stream(
                     request, secret, url, on_delta, tool_aliases, fold_system=True
                 )
-            except ProviderModelError:
+            except ProviderModelError as folded:
+                if _busy(folded):
+                    raise
                 _SYSTEM_FOLD[key] = False
                 raise exc from None
             _SYSTEM_FOLD[key] = True
@@ -636,6 +647,8 @@ def _dropping_refused(url: str, request: ModelRequest, attempt):
                         "provider.field.dropped",
                         {"model": request.model, "field": name, "reason": str(exc)[:300]},
                     )
+            if not may_ask_again(request, exc):
+                raise
     return attempt()
 
 
@@ -664,6 +677,14 @@ def _may_refuse_system(error: ProviderModelError, request: ModelRequest, key) ->
     from rinari.models.router import rejects_reasoning_control
 
     return not (request.reasoning_effort and rejects_reasoning_control(error))
+
+
+def _busy(error: ProviderModelError) -> bool:
+    """Whether the folded request failed for something else: that failure is the
+    one to tell, with the wait it may bring, and nothing is settled of the fold."""
+    if getattr(error, "retry_after", None):
+        return True
+    return bool(getattr(error, "retryable", False)) and not _passing_error(error)
 
 
 def _passing_error(error: ProviderModelError) -> bool:

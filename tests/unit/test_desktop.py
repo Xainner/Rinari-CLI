@@ -724,3 +724,38 @@ def test_the_windows_backend_reads_the_foreground_without_failing():
 
     filled = WindowsDesktop().fullscreen()
     assert filled is None or (filled.width > 0 and filled.height > 0)
+
+
+def test_without_a_desktop_the_search_does_not_say_activate_its_skill(
+    server, services, monkeypatch, tmp_path
+):
+    """The skill was suggested by its description alone, in conversations that lack
+    the tools it requires."""
+    server._turns.desktop_backend = None
+    session = _ok(_call(server, "session.create", {"kind": "CHAT", "cwd": str(tmp_path)}))
+    session_id = session["session"]["id"]
+    query = {"query": "click a button in an app on my pc"}
+    lines = [
+        ModelResponse(
+            content="",
+            tool_calls=(ToolCall("c1", "capability.search", query),),
+            stop_reason=StopReason.TOOL_CALLS,
+        ),
+        ModelResponse(content="Listo.", stop_reason=StopReason.END_TURN),
+    ]
+    requests: list[ModelRequest] = []
+
+    class _Caller:
+        def capabilities(self):
+            return ProviderCapabilities(streaming=False, tool_calls=True, structured_output=True)
+
+        def invoke(self, request):
+            requests.append(request)
+            return lines.pop(0)
+
+    monkeypatch.setattr(agent_runtime, "_caller_for", lambda _s, _r: _Caller())
+    _ok(_call(server, "session.turn.start", {"session_id": session_id, "message": "haz clic"}))
+    _until_done(server, session_id)
+    found = str([m for m in requests[1].messages if m.role == "tool"][-1].content)
+    assert "computer-use" in found and "It needs desktop.snapshot" in found
+    assert "activate 'computer-use'" not in found

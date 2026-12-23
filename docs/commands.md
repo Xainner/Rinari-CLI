@@ -819,7 +819,8 @@ old they are (the rule itself is in section 18, «Which models can be chosen»):
   uses}`, `origin` (`discovered`, `manual`, `estimated`, or null for one saved
   before 0.4.6), `listed_at`, `unlisted_at`, `last_check` `{kind: "test" |
   "call", at, ok, error}` (the last one that reached the provider, null when
-  there was none) and `last_success_at`. A picker offers a model when
+  there was none), `last_test` (what the last test found of each thing, null when
+  there was none: see `models test`) and `last_success_at`. A picker offers a model when
   `selectable` is true and `selection.uses.<use>` is not false (null: nothing
   says, so a guess is the client's). `availability` stays for older clients and
   only says what the list said. `model.capabilities` carries `selectable` and
@@ -858,6 +859,11 @@ Slice 4a adds `session.history` (`ref`, `limit` 1..500 default 200):
 persisted conversation rows (`seq`, `role`, `content`, `tool_calls`),
 tail window with `total`/`has_more`. Protocol turns persist through the
 same `run_turn` path as the terminal, so history covers desktop turns.
+`before_seq` asks for the page before that row: `next_before_seq` gives it while
+`has_more`, also when the page was cut by its bytes. Pages are of the messages
+that can be shown: those of a forgotten turn between them do not count for
+`limit`, `redacted` says how many the page passed over and `visible_total` how
+many of `total` can be shown (`session_history_visible_v1`).
 Slice 5a adds `session.mode.set` (`ref`, `mode` plan/build/review):
 PLAN/REVIEW turns run under a READ_ONLY policy profile, BUILD under
 WORKSPACE; legacy modes keep workspace behavior. Emits
@@ -872,6 +878,36 @@ permissions changed. One they would allow, or still ask for, keeps waiting.
 An approved call is judged again with the permissions as they are when the
 answer comes: if they changed after it was judged (even before its card was
 shown) and now refuse it, it does not run and the model reads the same text.
+`permissions` (`permission_state_v1`) says what is in force: `profile` (the one
+chosen), `effective`, `restricted_by` (`mode` when PLAN or REVIEW make it less,
+else null) and `applies`: `now`, `next_tool` (the turn that runs judges its next
+call with it) or `next_turn` (that turn only reads until it ends, like `/init`).
+It comes with `session.permission.get`, `session.permission.set` and
+`session.mode.set`, and in `session.permission.changed` and
+`session.mode.changed`. `session.create` refuses a profile it does not know with
+the valid names (`INVALID_USAGE`), like `session.permission.set`, and creates
+nothing; with none given (or `""`) it takes the project's or Proyecto. What is
+already stored with a name that no longer exists still opens and means the same
+(`safe` is read-only, any other is Proyecto), and is published with the name it
+has now.
+What a conversation was allowed («in this conversation») can be seen and taken
+back (`session_grants_v1`): `session.grants.list {ref}` returns, for each one,
+its `capability` and `rule_id`, what it `covers` (`kind` any, next, paths,
+command, app, host, tool or exact, with its `values`), the `machine` that runs it
+(this environment, also for `shell_remote`, whose commands reach others), when it
+was granted, its `source` (`owner`, `parent`: a copy of what the
+conversation that opened this one had, `schedule`: approved with the task, or
+`unknown` for some from before) and `children`: whether a conversation opened
+from this one starts with a copy, and the `copies` there are now.
+`session.grants.revoke {ref, id}` takes one back, `{ref, all: true}` every one,
+with those copies (never what a child was allowed by itself). It holds before
+the next tool call, also in a turn that is running, and a call that was already
+judged but has not started is judged again; what already runs is not cut.
+Another client learns it with `session.grants.changed {session_id, change:
+"revoked", ids}`, one for each conversation, and of a new one with
+`approval.resolved {decision: "allow_session"}`. One already taken back returns
+`revoked: []`. What a project's «always», the task or the connector allows stays
+allowed: each keeps its own place to take it back.
 With `grant_binding_v1`, «allow for this conversation» binds where the rule
 is: an irreversible action on this PC (`desktop.commit`, rule
 `desktop_commit`) to its effect and app, a write outside the project
@@ -1047,8 +1083,18 @@ and after external content a send to an internet host still asks.
 A turn started with a command keeps it on the owner message:
 `origin = {kind: "user", command, command_kind: "command" | "skill"}`, so a
 client shows a chip instead of the raw `/name`. `capability.search` also
-returns matching skills (`skills[]`) and tells the model to activate the first
-one; skill validation checks required tools against every built-in tool
+returns matching skills (`skills[]`), scored with the tools, and tells the model
+to activate the first one when it answers the request better than any tool that
+matches. An exact name, or a request that one match answers far better than the
+rest, comes back as one full card (schema and exact `tool.call`) and the names of
+what matches less; an ambiguous one as short rows, with a card for the nearest.
+A request that names a connector is answered inside it. Its name alone gives all
+it has: the rows of a small one and, of one with more tools than `limit`,
+`families[] {family, tools, such_as[], available?}` (a word of their names, how
+many have it, one or two of them), `names[]` for the ones no word groups, and
+`about`, what its server says of itself. `guidance` has the next search word by
+word, `after:<name>` included when more are left; `results` is then empty.
+Skill validation checks required tools against every built-in tool
 (`rinari.*`, `skills.*`…), not only the native ones, and skips MCP/plugin tools.
 Steering (`turn_steering_v1`):
 `session.turn.steer {session_id, message}` puts a message into the running
@@ -1112,6 +1158,16 @@ on an answer, 0.4.6; an unknown turn → `NOT_FOUND`, and a compact state that
 covers later messages is not copied) → independent copy of conversation +
 compact state + checkpoints with `branched_from` ancestry; task graphs not
 copied).
+A branch (0.4.6) keeps the whole of each message: its pictures, attachments, the
+text that was shown and its turn, under a new `turn_id`, so it can be branched
+again from any answer. The files that its messages name are its own: each is one
+file on disk with a name in each conversation, and goes with the last of them.
+Its pins and documents come too, a document as a draft to check again. It opens
+what the copied turns showed or changed elsewhere, from the folder each of them
+worked in. What was checked and approved, permissions, questions, checklists,
+goals, scheduled and watched things stay with the original, and nothing made after
+the chosen answer comes, checkpoints included. A branch made before keeps working
+as it was, and its files stay while it names them.
 Post-v1 projects: `project.list_recent` (`limit` 1..100 default 20,
 ordered by shared session activity, never a second store;
 `last_opened_at` falls back to record recency; `active_session_id` binds
@@ -1641,8 +1697,11 @@ server is off or waits for a sign-in comes back from `capability.search` with
 `available: false`, its `reason` and what only the owner can do in `requires`
 (`permission`, `reconnect`, `turn_on`), and without its call;
 `capability.activate` gives it in `unavailable`, and the turn note's index
-names it apart from the tools that can be called. The call itself is judged
-when it runs, as before.
+names it apart from the tools that can be called. The search says the same of
+Rinari's own tools that the conversation's mode refuses (a read-only one, a turn
+another agent's message started) and of a skill that is off, lacks what it
+declares or requires such a tool; its `guidance` tells to use only what runs. The
+call itself is judged when it runs, as before.
 - `mcp.tools.list {name, scope?}` → `{server {name, scope, status, catalog,
   default, tools[]}}` from the server's last `tools/list` (nothing connects). Each
   tool: `{name, tool, title, description, listed, annotations {server, owner,
@@ -2244,7 +2303,13 @@ agents, vision, compaction and the pickers of the clients.
   whatever the list says. If the provider answers that it has no such model, the
   error says so and how to go on: `rinari models test <model>` or another model.
   Work nobody waits for (a scheduled run, an errand) goes on with the fallback
-  model, if the owner set one.
+  model, if the owner set one. Then the list of that provider, and only that one,
+  is read again in the background, at most every ten minutes.
+- Only the provider's own words say that it does not have a model. An address
+  where nothing answers, or a request that it finds wrong, say nothing of the
+  model: `details.refused` of the error tells the three apart (`request`,
+  `route`, `model`), and so does the kind that is kept of a call
+  (`INVALID_REQUEST`, `ROUTE_NOT_FOUND`, `MODEL_NOT_FOUND`).
 - What the owner chose stays written while the model is gone. If it comes back
   it counts again, unless they chose another one meanwhile.
 - `models test` settles a doubt: a model that answers can be chosen again.
@@ -2432,13 +2497,60 @@ including heartbeat traffic. The total bound also limits streams that send only
 heartbeats. The agent loop makes a failed model call again after a short wait
 when the failure is transient: a 5xx or overload, a rate limit, a cut or
 malformed stream or a lost connection (six retries, waiting 2, 4, 8, 16, 30 and
-30 s, each moved up or down 20 %, or the provider's `Retry-After` up to 60 s),
-or a timeout (one retry). Clients get `model.retrying` (`attempt`,
-`max_attempts`, `delay_s`, `reason`) and drop the text the failed attempt
-streamed. Tools are never
+30 s, each moved up or down 20 %), or a timeout (one retry). Clients get
+`model.retrying` (`attempt`, `max_attempts`, `delay_s`, `reason`) and drop the
+text the failed attempt streamed. Tools are never
 replayed: the call is retried before any tool runs on its answer. Each retry
 counts as a model call. These settings do not change non-streaming call
-deadlines; non-streaming calls keep the router's own retries.
+deadlines; non-streaming calls keep the router's own retries (three attempts
+that wait up to a minute in all), and a turn goes on after them only when the
+provider asked for a wait.
+
+When the provider says how long to wait (`Retry-After`, whatever the status that
+brings it), that wait is taken whole and nothing is asked before. A long one
+counts as several of the six, one per minute. One that does not fit in those
+left, or in the time left of the turn, is not started: the turn goes on with the
+fallback model, when there is one and the failure is one it covers, or it ends
+at once. `details.retry_at` of the error says from when the provider may be
+asked again (UTC). One that makes no sense as a wait (over 31 days, or no number)
+counts as none.
+
+What one call was told holds for the others of the same Engine that use that
+model with that account when it is short: up to a minute in a turn, half of it in
+the calls of the background. They wait for what is left of it instead of asking,
+which is no model call of the budget, and then go one after another, half a second
+apart. When more is left they ask, and so does `rinari models test`, at once: a
+limit can be lifted before its time, and nobody waits minutes for what was not
+said to them. Another model, or the same one with another account, key or
+address, does not wait. If the provider answers, nobody waits any more.
+
+All that asks again for one answer draws from one allowance, so that it does not
+multiply: the retries, a renewed sign-in, a request without what the provider
+refused, the search for the protocol of a model. The fallback model goes on with
+what is left of it, or with three attempts.
+
+The fallback model takes over only when it can go on with the turn: it calls
+tools if the turn has them, it takes the pictures that the turn needs seen (or
+the visual model does), and the request fits its window, compacted for it when
+that is what it takes. One that cannot is skipped, and so is one that its
+provider no longer lists or whose provider is off. `model.fallback` says so once
+per turn, with `skipped: true`, `skipped_model` and `skip_reason` (`tools`,
+`images`, `window`, `unlisted`, `provider_off`, `not_for_text`, or `failed` when
+it could not compact the conversation, with what went wrong in `skip_message`).
+`to_model` is then the model that stays, and the turn ends with the failure it had.
+Without `skipped`, the answer starts again, as after `model.retrying`. A test of
+a model (`models test`) that saw it call a tool, or its server refuse one, goes
+before what its provider or the catalog say, and what its owner declares goes
+before both. A model that called one gets the tools, whatever its catalog says.
+
+The events also say how each attempt went, never what was said in it.
+`model.retrying` has the `transport` and the `duration_ms` of the attempt that
+failed, and `wait_source`: `schedule` (the waits above), `provider` (it said how
+long) or `account` (another call had been told). `model.fallback` has the same
+two of the last attempt with the model that is left, its `attempts` and the
+`waited_s` so far. `model.failed` has the `category` of the failure (as `reason`
+in the others), the `attempt` it was, the `requests` that went out for that
+answer, corrections included, the `waited_s` and the `transport`.
 
 ---
 
@@ -2482,12 +2594,35 @@ created/updated timestamps
 rinari models test opus
 ```
 
-Use the smallest meaningful request to validate access and expected capabilities.
-An empty reply (no text, no reasoning, no output tokens) fails the test (0.4.6):
-a model that answers nothing does not pass, nor does one whose only output is
-an empty message item. The Engine's `model.test` applies the same rule.
-The result is kept with the model, apart from what the provider's list says: one
-that answers can be chosen even when it is no longer listed.
+A model is tested by what it is for (0.4.6), from what its provider and the
+public catalog say that it makes:
+
+- One that writes gets one short request with one trivial tool on offer, so the
+  same call tells whether it answers and whether it calls tools. If that request
+  is refused, or nothing comes back, it is asked once more without the tool: when
+  that one works, the test passes and says that the model takes no tools.
+- One that makes pictures, sound, video or embeddings is never asked for one,
+  since each is charged. Its provider's list is read instead, and the test says
+  what that settles: that the provider answers, that it accepts the sign-in (only
+  when it refuses the same list without one) and that it lists the model. The
+  terminal says `NOT ASKED` and ends with 0, unless something of that failed.
+
+An empty reply (no text, no reasoning, no output tokens) fails the test: a model
+that answers nothing does not pass, nor does one whose only output is an empty
+message item. Only the model named is tested: never a whole list, and never when
+Rinari starts.
+
+The result is kept with the model and its date, apart from what the provider's
+list says: one that answers can be chosen even when it is no longer listed.
+Another key, account or address of the provider forgets it.
+
+With `--json`, `data.test` tells each thing apart, and so does the Engine
+(`model.test` answers it in `test`, and a model's view keeps the last one in
+`last_test`; `model_test_checks_v1`): `{at, ok, purpose, checks}`, where `checks`
+has `reached`, `signed_in`, `listed`, `answered` and `tools`, each one
+`{result, reason}`. `result` is `yes`, `no`, `not_tried`, or `unknown` when it
+was asked and nothing that came back settles it. `ok` still says one thing, that
+the model answered, so it is false for a model that was not asked.
 
 ---
 
@@ -3773,8 +3908,17 @@ metrics agents
 metrics cost
 metrics latency
 metrics success
+metrics approvals
 metrics schedules
 ```
+
+`approvals` is how often Rinari asked and how much of it could have been spared,
+in all and by the code of the rule that asked: `requested`; `per_turn` (`average`,
+and `most` in one turn, unknown in the terminal); `repeated`, asked again in the
+same conversation for what allowing it there would have covered; `reused`, a
+permission given before answered; and `late`, answers that came when the approval
+was closed, by reason (`answered`, `timeout`, `turn_cancelled`,
+`permission_changed`, `engine_restarted`). No command, path, address or text.
 
 `schedules` is of the last runs of each scheduled task, by its id: how they ended,
 the delay they really began with, missed times, overlaps, how long they took and
@@ -5466,6 +5610,34 @@ card per turn (`checklist:{turn_id}`). The engine keeps it true:
 `session.checklist.clear {session_id}` dismisses it; `TURN_RUNNING` while a
 turn works on it. The CLI prints the list instead.
 
+## What a conversation goes on with (`session_resume_view_v1`)
+
+When a turn goes on with work that was left in the middle, the model gets one note after the
+message that started it (harness source `resume`, 3 000 characters at most): what the owner
+asked, what was done and has its result, the calls whose end is not known, what changed
+since, the next step and what to check before repeating anything. It is built from what is
+stored and from the disk, without a model call, and only when:
+
+- the last turn was cut: its Engine closed or went down in it, or nothing stored says that it
+  ended (`cut`);
+- it ended with a call whose result is not known (`unknown_results`);
+- or it is 4 hours old and left work: an open checklist, a pursued goal, or a turn that
+  failed or was stopped by a limit (`long_pause`).
+
+A turn that somebody stopped (`ended` `cancelled`) is told as such: its work goes on only if
+the user asks for that. A scheduled task's run neither gets the note nor counts as the turn
+that was left. Any other turn sends what it sent before.
+
+`session.resume_view.get {session_id}` → `{view|null}` reads the same, and writes nothing;
+null when nothing was left or a turn runs now. `view`: `turn_id`, `ended` (`cut`, `failed`,
+`cancelled`, `stopped`, `completed`), `reasons`, `last_at`, `requests` (the owner's, the last
+one counts: `{turn_id, message_id|null, at, text, whole}`), `done` (`{turn_id, files, more}`
+or `{turn_id, tool_call_id, tool, target}`), `unknown` (calls), `changes` (`code`:
+`file_changed`, `file_gone`, `file_back`, `file_unknown`, `branch_changed`, `folder_gone`,
+`moved_here`), `checks` (`applies`: whether it is of the files as they are; null, not known),
+`next` (`source`: `checklist` or `goal`; null when none is stored) and `check_first` (`code`,
+`id`). Clients write their own texts.
+
 ## The turn's answer (`turn.finish`, 0.4.6)
 
 After work with tools the model hands its final answer in with the core tool
@@ -6465,7 +6637,12 @@ another PC. Conversations live in one; devices and chats are only windows.
   announces every conversation, whoever created it (`session_created_v1`).
   `session.list` rows carry `running` and `waiting {approvals, questions}`, and
   the list pages with `cursor` / `next_cursor` and filters with
-  `changed_since` (`session_list_status_v1`).
+  `changed_since` (`session_list_status_v1`). `query` (up to 500 characters,
+  `session_list_query_v1`) keeps the conversations whose title, project or folder has
+  all of its words, in any order and whatever their accents and case, with the same
+  filters and cursor. A folder counts by its own name, not by those above it, and one
+  that the Engine made for a chat does not count; what the messages say is never
+  searched.
 - **Unread** (`session_read_v1`, E5): «no leído» lives in the Engine, so a
   result read in one window is read in all of them. Each conversation has
   `result_seq`, the `seq` of the event that ended its last turn with a result,
@@ -6496,6 +6673,33 @@ another PC. Conversations live in one; devices and chats are only windows.
   `approval.list {session_id?}` returns the ones waiting now with the same
   card. The first answer wins: an `approval.resolve` that arrives after the
   approval closed returns the decision that was taken (`deny` when it expired).
+  With `approval_late_v1` it also says whether this answer was the one that
+  counted (`applied`) and, when it was not, the `reason`: `answered` (already, in
+  another window or device), `timeout`, `turn_cancelled`, `permission_changed`, or
+  `engine_restarted`, for one that still waited when its Engine ended. An Engine
+  that started since reads it from the conversation, so a button kept for days
+  says what became of it; an id that never was is still `APPROVAL_NOT_FOUND`.
+- **What an approval authorises** (`approval_operation_v1`): `approval.requested`
+  and the cards of `approval.list` carry `operation`, read from the call that
+  will run and never from what the model says of it, for a client to say it in
+  its own words. The text fields stay as they were.
+  - `action`: the `tool`, its `capability` and the `rule_id` that asks; `mode`
+    (`read` or `send`) of a request; `declared_effect` of an action on this PC
+    that cannot be undone, the one thing here the model declares.
+  - `resource`: `kind` and `values`. `paths`; `command` with the `folder` it runs
+    in; `host` with the `method`; `page` with its origin (scheme, host and port;
+    empty when it has none or the browser cannot say which one for certain), the
+    `element`, the `script` it would run and the `files` it would upload; `app`
+    with the `control` it presses or writes in; `tool` of a connector; `service`;
+    `unknown`.
+  - `machine {id, name}`: the environment that runs the call, always.
+  - `reaches`: the other machines a command connects to (`ssh host ...`, a copy
+    to or from one), by the name it gives them (`?`: one that cannot be read).
+    Absent when there is none. `ssh.run` has no `folder`.
+  - `durations`: one for each answer offered, with how long it `lasts` (`once`,
+    `conversation`, `project`, `tool_setting`), what it `covers` (the same as in
+    `session.grants.list`: it is read from what the grant will be matched by) and
+    whether the conversations opened from this one get it (`children`).
 - **An approval nobody answered** (`approval_pause_v1`) is not a «no». A turn
   the owner's conversation waits for (their message, a goal, a conversation
   that goes on after a process it left running or a report it waited for)
@@ -6676,7 +6880,7 @@ another PC. Conversations live in one; devices and chats are only windows.
   - The package is a zip with `package.json` (format `rinari.session`, version
     2, with its `key`: the environment, the conversation and its last
     message), `messages.jsonl` and `files/<namespace>/<name>`. Messages keep their
-    origin, attachments and display text. Grants, children, scheduled tasks
+    turns, origin, attachments and display text. Grants, children, scheduled tasks
     and events do not travel.
   - `session.import.check {project?, model?}` (the `project` and `model` of
     the check) creates nothing. It returns:
@@ -6690,8 +6894,9 @@ another PC. Conversations live in one; devices and chats are only windows.
   - `session.import {path, discard?}` makes the conversation and returns
     `{session, created, model, project}`. With `discard: true` the file at
     `path` is the caller's copy and is removed once imported.
-    - It gets new ids for the conversation and its messages, so going back to
-      where it started collides with nothing. The compacted summary covers
+    - It gets new ids for the conversation, its messages and their turns, so
+      going back to where it started collides with nothing, and a branch can
+      start from any of its answers. The compacted summary covers
       the same messages by their new ids. The files are copied under it and
       every `artifact://` naming them is rewritten.
     - A project conversation lands in the project of the same remote, at the

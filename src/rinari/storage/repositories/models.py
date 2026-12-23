@@ -130,6 +130,13 @@ class ModelRepository:
             (kind, at, error, error, at, gone, model_id),
         )
 
+    def save_test(self, model_id: str, found: dict) -> None:
+        """What the last test found, thing by thing, with its date."""
+        self._db.execute(
+            "UPDATE models SET last_test_json = ? WHERE id = ?",
+            (json.dumps(found, sort_keys=True), model_id),
+        )
+
     def delete(self, model_id: str) -> bool:
         cursor = self._db.execute("DELETE FROM models WHERE id = ?", (model_id,))
         if cursor.rowcount > 0:
@@ -173,4 +180,5 @@ def _row_to_record(row: dict) -> ModelRecord:
         check_at=row["check_at"],
         check_error=row["check_error"],
         answered_at=row["answered_at"],
+        last_test=json.loads(row["last_test_json"]) if row["last_test_json"] else None,
     )

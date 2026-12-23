@@ -443,6 +443,9 @@ CAPABILITIES: dict[str, bool] = {
     # session.list: each session's `running` and `waiting` {approvals,
     # questions}, `cursor` / `next_cursor` pages and `changed_since`.
     "session_list_status_v1": True,
+    # session.list {query}: those whose title, project or folder has its words, in any
+    # order, whatever their accents and case; never what their messages say.
+    "session_list_query_v1": True,
     # approval.list {session_id?}: the approvals waiting now with their card;
     # approval.requested carries requested_at / expires_at (an hour, like a
     # question); an answer after one closed gets the decision that won.
@@ -479,6 +482,9 @@ CAPABILITIES: dict[str, bool] = {
     # reads what it had. Every change: session.unread.changed {items:
     # [{session_id, read_seq, result_seq, unread}]}, for every window.
     "session_read_v1": True,
+    # session.history: a page is of the messages that can be shown, whatever was
+    # forgotten between them, and `visible_total` says how many those are.
+    "session_history_visible_v1": True,
     # A deleted conversation leaves no file that nobody can reach. session.delete
     # and conversation.delete say in `files` how many went (`removed`), how many
     # could not go now and go later (`pending`: one open in a program), and where
@@ -608,6 +614,50 @@ CAPABILITIES: dict[str, bool] = {
     # governor.compact carries summary_model_missing: true in the one
     # compaction that found the chosen summary model deleted and took it out.
     "compaction_model_missing_v1": True,
+    # What a conversation was allowed («in this conversation»): session.grants.list
+    # {ref} (what each grant covers, the machine that runs it, where it came from and which
+    # conversations got a copy) and session.grants.revoke {ref, id | all: true}. It
+    # holds before the next tool call, also in a running turn and in the copies, and
+    # session.grants.changed {session_id, change: "revoked", ids} tells each of them.
+    "session_grants_v1": True,
+    # approval.requested and the cards of approval.list carry `operation`, read from
+    # the call that waits: action, resource, machine (the environment that runs the
+    # call), reaches (the other machines a command connects to, only then) and
+    # durations (what each answer allows, for how long, and whether the conversations
+    # opened from this one get it). The text fields stay as they were.
+    "approval_operation_v1": True,
+    # session.permission.get/set, session.mode.set and their events carry
+    # `permissions`: profile (the one chosen), effective (the one in force),
+    # restricted_by ("mode" in PLAN and REVIEW) and applies (now, next_tool of the
+    # turn that runs, or next_turn). session.create refuses an unknown profile with
+    # the valid names, like session.permission.set.
+    "permission_state_v1": True,
+    # approval.resolve says whether this answer was the one that counted: `applied`,
+    # and when it was not the `reason` (answered, timeout, turn_cancelled,
+    # permission_changed, engine_restarted), also for one of an Engine that ended.
+    "approval_late_v1": True,
+    # session.resume_view.get: what a conversation goes on with after an interruption or a
+    # long pause with work left, as codes and data; null when nothing was left.
+    "session_resume_view_v1": True,
+    # model.test says what it found of each thing in `test` (checks: reached, signed_in,
+    # listed, answered, tools; each yes, no, unknown or not_tried, with its reason), and
+    # a model's view keeps the last one in `last_test`, with its date. A model whose
+    # answers are works (pictures, sound, video, embeddings) is never asked for one:
+    # `ok` is false there, with answered not_tried, and that is no failure.
+    "model_test_checks_v1": True,
+    # What a call to a model that failed says, in the details of its error. `refused`:
+    # what its provider refused, the `request` (for what it says), the `route` (nothing
+    # answers at that address; provider_error_code is MODEL_NOT_FOUND there too) or the
+    # `model` (it does not have it, by its own words: model_missing). `retry_at`: from
+    # when it may be asked again, as it said (UTC). model.fallback with `skipped`,
+    # `skipped_model` and `skip_reason` (tools, images, window, unlisted, provider_off,
+    # not_for_text, or `failed`, when it could not summarize the conversation to go on
+    # with it; `skip_message` is what went wrong): the fallback cannot go on with this
+    # turn, and `to_model` is the model that stays. Without `skipped`, it answers again
+    # from the start, as after model.retrying. And how each attempt went, in model.retrying
+    # (wait_source, transport, duration_ms), model.fallback (attempts, waited_s, and those
+    # two) and model.failed (category, attempt, requests, waited_s, transport).
+    "model_failures_v1": True,
 }
 
 

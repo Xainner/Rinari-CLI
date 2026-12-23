@@ -1,6 +1,8 @@
 import sys
 from pathlib import Path
 
+import pytest
+
 from rinari.application.ssh_aliases import resolve_alias
 from rinari.tools.catalog import builtin_catalog
 from rinari.tools.native.fs import fs_glob
@@ -234,6 +236,7 @@ def test_a_missing_path_next_to_another_failure_is_named_with_it(tmp_path):
     )
 
 
+@pytest.mark.fake_answers
 def test_nested_outputs_spill_and_redact_before_artifact(tmp_path):
     import json
     from dataclasses import replace

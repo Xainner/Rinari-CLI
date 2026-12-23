@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json
 import time
+from functools import partial
 
 import pytest
 
 from rinari.application.provider_service import AddProviderInput
 from rinari.application.services import build_services
 from rinari.cli import agent_runtime
+from rinari.engine_protocol.frames import newest_within
 from rinari.engine_protocol.server import EngineServer
 from rinari.models.types import (
     ModelRequest,
@@ -187,6 +189,60 @@ def test_history_page_cost_does_not_grow_with_the_conversation(server, services,
         return best
 
     assert timed(big) < timed(small) * 4 + 0.05
+
+
+def _pages(server, session_id: str, limit: int) -> list[dict]:
+    """Every page of a conversation, from the latest one back."""
+    pages, cursor = [], {}
+    while not pages or pages[-1]["has_more"]:
+        params = {"ref": session_id, "limit": limit, **cursor}
+        request = _req(f"p{len(pages)}", "session.history", params)
+        pages.append(server.handle_line(request)["result"])
+        assert (pages[-1]["next_before_seq"] is not None) == pages[-1]["has_more"]
+        cursor = {"before_seq": pages[-1]["next_before_seq"]}
+    return pages
+
+
+@pytest.mark.parametrize("forgotten", [range(0, 40), range(10, 70), range(5, 80, 2)])
+@pytest.mark.parametrize("budget", [None, 700])
+def test_history_goes_on_past_what_was_forgotten(
+    budget, forgotten, server, services, tmp_path, monkeypatch
+) -> None:
+    """A page of forgotten rows alone said that there was nothing before them, and a
+    page cut by its bytes (`budget`) leaves the rest for the next one."""
+    session_id = _create_chat(server, tmp_path)
+    rows = [
+        SessionMessageRecord(
+            id=f"msg_{turn}_{role}",
+            session_id=session_id,
+            seq=0,
+            role=role,
+            content=f"{role} {turn}",
+            created_at="2026-12-23T10:00:00Z",
+            turn_id=f"turn_{turn}",
+        )
+        for turn in range(80)
+        for role in ("user", "assistant")
+    ]
+    services.ctx.message_repo.append_many(session_id, rows)
+    for turn in forgotten:
+        services.ctx.db.execute(
+            "INSERT INTO memory_source_suppressions (session_id, message_id, created_at) "
+            "VALUES (?, ?, ?)",
+            (session_id, f"msg_{turn}_user", "2026-12-23T11:00:00Z"),
+        )
+    if budget is not None:
+        monkeypatch.setattr(
+            "rinari.engine_protocol.server.newest_within", partial(newest_within, budget=budget)
+        )
+
+    pages = _pages(server, session_id, 20)
+
+    kept = [row.content for row in rows if int(row.turn_id.removeprefix("turn_")) not in forgotten]
+    assert [m["content"] for page in reversed(pages) for m in page["messages"]] == kept
+    assert all(page["messages"] for page in pages)
+    assert {(page["total"], page["visible_total"]) for page in pages} == {(160, len(kept))}
+    assert sum(page["redacted"] for page in pages) == 160 - len(kept)
 
 
 def test_history_unknown_session_is_not_found(server) -> None:

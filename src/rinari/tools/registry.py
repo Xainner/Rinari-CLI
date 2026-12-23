@@ -56,11 +56,7 @@ class ToolRegistry:
             raise ValueError(f"Tool name collision across sources: {tool.name}")
         from rinari.tools.output_contracts import output_schema
 
-        if tool.output_schema is None and tool.manifest.get("source") not in {
-            "plugin",
-            "mcp",
-            "openapi",
-        }:
+        if tool.output_schema is None and not tool.is_extension:
             tool = replace(tool, output_schema=output_schema(tool.name))
         if (
             tool.side_effects != "none"

@@ -122,9 +122,9 @@ CAPABILITIES = frozenset(BASE) | frozenset(NATIVE)
 
 
 def channel_tools(host, granted=None):
-    """The channel tools of a turn; native ones only when the binding grants them."""
+    """The channel tools of a turn: only what the binding grants, the rest is refused."""
     granted = set(granted) if granted is not None else set(BASE)
-    definitions = {**BASE, **{name: item for name, item in NATIVE.items() if name in granted}}
+    definitions = {name: item for name, item in {**BASE, **NATIVE}.items() if name in granted}
     return [
         ToolDefinition(
             name=name,
@@ -135,7 +135,6 @@ def channel_tools(host, granted=None):
                 "required": required,
                 "additionalProperties": False,
             },
-            output_schema={"type": "object"},
             handler=lambda args, ctx, name=name: host(name, args, ctx),
             namespace="channel",
             always_loaded=False,

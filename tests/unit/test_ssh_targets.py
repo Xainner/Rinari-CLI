@@ -2,6 +2,7 @@ import base64
 import dataclasses
 import io
 import subprocess
+import sys
 
 import pytest
 
@@ -220,7 +221,20 @@ class _Stdin(io.BytesIO):
         super().close()
 
 
-def _remote(calls, sent, *, exit_code=0, stdout=b"ok\n", stderr=b"", hang=False):
+MARK = b"rinari-began-fixed"
+
+
+@pytest.fixture(autouse=True)
+def fixed_mark(monkeypatch):
+    monkeypatch.setattr(ssh.secrets, "token_hex", lambda size: "fixed")
+
+
+def _remote(calls, sent, *, exit_code=0, stdout=b"ok\n", stderr=b"", hang=False, began=None):
+    """A server that answers so. `began`: the script got to run (by default, when
+    it wrote something or ended by itself)."""
+    if exit_code != 255 or stdout if began is None else began:
+        stderr = MARK + b"\n" + stderr
+
     class Process:
         def __init__(self, argv, **kwargs):
             calls.append((argv, kwargs))
@@ -261,9 +275,14 @@ def test_run_sends_the_script_on_stdin_with_pinned_host_keys(setup, monkeypatch)
     assert "-n" not in argv and kwargs["stdin"] == subprocess.PIPE and kwargs["shell"] is False
     assert "StrictHostKeyChecking=yes" in argv and "IdentityAgent=none" in argv
     # CRLF from a Windows editor would reach bash as part of each command.
-    assert sent == [b"set -e\nsystemctl is-active 'web' \"$UNIT\"\necho done\n"]
+    # It says first that it began, on its own first line: the numbers of its
+    # errors stay the ones of the script as it was written.
+    assert sent == [
+        b"echo " + MARK + b" >&2; set -e\nsystemctl is-active 'web' \"$UNIT\"\necho done\n"
+    ]
     text = result.to_model_text("ssh.run")
     assert "--- stdout ---\nactive" in text and "systemctl" not in text
+    assert MARK.decode() not in text and "rinari-began" not in str(result.data)
 
 
 def test_run_reports_the_script_exit_code_and_classifies_ssh_failures(setup, monkeypatch):
@@ -277,7 +296,9 @@ def test_run_reports_the_script_exit_code_and_classifies_ssh_failures(setup, mon
     assert "exit_code: 3 (failed" in failed_script.to_model_text("ssh.run")
 
     rejected = b"Host key verification failed.\r\n"
-    monkeypatch.setattr(ssh.subprocess, "Popen", _remote([], [], exit_code=255, stderr=rejected))
+    monkeypatch.setattr(
+        ssh.subprocess, "Popen", _remote([], [], exit_code=255, stdout=b"", stderr=rejected)
+    )
     host_key = rt.execute("ssh.run", {"target_id": "fixture", "script": "true"}, ctx)
     assert not host_key.ok and host_key.error.code == "AUTH_REQUIRED"
 
@@ -292,6 +313,24 @@ def test_run_reports_the_script_exit_code_and_classifies_ssh_failures(setup, mon
     )
     assert not timed_out.ok and timed_out.error.code == "TIMEOUT"
     assert "timeout_s=1s" in timed_out.error.message
+    # Neither done nor failed: what ran over there is not known.
+    assert timed_out.data["outcome"] == "unknown"
+    assert "check its result before repeating it" in timed_out.error.message
+
+    refused = b"ssh: connect to host 192.0.2.10 port 22: Connection refused"
+    monkeypatch.setattr(
+        ssh.subprocess, "Popen", _remote([], [], exit_code=255, stdout=b"", stderr=refused)
+    )
+    never = rt.execute("ssh.run", {"target_id": "fixture", "script": "true"}, ctx)
+    assert not never.ok and "outcome" not in never.data
+
+    cut = b"client_loop: send disconnect: Broken pipe"
+    monkeypatch.setattr(
+        ssh.subprocess, "Popen", _remote([], [], exit_code=255, stdout=b"", stderr=cut)
+    )
+    broken = rt.execute("ssh.run", {"target_id": "fixture", "script": "true"}, ctx)
+    assert not broken.ok and broken.data["outcome"] == "unknown"
+    assert "Look there before running it again" in broken.error.message
 
 
 def test_run_is_never_freer_than_a_shell_ssh_command(setup, monkeypatch):
@@ -362,3 +401,129 @@ def test_an_unknown_destination_names_the_registered_ones(setup, monkeypatch):
     assert (
         "No SSH destination is registered" in empty.handler({"target_id": "x"}, ctx).error.message
     )
+
+
+@pytest.mark.parametrize(
+    "stdout,stderr,ending",
+    [
+        # What the script said before the client's own last line does not decide.
+        ("x", "cat: x: Permission denied\r\nclient_loop: send disconnect: Broken pipe", "unknown"),
+        ("x", "Could not resolve hostname x\nConnection to h closed by remote host.", "unknown"),
+        ("", "Timeout, server 192.0.2.1 not responding.\r\n", "unknown"),
+        ("", "ssh_dispatch_run_fatal: Connection to 192.0.2.1 port 22: broken", "unknown"),
+        ("x", "Connection closed by 192.0.2.1 port 22", "unknown"),
+        (
+            "",
+            "kex_exchange_identification: Connection closed by remote host\r\n"
+            "Connection closed by 192.0.2.1 port 22\r\n",
+            "never",
+        ),
+        (
+            "",
+            "Connection timed out during banner exchange\n"
+            "Connection to 192.0.2.1 port 22 timed out",
+            "never",
+        ),
+        ("", "ana@192.0.2.1: Permission denied (publickey,password).\r\n", "never"),
+        ("", "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @", "never"),
+        ("", "Unable to negotiate with 192.0.2.1 port 22: no matching cipher", "never"),
+        ("", "curl: (7) Connection refused\ncat: x: Permission denied", "script"),
+        ("x", "ssh: connect to host inner port 22: Connection refused", "script"),
+    ],
+)
+def test_what_ended_is_read_from_the_clients_own_words(setup, monkeypatch, stdout, stderr, ending):
+    store, ctx, _registry, _policy = setup
+    remote = _remote([], [], exit_code=255, stdout=stdout.encode(), stderr=stderr.encode("utf-8"))
+    monkeypatch.setattr(ssh.subprocess, "Popen", remote)
+    result = _run_runtime(store).execute("ssh.run", {"target_id": "fixture", "script": "x"}, ctx)
+    assert result.ok == (ending == "script")
+    assert (result.data.get("outcome") == "unknown") == (ending == "unknown")
+
+
+@pytest.mark.parametrize(
+    "stderr,began,ending",
+    [
+        # Silent over there, but it began: the words are of an ssh that it ran.
+        ("ssh: connect to host inner port 22: Connection refused", True, "script"),
+        ("ssh: connect to host inner port 22: Connection refused", False, "never"),
+        ("Received disconnect from 192.0.2.1 port 22:2: Timeout", True, "unknown"),
+        # Nothing says when: it may have begun, and its mark not have arrived.
+        ("Received disconnect from 192.0.2.1 port 22:2: Timeout", False, "unknown"),
+        ("Connection reset by 192.0.2.1 port 22", False, "unknown"),
+        (
+            "Received disconnect from 192.0.2.1 port 22:2: Too many authentication failures\r\n"
+            "Disconnected from 192.0.2.1 port 22",
+            False,
+            "never",
+        ),
+    ],
+)
+def test_a_silent_script_that_began_is_told_from_one_that_did_not(
+    setup, monkeypatch, stderr, began, ending
+):
+    store, ctx, _registry, _policy = setup
+    remote = _remote([], [], exit_code=255, stdout=b"", stderr=stderr.encode(), began=began)
+    monkeypatch.setattr(ssh.subprocess, "Popen", remote)
+    result = _run_runtime(store).execute("ssh.run", {"target_id": "fixture", "script": "x"}, ctx)
+    assert result.ok == (ending == "script")
+    assert (result.data.get("outcome") == "unknown") == (ending == "unknown")
+    assert result.data["stderr"] == stderr
+
+
+class _Chunks:
+    """A pipe that gives what it has, piece by piece."""
+
+    def __init__(self, *pieces):
+        self._pieces = list(pieces)
+
+    def read(self, size=-1):
+        return self._pieces.pop(0) if self._pieces else b""
+
+
+@pytest.mark.parametrize(
+    "pieces,read,began",
+    [
+        # A notice of the client before it, the mark in two pieces, the script after.
+        ([b"notice\n", MARK[:5], MARK[5:], b"\nsaid\n", b"more"], b"notice\nsaid\nmore", True),
+        ([MARK + b"\n"], b"", True),
+        ([MARK + b"\n", b"late"], b"late", True),
+        # It never came: nothing of what did is lost, however long.
+        ([b"no shell here"], b"no shell here", False),
+        ([b"line 1: `echo " + MARK + b" >&2; if then'\n"], b"line 1: `if then'\n", False),
+        ([b"x" * 40_000, b"y" * 40_000, b"z"], b"x" * 40_000 + b"y" * 40_000 + b"z", False),
+        ([], b"", False),
+    ],
+    ids=["in pieces", "alone", "and later", "never", "quoted", "never and long", "nothing"],
+)
+def test_the_mark_is_taken_out_and_nothing_else(pieces, read, began):
+    errors = ssh._ClientErrors(1_000_000, MARK)
+    ssh._drain(ssh._Unmarked(_Chunks(*pieces), errors), errors, "stderr")
+    assert b"".join(errors.chunks) == read and errors.started is began
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a POSIX shell")
+@pytest.mark.parametrize("shell", ["bash", "sh"])
+@pytest.mark.parametrize(
+    "first", ["#!/bin/bash", "set -e", "cat <<'E'\nhi\nE", "", "# note", "if then"]
+)
+def test_a_real_shell_says_it_began_and_keeps_its_errors_as_they_were(shell, first):
+    script = f"{first}\nno-such-command-here\n".encode()
+    plain, marked = (
+        subprocess.run([shell, "-s"], input=text, capture_output=True, check=False)
+        for text in (script, ssh._marked(script, MARK))
+    )
+    errors = ssh._ClientErrors(1_000_000, MARK)
+    ssh._drain(ssh._Unmarked(io.BytesIO(marked.stderr), errors), errors, "stderr")
+    assert b"".join(errors.chunks) == plain.stderr
+    # A first line that the shell refuses runs nothing, the mark included.
+    assert errors.started is (first != "if then")
+    assert (marked.stdout, marked.returncode) == (plain.stdout, plain.returncode)
+
+
+def test_the_clients_last_line_is_seen_after_a_long_error_output(setup, monkeypatch):
+    store, ctx, _registry, _policy = setup
+    noise = b"warning\n" * 60_000
+    remote = _remote([], [], exit_code=255, stderr=noise + b"client_loop: send disconnect")
+    monkeypatch.setattr(ssh.subprocess, "Popen", remote)
+    result = _run_runtime(store).execute("ssh.run", {"target_id": "fixture", "script": "x"}, ctx)
+    assert not result.ok and result.data["outcome"] == "unknown"

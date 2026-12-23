@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import re
 import threading
 import time
 from types import SimpleNamespace
@@ -279,3 +280,35 @@ def test_an_old_result_that_never_said_how_it_ended_still_says_so() -> None:
         error=ToolErrorInfo(ToolErrorCode.TIMEOUT, "No answer"),
     )
     assert "check that before repeating it" in _settled(lost)
+
+
+@pytest.mark.parametrize(
+    ("tool", "granted", "look"),
+    [
+        ("channel.reply", [], "Look at the chat"),
+        ("channel.reply", ["channel.delivery_get"], "channel.delivery_get"),
+        ("owner.deliver", ["channel.delivery_get"], "Look at the chat"),
+    ],
+)
+def test_an_unconfirmed_delivery_says_what_to_look_at(tool, granted, look) -> None:
+    bound = _bound()
+    bound.channel["capabilities"] += ["owner.deliver", *granted]
+    ctx = SimpleNamespace(tool_call_id="c1", deadline_at=time.time() + 0.1, cancellation=None)
+    result = ChannelBroker().call(bound, lambda *_: None, tool, {"text": "hola"}, ctx)
+
+    assert "it may have arrived" in result.error.message and look in result.error.message
+
+
+@pytest.mark.parametrize(
+    "granted",
+    [
+        ("channel.reply",),
+        ("channel.send_attachment",),
+        ("channel.poll", "channel.react"),
+        ("channel.reply", "channel.send_attachment", "channel.delivery_get"),
+    ],
+)
+def test_the_prompt_names_only_the_chat_tools_that_can_be_used(granted) -> None:
+    said = agent_runtime._channel_policy(SimpleNamespace(capabilities=granted))
+    assert set(re.findall(r"channel\.\w+", said)) - {"channel.info"} == set(granted)
+    assert "before" in agent_runtime._unconfirmed_delivery_line(None)

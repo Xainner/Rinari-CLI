@@ -34,8 +34,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from rinari.application.branch_files import EVENT_SESSION_FORKED
 from rinari.application.context import AppContext
 from rinari.artifacts.store import RETENTION_SESSION, named_outputs
+from rinari.changes.blobs import ChangeBlobStore
 from rinari.shared.clock import now_iso
 from rinari.shared.removal import Keep, Removal, inside, is_folder, remove
 
@@ -325,31 +327,11 @@ class SessionFiles:
             total.add(done)
             if done.left:
                 left.append(relative)
-        copies_left = self._remove_copies(list(copies), until, total)
+        store = ChangeBlobStore(self._home)
+        done, copies_left = store.drop_unnamed(self._ctx.db, list(copies), until)
+        total.add(done)
         self._save(session_id, at, left, copies_left, delete_files)
         return total
-
-    def _remove_copies(self, digests: list[str], until: float | None, total: Removal) -> list[str]:
-        """Remove those that no other change refers to. The ones still there."""
-        left = []
-        root = (self._home / "change-blobs").resolve()
-        for start in range(0, len(digests), 500):
-            batch = digests[start : start + 500]
-            # Under the write lock: a turn that ends now either has its changes in
-            # before this looks, or finds after it that its copy is gone and makes
-            # it again (`TurnChangeTracker.finalize`).
-            with self._ctx.db.transaction() as db:
-                rows = db.query(
-                    "SELECT DISTINCT before_blob_ref AS copy FROM turn_changed_files "
-                    f"WHERE before_blob_ref IN ({', '.join('?' for _ in batch)})",
-                    batch,
-                )
-                for digest in set(batch) - {row["copy"] for row in rows}:
-                    done = remove(root / digest[:2] / digest, until=until)
-                    total.add(done)
-                    if done.left:
-                        left.append(digest)
-        return left
 
     # -- what is written down ---------------------------------------------------
 
@@ -398,6 +380,11 @@ def folders_in_use(ctx: AppContext, names: Collection[str], *, besides: str = ""
             "FROM sessions WHERE id != ?",
             (besides,),
         )
+    )
+    # A branch opens the files of the turns it copied where they worked.
+    rows += ctx.db.query(
+        "SELECT payload_json AS said FROM session_events WHERE type = ? AND session_id != ?",
+        (EVENT_SESSION_FORKED, besides),
     )
     for table, columns in _NAMED_IN:
         said = " || ' ' || ".join(f"coalesce({column}, '')" for column in columns)
@@ -452,7 +439,8 @@ def files_of_others(ctx: AppContext, names: Collection[str], *, besides: str = "
 
     found: set[str] = set()
     for row in rows(
-        "SELECT payload_json FROM session_events WHERE type = 'file.presented' AND session_id != ?",
+        "SELECT payload_json FROM session_events "
+        f"WHERE type IN ('file.presented', '{EVENT_SESSION_FORKED}') AND session_id != ?",
         "payload_json",
     ):
         for item in json.loads(row["payload_json"]).get("items") or []:

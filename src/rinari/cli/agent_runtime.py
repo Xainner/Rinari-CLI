@@ -284,6 +284,32 @@ def _runtime_facts(services: ServiceContainer, record: SessionRecord) -> dict[st
     return facts
 
 
+def _channel_policy(channel_host) -> str:
+    """How to work in the owner's chat, with the tools that its binding grants."""
+    granted = set(getattr(channel_host, "capabilities", None) or ())
+    says = ["Originating owner conversation has channel tools discoverable via capability.search."]
+    if "channel.send_attachment" in granted:
+        says.append(
+            "To deliver an existing file, locate it using available tools, import it with "
+            "artifact.import, then call channel.send_attachment with the returned URI. "
+            "Do not inspect visual content just to send a file, and never regenerate to "
+            "repair a delivery."
+        )
+    says.append(_unconfirmed_delivery_line(channel_host))
+    says.append(
+        "Receiving an image permits conversation about it, not unrequested video generation. "
+        "Original attachment URIs may be used as references; ask when the intended image is "
+        "ambiguous. Narrate meaningful progress naturally. The host delivers the final answer"
+        + ("; do not duplicate it with channel.reply." if "channel.reply" in granted else ".")
+    )
+    if "channel.send_attachment" in granted:
+        says.append(
+            "When the owner sent a voice note, you may answer with one: audio.speak, then "
+            "channel.send_attachment with voice=true; keep code, links and lists in text."
+        )
+    return " ".join(says) + _native_channel_line(channel_host)
+
+
 def _native_channel_line(channel_host) -> str:
     """One line on the chat's native tools when the binding grants them (on demand)."""
     granted = set(getattr(channel_host, "capabilities", None) or ())
@@ -296,6 +322,15 @@ def _native_channel_line(channel_host) -> str:
         "conversation; a button's value or a vote comes back as the owner's next message, "
         "so offer quick choices that way."
     )
+
+
+def _unconfirmed_delivery_line(channel_host) -> str:
+    """What to do before sending again, by what the binding lets the model ask."""
+    if "channel.delivery_get" in (getattr(channel_host, "capabilities", None) or ()):
+        return (
+            "Query uncertain deliveries with channel.delivery_get before considering another send."
+        )
+    return "When a delivery is not confirmed, look at the chat before sending it again."
 
 
 def _owner_delivery_fact(services: ServiceContainer) -> str | None:
@@ -1717,9 +1752,13 @@ def build_agent_session(
     direct_host=None,
     direct_refusal: str = "",
     live_profile: Callable[[SessionRecord], PermissionProfile] | None = None,
+    with_history: bool = True,
 ) -> AgentSession:
     """`live_profile`: the profile a fresh read of the session gives; with it,
-    a permission (or mode) change reaches the turn at its next tool call."""
+    a permission (or mode) change reaches the turn at its next tool call.
+
+    `with_history`: False for a host that only runs turns, or compacts: each one
+    reads the conversation itself, inside its lock (`run_turn`)."""
 
     def preparing(stage: str) -> None:
         if activity_sink is not None:
@@ -1935,7 +1974,7 @@ def build_agent_session(
         connected_index=lambda: connected_index(
             tools.registry, services.mcp, catalog=catalog_lookup(services.mcp)
         ),
-        history=_restore_history(services, record),
+        history=_restore_history(services, record) if with_history else [],
         collect_subagent_results=orchestrator.collect_for_final,
         collect_agent_notices=orchestrator.completion_notices,
         checklist_reminder=None,
@@ -1980,19 +2019,9 @@ def build_agent_session(
     if channel_host is not None:
         context.assembler_base = replace(
             context.assembler_base,
-            runtime_policy=context.assembler_base.runtime_policy + "\n"
-            "Originating owner conversation has channel tools discoverable via capability.search. "
-            "To deliver an existing file, locate it using available tools, import it with "
-            "artifact.import, then call channel.send_attachment with the returned URI. "
-            "Do not inspect visual content just to send a file, and never regenerate to "
-            "repair a delivery. Query uncertain deliveries "
-            "with channel.delivery_get before considering another send. Receiving an image permits "
-            "conversation about it, not unrequested video generation. Original attachment "
-            "URIs may be used as references; ask when the intended image is ambiguous. "
-            "Narrate meaningful progress naturally. The host delivers the final answer; "
-            "do not duplicate it with channel.reply. When the owner sent a voice note, you "
-            "may answer with one: audio.speak, then channel.send_attachment with voice=true; "
-            "keep code, links and lists in text." + _native_channel_line(channel_host),
+            runtime_policy=context.assembler_base.runtime_policy
+            + "\n"
+            + _channel_policy(channel_host),
         )
     services.context.restore_compact_state(context)
     preparing("context")
@@ -2339,7 +2368,7 @@ def _build_tools(
         from rinari.capability_search import capability_activation_tools, capability_search_tool
 
         def _skills_for_search():
-            return services.skills.summaries(root, session=services.sessions.show(record.id))
+            return services.skills.searchable(root, session=services.sessions.show(record.id))
 
         registry.register(capability_search_tool(registry, skills=_skills_for_search))
         registry.register_all(capability_activation_tools(registry))
@@ -2381,7 +2410,12 @@ def _build_tools(
         # What `approval.requested` is in an app: `rinari approvals history` and
         # `rinari metrics` read it.
         with contextlib.suppress(Exception):
-            _persist_event(services, record.id, "PermissionRequest", asked)
+            _persist_event(
+                services,
+                record.id,
+                "PermissionRequest",
+                {**asked, "rule_id": getattr(request, "rule_id", None)},
+            )
         from rinari.cli.render import ask_approval  # Only the terminal asks (#91).
 
         return ask_approval(request)
@@ -2423,10 +2457,9 @@ def _turn_index(services: ServiceContainer, session_id: str) -> int:
     from rinari.runtime.agent import EVENT_TURN_STARTED
 
     try:
-        events = services.ctx.event_repo.list(session_id)
+        return services.ctx.event_repo.count(session_id, EVENT_TURN_STARTED)
     except Exception:
         return 0
-    return sum(1 for e in events if e.type == EVENT_TURN_STARTED)
 
 
 def project_grant_store(services: ServiceContainer):
@@ -2476,16 +2509,27 @@ def _caller_for(services: ServiceContainer, record: SessionRecord) -> ModelCalle
 
 
 def _fallback_caller(services: ServiceContainer, record: SessionRecord):
-    """The fallback model's caller for this conversation (plan 0.4.0 #80), or None."""
-    from rinari.models.roles import role_caller
+    """The fallback model's caller for this conversation (plan 0.4.0 #80), why the
+    one the owner chose cannot be it (`Unfit`), or None without another model."""
+    from rinari.application.model_selection import CHAT, FALLBACK, choice, uses
+    from rinari.models.roles import get_roles
+    from rinari.runtime.model_caller import Unfit
 
-    router = ModelRouter(services.providers, services.models)
-    caller = role_caller(services.ctx, router, "fallback", exclude_model_id=record.model_id)
-    if caller is None:
+    ctx = services.ctx
+    model_id = get_roles(ctx).get("fallback")
+    model = ctx.model_repo.get(model_id) if model_id and model_id != record.model_id else None
+    if model is None:
         return None
-    return _caller_for(
-        services, replace(record, provider_id=caller.provider.id, model_id=caller.model_id)
-    )
+    provider = ctx.provider_repo.get(model.provider_id)
+    found = choice(ctx, model, provider, CHAT)
+    if not found.selectable:
+        return Unfit(model.id, found.reason)
+    if found.serves is False:
+        return Unfit(model.id, "not_for_text")
+    caller = _caller_for(services, replace(record, provider_id=provider.id, model_id=model.id))
+    # Whether that matters is up to the turn: it may have no tools.
+    caller.calls_tools = uses(provider, model)[FALLBACK]
+    return caller
 
 
 def _auxiliary_caller(services: ServiceContainer, fallback):
@@ -2763,11 +2807,31 @@ def _stored_form(msg: ChatMessage) -> tuple[str | None, list[dict] | None, dict 
     return content, tool_calls or None, continuation
 
 
-def _restore_history(services: ServiceContainer, record: SessionRecord) -> list[ChatMessage]:
-    from rinari.models.images import references
+def _restore_history(
+    services: ServiceContainer, record: SessionRecord, running: str | None = None
+) -> list[ChatMessage]:
+    """The conversation as the store has it now, without what its summary covers.
 
-    records = services.ctx.message_repo.list(record.id)
-    records, _redacted = services.memory.redact_history(records)
+    `running`: the turn that reads it again (`MemoryService.redact_history`)."""
+    from rinari.models.images import references
+    from rinari.runtime.durable_history import (
+        StoredResults,
+        complete_tool_pairs,
+        left_by_the_summary,
+        lost_turns,
+    )
+
+    lost = lost_turns(services.ctx, record.id)
+    records = None if lost else left_by_the_summary(services, record, running)
+    if records is None:
+        stored = services.ctx.message_repo.list(record.id)
+        records, redacted = services.memory.redact_history(stored, running)
+        if redacted and lost:
+            # The events of a turn repeat what was forgotten of it.
+            left = {rec.id for rec in records}
+            for rec in stored:
+                if rec.id not in left:
+                    lost.pop(rec.turn_id, None)
     result = []
     for rec in reversed(records):
         message = _record_to_message(rec)
@@ -2791,19 +2855,12 @@ def _restore_history(services: ServiceContainer, record: SessionRecord) -> list[
                 )
         result.append(message)
     restored = list(reversed(result))
-    from rinari.runtime.durable_history import recover_legacy_turns
-
-    activity_events = services.ctx.db.query(
-        "SELECT type,payload_json FROM session_events WHERE session_id=? ORDER BY seq",
-        (record.id,),
-    )
-    legacy = recover_legacy_turns(records, activity_events)
-    if legacy:
+    if lost:
         expanded = []
         for index, (rec, msg) in enumerate(zip(records, restored, strict=True)):
             expanded.append(msg)
             if index + 1 == len(records) or records[index + 1].turn_id != rec.turn_id:
-                expanded.extend(legacy.get(rec.turn_id, ()))
+                expanded.extend(lost.get(rec.turn_id, ()))
         restored = expanded
     if record.compact_state:
         from rinari.models.types import ModelRequest
@@ -2815,10 +2872,9 @@ def _restore_history(services: ServiceContainer, record: SessionRecord) -> list[
             ).messages
         )
     from rinari.context.projection import project
-    from rinari.runtime.durable_history import complete_tool_pairs, completed_observations
 
     return complete_tool_pairs(
-        project(restored, record.compact_state), completed_observations(records, activity_events)
+        project(restored, record.compact_state), StoredResults(services.ctx, record.id, records)
     )
 
 
@@ -3188,7 +3244,16 @@ def _validation_ids(session: AgentSession) -> set[str]:
         return set()
 
 
-def _turn_requested_mutation(session: AgentSession, turn_index: int) -> bool:
+def _requested_by(session: AgentSession, turn_index: int, since: int) -> list[dict]:
+    """The tool calls of this turn, whose events come after `since`: only those are
+    read, and an earlier call with the same id does not stand for one of them."""
+    events = session.services.ctx.event_repo.list(
+        session.record.id, after_seq=since, types=tool_events.REQUESTED
+    )
+    return [call for call in tool_events.requests(events) if call["turn_index"] == turn_index]
+
+
+def _turn_requested_mutation(session: AgentSession, turn_index: int, since: int) -> bool:
     """Whether this turn attempted a side-effecting tool.
 
     Read-only questions should not inherit a previous turn's completion badge.
@@ -3197,12 +3262,10 @@ def _turn_requested_mutation(session: AgentSession, turn_index: int) -> bool:
     from rinari.tools.definition import SIDE_EFFECT_NONE
 
     try:
-        events = session.services.ctx.event_repo.list(session.record.id)
+        calls = _requested_by(session, turn_index, since)
     except Exception:
         return False
-    for payload in tool_events.requests(events):
-        if payload.get("turn_index") != turn_index:
-            continue
+    for payload in calls:
         name = str(payload.get("tool") or "")
         if name.split(".", 1)[0] in _BOOKKEEPING_NAMESPACES:
             continue
@@ -3262,7 +3325,7 @@ _CODE_SUFFIXES = frozenset(
 )
 
 
-def _required_evidence(session: AgentSession, turn_index: int) -> tuple[str, ...]:
+def _required_evidence(session: AgentSession, turn_index: int, since: int) -> tuple[str, ...]:
     """Tests are required when the turn edited source code; otherwise any check.
 
     The gate always asked for a test: a turn that edited a video script, a
@@ -3270,12 +3333,10 @@ def _required_evidence(session: AgentSession, turn_index: int) -> tuple[str, ...
     well it was checked.
     """
     try:
-        events = session.services.ctx.event_repo.list(session.record.id)
+        calls = _requested_by(session, turn_index, since)
     except Exception:
         return ("test",)
-    for payload in tool_events.requests(events):
-        if payload.get("turn_index") != turn_index:
-            continue
+    for payload in calls:
         if payload.get("tool") not in ("fs.write", "fs.patch"):
             continue
         arguments = payload.get("arguments") or {}
@@ -3404,6 +3465,8 @@ def run_turn(
             raise ConflictError(
                 "Session workspace changed in another client. Resume the session before continuing."
             )
+        # Before the branch of this turn takes the place of the one the work was left on.
+        left = _resume_note(session, turn_id)
         _record_branch(session, turn_id, "turn.start")
         try:
             return _run_turn_unlocked(
@@ -3413,11 +3476,29 @@ def run_turn(
                 on_tool=on_tool,
                 turn_id=turn_id,
                 memory_origin=memory_origin,
+                left=left,
             )
         finally:
             # Also after a failure or a cancel: a checkout the turn made
             # is where the next work starts, whatever the outcome.
             _record_branch(session, turn_id, "turn.end")
+
+
+def _resume_note(session: AgentSession, turn_id: str) -> ChatMessage | None:
+    """What a turn goes on with, when the work before it was left in the middle.
+
+    Once: the turn that takes it is the last one for the next. A scheduled task's turn does
+    its own work and leaves it for the one that goes on with the owner's.
+    """
+    if (session.context.pending_origin or {}).get("kind") == "schedule":
+        return None
+    from rinari.context.resume_view import render, resume_view
+
+    try:
+        view = resume_view(session.services, session.record, running=turn_id)
+        return ChatMessage.harness(render(view), "resume") if view is not None else None
+    except Exception:  # context is best effort, never a failed turn
+        return None
 
 
 def _record_branch(session: AgentSession, turn_id: str, source: str) -> None:
@@ -3474,6 +3555,7 @@ def _run_turn_unlocked(
     on_tool=None,
     turn_id: str | None = None,
     memory_origin: str = "interactive",
+    left: ChatMessage | None = None,
 ) -> TurnResult:
     services = session.services
     # The panel or another Engine client can forget a source while this
@@ -3482,6 +3564,9 @@ def _run_turn_unlocked(
     # revoked owner turn or its assistant/tool continuation.  Preserve the
     # suffix retained by a prior compaction; the durable compact state remains
     # the authority for the discarded prefix.
+    # What is forgotten from here on is seen before each model call (`read_again`).
+    forgotten = services.ctx.memory_repo.suppressed_message_ids(session.record.id)
+    services.memory.retire_summary(session.record.id)
     latest_record = records_get(services, session.record.id)
     previous_compact_state = session.record.compact_state
     session.record = latest_record
@@ -3514,7 +3599,7 @@ def _run_turn_unlocked(
         *_host_tools(services, session.context.tool_ctx),
     )
     session.next_turn_tools = ()
-    notes = [_clock_note(services)]
+    notes = [_clock_note(services), *([left] if left is not None else [])]
     with contextlib.suppress(Exception):
         sender = _schedule_note(session)
         if sender is not None:
@@ -3601,6 +3686,7 @@ def _run_turn_unlocked(
     loop = LoopDetector() if runtime.safeguards.loop_detection else LoopDetector(repeats=1_000_000)
     governor = TurnGovernor(max_recovery_attempts=3)
     turn_index = _turn_index(services, session.record.id)
+    events_before = services.ctx.event_repo.last_seq(session.record.id)
     validation_before = _validation_ids(session)
 
     def generate_title(first_message: str) -> str:
@@ -3647,7 +3733,7 @@ def _run_turn_unlocked(
     title_source = session.context.pending_display_content or message
     session_id_for_title = session.record.id
     # Read now: by the time the thread runs, the turn has stored this message.
-    had_messages = bool(services.ctx.message_repo.list(session_id_for_title))
+    had_messages = services.ctx.message_repo.any(session_id_for_title)
     scheduled = (session.context.pending_origin or {}).get("kind") == "schedule"
 
     def name_in_background() -> None:
@@ -3693,6 +3779,21 @@ def _run_turn_unlocked(
 
     durable_history = DurableHistory(session.context.history, save_message)
     session.context.history = durable_history
+
+    def read_again() -> bool:
+        nonlocal forgotten, before, dropped_before
+        now = services.ctx.memory_repo.suppressed_message_ids(session.record.id)
+        if now == forgotten:
+            return False
+        forgotten = now
+        fresh = records_get(services, session.record.id)
+        session.record = replace(session.record, compact_state=fresh.compact_state)
+        _sync_live_compact_state(session, None)
+        dropped_before = session.context.dropped_total
+        before = durable_history.read_again(_restore_history(services, session.record, turn_id))
+        return True
+
+    session.context.read_again = read_again
     # A session context can survive several turns; never carry a previous
     # owner's source into an automation turn or a later message.
     session.context.tool_ctx = replace(session.context.tool_ctx, memory_source=None)
@@ -3774,6 +3875,8 @@ def _run_turn_unlocked(
     finally:
         session.context.tool_ctx = replace(session.context.tool_ctx, memory_source=None)
         # Never retain a callback bound to this turn across reloads/continuations.
+        session.context.read_again = None
+        services.memory.retire_summary(session.record.id)
         session.context.history = list(session.context.history)
     new_msgs = _without_pre_persisted_owner_message(
         _new_history(session.context, before, dropped_before), owner_source_record
@@ -3792,9 +3895,9 @@ def _run_turn_unlocked(
         # and has nothing to verify.
         should_finalize = tracker.has_changes()
     else:
-        should_finalize = _turn_requested_mutation(session, turn_index) or _claims_completion(
-            result.content
-        )
+        should_finalize = _turn_requested_mutation(
+            session, turn_index, events_before
+        ) or _claims_completion(result.content)
     finalizable_kind = result.kind in ("answer", "truncated", "budget", "loop")
     if finalizable_kind and not read_only and should_finalize:
         validation_after = _validation_ids(session)
@@ -3802,7 +3905,7 @@ def _run_turn_unlocked(
             session,
             result,
             validation_after - validation_before,
-            _required_evidence(session, turn_index),
+            _required_evidence(session, turn_index, events_before),
         )
     if session.context.compacted:
         session.context.compacted = False

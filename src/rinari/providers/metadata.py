@@ -205,6 +205,8 @@ def model_metadata(provider, model_id):
     price = pricing(product, model_id, entry)
     if price is not None:
         metadata["pricing"] = price
+    # GitHub Copilot's own list says the route of each model. One that it has not
+    # listed, or not yet, goes by the usual one: nothing says that it has none.
     transport = "chat"
     if product in ("opencode-go", "opencode-zen"):
         npm = entry.get("provider", {}).get("npm")
@@ -233,8 +235,6 @@ def model_metadata(provider, model_id):
         transport = "anthropic"
     if product == "chatgpt":
         transport = "responses"
-    if product == "github-copilot":
-        transport = "unsupported-copilot-route"  # discovery supplies supported_endpoints
     if product == "claude-subscription":
         # The official CLI owns this route: there is no HTTP wire transport to
         # infer, and it validates the effort itself.
@@ -301,9 +301,17 @@ def model_metadata(provider, model_id):
     return metadata
 
 
+def tools_seen(model) -> dict:
+    """What the last test of a model found of its tools: `result` and `reason`."""
+    return ((getattr(model, "last_test", None) or {}).get("checks") or {}).get("tools") or {}
+
+
 def effective_metadata(provider, model):
+    """What is known of a model: the public catalog, what its provider announces, what
+    a test saw it do and what the owner declared, each one before those it follows."""
     return {
         **model_metadata(provider, model.provider_model_id),
         **(model.settings or {}).get("discovered_capabilities", {}),
+        **({"tool_calls": True} if tools_seen(model).get("result") == "yes" else {}),
         **(model.capabilities or {}),
     }

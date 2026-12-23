@@ -12,6 +12,7 @@ import contextlib
 import math
 import os
 import re
+import time
 from collections.abc import Callable
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
@@ -28,10 +29,17 @@ from rinari.providers.adapters.http import (
     sanitize_tool_name,
 )
 from rinari.providers.catalog import OPENCODE_RESPONSES_MODELS
-from rinari.providers.errors import failure_kind, invoke_with_retry
+from rinari.providers.errors import (
+    ProviderError,
+    ProviderErrorCode,
+    failure_kind,
+    invoke_with_retry,
+)
 from rinari.providers.metadata import effective_metadata
 from rinari.providers.opencode_routes import call_on_route
+from rinari.providers.patience import HOLDS, Allowance
 from rinari.providers.registry import adapter_for
+from rinari.shared.clock import iso_utc
 from rinari.shared.errors import InvalidUsageError, NetworkError, ProviderModelError
 
 if TYPE_CHECKING:
@@ -353,12 +361,13 @@ class ModelRouter:
         models: ModelService,
         http_client: httpx.Client | None = None,
         *,
-        check: str = "call",
+        check: str | None = "call",
     ) -> None:
         self._providers = providers
         self._models = models
         self._client = http_client
-        #: How a call made here is kept with its model: `call` or `test`.
+        #: How a call made here is kept with its model. None: whoever asks for it
+        #: keeps what came of it, as a test does.
         self._check = check
 
     def adapter(self, provider: ProviderRecord):
@@ -582,8 +591,6 @@ class ModelRouter:
             # new ones: off means no `claude` process is started.
             enabled = getattr(self._providers, "external_runtimes_enabled", None)
             if enabled is not None and not enabled():
-                from rinari.providers.errors import ProviderError, ProviderErrorCode
-
                 raise ProviderError(
                     "Claude Subscription is turned off.",
                     code=ProviderErrorCode.AUTH,
@@ -636,6 +643,7 @@ class ModelRouter:
             messages=(ChatMessage.user("Reply with OK."),),
             max_tokens=32,
             session_id=request.session_id,
+            allowance=request.allowance,
         )
         for candidate in LEARNABLE_TRANSPORTS:
             if candidate == current:
@@ -647,10 +655,18 @@ class ModelRouter:
                     lambda secret, adapter=adapter, wire=wire, candidate=candidate: call_on_route(
                         provider.endpoint,
                         candidate,
-                        lambda endpoint: adapter.invoke(probe, secret, endpoint, transport=wire),
+                        lambda endpoint: self._asking(
+                            provider,
+                            probe,
+                            candidate,
+                            lambda: adapter.invoke(probe, secret, endpoint, transport=wire),
+                        ),
                     ),
                 )
-            except Exception:
+            except Exception as exc:
+                if getattr(exc, "retry_after", None):
+                    # It asked for a wait: the search goes on after it.
+                    raise
                 continue
             ctx = getattr(self._models, "_ctx", None)
             if ctx is not None:
@@ -670,8 +686,60 @@ class ModelRouter:
             return candidate
         return None
 
+    def _asking(
+        self, provider, request, transport: str, call: Callable[[], ModelResponse]
+    ) -> ModelResponse:
+        """`call()`, one real request: the only place where they are counted, and
+        where a wait that the provider asked for is kept and respected.
+
+        It is kept for the model and not for the whole account: most providers
+        limit each model apart, and the fallback may be another one of the same
+        account. One that shares the limit finds out with its own first call.
+        `held` in the details says that a call was not made for that. It is for
+        whoever retries, who waits or, when it cannot, insists.
+        """
+        catalog = getattr(self._models, "catalog", None)
+        key = (
+            str(getattr(getattr(self._providers, "_ctx", None), "home", "")),
+            provider.id,
+            # Another key, address or sign-in is another account.
+            catalog.generation(provider.id) if catalog is not None else None,
+            request.model,
+        )
+        allowance = request.allowance
+        held = None if allowance.insists else HOLDS.refusal(key, request.model)
+        if held is not None:
+            self._say_when(held)
+            raise held
+        if not allowance.take():
+            raise allowance.failure
+        allowance.failure = None
+        try:
+            response = call()
+        except (ProviderModelError, NetworkError) as exc:
+            allowance.failure = exc
+            exc.details.setdefault("transport", transport)
+            if getattr(exc, "retry_after", None):
+                if exc.retryable:
+                    if allowance.insists:
+                        # Its newest word, longer or shorter than the one before.
+                        HOLDS.over(key)
+                    HOLDS.learn(key, exc)
+                self._say_when(exc)
+            raise
+        if allowance.insists:
+            HOLDS.over(key)
+        return response
+
+    def _say_when(self, failure: ProviderError) -> None:
+        """When the provider may be asked again, for whoever shows the failure."""
+        ctx = getattr(self._providers, "_ctx", None)
+        now = ctx.clock.now() if ctx is not None else time.time()
+        at = iso_utc(math.ceil(now + (failure.retry_after or 0.0)))
+        failure.details["retry_at"] = at
+        failure.hint = failure.hint or f"The provider asked not to be asked again before {at}."
+
     def _authenticated_call(self, provider, call, *, output_started=lambda: False):
-        from rinari.providers.errors import ProviderError, ProviderErrorCode
         from rinari.shared.errors import NetworkError, ProviderModelError
 
         secret = self._providers.secret_for_call(provider)
@@ -722,11 +790,16 @@ class ModelRouter:
         """`call()`, and how it went kept with its model: that it answered says
         more of it than being in a list. Only what came back from the provider
         counts, by its kind and never its text."""
+        if self._check is None:
+            return call()
         catalog = self._models.catalog
         generation = catalog.generation(model.provider_id)
         try:
             response = call()
         except (ProviderModelError, NetworkError) as exc:
+            if exc.details.get("held"):
+                # It was not asked: nothing was learned of it.
+                raise
             catalog.note_check(
                 model.id,
                 generation,
@@ -748,6 +821,7 @@ class ModelRouter:
     ) -> ModelResponse:
         model = self._resolve_model(provider, model_id)
         request = self.generation_request(provider, model, request)
+        request = replace(request, allowance=request.allowance or Allowance())
         request = self._validate_reasoning(provider, model, request)
         from rinari.models.visual_context import prepare_visual_payload
 
@@ -811,7 +885,12 @@ class ModelRouter:
             limits.setdefault("first_byte", read)
             limits.setdefault("idle", read)
         limits = validate_stream_timeouts({**limits, **(request.stream_timeouts or {})})
-        request = replace(request, stream_timeouts=limits, stream_read_timeout_s=limits["idle"])
+        request = replace(
+            request,
+            stream_timeouts=limits,
+            stream_read_timeout_s=limits["idle"],
+            allowance=request.allowance or Allowance(),
+        )
         request = self._validate_reasoning(provider, model, request)
         from rinari.models.visual_context import prepare_visual_payload
 
@@ -850,13 +929,18 @@ class ModelRouter:
                     lambda secret: call_on_route(
                         provider.endpoint,
                         chosen,
-                        lambda endpoint: stream_adapter.invoke_stream(
+                        lambda endpoint: self._asking(
+                            provider,
                             current,
-                            secret,
-                            endpoint,
-                            deliver,
-                            transport=wire,
-                            tool_aliases=real_by_alias,
+                            chosen,
+                            lambda: stream_adapter.invoke_stream(
+                                current,
+                                secret,
+                                endpoint,
+                                deliver,
+                                transport=wire,
+                                tool_aliases=real_by_alias,
+                            ),
                         ),
                     ),
                     output_started=lambda: emitted,
@@ -903,15 +987,22 @@ class ModelRouter:
                 lambda: call_on_route(
                     provider.endpoint,
                     route,
-                    lambda endpoint: adapter.invoke(
+                    lambda endpoint: self._asking(
+                        provider,
                         request,
-                        secret,
-                        endpoint,
-                        transport=transport,
-                        tool_aliases=tool_aliases,
+                        route,
+                        lambda: adapter.invoke(
+                            request,
+                            secret,
+                            endpoint,
+                            transport=transport,
+                            tool_aliases=tool_aliases,
+                        ),
                     ),
                 ),
                 attempts=1 if any(message.images for message in request.messages) else 3,
+                allowance=request.allowance,
+                cancellation=request.cancellation,
             ),
         )
         return self._scope_response(response, provider, request.model)

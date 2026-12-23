@@ -84,12 +84,22 @@ class PermissionProfile(StrEnum):
     FULL_ACCESS = "full-access"
 
 
+#: Names a profile had before, by the one it is now.
+FORMER_NAMES = {"safe": PermissionProfile.READ_ONLY}
+
+
+def named_profile(name: str) -> PermissionProfile | None:
+    """The profile a caller asks for by its name; None when there is none."""
+    try:
+        return PermissionProfile(name)
+    except ValueError:
+        return FORMER_NAMES.get(name)
+
+
 def normalize_profile(name: str | None) -> PermissionProfile:
-    if name in ("read-only", "safe"):
-        return PermissionProfile.READ_ONLY
-    if name == "full-access":
-        return PermissionProfile.FULL_ACCESS
-    return PermissionProfile.WORKSPACE
+    """The profile a stored name means. One that is no longer a name keeps
+    working as Proyecto: what was saved with it still opens."""
+    return (named_profile(name) if name else None) or PermissionProfile.WORKSPACE
 
 
 class PolicyAction(StrEnum):

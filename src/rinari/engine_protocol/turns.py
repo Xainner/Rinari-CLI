@@ -19,6 +19,7 @@ import logging
 import queue
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -31,8 +32,8 @@ from rinari.application.session_service import (
     profile_for_session,
 )
 from rinari.artifacts.voice_notes import has_voice_notes, listen_to_voice_notes
-from rinari.cli.agent_runtime import build_agent_session, run_turn
-from rinari.engine_protocol import errors, reading
+from rinari.cli.agent_runtime import _persist_event, build_agent_session, run_turn
+from rinari.engine_protocol import errors, orphans, reading
 from rinari.engine_protocol.channels import BoundChannel
 from rinari.engine_protocol.environments import with_via
 from rinari.engine_protocol.errors import EngineProtocolError
@@ -41,7 +42,8 @@ from rinari.engine_protocol.operations import OperationStore
 from rinari.engine_protocol.token_usage import TurnTokenTracker
 from rinari.models.types import ChatMessage
 from rinari.policy.approvals import ApprovalRequest, session_binding
-from rinari.policy.engine import PermissionProfile
+from rinari.policy.engine import PermissionProfile, normalize_profile
+from rinari.sessions.turn_lock import is_held, lock_path
 from rinari.shared.clock import now_iso
 from rinari.shared.errors import CancelledError, RinariError
 from rinari.shared.redaction import redact_value
@@ -259,6 +261,27 @@ class _PendingApproval:
     # What «allow for this conversation» binds to (approvals.session_binding)
     # when narrower than the rule; «allow for this task» keeps the same.
     binding: str | None = None
+    # The token of the turn that waits: once it is cancelled, no answer counts.
+    token: Any = None
+    # Why it closed with nobody deciding (timeout, turn_cancelled). Set under
+    # the service's lock, as `decision` is: one of the two, never both.
+    lapsed: str | None = None
+
+    def ending(self, expired: str | None = None) -> dict[str, Any]:
+        """How it closed, for a button pressed after. `expired`: why, when nobody decided."""
+        decided_by = "answered" if self.withdrawn is None else "permission_changed"
+        return {
+            "status": "expired" if expired else "resolved",
+            # An expired or abandoned approval was answered «no».
+            "decision": "deny" if expired else self.decision or "deny",
+            "reason": expired or decided_by,
+            # The codes a late answer is counted by, not what was asked.
+            "asked": {
+                "session_id": self.session_id,
+                "capability": self.capability,
+                "rule_id": self.rule_id,
+            },
+        }
 
 
 # Events whose text is the owner's, not the model's or a tool's.
@@ -417,6 +440,8 @@ class TurnManager:
         from rinari.policy.session_grants import SessionGrantRegistry
 
         self.grants = SessionGrantRegistry(services.ctx.db)
+        # This environment as {id, name}: the computer that acts in an approval.
+        self.here: Callable[[], dict[str, Any] | None] | None = None
         # Child sessions a conversation opens for a separate piece of work.
         from rinari.engine_protocol.children import ChildSessions
 
@@ -863,11 +888,8 @@ class TurnManager:
         payload: dict[str, Any],
     ) -> None:
         """Append post-turn lifecycle activity, such as a conservative undo."""
-        rows = self._services.ctx.event_repo.list(session_id)
-        activity_seq = 1 + max(
-            (int(row.activity_seq or 0) for row in rows if row.turn_id == turn_id),
-            default=0,
-        )
+        rows = self._services.ctx.event_repo.list(session_id, turn_id=turn_id)
+        activity_seq = 1 + max((int(row.activity_seq or 0) for row in rows), default=0)
         occurred_at = now_iso(self._services.ctx.clock)
         safe = {
             "session_id": session_id,
@@ -1330,9 +1352,7 @@ class TurnManager:
         mode = effects.get("mode")
         if mode and mode != record.mode:
             record = self._services.sessions.set_mode(record.id, mode)
-            self.emit_external(
-                event("session.mode.changed", {"session_id": record.id, "mode": record.mode})
-            )
+            self.mode_changed(record)
         return self._services.sessions.show(record.id)
 
     def start_operation(
@@ -1481,6 +1501,10 @@ class TurnManager:
             "turn_id": turn.turn_id,
             "session_id": session_id,
         }
+
+    def _why_cancelled(self, turn: _ActiveTurn) -> dict[str, Any]:
+        """`reason`, when nobody stopped the turn: this Engine was closing."""
+        return {"reason": orphans.REASON} if turn.turn_id in self.cut else {}
 
     def cancel_all_turns(self) -> None:
         with self._lock:
@@ -1748,7 +1772,7 @@ class TurnManager:
             if result.kind == "cancelled":
                 self._cancel_running_activities(turn)
                 finalize_changes()
-                self._activity_cb(turn)("turn.cancelled", {})
+                self._activity_cb(turn)("turn.cancelled", self._why_cancelled(turn))
             elif result.stop_reason is not None:
                 finalize_changes()
                 self._activity_cb(turn)(
@@ -1774,7 +1798,7 @@ class TurnManager:
             self._note_external(turn)
             self._cancel_running_activities(turn)
             finalize_changes()
-            self._activity_cb(turn)("turn.cancelled", {})
+            self._activity_cb(turn)("turn.cancelled", self._why_cancelled(turn))
         except EngineProtocolError as err:
             self._note_external(turn)
             turn.goal_error = (err.code, err.message)
@@ -1973,6 +1997,7 @@ class TurnManager:
                     self._services,
                     record,
                     interactive=False,
+                    with_history=False,
                     user_home=self._user_home,
                     profile=(
                         PermissionProfile.READ_ONLY
@@ -3167,8 +3192,10 @@ class TurnManager:
                     current = {**current, "content": str(current.get("content") or "") + delta}
                 elif effective_event == "model.content.completed":
                     current = {**current, "content": str(safe.get("content") or "")}
-                elif effective_event == "model.retrying":
-                    # The retry streams its answer again from the start.
+                elif effective_event == "model.retrying" or (
+                    effective_event == "model.fallback" and not safe.get("skipped")
+                ):
+                    # The answer is streamed again from the start.
                     current = {**current, "content": ""}
                 elif effective_event == "tool.output.delta":
                     stream = safe.get("stream")
@@ -3459,6 +3486,19 @@ class TurnManager:
     def _prompt_for_current_turn(self, request: ApprovalRequest) -> str:
         return self._answer_approval(request, getattr(self._local, "token", None))
 
+    def _operation(self, request: ApprovalRequest) -> dict[str, Any]:
+        """approval_operation_v1: the operation as data, the same for every client."""
+        if request.operation is None:
+            return {}
+        try:
+            operation = request.operation()
+        except Exception:  # the card still says what it says without it
+            logger.exception("an approval could not say its operation")
+            return {}
+        if self.here is not None:
+            operation["machine"] = self.here()
+        return {"operation": redact_value(operation)}
+
     def _answer_approval(self, request: ApprovalRequest, token: Any | None = None) -> str:
         token = request.cancellation or token
         if token is not None and getattr(token, "cancelled", False):
@@ -3494,6 +3534,7 @@ class TurnManager:
             choices=request.choices,
             rule_id=request.rule_id,
             reusable=request.reusable,
+            token=token,
             recheck=getattr(request, "recheck", None),
             binding=(session_binding(request) if request.binding_mode != "exact" else None),
         )
@@ -3528,6 +3569,7 @@ class TurnManager:
             # Every window can say how long it waits and when it lapsed.
             "requested_at": now_iso(self._services.ctx.clock),
             "expires_at": _iso_after(self._services.ctx.clock, APPROVAL_TIMEOUT_S),
+            **self._operation(request),
         }
         with self._lock:
             pending.card = {
@@ -3549,13 +3591,19 @@ class TurnManager:
                 )
             )
         deadline = time.time() + APPROVAL_TIMEOUT_S
-        expired = False
+        expired: str | None = None  # why it closed with no decision
         try:
             while not pending.decided.wait(APPROVAL_POLL_S):
                 if token is not None and getattr(token, "cancelled", False):
+                    if not self._lapse(pending, "turn_cancelled"):
+                        break  # answered first: the runtime sees the stop
                     raise CancelledError("Approval abandoned: turn was cancelled.")
                 if time.time() >= deadline:
-                    expired = True
+                    # Closed before anything is stored: an answer that lands
+                    # from here on reads that it did not count.
+                    if not self._lapse(pending, "timeout"):
+                        break
+                    expired = "timeout"
                     # approval_pause_v1: the turn stops there, to go on when
                     # the owner continues.
                     paused = bool(request.pauses is not None and request.pauses())
@@ -3580,7 +3628,7 @@ class TurnManager:
                     # M-11: nobody answered; the runtime tells the model so, not «denied».
                     return "paused" if paused else "expired"
         except CancelledError:
-            expired = True
+            expired = "turn_cancelled"
             if turn is not None:
                 self._activity_cb(turn)(
                     "approval.expired",
@@ -3602,11 +3650,7 @@ class TurnManager:
         finally:
             with self._lock:
                 self._approvals.pop(approval_id, None)
-                self._closed_approvals[approval_id] = {
-                    "status": "expired" if expired else "resolved",
-                    # An expired or abandoned approval was answered «no».
-                    "decision": "deny" if expired else pending.decision or "deny",
-                }
+                self._closed_approvals[approval_id] = pending.ending(expired)
                 if len(self._closed_approvals) > 200:
                     self._closed_approvals.pop(next(iter(self._closed_approvals)))
         if pending.decision is None:
@@ -3626,6 +3670,15 @@ class TurnManager:
             )
         return _DECISION_TO_ANSWER[pending.decision]
 
+    def _lapse(self, pending: _PendingApproval, reason: str) -> bool:
+        """Close one that nobody decided. False: an answer got in first, and it
+        is the one that counts."""
+        with self._lock:
+            if pending.decided.is_set():
+                return False
+            pending.lapsed = reason
+            return True
+
     def pending_grant(
         self, session_id: str, capability: str, target: str | None, approval_id: str | None = None
     ) -> tuple[str, str | None] | None:
@@ -3642,6 +3695,61 @@ class TurnManager:
                 return item.rule_id, item.binding
         return None
 
+    def permissions_in_force(self, record: Any) -> dict[str, Any]:
+        """permission_state_v1: what the conversation may do, why it is less than
+        what was chosen, and from when that holds.
+
+        `applies`: `now` (nothing runs in it), `next_tool` (the turn that runs
+        judges its next call with it) or `next_turn` (that turn only reads,
+        whatever the conversation says, until it ends)."""
+        chosen = normalize_profile(record.permission_profile)
+        effective = profile_for_session(record)
+        with self._lock:
+            # One that sent its end event judges nothing more, though it lets go
+            # of the conversation a moment later.
+            running = [
+                turn
+                for turn in self._turns.values()
+                if turn.session_id == record.id
+                and not (turn.terminal_emitted or turn.done.is_set())
+            ]
+        applies = "next_tool" if running else "now"
+        if any(turn.read_only for turn in running):
+            applies = "next_turn"
+        return {
+            "profile": chosen.value,
+            "effective": effective.value,
+            "restricted_by": "mode" if effective is not chosen else None,
+            "applies": applies,
+        }
+
+    def permissions_changed(self, record: Any) -> dict[str, Any]:
+        """Tell every window the profile a conversation has now."""
+        permissions = self.permissions_in_force(record)
+        self.emit_external(
+            event(
+                "session.permission.changed",
+                {
+                    "session_id": record.id,
+                    "permission_profile": permissions["profile"],
+                    "effective_permission_profile": permissions["effective"],
+                    "permissions": permissions,
+                },
+            )
+        )
+        return permissions
+
+    def mode_changed(self, record: Any) -> dict[str, Any]:
+        """The same for its mode: PLAN and REVIEW only read."""
+        permissions = self.permissions_in_force(record)
+        self.emit_external(
+            event(
+                "session.mode.changed",
+                {"session_id": record.id, "mode": record.mode, "permissions": permissions},
+            )
+        )
+        return permissions
+
     def withdraw_unfit_approvals(self, session_id: str) -> list[str]:
         """After the session's permissions (or mode) changed: deny each approval
         still waiting that they now refuse (permission_live_v1). One they would
@@ -3652,6 +3760,7 @@ class TurnManager:
                 for item in self._approvals.values()
                 if item.session_id == session_id
                 and item.recheck is not None
+                and item.lapsed is None
                 and not item.decided.is_set()
             ]
         withdrawn: list[str] = []
@@ -3663,7 +3772,7 @@ class TurnManager:
             if not refused:
                 continue
             with self._lock:
-                if item.decided.is_set():
+                if item.decided.is_set() or item.lapsed is not None:
                     continue
                 item.withdrawn = refused
                 item.decision = "deny"
@@ -3679,32 +3788,93 @@ class TurnManager:
             )
         with self._lock:
             pending = self._approvals.get(approval_id)
-            if pending is None:
-                closed = self._closed_approvals.get(approval_id)
-                if closed is not None:
-                    # First answer wins: a later window learns what was decided.
+            if pending is not None:
+                if decision not in pending.choices:
+                    raise EngineProtocolError(
+                        errors.INVALID_PARAMS,
+                        f"Decision {decision!r} is not available for this approval.",
+                    )
+                # A stop that the waiting turn has not noticed yet.
+                if not pending.decided.is_set() and getattr(pending.token, "cancelled", False):
+                    pending.lapsed = "turn_cancelled"
+                if not pending.decided.is_set() and pending.lapsed is None:
+                    pending.decision = decision
+                    pending.decided.set()
                     return {
-                        "status": closed["status"],
+                        "status": "resolved",
                         "approval_id": approval_id,
-                        "decision": closed["decision"],
+                        "decision": decision,
+                        "applied": True,
                     }
-                raise EngineProtocolError(
-                    errors.APPROVAL_NOT_FOUND, f"Unknown approval: {approval_id}."
-                )
-            if decision not in pending.choices:
-                raise EngineProtocolError(
-                    errors.INVALID_PARAMS,
-                    f"Decision {decision!r} is not available for this approval.",
-                )
-            if pending.decided.is_set():
-                return {
-                    "status": "resolved",
-                    "approval_id": approval_id,
-                    "decision": pending.decision,
-                }
-            pending.decision = decision
-            pending.decided.set()
-        return {"status": "resolved", "approval_id": approval_id, "decision": decision}
+                closed = pending.ending(pending.lapsed)
+            else:
+                closed = self._closed_approvals.get(approval_id)
+        closed = closed or self._approval_on_record(approval_id)
+        if closed is None:
+            raise EngineProtocolError(
+                errors.APPROVAL_NOT_FOUND, f"Unknown approval: {approval_id}."
+            )
+        self._count_late(closed)
+        # First answer wins: a later window learns what was decided, and why its
+        # button did nothing.
+        return {
+            "status": closed["status"],
+            "approval_id": approval_id,
+            "decision": closed["decision"],
+            "applied": False,
+            "reason": closed["reason"],
+        }
+
+    def _approval_on_record(self, approval_id: str) -> dict[str, Any] | None:
+        """How one that this process does not know ended, by what its conversation
+        kept: a button may be pressed days later, with another Engine running.
+        One that was only asked was still waiting when its Engine ended, unless a
+        turn still runs in its conversation: then it waits there, in another
+        process of this home, and nothing is known to say or to count."""
+        rows = self._services.ctx.db.query(
+            "SELECT session_id, type, payload_json FROM session_events WHERE type IN "
+            "('approval.requested', 'approval.resolved', 'approval.expired') "
+            "AND json_extract(payload_json, '$.approval_id') = ? ORDER BY seq",
+            (approval_id,),
+        )
+        if not rows:
+            return None
+        kind, payload = rows[-1]["type"], json.loads(rows[-1]["payload_json"])
+        asked = json.loads(rows[0]["payload_json"])
+        if kind == "approval.resolved":
+            reason = payload.get("reason") or "answered"
+            decision = payload["decision"]
+            return {"status": "resolved", "decision": decision, "reason": reason, "asked": asked}
+        if kind == "approval.requested" and self._runs_somewhere(str(rows[-1]["session_id"])):
+            return None
+        reason = payload.get("reason") if kind == "approval.expired" else "engine_restarted"
+        return {
+            "status": "expired",
+            "decision": "deny",
+            "reason": reason or "timeout",
+            "asked": asked,
+        }
+
+    def _runs_somewhere(self, session_id: str) -> bool:
+        """Whether a turn runs in the conversation, here or in another process."""
+        path = lock_path(self._services.ctx.layout.dir("sessions"), session_id)
+        return self.has_active_turn(session_id) or is_held(path, session_id)
+
+    def _count_late(self, closed: dict[str, Any]) -> None:
+        """Keep that an answer came late, for `rinari metrics`: its codes, not what
+        was asked. A conversation that is gone counts nothing."""
+        asked = closed["asked"]
+        with self._lock, contextlib.suppress(Exception):
+            _persist_event(
+                self._services,
+                str(asked["session_id"]),
+                "ApprovalAnsweredLate",
+                {
+                    "capability": asked["capability"],
+                    "rule_id": asked.get("rule_id"),
+                    "reason": closed["reason"],
+                },
+            )
 
     # -- the owner's own chat (owner_delivery_v1) ---------------------------------
 

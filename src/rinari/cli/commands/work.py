@@ -100,6 +100,7 @@ def _one_shot(ctx: typer.Context, command: str, target: list[str] | None) -> Non
             interactive=False,
             live_output=tty,
             profile=_profile_for(command),
+            with_history=False,
         )
         streamed = {"any": False, "open": False, "ends_newline": True}
         tool_state: dict = {}

@@ -312,6 +312,7 @@ def test_runtime_network_ask_denied_by_user(env, tmp_path) -> None:
         s.network.mode = original_mode  # type: ignore[method-assign]
 
 
+@pytest.mark.fake_answers
 def test_runtime_reading_the_internet_is_free_in_auto_mode(env, tmp_path) -> None:
     s = env
     runtime, ctx = _build_runtime(s, tmp_path, approval="n")
@@ -320,6 +321,7 @@ def test_runtime_reading_the_internet_is_free_in_auto_mode(env, tmp_path) -> Non
     assert s.network.events()[-1]["action"] == "allow"
 
 
+@pytest.mark.fake_answers
 def test_runtime_network_allow_rule_skips_approval(env, tmp_path) -> None:
     s = env
     s.network.add_rule("api.example.com", "allow")

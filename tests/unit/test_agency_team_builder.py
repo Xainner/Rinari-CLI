@@ -362,6 +362,15 @@ def test_a_reused_read_only_chief_keeps_its_card_and_works_in_its_post(server) -
     assert _mode(server, _post_of(team, reader["id"])) == "workspace"
 
 
+def test_a_chief_stored_with_the_former_name_of_read_only_works_in_its_post_too(server) -> None:
+    reader, _other, raw = _reader_elsewhere(server)
+    server._services.ctx.db.execute(
+        "UPDATE agency_agents SET permission_profile = 'safe' WHERE id = ?", (reader["id"],)
+    )
+    team = _ok(_call(server, "agency.team.apply", {"plan": raw}))["team"]
+    assert _mode(server, _post_of(team, reader["id"])) == "workspace"
+
+
 def test_a_failed_build_leaves_a_reused_chief_as_it_was(server, monkeypatch) -> None:
     reader, other, raw = _reader_elsewhere(server)
 

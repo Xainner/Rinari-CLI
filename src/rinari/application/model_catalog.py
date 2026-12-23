@@ -14,6 +14,7 @@ import json
 import threading
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 from rinari.application.model_selection import answers, first_choice, standing
@@ -36,6 +37,9 @@ if TYPE_CHECKING:
 
 #: An answer that came too late to count is asked for again this once.
 ATTEMPTS = 2
+#: A provider that says it has no such model gets its list read again, unless it
+#: was read less than this ago.
+REREAD_AFTER_S = 600
 #: Notes about an answer, not something it says of the model.
 _ABOUT_THE_ANSWER = frozenset({"updated_at", "source"})
 
@@ -128,6 +132,21 @@ def was_offered(model: ModelRecord) -> bool:
     return model.availability == "available"
 
 
+def _epoch(said: str | None) -> float:
+    return datetime.fromisoformat(said).timestamp() if said else 0.0
+
+
+def _in_the_background(run: Callable[[], None]) -> None:
+    threading.Thread(target=run, name="rinari-model-list", daemon=True).start()
+
+
+def _turned(model: ModelRecord, kind: str, error: str | None, gone: bool) -> bool:
+    """Whether a call changes a model for whoever chooses one."""
+    if kind == "test" and (model.check_at is None or model.check_error != error):
+        return True
+    return answers(model) if gone else error is None and not answers(model)
+
+
 class _Flight:
     """A query on its way, and what those who wait for it asked for."""
 
@@ -156,9 +175,13 @@ class ModelCatalog:
         self._learn = learn
         self._lock = threading.Lock()
         self._flights: dict[tuple[str, int], _Flight] = {}
+        #: When each provider's list was last set to be read again (`_reread`).
+        self._reading: dict[str, float] = {}
         #: Called after the commit with the reason, the provider and what else
         #: `models.changed` says.
         self.on_changed: Callable[[str, ProviderRecord, dict[str, Any]], None] | None = None
+        #: Runs what nobody waits for.
+        self.later: Callable[[Callable[[], None]], None] = _in_the_background
 
     def tell(self, reason: str, provider: ProviderRecord, **details: Any) -> None:
         if self.on_changed is not None:
@@ -183,22 +206,74 @@ class ModelCatalog:
         for the first time (or since it left the list), or that a test went
         another way than the last. A failing call is kept and not told, or every
         busy minute of a provider would reload the lists of every window."""
+
+        def keep(model: ModelRecord) -> bool:
+            at = now_iso(self._ctx.clock)
+            self._ctx.model_repo.note_check(model.id, kind=kind, at=at, error=error, gone=gone)
+            return _turned(model, kind, error, gone)
+
+        self._note(model_id, generation, keep, gone)
+
+    def note_test(
+        self,
+        model_id: str,
+        generation: int,
+        found: dict[str, Any],
+        *,
+        called: bool,
+        error: str | None = None,
+        gone: bool = False,
+    ) -> None:
+        """Keep what a test found of each thing, on the same terms. With `called`
+        the model itself was asked, and it is its last call too. The same found
+        again is only a new date."""
+
+        def keep(model: ModelRecord) -> bool:
+            repo = self._ctx.model_repo
+            repo.save_test(model.id, found)
+            told = {**(model.last_test or {}), "at": None} != {**found, "at": None}
+            if called:
+                repo.note_check(model.id, kind="test", at=found["at"], error=error, gone=gone)
+                told |= _turned(model, "test", error, gone)
+            return told
+
+        self._note(model_id, generation, keep, gone)
+
+    def _note(
+        self, model_id: str, generation: int, keep: Callable[[ModelRecord], bool], gone: bool
+    ) -> None:
         ctx = self._ctx
         with contextlib.suppress(Exception):
             with ctx.db.transaction():
                 model = ctx.model_repo.get(model_id)
                 if model is None or self.generation(model.provider_id) != generation:
                     return
-                ctx.model_repo.note_check(
-                    model.id, kind=kind, at=now_iso(ctx.clock), error=error, gone=gone
-                )
-                tested = kind == "test" and (model.check_at is None or model.check_error != error)
-                cancels = gone and answers(model)
-                if not (tested or cancels) and (error is not None or answers(model)):
-                    return
-                provider = ctx.provider_repo.get(model.provider_id)
-                ctx.catalog_repo.changed()
-            self.tell("checked", provider, model_id=model.id)
+                told = keep(model)
+                if told:
+                    provider = ctx.provider_repo.get(model.provider_id)
+                    ctx.catalog_repo.changed()
+            if told:
+                self.tell("checked", provider, model_id=model.id)
+            if gone:
+                self._reread(model.provider_id)
+
+    def _reread(self, provider_id: str) -> None:
+        """The provider says that it does not have a model it was asked for: what
+        it offers is not what is saved. Its list is read again, only its own, and
+        whoever made the call does not wait for it."""
+        ctx = self._ctx
+        with self._lock:
+            now = ctx.clock.now()
+            read = _epoch(ctx.catalog_repo.state(provider_id).checked_at)
+            if now - max(read, self._reading.get(provider_id, 0.0)) < REREAD_AFTER_S:
+                return
+            self._reading[provider_id] = now
+
+        def read_again() -> None:
+            with contextlib.suppress(Exception):
+                self.refresh(provider_id, wait=False)
+
+        self.later(read_again)
 
     def refresh(
         self, provider_id: str, *, add_new: bool = False, learn: bool = False, wait: bool = True

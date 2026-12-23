@@ -53,12 +53,16 @@ def readable(
     )
 
 
-def visible_messages(records: list[Any], forgotten: set[str]) -> list[Any]:
+def visible_messages(
+    records: list[Any], forgotten: set[str], running: str | None = None
+) -> list[Any]:
+    """`running`: a turn that reads its conversation again. It goes on with its own
+    messages until it ends: one of them may ask to forget what it says itself."""
     kept = []
     hidden: set[str | None] = set()
     for record in records:
         starts = starts_turn(record)
-        if record.id in forgotten:
+        if record.id in forgotten and not (running and record.turn_id == running):
             hidden.add(record.turn_id)
             continue
         if record.turn_id in hidden and not starts:

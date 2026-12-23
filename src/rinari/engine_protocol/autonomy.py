@@ -333,6 +333,8 @@ class Autonomy:
         outcome = str(payload.get("status") or "") if name == RUN_EVENT else ""
         if outcome == "skipped" and payload.get("quiet"):
             return  # a rule or a watched folder with nothing to do this time
+        if name == "model.fallback" and payload.get("skipped"):
+            return  # no other model went on, and that the turn failed is told by itself
         about_a_chat = bool(session) and category in CHAT_CATEGORIES
         if about_a_chat and (
             self._skip_session(session) or self._her_turn(session, payload.get("turn_id"))

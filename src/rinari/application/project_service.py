@@ -371,13 +371,10 @@ class ProjectService:
         limit = max(1, min(int(limit), 100))
         activity: dict[str, str] = {}
         bound: dict[str, str] = {}
-        for session in self._ctx.session_repo.list(limit=500):
-            root = session.project_root_snapshot
-            if not root:
-                continue
-            activity.setdefault(root, session.last_active_at)
-            if session.state == SESSION_STATE_ACTIVE and root not in bound:
-                bound[root] = session.id
+        for root, last_active_at, session_id, state in self._ctx.session_repo.roots():
+            activity.setdefault(root, last_active_at)
+            if state == SESSION_STATE_ACTIVE:
+                bound.setdefault(root, session_id)
         ranked = sorted(
             self.list(include_archived=False, rinari_profile_id=rinari_profile_id),
             key=lambda p: activity.get(p.canonical_root, p.updated_at),

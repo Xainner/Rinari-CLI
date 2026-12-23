@@ -9,6 +9,7 @@ reduce tools / ask auth / stop.
 
 from __future__ import annotations
 
+import math
 import re
 import time
 from collections.abc import Callable
@@ -223,7 +224,9 @@ def _offers_no_model(status: int, fields: tuple[str, str | None, str | None], mo
     """Whether the provider says that it does not offer the model asked for.
 
     A 404 alone does not say it: the address can be the wrong one. It does when
-    the answer names the model, unless it only quotes an address with it."""
+    the answer names the model, unless it only quotes an address with it or
+    speaks of what is supported: that is about what was asked of the model
+    (tools, pictures, a protocol), and it may be there for anything else."""
     if status not in _REFUSED_STATUSES:
         return False
     message, error_type, error_code = fields
@@ -232,7 +235,9 @@ def _offers_no_model(status: int, fields: tuple[str, str | None, str | None], mo
     text, named = re.subn(
         rf"(?<![\w-]){re.escape(model.lower())}(?![\w-]|:\w)", "<model>", message.lower()
     )
-    return (named > 0 and status in (404, 410)) or _NO_MODEL.search(text) is not None
+    if _NO_MODEL.search(text) is not None:
+        return True
+    return named > 0 and status in (404, 410) and "support" not in text
 
 
 def _names_a_quota(name: str) -> bool:
@@ -275,6 +280,13 @@ def _status_said(source: dict[str, Any], *names: str | None) -> int | None:
 def failure_kind(exc: BaseException) -> str:
     """The kind of a failure, to keep with its date. Never its text."""
     code = getattr(exc, "error_code", None)
+    refused = (getattr(exc, "details", None) or {}).get("refused")
+    # The code of an address with nothing there is the one of a missing model,
+    # and that of a request found wrong is the one of a server that failed.
+    if refused == "route":
+        return "ROUTE_NOT_FOUND"
+    if refused == "request" and code is ProviderErrorCode.SERVER_ERROR:
+        return "INVALID_REQUEST"
     if code is not None:
         return str(getattr(code, "value", code))
     if isinstance(exc, NetworkError):
@@ -313,6 +325,8 @@ class ProviderError(ProviderModelError):
         self.error_code = code
         self._retryable = retryable
         self.retry_after = retry_after
+        #: How long after that wait this call goes, so that not all go at once.
+        self.spread_s = 0.0
         self.request_id = request_id
         self.provider = provider
         self.model = model
@@ -322,24 +336,34 @@ class ProviderError(ProviderModelError):
         return self._retryable
 
 
+#: More than this is no wait: a moment given in seconds or milliseconds, or «inf».
+_LONGEST_WAIT_S = 31 * 86_400.0
+
+
 def _retry_after(response: httpx.Response) -> float | None:
     """Seconds from `Retry-After`, given as a number or as an HTTP date."""
     raw = response.headers.get("retry-after")
     if raw is None:
         return None
     try:
-        return max(0.0, float(raw))
+        wait = float(raw)
     except (TypeError, ValueError):
-        pass
+        when = _http_date(raw)
+        if when is None:
+            return None
+        # Its date is on its own clock: one that runs behind here would ask too soon.
+        now = _http_date(response.headers.get("date")) or time.time()
+        wait = round(when - now, 3)
+    return max(0.0, wait) if wait <= _LONGEST_WAIT_S else None
+
+
+def _http_date(raw: str | None) -> float | None:
     from email.utils import parsedate_to_datetime
 
     try:
-        when = parsedate_to_datetime(raw)
-    except (TypeError, ValueError, IndexError):
+        return parsedate_to_datetime(raw).timestamp() if raw else None
+    except (TypeError, ValueError, IndexError, OverflowError, OSError):
         return None
-    if when is None:
-        return None
-    return max(0.0, round(when.timestamp() - time.time(), 3))
 
 
 def _request_id(response: httpx.Response, payload: Any = None) -> str | None:
@@ -489,9 +513,50 @@ def _classify(
     lead: str,
     fields: tuple[str, str | None, str | None],
     *,
+    retry_after: float | None = None,
+    **more: Any,
+) -> ProviderError:
+    """The category of a failure and, when a model was asked for, which of three
+    things the provider refused: the `request`, for what it says, the `route`,
+    which is not there, or the `model`, which it does not have. Each has its own
+    way out, and only the provider's own words settle the last one."""
+    error = _categorize(status, lead, fields, **more)
+    if retry_after is not None:
+        # Whatever the status: a server that fails can say when to come back too.
+        error.retry_after = error.details["retry_after_s"] = retry_after
+    if not more.get("model"):
+        return error
+    if error.details.get("model_missing"):
+        error.details["refused"] = "model"
+    elif status in (404, 405, 410):
+        error.details["refused"] = "route"
+        error.hint = (
+            "Nothing answers there for this request, which says nothing of the model: "
+            "check the address of the provider and its protocol."
+        )
+    elif 400 <= status < 500 and error.error_code not in _NOT_REFUSED and not error.retryable:
+        error.details["refused"] = "request"
+    return error
+
+
+#: What a status of the 400s can be besides a refusal of what was asked.
+_NOT_REFUSED = frozenset(
+    {
+        ProviderErrorCode.AUTH,
+        ProviderErrorCode.QUOTA_EXHAUSTED,
+        ProviderErrorCode.RATE_LIMIT,
+        ProviderErrorCode.TIMEOUT,
+    }
+)
+
+
+def _categorize(
+    status: int,
+    lead: str,
+    fields: tuple[str, str | None, str | None],
+    *,
     payload: Any = None,
     headers: Any = None,
-    retry_after: float | None = None,
     **common: Any,
 ) -> ProviderError:
     """The category of a failure, from its status and what the provider said.
@@ -590,7 +655,6 @@ def _classify(
             message,
             code=ProviderErrorCode.RATE_LIMIT,
             retryable=True,
-            retry_after=retry_after,
             **common,
         )
         # Without a code the provider did not say whether it is a rate or a
@@ -628,7 +692,8 @@ def classify_stream_error(raw: Any, *, model: str | None = None) -> ProviderErro
     key or a missing model is final, as when it comes before the stream. Taken
     for a cut stream it was asked again three times and then given, with the
     whole conversation, to the fallback provider. What says none of that stays
-    a cut stream. `details.provider_error` keeps the original object.
+    a cut stream. Its words are in the message, as those of an HTTP error: the
+    whole object is not kept, since it may quote what it was sent.
     """
     if isinstance(raw, dict):
         source = raw
@@ -665,7 +730,9 @@ def classify_stream_error(raw: Any, *, model: str | None = None) -> ProviderErro
         )
         if said is not None and said < 500:
             result.details["http_status"] = said
-    result.details["provider_error"] = raw
+        if result.details.get("refused") == "route":
+            # The answer had started: what is not there is something else it asked for.
+            result.details["refused"], result.hint = "request", None
     if error_type:
         result.details["provider_error_type"] = error_type
     if error_code:
@@ -694,20 +761,36 @@ def invoke_with_retry(
     base_delay_s: float = 1.0,
     max_delay_s: float = 30.0,
     sleep: Callable[[float], None] = time.sleep,
+    allowance: Any = None,
+    cancellation: Any = None,
 ) -> T:
-    """Run a model call, retrying transient provider failures with backoff."""
+    """Run a model call, retrying transient provider failures with backoff.
+
+    A wait that the provider asks for is respected whole, and counts as the
+    several it takes the place of: one that does not fit ends the call instead
+    of asking too soon. One that another call was told (`held`) is respected only
+    when it is short (see patience.py). `allowance` is that of the whole answer. Once
+    cancelled, nobody waits for the answer and it is not asked for again.
+    """
     delay = base_delay_s
-    last: ProviderError | None = None
-    for attempt in range(1, max(1, attempts) + 1):
+    waits = max(1, attempts) - 1
+    while True:
         try:
             return fn()
         except ProviderError as exc:
-            last = exc
-            retryable = exc.retryable and exc.error_code in RETRYABLE_MODEL_CODES
-            if not retryable or attempt >= max(1, attempts):
-                raise
             wait = exc.retry_after if exc.retry_after is not None else delay
-            sleep(min(wait, max_delay_s))
+            cost = max(1, math.ceil(wait / max_delay_s))
+            again = exc.retryable and exc.error_code in RETRYABLE_MODEL_CODES
+            fits = cost <= waits and (allowance is None or allowance.fits(wait))
+            if exc.details.get("held") and not allowance.insists and not (fits and cost == 1):
+                allowance.insists = True
+                continue
+            if not again or not fits:
+                raise
+            waits -= cost
+            if allowance is not None:
+                allowance.spend(wait)
+            sleep(wait + exc.spread_s)
+            if getattr(cancellation, "cancelled", False):
+                raise
             delay = min(delay * 2.0, max_delay_s)
-    assert last is not None  # pragma: no cover - loop always runs once
-    raise last

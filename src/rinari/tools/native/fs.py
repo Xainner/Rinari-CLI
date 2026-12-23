@@ -849,7 +849,7 @@ def _count_changes(diff: list[str]) -> int:
 
 
 def fs_diff(input: dict, ctx: ToolContext) -> ToolResult:
-    import difflib
+    from rinari.changes.compare import unified
 
     path_a, error = _resolve_read(ctx, input.get("a"))
     if error:
@@ -867,16 +867,14 @@ def fs_diff(input: dict, ctx: ToolContext) -> ToolResult:
             "Input exceeds the diff limit; compare targeted ranges or use git.diff. "
             "No complete comparison was performed.",
         )
-    text_a, text_b = source_a.text, source_b.text
-    diff = list(
-        difflib.unified_diff(
-            text_a.splitlines(),
-            text_b.splitlines(),
-            fromfile=str(path_a),
-            tofile=str(path_b),
-            lineterm="",
+    lines_a, lines_b = source_a.text.splitlines(), source_b.text.splitlines()
+    diff = unified(lines_a, lines_b, str(path_a), str(path_b))
+    if diff is None:
+        return _fail(
+            ToolErrorCode.RESOURCE_EXHAUSTED,
+            "The two repeat the same lines too many times to be compared here; read the "
+            "ranges that matter or use git.diff. No complete comparison was performed.",
         )
-    )
     return _ok(
         {
             "a": str(path_a),
@@ -1114,7 +1112,7 @@ def filesystem_tools() -> list[ToolDefinition]:
         ToolDefinition(
             name="fs.diff",
             always_loaded=False,
-            description="Unified diff between two text files.",
+            description="Compare two text files: their unified diff.",
             input_schema={
                 "type": "object",
                 "properties": {

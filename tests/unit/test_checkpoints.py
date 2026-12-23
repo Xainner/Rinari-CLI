@@ -2,6 +2,7 @@ import base64
 import errno
 import os
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -470,3 +471,20 @@ def test_a_program_that_is_put_back_can_still_be_run(made, repo) -> None:
     assert service.restore(repo, checkpoint_id=point)["applied"] == ["run.sh"]
     assert (repo / "run.sh").read_text(encoding="utf-8") == "echo one\n"
     assert (repo / "run.sh").stat().st_mode & 0o111 == 0o111
+
+
+def test_the_conversation_of_a_folder_is_found_however_many_came_after(app_ctx, repo) -> None:
+    mine = app_ctx.session_repo.get(_session(app_ctx, repo))
+    other = str(repo.parent / "other")
+    for n in range(60):
+        newer = replace(
+            mine,
+            id=f"ses_{n}",
+            project_root_snapshot=other,
+            current_cwd=other,
+            last_active_at="2026-01-02T00:00:00Z",
+        )
+        app_ctx.session_repo.insert(newer)
+    made = CheckpointService(app_ctx).create(repo)
+    row = app_ctx.db.query_one("SELECT session_ref FROM checkpoints WHERE id = ?", (made["id"],))
+    assert row["session_ref"] == mine.id

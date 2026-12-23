@@ -39,6 +39,8 @@ def _missing_host(name: str, family: str, ctx) -> str:
         return environment.direct_use_unavailable(ctx)
     if name == environment.ERRAND_TOOL:
         return environment.ERRAND_UNAVAILABLE
+    if family == "pty":  # a subagent's, on any system
+        return "This session has no pseudo-terminal; use process.start."
     return f"This session has no {family} service."
 
 

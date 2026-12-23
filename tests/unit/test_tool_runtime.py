@@ -1039,6 +1039,7 @@ def _run(runtime, ctx, command, **args) -> bool:
     return runtime.execute("shell.exec", {"command": command, **args}, ctx).ok
 
 
+@pytest.mark.fake_answers
 def test_a_write_allowed_for_this_chat_in_the_home_folder_covers_that_file_only(tmp_path):
     runtime, ctx, asked, _ran = _bound(tmp_path, ["s"], "fs.write")
     home = tmp_path / "home"
@@ -1060,6 +1061,7 @@ def test_a_write_allowed_for_this_chat_in_the_home_folder_covers_that_file_only(
     assert len(asked) == 4
 
 
+@pytest.mark.fake_answers
 def test_an_always_grant_kept_for_a_folder_as_wide_as_home_asks_once_again(tmp_path):
     from rinari.policy.approval_store import ProjectGrantStore
     from rinari.tools.runtime import grant_scope_key
@@ -1081,6 +1083,7 @@ def test_an_always_grant_kept_for_a_folder_as_wide_as_home_asks_once_again(tmp_p
     assert len(asked) == 1
 
 
+@pytest.mark.fake_answers
 def test_a_command_allowed_for_this_chat_covers_only_the_folders_it_writes_to(tmp_path):
     runtime, ctx, asked, _ran = _bound(tmp_path, ["s"], "shell.exec")
     home, backups = tmp_path / "home", tmp_path / "Backups"
@@ -1102,6 +1105,7 @@ def test_a_command_allowed_for_this_chat_covers_only_the_folders_it_writes_to(tm
     assert asked[-1].rule_id == "delete_outside_root"
 
 
+@pytest.mark.fake_answers
 def test_a_command_whose_target_cannot_be_read_is_allowed_for_exactly_that_command(tmp_path):
     runtime, ctx, asked, _ran = _bound(tmp_path, ["s", "n", "n", "n", "s", "n", "n"], "shell.exec")
     home, backups = tmp_path / "home", tmp_path / "Backups"
@@ -1128,6 +1132,7 @@ def test_a_command_whose_target_cannot_be_read_is_allowed_for_exactly_that_comma
     assert len(asked) == 7
 
 
+@pytest.mark.fake_answers
 def test_a_command_run_in_another_folder_is_allowed_for_that_folder(tmp_path):
     runtime, ctx, asked, _ran = _bound(tmp_path, ["s", "n", "s", "n"], "shell.exec")
     home, other = tmp_path / "home", tmp_path / "other-app"

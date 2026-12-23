@@ -11,6 +11,7 @@ import base64
 import contextlib
 import json
 import logging
+import math
 import secrets
 import threading
 import time
@@ -29,10 +30,11 @@ from rinari.application.session_service import (
     EVENT_SESSION_FORKED,
     SESSION_STATE_ARCHIVED,
     SESSION_STATE_CLOSED,
+    chosen_profile,
 )
 from rinari.browser import profiles
 from rinari.cli.serializers import list_update_dict, model_dict, provider_models_dict
-from rinari.engine_protocol import protocol
+from rinari.engine_protocol import permissions, protocol
 from rinari.engine_protocol.diagnostics import RequestLog
 from rinari.engine_protocol.diagnostics import collect as collect_diagnostics
 from rinari.engine_protocol.dispatcher import EngineDispatcher
@@ -63,7 +65,6 @@ from rinari.engine_protocol.snapshots import (
 )
 from rinari.engine_protocol.turns import TurnManager
 from rinari.engine_protocol.workspace import InvalidGitError, git_diff, git_files
-from rinari.memory.forgotten import starts_turn
 from rinari.models.router import ModelRouter
 from rinari.projects.detector import is_home_root
 from rinari.projects.git_head import HEADS
@@ -336,6 +337,7 @@ class EngineServer:
         self._turns.on_result = self._reading.result
         # Errands between environments (E6a): what died with the last process
         # is interrupted, and the host learns it with environment.errand.get.
+        self._turns.here = self._errand_here
         self._turns.errands.here = self._errand_here
         self._turns.errands.recover()
         # Presencia on a server uses this computer only when the owner allows it here.
@@ -556,6 +558,7 @@ class EngineServer:
         self._dispatcher.register("session.checklist.clear", self._session_checklist_clear)
         self._dispatcher.register("session.checklist.complete", self._session_checklist_complete)
         self._dispatcher.register("session.goal.get", self._session_goal_get)
+        self._dispatcher.register("session.resume_view.get", self._session_resume_view_get)
         self._dispatcher.register("session.goal.set", self._session_goal_set)
         self._dispatcher.register("session.goal.pause", self._session_goal_pause)
         self._dispatcher.register("session.goal.resume", self._session_goal_resume)
@@ -570,6 +573,8 @@ class EngineServer:
         self._dispatcher.register("models.roles.set", self._models_roles_set)
         self._dispatcher.register("resume.settings.set", self._resume_settings_set)
         self._dispatcher.register("session.permission.set", self._session_permission_set)
+        self._dispatcher.register("session.grants.list", self._session_grants_list)
+        self._dispatcher.register("session.grants.revoke", self._session_grants_revoke)
         self._dispatcher.register("session.turn.start", self._owner_message(self._turn_start))
         self._dispatcher.register("session.read", self._reading.handle)
         self._dispatcher.register("environment.errand.start", self._turns.errands.start)
@@ -1243,7 +1248,15 @@ class EngineServer:
         changed_since = params.get("changed_since")
         if changed_since is not None and (not isinstance(changed_since, str) or not changed_since):
             raise EngineProtocolError(INVALID_PARAMS, "Param 'changed_since' must be a string.")
+        query = params.get("query")
+        if query is not None and (not isinstance(query, str) or len(query) > 500):
+            raise EngineProtocolError(
+                INVALID_PARAMS, "Param 'query' must be a string of up to 500 characters."
+            )
         before = _decode_list_cursor(params.get("cursor"))
+        # Left out by the database: a page of closed ones alone would look like there
+        # is nothing.
+        shows_all = params.get("include_closed", False) or state is not None
         records = self._services.sessions.list(
             kind=kind,
             project_id=project_id,
@@ -1256,13 +1269,10 @@ class EngineServer:
             exclude_lineage=presence.LINEAGE_PRESENCE,
             changed_since=changed_since,
             before=before,
+            exclude_states=() if shows_all else (SESSION_STATE_CLOSED, SESSION_STATE_ARCHIVED),
+            query=query,
         )
-        # The next page starts after the last row read, kept or not.
         next_cursor = _encode_list_cursor(records[-1]) if len(records) == limit else None
-        if not params.get("include_closed", False) and state is None:
-            records = [
-                r for r in records if r.state not in {SESSION_STATE_CLOSED, SESSION_STATE_ARCHIVED}
-            ]
         running = self._turns.running_sessions()
         waiting = self._turns.waiting_counts()
         return {
@@ -1393,8 +1403,8 @@ class EngineServer:
         Task graphs are project-scoped (shared across sessions) and are
         not copied. With checkpoint_id, only checkpoints at-or-before it
         are copied (branch point in checkpoint history). With until_turn_id,
-        the conversation is copied up to the end of that turn (forking from
-        an answer).
+        the conversation and its checkpoints are copied up to the end of that
+        turn (forking from an answer).
         """
         ref = params.get("ref")
         if not isinstance(ref, str) or not ref:
@@ -1420,20 +1430,15 @@ class EngineServer:
                 INVALID_PARAMS, f"Checkpoint not found in session: {checkpoint_id}"
             )
         started = self._services.sessions.fork(ref, title, until_turn_id=until_turn_id)
+        forked = self._services.ctx.event_repo.list(
+            started.session.id, types=[EVENT_SESSION_FORKED]
+        )[0]
         copied = self._services.checkpoints.duplicate_for_session(
-            record.id, started.session.id, checkpoint_id
-        )
-        fork_seq = next(
-            (
-                row.seq
-                for row in self._services.ctx.event_repo.list(started.session.id)
-                if row.type == EVENT_SESSION_FORKED
-            ),
-            0,
+            record.id, started.session.id, checkpoint_id, before=forked.payload.get("until")
         )
         return {
             "session": session_to_dict(started.session),
-            "branched_from": {"session_id": record.id, "event_seq": fork_seq},
+            "branched_from": {"session_id": record.id, "event_seq": forked.seq},
             "checkpoints_copied": copied,
         }
 
@@ -1475,6 +1480,8 @@ class EngineServer:
                 INVALID_PARAMS,
                 "Mode and permission_profile must be strings.",
             )
+        if permission_profile:
+            permission_profile = chosen_profile(permission_profile)
         if chat and params.get("cwd") is None:
             cwd = self._services.ctx.home / "workspaces" / self._services.ctx.ids.new("chat")
             cwd.mkdir(parents=True, exist_ok=True)
@@ -1547,34 +1554,34 @@ class EngineServer:
         # Only the page is read (#70): a long conversation no longer costs its
         # whole history on every open.
         total = repo.count(record.id)
-        window = repo.page(record.id, limit, before_seq)
-        # The page may start inside a turn whose user message was forgotten:
-        # that turn's first rows come along so the redaction sees them.
-        lead = []
-        if window and not starts_turn(window[0]):
-            if window[0].turn_id:
-                lead = [
-                    row
-                    for row in repo.list_for_turns(record.id, [window[0].turn_id])
-                    if row.seq < window[0].seq
-                ]
-            elif opener := repo.last_sent_before(record.id, window[0].seq):
-                lead = [opener]
-        kept, redacted = self._services.memory.redact_history([*lead, *window])
-        first = window[0].seq if window else None
-        kept = [row for row in kept if first is None or row.seq >= first]
+        shown = self._services.memory.shown_rows(record.id)
+        if shown is None:
+            seqs, rows = [], repo.page(record.id, limit, before_seq)
+        else:
+            # A page is of what can be shown: one of forgotten rows alone said that
+            # there was nothing before them.
+            seqs = [s for s, kept in shown.items() if kept and s < (before_seq or math.inf)]
+            rows = repo.rows(record.id, seqs[-limit:])
         # A page is bounded by bytes too: a few huge tool outputs must not
         # produce a line the desktop drops, taking the whole connection with it.
-        messages = newest_within([message_to_dict(item) for item in kept])
+        messages = newest_within([message_to_dict(item) for item in rows])
         oldest = messages[0]["seq"] if messages else None
-        has_more = bool(oldest) and repo.page(record.id, 1, oldest) != []
+        if shown is None:
+            has_more = bool(oldest) and repo.page(record.id, 1, oldest) != []
+        else:
+            has_more = bool(oldest) and seqs[0] < oldest
         return {
             "session_id": record.id,
             "messages": messages,
             "total": total,
+            "visible_total": total if shown is None else sum(shown.values()),
             "has_more": has_more,
             "next_before_seq": oldest if has_more else None,
-            "redacted": redacted,
+            # Those forgotten among the rows that this page goes through.
+            "redacted": sum(
+                not kept and (oldest if has_more else 0) < seq < (before_seq or math.inf)
+                for seq, kept in (shown or {}).items()
+            ),
         }
 
     # -- personal memory --------------------------------------------------
@@ -2371,17 +2378,19 @@ class EngineServer:
         if not isinstance(mode, str) or not mode:
             raise EngineProtocolError(INVALID_PARAMS, "Param 'mode' must be a non-empty string.")
         record = self._services.sessions.set_mode(ref, mode)
-        self._turns.emit_external(
-            event("session.mode.changed", {"session_id": record.id, "mode": record.mode})
-        )
+        permissions = self._turns.mode_changed(record)
         self._turns.withdraw_unfit_approvals(record.id)
-        return {"session": session_to_dict(record)}
+        return {"session": session_to_dict(record), "permissions": permissions}
 
     def _session_permission_get(self, params: dict[str, Any]) -> dict[str, Any]:
         ref = params.get("ref")
         if not isinstance(ref, str) or not ref:
             raise EngineProtocolError(INVALID_PARAMS, "Param 'ref' must be a non-empty string.")
-        return {"session": session_to_dict(self._services.sessions.show(ref))}
+        record = self._services.sessions.show(ref)
+        return {
+            "session": session_to_dict(record),
+            "permissions": self._turns.permissions_in_force(record),
+        }
 
     # -- follow-up suggestions ---------------------------------------------------
 
@@ -2633,6 +2642,15 @@ class EngineServer:
             reply["turn"] = {"turn_id": turn.get("turn_id")}
         return reply
 
+    def _session_resume_view_get(self, params: dict[str, Any]) -> dict[str, Any]:
+        """What the next turn would be told that it goes on with; None when nothing was left."""
+        from rinari.context.resume_view import resume_view
+
+        record = self._services.sessions.show(self._need_str(params, "session_id"))
+        if self._turns.has_active_turn(record.id):
+            return {"view": None}  # Also while it is being prepared, before it takes its lock.
+        return {"view": resume_view(self._services, record)}
+
     def _session_goal_get(self, params: dict[str, Any]) -> dict[str, Any]:
         session_id = self._services.sessions.show(self._need_str(params, "session_id")).id
         goal = self._goals().visible(session_id)
@@ -2729,21 +2747,11 @@ class EngineServer:
                 "Params 'ref' and 'permission_profile' are required.",
             )
         record = self._services.sessions.set_permission(ref, profile)
-        view = session_to_dict(record)
-        self._turns.emit_external(
-            event(
-                "session.permission.changed",
-                {
-                    "session_id": record.id,
-                    "permission_profile": view["permission_profile"],
-                    "effective_permission_profile": view["effective_permission_profile"],
-                },
-            )
-        )
+        permissions = self._turns.permissions_changed(record)
         # A running turn already judges its next call with these permissions;
         # an approval still waiting that they refuse is withdrawn.
         self._turns.withdraw_unfit_approvals(record.id)
-        return {"session": view}
+        return {"session": session_to_dict(record), "permissions": permissions}
 
     # -- flow (project_flow_v1) ----------------------------------------------------
 
@@ -3197,7 +3205,7 @@ class EngineServer:
                 "Param 'session_policy' must be keep, archive, or delete.",
             )
         project = self._services.projects.get(project_id)
-        sessions = self._services.sessions.list(project_id=project.id, limit=500)
+        sessions = self._services.sessions.list(project_id=project.id, limit=100_000)
         if policy != "keep":
             active = self._with_a_turn(sessions)
             if active:
@@ -4552,6 +4560,23 @@ class EngineServer:
             },
             "note": "Profiles and souls never relax this mapping; PLAN/REVIEW stay read-only.",
         }
+
+    # -- what a conversation was allowed («in this conversation») ----------------
+
+    def _session_grants_list(self, params: dict[str, Any]) -> dict[str, Any]:
+        record = self._services.sessions.show(self._need_str(params, "ref"))
+        grants = permissions.session_grants(self._services.ctx, record, self._errand_here())
+        return {"session_id": record.id, "grants": grants}
+
+    def _session_grants_revoke(self, params: dict[str, Any]) -> dict[str, Any]:
+        """One (`id`) or every one (`all: true`). In force before the next tool
+        call, also of a turn that is running; what already runs is not cut."""
+        record = self._services.sessions.show(self._need_str(params, "ref"))
+        everything = params.get("all") is True
+        if everything == (params.get("id") is not None):
+            raise EngineProtocolError(INVALID_PARAMS, "Give 'id' (one of them) or 'all': true.")
+        grant_id = None if everything else self._need_str(params, "id")
+        return permissions.take_back(self._turns, record.id, grant_id)
 
     # -- lasting grants ("always in this project") -----------------------------
 
@@ -6243,6 +6268,7 @@ class EngineServer:
             "ok": result.ok,
             "detail": result.detail,
             "model": self._model_view(result.model),
+            "test": result.found,
         }
 
     # -- snapshot --------------------------------------------------------

@@ -947,6 +947,7 @@ def hands_tools(host: Any) -> list[ToolDefinition]:
         ),
         ToolDefinition(
             name="desktop.click",
+            ways=(("ref",), ("x", "y"), ("cell",)),
             description=CLICK_DESCRIPTION,
             input_schema={
                 "type": "object",
@@ -1042,6 +1043,8 @@ def hands_tools(host: Any) -> list[ToolDefinition]:
         ),
         ToolDefinition(
             name="desktop.drag",
+            ways=(("from_ref",), ("from_x", "from_y"), ("from_cell",)),
+            and_ways=(("to_ref",), ("to_x", "to_y"), ("to_cell",)),
             description=DRAG_DESCRIPTION,
             input_schema={
                 "type": "object",

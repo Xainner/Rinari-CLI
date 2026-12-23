@@ -1,3 +1,6 @@
+import os
+import time
+
 import pytest
 
 from rinari.agents.orchestrator import agent_session
@@ -134,6 +137,20 @@ def test_gc_leaves_what_the_subagents_of_a_living_session_made(app_ctx):
 
     assert store.get(made.uri()) == b"found it" and saved.exists()
     assert not (store._root() / gone.session_ref).exists()
+
+
+def test_gc_waits_with_a_new_folder_that_nothing_speaks_of(app_ctx):
+    """A branch gets its files before its row: they may be of one that is being made."""
+    store = ArtifactStore(app_ctx)
+    new, old = (_write(store._root() / ref / "output.txt") for ref in ("ses_new", "ses_old"))
+    long_ago = time.time() - 86_400
+    os.utime(old.parent, (long_ago, long_ago))
+
+    assert store.gc() == Removal(removed=1)
+    assert new.exists() and not old.parent.exists()
+    # Whoever names it knows that it is gone.
+    assert store.gc(session_id="ses_new") == Removal(removed=1)
+    assert not new.parent.exists()
 
 
 def test_gc_goes_on_past_a_file_in_use(app_ctx, monkeypatch):

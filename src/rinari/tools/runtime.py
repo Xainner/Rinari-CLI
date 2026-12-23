@@ -23,7 +23,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from rinari.policy.approvals import ApprovalEngine, ApprovalRequest
+from rinari.policy.approvals import REUSED, ApprovalEngine, ApprovalRequest
 from rinari.policy.engine import (
     CAPABILITY_NETWORK,
     CAPABILITY_SHELL,
@@ -31,6 +31,7 @@ from rinari.policy.engine import (
     PolicyEngine,
     SessionScope,
 )
+from rinari.policy.operations import describe
 from rinari.policy.sandbox import FilesystemSandbox
 from rinari.shared.clock import Clock, SystemClock, now_iso
 from rinari.shared.errors import (
@@ -43,7 +44,11 @@ from rinari.shared.errors import (
 )
 from rinari.shared.redaction import Redactor, redact_value
 from rinari.tools.definition import (
+    SIDE_EFFECT_COMMUNICATION,
+    SIDE_EFFECT_FINANCIAL,
     SIDE_EFFECT_NONE,
+    SIDE_EFFECT_REMOTE_DESTRUCTIVE,
+    SIDE_EFFECT_REMOTE_REVERSIBLE,
     ArtifactRef,
     ToolContext,
     ToolDefinition,
@@ -53,6 +58,8 @@ from rinari.tools.definition import (
     TurnState,
     work_path,
 )
+from rinari.tools.output_contracts import output_schema as output_contract
+from rinari.tools.output_contracts import report_missing, report_mistyped, types_only
 from rinari.tools.registry import ToolRegistry
 from rinari.tools.schema import (
     coerce_types,
@@ -120,6 +127,24 @@ def _current_permissions(ctx: ToolContext) -> ToolContext:
         return refresh(ctx)
     except Exception:  # unreadable now: the ones the turn started with
         return ctx
+
+
+def _page(ctx: ToolContext, arguments: dict) -> dict[str, Any] | None:
+    """The page a browser call acts on, as the browser says it: the one the call
+    names, the one in front, or the only one. None when that is not certain."""
+    browser = getattr(ctx, "browser", None)
+    if browser is None or not getattr(browser, "connected", False):
+        return None
+    try:
+        pages = browser.targets()
+    except Exception:  # a browser that does not answer: the call will say so
+        return None
+    named = arguments.get("target_id")
+    if named:
+        found = [page for page in pages if page.get("target_id") == named]
+    else:
+        found = [page for page in pages if page.get("active")] or pages
+    return found[0] if len(found) == 1 else None
 
 
 def scope_from_context(ctx: ToolContext) -> SessionScope:
@@ -409,6 +434,35 @@ APPROVAL_PAUSED_TEXT = (
 )
 
 
+def _naming_ways(tool: ToolDefinition, arguments: dict, result: ToolResult) -> ToolResult:
+    """A refused call that brought none of the tool's ways is told which there are.
+
+    Only words are added to a call the handler already refused.
+    """
+    error = result.error
+    if result.ok or error is None or error.code not in _ABOUT_ARGUMENTS:
+        return result
+    from rinari.tools.door import ways_missed
+
+    ways = ways_missed(tool, arguments)
+    if ways is None:
+        return result
+    message = f"{error.message.rstrip('.')}. {ways}"
+    return dataclasses.replace(result, error=dataclasses.replace(error, message=message))
+
+
+_ABOUT_ARGUMENTS = (ToolErrorCode.INVALID_ARGUMENT, ToolErrorCode.NOT_FOUND)
+#: What a call with these effects does, it does outside this computer.
+_OUTSIDE_EFFECTS = frozenset(
+    {
+        SIDE_EFFECT_COMMUNICATION,
+        SIDE_EFFECT_FINANCIAL,
+        SIDE_EFFECT_REMOTE_REVERSIBLE,
+        SIDE_EFFECT_REMOTE_DESTRUCTIVE,
+    }
+)
+
+
 class ToolRuntime:
     def __init__(
         self,
@@ -687,6 +741,22 @@ class ToolRuntime:
         errors = validate_against(tool.input_schema, arguments)
         if errors:
             return self._error(ctx, ToolErrorCode.INVALID_ARGUMENT, "; ".join(errors[:5]))
+        # An example copied as it is reaches a person or another machine. Only
+        # there: `<path>` or `<text>` are real things to look for in a page.
+        if tool.side_effects in _OUTSIDE_EFFECTS:
+            from rinari.tools.door import copied_blanks
+
+            if blanks := copied_blanks(arguments):
+                return self._error(
+                    ctx,
+                    ToolErrorCode.INVALID_ARGUMENT,
+                    "Nothing was done. "
+                    + "; ".join(
+                        f"'{name}' is still the example's blank <{name}>: write the {name} itself"
+                        for name in dict.fromkeys(blanks)
+                    )
+                    + ".",
+                )
 
         try:
             actions = tool.classify_actions(arguments)
@@ -724,7 +794,7 @@ class ToolRuntime:
             # Reject what no approval could make valid before asking for one.
             rejected = tool.precheck(arguments, ctx)
             if rejected is not None and not rejected.ok:
-                error = rejected.error
+                error = _naming_ways(tool, arguments, rejected).error
                 return self._error(
                     ctx,
                     error.code if error is not None else ToolErrorCode.UNKNOWN,
@@ -732,6 +802,9 @@ class ToolRuntime:
                     details=dict(error.details or {}) if error is not None else None,
                 )
         approved: list[str] = []
+        # The lasting permissions it goes through with, to look at again when it runs.
+        leaning: list[tuple] = []
+        before = ctx
         for action in actions:
             if tool_name.startswith("channel.") and ctx.channel_host is None:
                 return self._error(ctx, ToolErrorCode.PERMISSION_DENIED, "No channel binding")
@@ -779,6 +852,8 @@ class ToolRuntime:
                         mcp=getattr(action, "mcp", None),
                         recheck=recheck,
                         grant_target=getattr(action, "grant_key", None) or decision.grant_target,
+                        leaning=leaning,
+                        operation=self._operation(tool, action, actions, arguments, ctx),
                     )
                 except CancelledError:
                     # A subagent has less time than an approval waits, and who started
@@ -831,9 +906,13 @@ class ToolRuntime:
 
         # A call the owner approved does not reuse a run started before (function 8).
         run.approved = bool(approved)
+
+        def again():
+            return self._authorize(tool, arguments, before, tool_call_id)
+
         sources = [s for s in (_external_source(a, tool, ctx) for a in actions) if s]
         if not sources or ctx.turn_state is None:
-            return run
+            return self._unless_taken_back(run, leaning, again)
 
         def run_and_mark():
             try:
@@ -844,7 +923,24 @@ class ToolRuntime:
                     ctx.turn_state.mark_external(source, origin)
 
         run_and_mark.approved = bool(approved)
-        return run_and_mark
+        return self._unless_taken_back(run_and_mark, leaning, again)
+
+    def _unless_taken_back(self, run, leaning: list[tuple], again: Callable[[], Any]):
+        """`run`, judged again when a permission it goes through with was taken
+        back since: the reads of a round are judged together before any runs,
+        and one of them may wait a long time for its answer."""
+        still_allows = getattr(self.approvals, "still_allows", None)
+        if not leaning or still_allows is None:
+            return run
+
+        def checked():
+            if all(still_allows(request, grant) for request, grant in leaning):
+                return run()
+            judged = again()
+            return judged() if callable(judged) else judged
+
+        checked.approved = run.approved
+        return checked
 
     def _decide(self, tool: ToolDefinition, action, ctx: ToolContext):
         env = getattr(action, "env", ())
@@ -935,6 +1031,7 @@ class ToolRuntime:
         if result.ok and ctx.turn_state is not None:
             with contextlib.suppress(Exception):  # a courtesy to the gate, never a failed call
                 _note_work(tool_name, arguments, ctx, result)
+        result = _naming_ways(tool, arguments, result)
         return self._postprocess(result, ctx, tool_call_id, tool)
 
     def _check_output_schema(
@@ -949,7 +1046,7 @@ class ToolRuntime:
         tool with side effects: it ran, and a failure would be read as a reason
         to run it again. Only a read with nothing usable fails.
         """
-        is_mcp = tool.manifest.get("source") == "mcp"
+        is_mcp = tool.manifest.get("source") == "mcp" and tool.is_extension
         data = result.data if isinstance(result.data, dict) else {}
         if is_mcp:
             subject = data.get("structuredContent")
@@ -958,8 +1055,14 @@ class ToolRuntime:
                 if subject is None
                 else validate_against(tool.output_schema, subject)
             )
-        else:
+        elif tool.output_schema != output_contract(tool_name):
             errors = validate_against(tool.output_schema, result.data)
+        else:
+            # A missing field of a built-in is our fault: said in the log, not
+            # to the turn.
+            report_missing(tool_name, result.data)
+            errors = validate_against(types_only(tool.output_schema), result.data)
+            report_mistyped(tool_name, errors)
         if not errors:
             return result
         summary = "; ".join(errors[:5])
@@ -1126,6 +1229,33 @@ class ToolRuntime:
 
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _operation(tool: ToolDefinition, action, actions, arguments: dict, ctx: ToolContext):
+        """What a card says is waiting, from this very call (policy.operations)."""
+
+        def place(value) -> str:
+            with contextlib.suppress(Exception):  # the tool reports a bad path itself
+                return str(ctx.sandbox.resolve(value, base=ctx.cwd))
+            return str(value)
+
+        def describe_it(request: ApprovalRequest) -> dict[str, Any]:
+            return describe(
+                tool.name,
+                action,
+                request,
+                arguments=arguments,
+                folder=place(action.cwd) if getattr(action, "cwd", None) else str(ctx.cwd),
+                # Uploading: the file it reads to send, judged on its own before.
+                files=[
+                    place(each.target)
+                    for each in actions
+                    if each is not action and each.capability == "fs.read" and each.target
+                ],
+                page=lambda: _page(ctx, arguments),
+            )
+
+        return describe_it
+
     def _request_approval(
         self,
         tool: ToolDefinition,
@@ -1136,6 +1266,8 @@ class ToolRuntime:
         mcp=None,
         recheck=None,
         grant_target=None,
+        leaning: list[tuple] | None = None,
+        operation: Callable[[ApprovalRequest], dict[str, Any]] | None = None,
     ) -> tuple[bool, ToolContext]:
         scope_key = grant_scope_key(ctx)
         on_always = self._save_tool_allow(decision, ctx, mcp)
@@ -1163,14 +1295,21 @@ class ToolRuntime:
             user_home=str(ctx.user_home) if ctx.user_home is not None else None,
             pauses=(lambda: pauses(ctx.session_id)) if callable(pauses) else None,
         )
+        if operation is not None:
+            asked = request
+            request = dataclasses.replace(request, operation=lambda: operation(asked))
         outcome = self.approvals.check(request)
+        if leaning is not None and outcome.granted and outcome.grant is not None:
+            leaning.append((request, outcome.grant))
         self._event(
             "ToolApproved" if outcome.granted else "ApprovalDenied",
             {
                 "tool": tool.name,
                 "capability": decision.capability,
+                "rule_id": decision.rule_id,
                 "reason": outcome.reason,
                 "scope": outcome.grant.scope.value if outcome.grant else None,
+                **({"reused": True} if outcome.reason == REUSED else {}),
                 **({"expired": True} if outcome.expired else {}),
                 **({"paused": True} if outcome.paused else {}),
             },

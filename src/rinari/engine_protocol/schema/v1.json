@@ -45,6 +45,13 @@
     "scheduledPhase",
     "scheduledFile",
     "scheduledDelivery",
+    "grantCoverage",
+    "permissionMachine",
+    "sessionGrant",
+    "approvalDuration",
+    "approvalOperation",
+    "permissionState",
+    "approvalAnswer",
     "scheduleStats",
     "browserTarget",
     "browserContext",
@@ -69,6 +76,8 @@
     "providerIdentity",
     "modelSelection",
     "modelCheck",
+    "modelTest",
+    "modelTestCheck",
     "modelChanges",
     "modelChangeCounts",
     "modelListUpdate",
@@ -399,6 +408,7 @@
         "session.checklist.clear",
         "session.checklist.complete",
         "session.goal.get",
+        "session.resume_view.get",
         "session.goal.set",
         "session.goal.pause",
         "session.goal.resume",
@@ -567,6 +577,8 @@
         "policy.get",
         "permission.grants.list",
         "permission.grants.revoke",
+        "session.grants.list",
+        "session.grants.revoke",
         "task.tree",
         "task.get",
         "verification.latest",
@@ -968,6 +980,7 @@
         "channel.delivery.failed",
         "channel.delivery.updated",
         "session.unread.changed",
+        "session.grants.changed",
         "environment.errand.updated",
         "environment.errand.finished",
         "environment.tool.finished",
@@ -3615,6 +3628,432 @@
         }
       }
     },
+    "grantCoverage": {
+      "type": "object",
+      "description": "What a permission covers, for a client to say it in its own words. `kind`: any (every call the rule asks about), next (the next call, and from then on only the folders that one used: kept from before a grant named them), paths (those folders with what is inside them, or those files), command (that exact command, in `folder` when it names one), app (that `effect` in that app; in any when `values` is empty), host (that destination), tool (that connector tool), exact (that same target), call (an answer that keeps nothing: this one call).",
+      "required": [
+        "kind",
+        "values"
+      ],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "any",
+            "next",
+            "paths",
+            "command",
+            "app",
+            "host",
+            "tool",
+            "exact",
+            "call"
+          ]
+        },
+        "values": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "folder": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "effect": {
+          "type": "string"
+        }
+      }
+    },
+    "permissionMachine": {
+      "type": "object",
+      "description": "The computer that acts: `id` and `name` of the environment whose Engine runs the call, also when what it runs connects to other machines (`approvalOperation.reaches`).",
+      "required": [
+        "id",
+        "name"
+      ],
+      "properties": {
+        "id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        }
+      }
+    },
+    "sessionGrant": {
+      "type": "object",
+      "description": "session.grants.list (session_grants_v1): something the owner allowed for a conversation. It lasts until the conversation is deleted or it is taken back with session.grants.revoke {ref, id}, which also takes the copies in `children.copies`.",
+      "required": [
+        "id",
+        "capability",
+        "rule_id",
+        "covers",
+        "machine",
+        "lasts",
+        "granted_at",
+        "source",
+        "children"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "capability": {
+          "type": "string"
+        },
+        "rule_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The rule that asked, as in approval.requested. null: any rule of that capability (some a scheduled task gave)."
+        },
+        "covers": {
+          "$ref": "#/$defs/grantCoverage"
+        },
+        "machine": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/permissionMachine"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The environment that runs what the grant allows (of rule shell_remote too, whose commands reach other machines). null: its identity could not be read."
+        },
+        "lasts": {
+          "type": "string",
+          "enum": [
+            "conversation"
+          ]
+        },
+        "granted_at": {
+          "type": "string"
+        },
+        "source": {
+          "type": "object",
+          "description": "owner: answered in this conversation. parent: a copy of what the conversation that opened this one had (`session_id`, `title`, unless it was deleted). schedule: approved with the task this run is of (`task_id`, `title`); taking it back here does not change the task. unknown: kept from before this was written down.",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "owner",
+                "parent",
+                "schedule",
+                "unknown"
+              ]
+            },
+            "session_id": {
+              "type": "string"
+            },
+            "task_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "title": {
+              "type": "string"
+            }
+          }
+        },
+        "children": {
+          "type": "object",
+          "description": "`inherit`: a conversation opened from this one starts with a copy. `copies`: the ones that have one now, those opened from them too.",
+          "required": [
+            "inherit",
+            "copies"
+          ],
+          "properties": {
+            "inherit": {
+              "type": "boolean"
+            },
+            "copies": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "id",
+                  "session_id",
+                  "title"
+                ],
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "session_id": {
+                    "type": "string"
+                  },
+                  "title": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "approvalDuration": {
+      "type": "object",
+      "description": "What one answer allows (approval_operation_v1). `lasts`: once, conversation (until it is deleted or taken back with session.grants.revoke), project (always in this project: permission.grants.revoke) or tool_setting (Allow saved with the connector's tool). `children`: the conversations opened from this one get it too.",
+      "required": [
+        "choice",
+        "lasts",
+        "covers",
+        "children"
+      ],
+      "properties": {
+        "choice": {
+          "type": "string",
+          "enum": [
+            "allow_once",
+            "allow_session",
+            "allow_project"
+          ]
+        },
+        "lasts": {
+          "type": "string",
+          "enum": [
+            "once",
+            "conversation",
+            "project",
+            "tool_setting"
+          ]
+        },
+        "covers": {
+          "$ref": "#/$defs/grantCoverage"
+        },
+        "children": {
+          "type": "boolean"
+        }
+      }
+    },
+    "approvalOperation": {
+      "type": "object",
+      "description": "`operation` in approval.requested and in the cards of approval.list (approval_operation_v1): what waits, read from the call that will run and never from what the model says of it. The one thing the model declares is `action.declared_effect`. Values are redacted like the text of the card.",
+      "required": [
+        "action",
+        "resource",
+        "machine",
+        "durations"
+      ],
+      "properties": {
+        "action": {
+          "type": "object",
+          "required": [
+            "tool",
+            "capability",
+            "rule_id"
+          ],
+          "properties": {
+            "tool": {
+              "type": "string",
+              "description": "The tool that runs."
+            },
+            "capability": {
+              "type": "string"
+            },
+            "rule_id": {
+              "type": "string"
+            },
+            "mode": {
+              "type": "string",
+              "enum": [
+                "read",
+                "send"
+              ],
+              "description": "network.outbound: whether it sends data."
+            },
+            "declared_effect": {
+              "type": "string",
+              "description": "desktop.commit: the effect the model says it has (send, delete, ...). What it does is `resource.control`."
+            }
+          }
+        },
+        "resource": {
+          "type": "object",
+          "description": "What it touches. `kind` says what `values` are: paths, command (run in `folder`; none for the tool that runs it wholly on another machine), host (and the `method` of the request), page (its origin: scheme, host and port; empty when it has none or the browser could not say which one; the `element` as the call names it, the `script` it would run, the local `files` it would upload), app (`control`: what it presses or writes in; empty when the app is not known), tool (a connector's), service (what it creates and its cost) or unknown.",
+          "required": [
+            "kind",
+            "values"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "paths",
+                "command",
+                "host",
+                "page",
+                "app",
+                "tool",
+                "service",
+                "unknown"
+              ]
+            },
+            "values": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "folder": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "method": {
+              "type": "string"
+            },
+            "element": {
+              "type": "string"
+            },
+            "script": {
+              "type": "string"
+            },
+            "files": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "control": {
+              "type": "string"
+            }
+          }
+        },
+        "machine": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/permissionMachine"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The environment that runs the call. null: its identity could not be read."
+        },
+        "reaches": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The other machines the command connects to, by the name it gives them (`?`: one that cannot be read). Absent when it connects to none."
+        },
+        "durations": {
+          "type": "array",
+          "description": "One for each answer the card offers besides deny, in the order of `choices`.",
+          "items": {
+            "$ref": "#/$defs/approvalDuration"
+          }
+        }
+      }
+    },
+    "permissionState": {
+      "type": "object",
+      "description": "`permissions` of session.permission.get, session.permission.set, session.mode.set, session.permission.changed and session.mode.changed (permission_state_v1): what the conversation may do.",
+      "required": [
+        "profile",
+        "effective",
+        "restricted_by",
+        "applies"
+      ],
+      "properties": {
+        "profile": {
+          "type": "string",
+          "enum": [
+            "read-only",
+            "workspace",
+            "full-access"
+          ],
+          "description": "The one chosen."
+        },
+        "effective": {
+          "type": "string",
+          "enum": [
+            "read-only",
+            "workspace",
+            "full-access"
+          ],
+          "description": "The one in force."
+        },
+        "restricted_by": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "mode",
+            null
+          ],
+          "description": "Why it is less than the one chosen: PLAN and REVIEW only read."
+        },
+        "applies": {
+          "type": "string",
+          "enum": [
+            "now",
+            "next_tool",
+            "next_turn"
+          ],
+          "description": "now: nothing runs in it. next_tool: the turn that runs judges its next call with it. next_turn: that turn only reads until it ends, whatever the conversation says."
+        }
+      }
+    },
+    "approvalAnswer": {
+      "type": "object",
+      "description": "approval.resolve. `decision` is the one that was taken, which may be another window's. With approval_late_v1, `applied` says whether this answer was the one that counted, and `reason` why it was not.",
+      "required": [
+        "status",
+        "approval_id",
+        "decision"
+      ],
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": [
+            "resolved",
+            "expired"
+          ]
+        },
+        "approval_id": {
+          "type": "string"
+        },
+        "decision": {
+          "type": "string",
+          "enum": [
+            "deny",
+            "allow_once",
+            "allow_session",
+            "allow_project"
+          ]
+        },
+        "applied": {
+          "type": "boolean"
+        },
+        "reason": {
+          "type": "string",
+          "enum": [
+            "answered",
+            "timeout",
+            "turn_cancelled",
+            "permission_changed",
+            "engine_restarted"
+          ]
+        }
+      }
+    },
     "scheduleStats": {
       "type": "object",
       "description": "schedule_history_v1: how a task's last runs went, 200 at most (schedule.get, as stats). Numbers only.",
@@ -5079,7 +5518,90 @@
             "string",
             "null"
           ],
-          "description": "The kind of the failure, never its text: a provider_error_code, NETWORK, EMPTY_RESPONSE or ERROR."
+          "description": "The kind of the failure, never its text: a provider_error_code, ROUTE_NOT_FOUND (nothing answers at that address), INVALID_REQUEST (the provider refused what the request says), NETWORK, EMPTY_RESPONSE or ERROR."
+        }
+      }
+    },
+    "modelTest": {
+      "type": "object",
+      "description": "What a test of a model found of each thing (model_test_checks_v1): `test` in the result of model.test, and `last_test` in its view, null when there was none since its provider was set up. It is what was seen, apart from what the provider announces.",
+      "required": [
+        "at",
+        "ok",
+        "purpose",
+        "checks"
+      ],
+      "properties": {
+        "at": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean",
+          "description": "The model answered. A model that makes anything but text is never asked for it, since that is charged: `ok` is false and `answered` is not_tried."
+        },
+        "purpose": {
+          "type": "string",
+          "description": "What the model makes, as far as anything says it. Only one that makes text is asked for something.",
+          "enum": [
+            "text",
+            "image",
+            "audio",
+            "video",
+            "embedding",
+            "other"
+          ]
+        },
+        "checks": {
+          "type": "object",
+          "description": "reached: its provider answered. signed_in: it took the credential. listed: its list names the model. answered: the model replied. tools: it called the tool it was offered.",
+          "required": [
+            "reached",
+            "signed_in",
+            "listed",
+            "answered",
+            "tools"
+          ],
+          "properties": {
+            "reached": {
+              "$ref": "#/$defs/modelTestCheck"
+            },
+            "signed_in": {
+              "$ref": "#/$defs/modelTestCheck"
+            },
+            "listed": {
+              "$ref": "#/$defs/modelTestCheck"
+            },
+            "answered": {
+              "$ref": "#/$defs/modelTestCheck"
+            },
+            "tools": {
+              "$ref": "#/$defs/modelTestCheck"
+            }
+          }
+        }
+      }
+    },
+    "modelTestCheck": {
+      "type": "object",
+      "description": "What came of one thing that a test looks at (model_test_checks_v1).",
+      "required": [
+        "result",
+        "reason"
+      ],
+      "properties": {
+        "result": {
+          "type": "string",
+          "enum": [
+            "yes",
+            "no",
+            "unknown",
+            "not_tried"
+          ],
+          "description": "unknown: it was asked, and nothing that came back settles it."
+        },
+        "reason": {
+          "type": "string",
+          "description": "Why. yes: responded, accepted, listed, replied, called. no: no_credential, unlisted, refused (it answers without the tool), empty (nothing came back with the tool), not_called, garbled (a call that cannot be read). unknown: not_told, public_list (anybody gets the list), partial_list, cut (it ran out of room). not_tried: not_needed, would_be_charged, documented_names (the provider gives no list), provider_off, stopped_here (nothing was sent), not_reached, not_signed_in, no_answer. Or the kind of the failure, as in modelCheck, or NO_LIST."
         }
       }
     },

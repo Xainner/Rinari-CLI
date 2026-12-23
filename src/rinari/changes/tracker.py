@@ -2,22 +2,30 @@
 
 from __future__ import annotations
 
-import difflib
+import contextlib
 import hashlib
 import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from rinari.changes.compare import Allowance, unified
 from rinari.policy.engine import SessionScope, classify_shell_risk, is_sensitive_file
 from rinari.shared.clock import now_iso
 from rinari.shared.copies import COPIES_DIR, work_tree
+from rinari.storage.repositories.changes import OPEN
 
 MAX_SNAPSHOT_BYTES = 16 * 1024 * 1024
 MAX_SCAN_FILES = 5000
 MAX_SCAN_BYTES = 64 * 1024 * 1024
 MAX_TURN_SNAPSHOT_BYTES = 64 * 1024 * 1024
 MAX_DIFF_CHARS = 500_000
+#: The steps of comparing all that a turn changed (`changes.compare`).
+MAX_TURN_STEPS = 40_000_000
+#: What is compared after each tool; the rest, once, when the turn ends.
+MAX_LIVE_DIFFS = 50
+MAX_LIVE_DIFF_BYTES = 1024 * 1024
+MAX_LIVE_STEPS = 2_000_000
 SKIP_DIRS = frozenset(
     {
         # What happens in an agent's own copy is followed there, not as the project's.
@@ -68,6 +76,7 @@ class TurnChangeTracker:
         self.roots: set[str] = set()
         self.snapshot_bytes = 0
         self.snapshots: dict[str, bytes] = {}
+        self.changeset_id: str | None = None
 
     def before_tool(self, tool: str, arguments: dict[str, Any], ctx) -> ToolObservation | None:
         if tool in {"fs.write", "fs.patch"}:
@@ -160,7 +169,28 @@ class TurnChangeTracker:
             self.before.setdefault(key, prior)
             self.after[key] = current
             changed.append(key)
+        if changed:
+            # The end of the turn stores them all again.
+            with contextlib.suppress(Exception):
+                self._keep(changed)
         return changed
+
+    def _keep(self, changed: list[str]) -> None:
+        """Store what a tool changed at once: a turn that is cut never gets to `finalize`."""
+
+        def light(key: str) -> bool:
+            sizes = (self.before[key].size or 0, self.after[key].size or 0)
+            return len(changed) <= MAX_LIVE_DIFFS and max(sizes) <= MAX_LIVE_DIFF_BYTES
+
+        allowance, none = Allowance(MAX_LIVE_STEPS), Allowance(0)
+        files = {key: self._changed_file(key, allowance if light(key) else none) for key in changed}
+        rows = [row for row in files.values() if row is not None]
+        undone = [key for key, row in files.items() if row is None]
+        self.services.ctx.turn_change_repo.keep(self._changeset([], OPEN), rows, undone=undone)
+        self._make_copies_again(rows)
+        # A file that is again as it was has no row: nothing would say whose its copy is.
+        if copies := {self.before[key].sha256 for key in undone} & self.snapshots.keys():
+            self.services.changes.blobs.drop_unnamed(self.services.ctx.db, sorted(copies))
 
     def live_files(self) -> list[dict[str, Any]]:
         """What this turn has changed so far, before `finalize()` records it.
@@ -201,98 +231,45 @@ class TurnChangeTracker:
     def finalize(self) -> dict[str, Any] | None:
         if not self.mutating_tool_seen:
             return None
-        files = [self._changed_file(key) for key in sorted(self.after)]
-        files = [row for row in files if row is not None]
-        files = self._coalesce_renames(files)
-        additions = sum(int(row.get("additions") or 0) for row in files)
-        deletions = sum(int(row.get("deletions") or 0) for row in files)
-        changeset = {
-            "id": self.services.ctx.ids.new("chg"),
+        allowance = Allowance(MAX_TURN_STEPS)
+        files = [self._changed_file(key, allowance) for key in sorted(self.after)]
+        files = coalesce_renames([row for row in files if row is not None])
+        changeset = self._changeset(files, "active")
+        self.services.ctx.turn_change_repo.insert(changeset, files)
+        self._make_copies_again(files)
+        return {**changeset, "files": [public_file(row) for row in files]}
+
+    def _make_copies_again(self, files: list[dict[str, Any]]) -> None:
+        """A copy that was there already may have been another conversation's, deleted
+        before these rows said that this one needs it too (`SessionFiles`)."""
+        blobs = self.services.changes.blobs
+        for reference in {row["before_blob_ref"] for row in files} & self.snapshots.keys():
+            if not blobs.has(reference):
+                blobs.put(self.snapshots[reference])
+
+    def _changeset(self, files: list[dict[str, Any]], status: str) -> dict[str, Any]:
+        ctx = self.services.ctx
+        self.changeset_id = self.changeset_id or ctx.ids.new("chg")
+        return {
+            "id": self.changeset_id,
             "turn_id": self.turn_id,
             "session_id": self.record.id,
             "project_id": self.record.project_id,
             "roots": sorted(self.roots),
             "created_at": self.created_at,
-            "completed_at": now_iso(self.services.ctx.clock),
-            "additions": additions,
-            "deletions": deletions,
-            "undoable": (
-                bool(files) and self.attribution_complete and all(row["undoable"] for row in files)
-            ),
+            "completed_at": now_iso(ctx.clock),
             "attribution_complete": self.attribution_complete,
             "warnings": list(self.warnings),
-            "status": "active",
+            "status": status,
+            **totals(files, self.attribution_complete),
         }
-        self.services.ctx.turn_change_repo.insert(changeset, files)
-        # A copy that was there already may have been another conversation's, deleted
-        # before these rows said that this one needs it too (`SessionFiles`).
-        for reference, content in self.snapshots.items():
-            if not self.services.changes.blobs.has(reference):
-                self.services.changes.blobs.put(content)
-        return {**changeset, "files": [public_file(row) for row in files]}
 
-    @staticmethod
-    def _coalesce_renames(files: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        deleted = {
-            row["before_hash"]: row
-            for row in files
-            if row["kind"] == "deleted" and row.get("before_hash") and not row["sensitive"]
-        }
-        consumed: set[str] = set()
-        result: list[dict[str, Any]] = []
-        for row in files:
-            source = deleted.get(row.get("after_hash")) if row["kind"] == "created" else None
-            if source is None or source["absolute_path"] in consumed:
-                result.append(row)
-                continue
-            consumed.add(source["absolute_path"])
-            row.update(
-                {
-                    "kind": "renamed",
-                    "previous_path": source["absolute_path"],
-                    "before_exists": True,
-                    "before_hash": source["before_hash"],
-                    "before_size": source["before_size"],
-                    "before_blob_ref": source["before_blob_ref"],
-                    "undoable": row["undoable"] and source["undoable"],
-                    "conflict_reason": source["conflict_reason"] or row["conflict_reason"],
-                }
-            )
-            result.append(row)
-        return [row for row in result if row["absolute_path"] not in consumed]
-
-    def _changed_file(self, key: str) -> dict[str, Any] | None:
+    def _changed_file(self, key: str, allowance: Allowance) -> dict[str, Any] | None:
         before = self.before[key]
         after = self.after[key]
         if before.exists == after.exists and before.sha256 == after.sha256:
             return None
         kind = "created" if not before.exists else "deleted" if not after.exists else "modified"
-        binary = before.binary or after.binary
-        additions: int | None = None
-        deletions: int | None = None
-        diff: str | None = None
-        truncated = False
-        if not binary and not before.sensitive and not after.sensitive:
-            old = (before.content or b"").decode("utf-8", errors="replace").splitlines()
-            new = (after.content or b"").decode("utf-8", errors="replace").splitlines()
-            lines = list(
-                difflib.unified_diff(
-                    old,
-                    new,
-                    fromfile=str(before.path),
-                    tofile=str(after.path),
-                    lineterm="",
-                )
-            )
-            additions = sum(
-                1 for line in lines if line.startswith("+") and not line.startswith("+++")
-            )
-            deletions = sum(
-                1 for line in lines if line.startswith("-") and not line.startswith("---")
-            )
-            rendered = "\n".join(lines)
-            truncated = len(rendered) > MAX_DIFF_CHARS
-            diff = rendered[:MAX_DIFF_CHARS] if rendered else ""
         classification = None
         if self.worktree is not None:
             try:
@@ -304,14 +281,16 @@ class TurnChangeTracker:
         snapshot_ok = before.content is not None or not before.exists
         within_budget = (
             before.content is None
+            or before.sha256 in self.snapshots
             or self.snapshot_bytes + len(before.content) <= MAX_TURN_SNAPSHOT_BYTES
         )
         undoable = not sensitive and snapshot_ok and within_budget and ownership == "agent"
         blob_ref = None
         if undoable and before.content is not None:
             blob_ref = self.services.changes.blobs.put(before.content)
-            self.snapshots[blob_ref] = before.content
-            self.snapshot_bytes += len(before.content)
+            if blob_ref not in self.snapshots:
+                self.snapshots[blob_ref] = before.content
+                self.snapshot_bytes += len(before.content)
         reason = None
         if sensitive:
             reason = "sensitive_file"
@@ -328,8 +307,6 @@ class TurnChangeTracker:
             "absolute_path": str(after.path),
             "previous_path": None,
             "kind": kind,
-            "additions": additions,
-            "deletions": deletions,
             "before_exists": before.exists,
             "after_exists": after.exists,
             "before_hash": before.sha256,
@@ -338,13 +315,12 @@ class TurnChangeTracker:
             "after_size": after.size,
             "ownership": ownership,
             "confidence": "exact" if not sensitive else "observed",
-            "binary": binary,
+            "binary": before.binary or after.binary,
             "sensitive": sensitive,
-            "diff": None if sensitive else diff,
-            "diff_truncated": truncated,
             "undoable": undoable,
             "conflict_reason": reason,
             "before_blob_ref": blob_ref,
+            **difference(before, after, allowance),
         }
 
     def _mark_partial(self, warning: str) -> None:
@@ -375,6 +351,72 @@ class TurnChangeTracker:
             except ValueError:
                 pass
         return str(path)
+
+
+#: What `difference` says of a file whose text is not to be shown, or was not compared.
+NOT_COMPARED = {"additions": None, "deletions": None, "diff": None, "diff_truncated": False}
+
+
+def difference(before: FileState, after: FileState, allowance: Allowance) -> dict[str, Any]:
+    """The lines that changed from one state of a file to another."""
+    if before.binary or after.binary or before.sensitive or after.sensitive:
+        return NOT_COMPARED
+    if any(state.exists and state.content is None for state in (before, after)):
+        return NOT_COMPARED  # Too large to have been read.
+    if allowance.left <= 0:
+        return NOT_COMPARED
+    old = (before.content or b"").decode("utf-8", errors="replace").splitlines()
+    new = (after.content or b"").decode("utf-8", errors="replace").splitlines()
+    lines = unified(old, new, str(before.path), str(after.path), allowance)
+    if lines is None:
+        return NOT_COMPARED
+    rendered = "\n".join(lines)
+    return {
+        "additions": sum(line.startswith("+") and not line.startswith("+++") for line in lines),
+        "deletions": sum(line.startswith("-") and not line.startswith("---") for line in lines),
+        "diff": rendered[:MAX_DIFF_CHARS],
+        "diff_truncated": len(rendered) > MAX_DIFF_CHARS,
+    }
+
+
+def totals(files: list[dict[str, Any]], complete: bool) -> dict[str, Any]:
+    """What the files of a turn add up to."""
+    return {
+        "additions": sum(int(row.get("additions") or 0) for row in files),
+        "deletions": sum(int(row.get("deletions") or 0) for row in files),
+        "undoable": bool(files) and complete and all(row["undoable"] for row in files),
+    }
+
+
+def coalesce_renames(files: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """One change for a file that went from a path to another."""
+    deleted = {
+        row["before_hash"]: row
+        for row in files
+        if row["kind"] == "deleted" and row.get("before_hash") and not row["sensitive"]
+    }
+    consumed: set[str] = set()
+    result: list[dict[str, Any]] = []
+    for row in files:
+        source = deleted.get(row.get("after_hash")) if row["kind"] == "created" else None
+        if source is None or source["absolute_path"] in consumed:
+            result.append(row)
+            continue
+        consumed.add(source["absolute_path"])
+        row.update(
+            {
+                "kind": "renamed",
+                "previous_path": source["absolute_path"],
+                "before_exists": True,
+                "before_hash": source["before_hash"],
+                "before_size": source["before_size"],
+                "before_blob_ref": source["before_blob_ref"],
+                "undoable": row["undoable"] and source["undoable"],
+                "conflict_reason": source["conflict_reason"] or row["conflict_reason"],
+            }
+        )
+        result.append(row)
+    return [row for row in result if row["absolute_path"] not in consumed]
 
 
 def capture(path: Path) -> FileState:

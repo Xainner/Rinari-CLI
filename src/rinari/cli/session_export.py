@@ -19,6 +19,8 @@ from types import SimpleNamespace
 from typing import Any
 
 from rinari.memory.forgotten import Readable, readable
+from rinari.runtime.durable_history import whole_conversation
+from rinari.runtime.turn_ends import EVENT_SESSION_IMPORTED, as_told, to_tell
 from rinari.shared.errors import ConfigurationError, InvalidUsageError
 
 EXPORT_VERSION = "1"
@@ -33,13 +35,14 @@ def export_session(s, ref: str | None) -> dict:
     else:
         record = s.sessions.show(ref)
     memory = getattr(s, "memory", None)
-    messages = s.ctx.message_repo.list(record.id)
+    messages, _ = whole_conversation(s.ctx, record)
     events = s.ctx.event_repo.list(record.id)
     view = (
         memory.redact_for_export(record, messages, events)
         if memory is not None
         else Readable(messages, events)
     )
+    ends = to_tell(s.ctx, record, messages)
     return {
         "version": EXPORT_VERSION,
         "session": {
@@ -58,6 +61,7 @@ def export_session(s, ref: str | None) -> dict:
             "forked_from": record.forked_from,
             "git_branch": record.git_branch,
             "active_skills": list(record.active_skills or ()),
+            "ends": {turn: how for turn, how in ends.items() if turn not in view.hidden_turns},
         },
         "messages": [
             {
@@ -67,18 +71,15 @@ def export_session(s, ref: str | None) -> dict:
                 "turn_id": getattr(m, "turn_id", None),
                 "role": m.role,
                 "content": m.content,
+                "display_content": getattr(m, "display_content", None),
                 "tool_call_id": m.tool_call_id,
                 "name": m.name,
                 "tool_calls": [
-                    (
-                        {
-                            "id": tc.get("id", ""),
-                            "name": tc.get("name", ""),
-                            "arguments": tc.get("arguments") or {},
-                        }
-                        if isinstance(tc, dict)
-                        else {"id": tc.id, "name": tc.name, "arguments": tc.arguments}
-                    )
+                    {
+                        "id": tc.get("id", ""),
+                        "name": tc.get("name", ""),
+                        "arguments": tc.get("arguments") or {},
+                    }
                     for tc in (m.tool_calls or ())
                 ],
                 "created_at": m.created_at,
@@ -164,7 +165,7 @@ def import_document(s, text: str) -> ImportedSession:
         )
     data = document.get("session") or {}
     from rinari.shared.clock import now_iso
-    from rinari.storage.records import SessionMessageRecord, SessionRecord
+    from rinari.storage.records import SessionEventRecord, SessionMessageRecord, SessionRecord
 
     now = now_iso(s.ctx.clock)
     view = _as_it_stands(s, data, document)
@@ -195,6 +196,7 @@ def import_document(s, text: str) -> ImportedSession:
     )
     s.ctx.session_repo.insert(record)
     messages = []
+    turns: dict[str, str] = {}
     for i, m in enumerate((row.message for row in view.messages), start=1):
         # The wire shape the message rows store: dicts, never ToolCall objects
         # (json.dumps could not write those, and the import failed).
@@ -207,6 +209,9 @@ def import_document(s, text: str) -> ImportedSession:
             for tc in (m.get("tool_calls") or [])
             if isinstance(tc, dict)
         ]
+        turn_id, shown = m.get("turn_id"), m.get("display_content")
+        if isinstance(turn_id, str) and turn_id not in turns:
+            turns[turn_id] = s.ctx.ids.new("turn")
         messages.append(
             SessionMessageRecord(
                 id=s.ctx.ids.new("msg"),
@@ -218,11 +223,23 @@ def import_document(s, text: str) -> ImportedSession:
                 tool_call_id=m.get("tool_call_id"),
                 name=m.get("name"),
                 created_at=m.get("created_at") or now,
+                turn_id=turns.get(turn_id) if isinstance(turn_id, str) else None,
+                display_content=shown if isinstance(shown, str) else None,
                 origin=m.get("origin") if isinstance(m.get("origin"), dict) else None,
             )
         )
     if messages:
         s.ctx.message_repo.append_many(record.id, messages)
+    s.ctx.event_repo.insert(
+        SessionEventRecord(
+            id=s.ctx.ids.new("evt"),
+            session_id=record.id,
+            seq=1,
+            type=EVENT_SESSION_IMPORTED,
+            payload={"from": data.get("id"), "ends": as_told(data.get("ends"), turns, messages)},
+            created_at=now,
+        )
+    )
     return ImportedSession(record, forgotten=len(document.get("messages") or []) - len(messages))
 
 

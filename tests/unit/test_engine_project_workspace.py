@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from dataclasses import replace
 from itertools import count
 from pathlib import Path
 
@@ -324,6 +325,21 @@ def test_session_rename_archive_restore_and_filters(server, tmp_path) -> None:
         "session"
     ]
     assert restored["state"] == "active"
+
+
+def test_removing_a_project_archives_all_its_conversations(server, services, tmp_path) -> None:
+    root = tmp_path / "busy"
+    root.mkdir()
+    project = _ok(server.handle_line(_req("pb1", "project.add", {"path": str(root)})))["project"]
+    created = _ok(server.handle_line(_req("pb2", "session.create", {"project_id": project["id"]})))
+    model = services.sessions.show(created["session"]["id"])
+    with services.ctx.db.transaction():
+        for _ in range(510):
+            services.ctx.session_repo.insert(replace(model, id=services.ctx.ids.new("ses")))
+    params = {"project_id": project["id"], "session_policy": "archive"}
+    _ok(server.handle_line(_req("pb3", "project.remove", params)))
+    left = services.ctx.db.query_one("SELECT COUNT(*) FROM sessions WHERE state != 'archived'")
+    assert left[0] == 0
 
 
 def test_project_archive_policy_is_metadata_only_and_can_be_restored(server, tmp_path) -> None:

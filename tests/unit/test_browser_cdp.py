@@ -1666,3 +1666,32 @@ def test_a_file_rinari_wrote_is_not_taken_for_a_download(tmp_path, fake_cdp, mon
     result = runtime.execute("browser.download", {"wait_s": 1.5}, ctx)
     assert not result.ok and result.error.code.value == "TIMEOUT"
     manager.close()
+
+
+@pytest.mark.parametrize(
+    ("method", "code", "unknown"),
+    [
+        ("Input.dispatchMouseEvent", "CDP_TIMEOUT", True),
+        ("Page.navigate", "CDP_DISCONNECTED", True),
+        ("Input.insertText", "CDP_ERROR", False),
+        ("DOM.getDocument", "CDP_TIMEOUT", False),
+    ],
+)
+def test_an_action_whose_answer_was_lost_is_neither_done_nor_failed(
+    tmp_path, monkeypatch, method, code, unknown
+) -> None:
+    def send(*args, **kwargs):
+        raise CdpError(code, f"{method} failed", retryable=True)
+
+    manager = BrowserManager(session_id="s1", home_root=tmp_path)
+    session = SimpleNamespace(send=send)
+    monkeypatch.setattr(manager, "_session_for", lambda *a: (session, None))
+    monkeypatch.setattr(manager, "_revive", lambda: None)
+    monkeypatch.setattr(manager, "_settle_external", lambda: None)
+    with pytest.raises(BrowserError) as raised:
+        manager.call(None, method)
+    result = browse._browser_failure(raised.value, None)
+    assert (result.data["outcome"] == "unknown") is unknown
+    assert ("check its result before repeating" in result.error.message) is unknown
+    if unknown:
+        assert result.error.retryable is False

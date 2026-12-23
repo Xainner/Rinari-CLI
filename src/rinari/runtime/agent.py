@@ -121,7 +121,9 @@ DEFAULT_MAX_TOOL_CALLS = 5000
 # on its answer yet, so the retry repeats only the call itself. One delay per
 # retry, growing up to a cap (about a minute and a half in all) and spread a
 # little so that many clients do not retry in step; a timeout gets a single
-# retry, since a slow server tends to stay slow.
+# retry, since a slow server tends to stay slow. A wait that the provider asks
+# for is never cut: a longer one counts as the several it takes the place of,
+# and one that does not fit in those left ends the call, or hands it over.
 MODEL_RETRY_DELAYS_S: tuple[float, ...] = (2.0, 4.0, 8.0, 16.0, 30.0, 30.0)
 MAX_RETRY_AFTER_S = 60.0
 RETRY_JITTER = 0.2
@@ -225,6 +227,8 @@ class AgentContext:
     # «Enviar ahora» (#31): set to end the answer being written; the next
     # step reads the owner's message. Cleared once honoured.
     step_interrupt: threading.Event | None = None
+    # The fallback model was found not to fit in this turn, and it was told.
+    fallback_skipped: bool = False
     # Reads whose full text this conversation already holds (tools.read_cache);
     # created on first use and cleared when compaction rewrites the history.
     read_cache: Any = None
@@ -249,6 +253,10 @@ class AgentContext:
     # unknown. A forgotten or replaced record leaves the notes that carried
     # it (context.keep.retire_memory).
     live_memory: Callable[[], frozenset[str] | None] | None = None
+    # Reads the conversation again when something of it was forgotten since it
+    # was read, in this window or another, and says whether it did. Asked
+    # before each model call: none carries what was forgotten before it.
+    read_again: Callable[[], bool] | None = None
     # The skills in force as (name, version, procedure), read for each
     # request; None when unknown. One whose procedure the request lacks is
     # sent again (context.keep.keep_skills).
@@ -495,6 +503,7 @@ class AgentLoop:
             primary = getattr(self._provider, "primary_model_id", None)
             if primary:
                 ctx.model_ref = primary
+        ctx.fallback_skipped = False
         loop = loop if loop is not None else LoopDetector()
         governor = governor if governor is not None else TurnGovernor()
         started_payload: dict = {"preview": user_message[:PREVIEW_CHARS]}
@@ -670,21 +679,7 @@ class AgentLoop:
                     )
                 budget.reserve_model_call(model_only=True)
             self._take_steering(ctx)
-            request = self._build_request(ctx)
-            request = replace(request, usage_observer=self._emit_activity)
-            usage_call_id = request.usage_call_id
-            if self._prepare_context is not None:
-                request = self._prepare_context(
-                    ctx,
-                    request,
-                    self._provider,
-                    lambda state, tools=request.tools: self._build_request(state, tools),
-                    self._emit_activity,
-                    cancel,
-                )
-            request = replace(
-                request, usage_observer=self._emit_activity, usage_call_id=usage_call_id
-            )
+            request = self._next_request(ctx, cancel)
             before_model_payload: dict = {
                 "model": ctx.model_ref,
                 "messages": len(request.messages),
@@ -708,6 +703,7 @@ class AgentLoop:
                     FinishStream(self._emit_activity, model_call_id),
                 ),
                 reasoning_observer=ReasoningProgress(self._emit_activity, model_call_id),
+                allowance=_allowance(budget),
             )
 
             def early_allowed(name: str, network: bool) -> bool:
@@ -723,13 +719,13 @@ class AgentLoop:
                 request = replace(request, tool_call_ready=early.offer)
 
             accepted_output = False
+            written: list[str] = []
 
-            def restart_output() -> None:
+            def restart_output(written: list = written) -> None:
                 # A retried call streams its answer from the start again.
                 nonlocal accepted_output
                 accepted_output = False
-
-            written: list[str] = []
+                written.clear()
 
             def call_model(
                 current: ModelRequest, call_id: str = model_call_id, written: list = written
@@ -781,19 +777,10 @@ class AgentLoop:
                         raise
                     ctx.force_compaction = True
                     try:
-                        request = self._prepare_context(
-                            ctx,
-                            request,
-                            self._provider,
-                            lambda state, tools=request.tools: self._build_request(state, tools),
-                            self._emit_activity,
-                            cancel,
-                        )
+                        smaller = self._next_request(ctx, cancel, request.tools)
                     finally:
                         ctx.force_compaction = False
-                    request = replace(
-                        request, usage_observer=self._emit_activity, usage_call_id=usage_call_id
-                    )
+                    request = replace(request, messages=smaller.messages, tools=smaller.tools)
                     if budget is not None:
                         budget.reserve_model_call(model_only=True)
                     response = call_model(request)
@@ -813,6 +800,7 @@ class AgentLoop:
                         "model_call_id": model_call_id,
                         "duration_ms": round((time.monotonic() - model_started) * 1000, 1),
                         "error": error,
+                        **_spent(exc, request.allowance),
                     },
                 )
                 raise
@@ -968,7 +956,9 @@ class AgentLoop:
                         empty_retried = True
                         ctx.history.append(ChatMessage.harness(_EMPTY_REMINDER, "empty"))
                         continue
-                    if self._switch_to_fallback(ctx, "empty_response", "two empty answers"):
+                    if self._switch_to_fallback(
+                        ctx, "empty_response", "two empty answers", request, cancel
+                    ):
                         empty_retried = False
                         ctx.history.append(ChatMessage.harness(_EMPTY_REMINDER, "empty"))
                         continue
@@ -1703,6 +1693,27 @@ class AgentLoop:
                 },
             )
 
+    def _next_request(
+        self, ctx: AgentContext, cancel: CancellationToken, wire_tools=None
+    ) -> ModelRequest:
+        """What the conversation asks now, compacted when it does not fit."""
+        if ctx.read_again is not None:
+            ctx.read_again()
+        request = replace(self._build_request(ctx, wire_tools), usage_observer=self._emit_activity)
+        if self._prepare_context is None:
+            return request
+        prepared = self._prepare_context(
+            ctx,
+            request,
+            self._provider,
+            lambda state: self._build_request(state, request.tools),
+            self._emit_activity,
+            cancel,
+        )
+        return replace(
+            prepared, usage_observer=self._emit_activity, usage_call_id=request.usage_call_id
+        )
+
     def _build_request(self, ctx: AgentContext, wire_tools=None) -> ModelRequest:
         self._retire_memory(ctx)
         # What the model is shown of the conversation; the same list every
@@ -1899,21 +1910,11 @@ class AgentLoop:
         cancellation: CancellationToken,
         call_token: CancellationToken,
     ) -> Any:
-        from rinari.models.visual_context import last_owner_message
-        from rinari.runtime.vision import visual_status
+        unseen = _unseen(self._provider, request)
+        if unseen is not None:
+            from rinari.shared.errors import InvalidUsageError
 
-        last_user = last_owner_message(request.messages)
-        # The owner's images and those a tool read to look at them need a way
-        # to be seen; a capture or a created image goes back with a note when
-        # the model cannot see it, and the turn goes on (#11, #28).
-        from rinari.runtime.vision import needs_sight
-
-        if any(message.images and needs_sight(message) for message in request.messages[last_user:]):
-            decision = visual_status(self._provider)
-            if not decision.available:
-                from rinari.shared.errors import InvalidUsageError
-
-                raise InvalidUsageError(decision.reason)
+            raise InvalidUsageError(unseen)
         capabilities = self._provider.capabilities()
         streaming = on_delta is not None and getattr(capabilities, "streaming", False)
         # Both streaming and non-streaming HTTP calls can block in a socket
@@ -1988,85 +1989,154 @@ class AgentLoop:
 
         Each retry is a model call for the budget. `model.retrying` tells
         clients to drop the text the failed attempt streamed: the retry
-        streams its answer from the beginning under the same call id.
+        streams its answer from the beginning under the same call id. All of it
+        draws from the allowance of the answer, and so do the roads that ask
+        again below (rinari.providers.patience).
         """
-        retries = 0
+        allowance = request.allowance
         while True:
+            while ctx.read_again is not None and ctx.read_again():
+                # Forgotten since the request was made (a compaction, a wait to try again).
+                now = self._next_request(ctx, cancel)
+                request = replace(request, messages=now.messages, tools=now.tools)
+            began = time.monotonic()
             try:
                 return self._invoke(ctx, request, self._guarded_delta(ctx, visible_delta), cancel)
             except Exception as exc:
+                # The attempt that failed, for the events: how it went, and never
+                # what was said in it.
+                tried = {"duration_ms": round((time.monotonic() - began) * 1000, 1)}
+                if (getattr(exc, "details", None) or {}).get("transport"):
+                    tried["transport"] = exc.details["transport"]
                 turn_state = getattr(getattr(ctx, "tool_ctx", None), "turn_state", None)
                 fallback_reason = _fallback_reason(
                     exc,
                     unattended=getattr(turn_state, "unattended", False)
                     or getattr(turn_state, "default_left_list", False),
                 )
-                if fallback_reason == "QUOTA_EXHAUSTED" and self._switch_to_fallback(
-                    ctx, fallback_reason, str(exc), model_call_id
-                ):
-                    # Out of quota: no point waiting, the fallback goes now (#80).
-                    retries = 0
-                    restart_output()
-                    request = replace(request, model=ctx.model_ref)
-                    continue
-                reason = _transient_failure(exc)
-                if reason is not None and not _streams(self._provider) and _router_retried(exc):
-                    # A non-streaming call was already retried by the router.
+                # Nothing to wait for when it is out of quota: the fallback goes now (#80).
+                reason, asked = _transient_failure(exc), _wait_asked(exc)
+                if not asked and not _streams(self._provider) and _router_retried(exc):
+                    # A non-streaming call was already retried by the router, which
+                    # waits less than a turn when it is asked to.
                     reason = None
-                delays = MODEL_RETRY_DELAYS_S[:1] if reason == "TIMEOUT" else MODEL_RETRY_DELAYS_S
-                if reason is None or retries >= len(delays) or not _reserve_retry(budget):
-                    if fallback_reason is not None and self._switch_to_fallback(
-                        ctx, fallback_reason, str(exc), model_call_id
-                    ):
-                        retries = 0
-                        restart_output()
-                        request = replace(request, model=ctx.model_ref)
-                        continue
-                    raise
-                retry_after = getattr(exc, "retry_after", None)
-                delay = (
-                    min(float(retry_after), MAX_RETRY_AFTER_S)
-                    if isinstance(retry_after, (int, float)) and retry_after > 0
-                    else _spread(delays[retries])
+                once = reason == "TIMEOUT"
+                delay = asked or _spread(
+                    MODEL_RETRY_DELAYS_S[min(allowance.attempt, len(MODEL_RETRY_DELAYS_S)) - 1]
                 )
-                retries += 1
+                waits = (
+                    reason is not None
+                    and not (once and allowance.attempt > 1)
+                    and allowance.fits(delay)
+                )
+                # It was not made, for a wait that another call was told: that is no
+                # model call of the budget, and only a short one is waited for.
+                held = bool((getattr(exc, "details", None) or {}).get("held"))
+                if held and not allowance.insists and not (waits and allowance.cost(delay) == 1):
+                    allowance.insists = True
+                    continue
+                if not waits or not (held or _reserve_retry(budget)):
+                    moved = (
+                        self._switch_to_fallback(
+                            ctx, fallback_reason, str(exc), request, cancel, model_call_id, tried
+                        )
+                        if fallback_reason is not None
+                        else None
+                    )
+                    if moved is None:
+                        raise
+                    restart_output()
+                    allowance.hand_over()
+                    request = moved
+                    continue
+                allowance.spend(delay)
+                delay += getattr(exc, "spread_s", 0.0)
+                allowance.attempt += 1
                 restart_output()
                 self._emit_activity(
                     "model.retrying",
                     {
                         "model_call_id": model_call_id,
-                        "attempt": retries + 1,
-                        "max_attempts": len(delays) + 1,
-                        "delay_s": delay,
+                        "attempt": allowance.attempt,
+                        "max_attempts": allowance.attempt + (0 if once else allowance.waits),
+                        "delay_s": round(delay, 2),
+                        "wait_source": "account" if held else "provider" if asked else "schedule",
                         "reason": reason,
                         "message": str(exc)[:300],
+                        **tried,
                     },
                 )
-                _cancellable_wait(delay, cancel)
+                _cancellable_wait(delay, cancel, ctx.step_interrupt)
 
     def _switch_to_fallback(
-        self, ctx: AgentContext, reason: str, message: str, model_call_id: str | None = None
-    ) -> bool:
-        """Go on with the fallback model for the rest of this turn (plan 0.4.0 #80)."""
-        use = getattr(self._provider, "use_fallback", None)
-        if not callable(use):
-            return False
-        previous = ctx.model_ref
-        caller = use()
+        self,
+        ctx: AgentContext,
+        reason: str,
+        message: str,
+        request: ModelRequest,
+        cancel: CancellationToken,
+        model_call_id: str | None = None,
+        tried: dict | None = None,
+    ) -> ModelRequest | None:
+        """Go on with the fallback model for the rest of this turn (plan 0.4.0 #80),
+        with `request` the way that model can take it.
+
+        None without one, or when it cannot take it. That is told once, and what
+        failed stays the failure of the turn: another one, of a model nobody
+        chose for it, would hide it.
+        """
+        from rinari.context.preparation import ContextPreparationError
+        from rinari.runtime.model_caller import Unfit
+
+        gateway = self._provider
+        offer = getattr(gateway, "fallback", None)
+        caller = offer() if callable(offer) and not ctx.fallback_skipped else None
         if caller is None:
-            return False
-        ctx.model_ref = getattr(caller, "model_id", None) or ctx.model_ref
+            return None
+        previous = ctx.model_ref
+        model_id = getattr(caller, "model_id", None)
+        skip = caller.reason if isinstance(caller, Unfit) else _cannot_take(caller, request)
+        said = None
+        if skip is None:
+            gateway.use_fallback(caller)
+            ctx.model_ref = model_id or previous
+            try:
+                # Its window may be smaller: what is sent is compacted for it.
+                fitted = self._next_request(ctx, cancel, request.tools)
+                request = replace(
+                    request,
+                    model=ctx.model_ref,
+                    messages=fitted.messages,
+                    tools=fitted.tools,
+                )
+            except Exception as exc:
+                gateway.restore_primary()
+                ctx.model_ref = previous
+                if isinstance(exc, (CancelledError, StepInterrupted)):
+                    raise
+                skip = "window" if isinstance(exc, ContextPreparationError) else "failed"
+                said = str(exc)[:300]
         payload = {
             "from_model": previous,
+            # The one the turn goes on with: after a skip, still the same.
             "to_model": ctx.model_ref,
             "reason": reason,
             "message": message[:300],
         }
         if model_call_id:
             payload["model_call_id"] = model_call_id
+        if tried is not None:
+            # Of the model that is left: how much was tried with it.
+            spent = request.allowance
+            payload.update(tried, attempts=spent.attempt, waited_s=round(spent.waited_s, 2))
+        if skip is not None:
+            ctx.fallback_skipped = True
+            payload.update(skipped=True, skipped_model=model_id, skip_reason=skip)
+            if said:
+                payload["skip_message"] = said
         self._emit_activity("model.fallback", payload)
         self._emit(ctx.session_id, "ModelFallback", payload)
-        return True
+        return request if skip is None else None
 
     def _guarded_delta(self, ctx: AgentContext, on_delta: DeltaFn | None) -> DeltaFn | None:
         """Abort a live stream promptly on cancel (Â§8/Etapa D).
@@ -2658,6 +2728,67 @@ def _spread(delay: float) -> float:
     return round(delay * random.uniform(1 - RETRY_JITTER, 1 + RETRY_JITTER), 2)
 
 
+def _unseen(provider: Any, request: ModelRequest) -> str | None:
+    """Why the pictures that the turn needs seen cannot be, None when they can.
+
+    The owner's images and those a tool read to look at them need a way to be
+    seen; a capture or a created image goes back with a note when the model
+    cannot see it, and the turn goes on (#11, #28).
+    """
+    from rinari.models.visual_context import last_owner_message
+    from rinari.runtime.vision import needs_sight, visual_status
+
+    last_user = last_owner_message(request.messages)
+    if not any(message.images and needs_sight(message) for message in request.messages[last_user:]):
+        return None
+    decision = visual_status(provider)
+    return None if decision.available else decision.reason or "no model sees them"
+
+
+def _cannot_take(caller: Any, request: ModelRequest) -> str | None:
+    """What a model lacks to go on with `request`, whatever its size."""
+    calls_tools = getattr(caller, "calls_tools", None)
+    if calls_tools is None:
+        calls_tools = getattr(caller.capabilities(), "tool_calls", True)
+    if request.tools and not calls_tools:
+        return "tools"
+    from rinari.models.visual_context import select_visual_context
+
+    return "images" if _unseen(caller, select_visual_context(request)) is not None else None
+
+
+def _allowance(budget: BudgetMeter | None) -> Any:
+    """What one answer may spend in asking again, inside the time of its turn."""
+    from rinari.providers.patience import Allowance
+
+    return Allowance(
+        len(MODEL_RETRY_DELAYS_S) + 1,
+        MAX_RETRY_AFTER_S,
+        budget.time_left_s if budget is not None else None,
+    )
+
+
+def _spent(exc: BaseException, allowance: Any) -> dict[str, Any]:
+    """What an answer that failed took, all roads and models together."""
+    from rinari.providers.errors import failure_kind
+
+    category = _transient_failure(exc) or failure_kind(exc)
+    told = {
+        "category": "CANCELLED" if isinstance(exc, CancelledError) else category,
+        "attempt": allowance.attempt,
+        "requests": allowance.asked,
+        "waited_s": round(allowance.waited_s, 2),
+    }
+    transport = (getattr(exc, "details", None) or {}).get("transport")
+    return {**told, "transport": transport} if transport else told
+
+
+def _wait_asked(exc: BaseException) -> float | None:
+    """The seconds that the provider asked to wait, if it did."""
+    seconds = getattr(exc, "retry_after", None)
+    return float(seconds) if isinstance(seconds, (int, float)) and seconds > 0 else None
+
+
 def _transient_failure(exc: BaseException) -> str | None:
     """The kind of a failure worth one more model call, or None."""
     from rinari.providers.errors import ProviderError, ProviderErrorCode
@@ -2760,10 +2891,14 @@ class StepInterrupted(Exception):
     """The owner sent a message «now» (#31): end this answer, keep the turn."""
 
 
-def _cancellable_wait(seconds: float, cancel: CancellationToken) -> None:
+def _cancellable_wait(
+    seconds: float, cancel: CancellationToken, interrupt: threading.Event | None = None
+) -> None:
     deadline = time.monotonic() + seconds
     while True:
         cancel.throw_if_cancelled("Model call cancelled")
+        if interrupt is not None and interrupt.is_set():
+            raise StepInterrupted()
         left = deadline - time.monotonic()
         if left <= 0:
             return

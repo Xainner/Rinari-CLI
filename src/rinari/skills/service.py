@@ -29,6 +29,7 @@ import tempfile
 from pathlib import Path
 
 from rinari.application.context import AppContext
+from rinari.search_score import rank, skill_candidate
 from rinari.shared.clock import now_iso
 from rinari.skills import requirements as skill_requirements
 from rinari.skills.install import (
@@ -199,39 +200,32 @@ class SkillService:
         """Compact metadata for the prompt (harness.md 49: bodies stay out)."""
         found = self.discover(project)
         active = _session_active(session)
+        return [_summary(found[name], name in active) for name in sorted(found)]
+
+    def searchable(self, project: Path | None = None, session=None) -> list[dict]:
+        """Every installed skill as `capability.search` needs it: with the tools it
+        requires, and with why it is `off` when it is, so that it is found and said
+        instead of looking like something Rinari does not have."""
+        found = self.discover(project, include_disabled=True)
+        records = self._records()
+        active = _session_active(session)
         out = []
         for name in sorted(found):
-            m = found[name]
-            here = skill_requirements.check(m.metadata, m.compatibility)
-            row = {
-                "name": m.name,
-                "description": m.description,
-                "version": m.version,
-                "source": m.source,
-                "risk": m.risk,
-                "triggers": list(m.triggers),
-                "active": name in active,
-                # E7a: what it declares it needs, checked on this machine.
-                "available": here["available"],
-            }
-            if here["missing"]:
-                row["missing"] = here["missing"]
-            if m.compatibility:
-                row["compatibility"] = m.compatibility
+            row = _summary(found[name], name in active)
+            row["required_tools"] = list(found[name].required_tools)
+            record = records.get(name)
+            if not _enabled(record):
+                row["off"] = "The owner turned it off; they can turn it on in Settings → Skills."
+            elif not _usable(record):
+                row["off"] = "It waits for the owner, who can approve it in Settings → Skills."
             out.append(row)
         return out
 
     def search(self, query: str, project: Path | None = None) -> list[dict]:
-        terms = [t for t in query.lower().split() if t]
-        rows = self.summaries(project)
-        scored = []
-        for row in rows:
-            haystack = f"{row['name']} {row['description']} {' '.join(row['triggers'])}".lower()
-            score = sum(haystack.count(t) for t in terms)
-            if score > 0:
-                scored.append((score, row))
-        scored.sort(key=lambda pair: (-pair[0], pair[1]["name"]))
-        return [row for _, row in scored]
+        """The skills that match, best first, scored as `capability.search` does."""
+        rows = {row["name"]: row for row in self.summaries(project)}
+        found = rank(query, [skill_candidate(row) for row in rows.values()])
+        return [rows[match.key] for match in found.matches]
 
     def load(self, name: str, project: Path | None = None) -> str:
         """Lazy full-body load (the payload an activation injects)."""
@@ -1001,6 +995,26 @@ class SkillService:
                     created_at=now_iso(self._ctx.clock),
                 )
             )
+
+
+def _summary(m: SkillManifest, active: bool) -> dict:
+    here = skill_requirements.check(m.metadata, m.compatibility)
+    row = {
+        "name": m.name,
+        "description": m.description,
+        "version": m.version,
+        "source": m.source,
+        "risk": m.risk,
+        "triggers": list(m.triggers),
+        "active": active,
+        # E7a: what it declares it needs, checked on this machine.
+        "available": here["available"],
+    }
+    if here["missing"]:
+        row["missing"] = here["missing"]
+    if m.compatibility:
+        row["compatibility"] = m.compatibility
+    return row
 
 
 def _usable(record: dict | None) -> bool:

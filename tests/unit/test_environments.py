@@ -483,6 +483,9 @@ def test_pending_approvals_are_listed_wait_an_hour_and_the_first_answer_wins(ser
         "status": "resolved",
         "approval_id": requested["approval_id"],
         "decision": "allow_once",
+        # approval_late_v1: and that its own was not the one that counted.
+        "applied": False,
+        "reason": "answered",
     }
     assert _ok(server, "approval.list", {})["approvals"] == []
 
@@ -524,8 +527,8 @@ def test_native_chat_tools_come_with_the_binding_that_grants_them():
     with pytest.raises(EngineProtocolError):
         validate_channel({"binding_id": "x", "capabilities": ["channel.other"]})
     names = {tool.name for tool in channel_tools(lambda *a: None, binding["capabilities"])}
-    assert "channel.send" in names and "channel.poll" not in names
-    assert {"channel.reply", "channel.send_attachment", "channel.delivery_get"} <= names
+    # Only those: the host refuses the others.
+    assert names == {"channel.reply", "channel.send"}
     # On demand, like every channel tool: the turn's prompt names them.
     assert not any(tool.always_loaded for tool in channel_tools(lambda *a: None, names))
 

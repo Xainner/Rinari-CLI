@@ -167,15 +167,19 @@ def _uri(services, output: Path) -> str:
 
 @pytest.mark.parametrize("cascade", [False, True])
 @both_clients
-def test_a_saved_output_stays_while_a_branch_names_it(client, cascade, services, server) -> None:
+def test_a_saved_output_stays_while_an_old_branch_names_it(
+    client, cascade, services, server
+) -> None:
     source, _ = _chat(server)
     runtime = _artifacts(services, source) / "runtime"
     early, late, unnamed = (_write(runtime / f"call-{n}.txt") for n in ("1", "2", "3"))
     helper = _artifacts(services, agent_session(source, "agt_001")) / "runtime" / "call-4.txt"
-    _said(services, source, "turn_a", early, _write(helper))
-    _said(services, source, "turn_b", late)
-    child = services.sessions.fork(source, until_turn_id="turn_a").session.id
+    child = services.sessions.fork(source).session.id
     grandchild = services.sessions.fork(child).session.id
+    # Branches made before 0.4.6: what they copied names the files of the source.
+    for branch in (source, child, grandchild):
+        _said(services, branch, "turn_a", early, _write(helper))
+    _said(services, source, "turn_b", late)
 
     for gone in (child, source):
         _delete(client, server, gone, cascade=cascade)
@@ -280,22 +284,24 @@ def test_a_copy_that_two_conversations_need_stays_until_the_last(
     assert not copy.exists()
 
 
-def test_a_turn_that_ends_during_the_deletion_keeps_its_copy(
+def test_a_turn_that_writes_during_the_deletion_keeps_its_copy(
     services, server, tmp_path, monkeypatch
 ) -> None:
-    """Both had the same copy, and the deletion looked before this turn's change was in."""
+    """Both had the same copy, and the deletion looked before this turn's change was in.
+
+    What a tool changes is in as soon as it ends (`TurnChangeTracker.after_tool`)."""
     (gone, _), (other, _) = _chat(server), _chat(server)
     copy = _change(services, gone, tmp_path / "one.md", "the same words")
     repo = services.ctx.turn_change_repo
-    real = repo.insert
+    real = repo.keep
 
-    def after_the_deletion(changeset, files):
-        monkeypatch.setattr(repo, "insert", real)
+    def after_the_deletion(changeset, files, undone):
+        monkeypatch.setattr(repo, "keep", real)
         services.sessions.delete(gone)
         assert not copy.exists()
-        real(changeset, files)
+        real(changeset, files, undone)
 
-    monkeypatch.setattr(repo, "insert", after_the_deletion)
+    monkeypatch.setattr(repo, "keep", after_the_deletion)
     _change(services, other, tmp_path / "two.md", "the same words")
 
     assert copy.read_text(encoding="utf-8") == "the same words"

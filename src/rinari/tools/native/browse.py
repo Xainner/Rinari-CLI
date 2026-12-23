@@ -47,7 +47,7 @@ from rinari.tools.definition import (
 )
 from rinari.tools.native.fs import _resolve_read
 from rinari.tools.native.web import _guard, _ok, _validate_url
-from rinari.tools.outcome import OUTCOME_UNKNOWN
+from rinari.tools.outcome import OUTCOME_UNKNOWN, uncertain_message
 
 _CODE_MAP: dict[str, ToolErrorCode] = {
     "BROWSER_DEPENDENCY": ToolErrorCode.DEPENDENCY_ERROR,
@@ -153,7 +153,11 @@ def _browser_failure(exc: BrowserError, manager: BrowserManager | None) -> ToolR
             "diagnostics": diagnostics,
             **(exc.details or {}),
         },
-        error=ToolErrorInfo(code=code, message=exc.message, retryable=_retryable_for(exc, code)),
+        error=ToolErrorInfo(
+            code=code,
+            message=uncertain_message(exc.message) if exc.uncertain else exc.message,
+            retryable=_retryable_for(exc, code),
+        ),
     )
 
 
@@ -686,13 +690,19 @@ def browser_evaluate(input: dict, ctx: ToolContext) -> ToolResult:
         return error
 
     def action() -> dict:
-        return manager.evaluate(
-            target,
-            expression,
-            await_promise=bool(input.get("await_promise")),
-            max_chars=int(input.get("max_chars") or 8000),
-            cancelled=_cancelled_fn(ctx),
-        )
+        try:
+            return manager.evaluate(
+                target,
+                expression,
+                await_promise=bool(input.get("await_promise")),
+                max_chars=int(input.get("max_chars") or 8000),
+                cancelled=_cancelled_fn(ctx),
+                acts=True,
+            )
+        except BrowserError as exc:
+            # The page's code may have run before the answer was lost.
+            exc.uncertain = exc.uncertain or exc.code == "BROWSER_TIMEOUT"
+            raise
 
     return _run(ctx, action)
 
@@ -1116,6 +1126,7 @@ def browse_tools() -> list[ToolDefinition]:
         ),
         ToolDefinition(
             name="browser.click",
+            ways=(("selector",), ("x", "y")),
             description=(
                 "Click an element (link, button). Prefer selector = an element_id from "
                 "browser.snapshot (or a CSS selector); use x/y coordinates only when "
@@ -1242,6 +1253,7 @@ def browse_tools() -> list[ToolDefinition]:
         ),
         ToolDefinition(
             name="browser.drag",
+            ways=(("from_selector",), ("from_x", "from_y")),
             description=(
                 "Drag from a selector's center (or from_x/from_y) to to_x/to_y with "
                 "interpolated mouse moves."

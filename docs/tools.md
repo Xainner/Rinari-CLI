@@ -2099,25 +2099,72 @@ called: `process.list`, `skills.list`, `skills.show`, `web.open`.
 `verify.plan` and `verify.evaluate` are on demand as well: the completion
 gate never read them. `test_the_always_loaded_core_does_not_grow_by_itself`
 fixes the list (45 tools) and `test_the_core_does_not_grow_in_size_unnoticed`
-its size in characters (name + description + input schema). On-demand tools become
-visible through `capability.search` with `load=true`,
-`capability.activate`, a skill that requires them, a subagent definition
-that names them, or by being called by exact name (the registry resolves
-calls; the tool then stays visible as recently used). A destination-bound
+its size in characters (name + description + input schema). On-demand tools are
+run through `tool.call`: `capability.search`, `capability.activate` or a skill
+that requires them gives their schema and the exact call. A destination-bound
 remote operation keeps `ssh.inspect` core, since it is its only tool.
 
 - `capability.search` — rank capabilities across native, plugin, MCP,
   OpenAPI and the browser fallback (typed connector first, browser
-  DOM last; exact name matches win outright). Query words match whole
-  words of a tool's name or description, give or take a short ending
-  (`scheduled`/`schedule`, `imagen`/`image`); words under three letters
-  are ignored. A word found in fewer tools weighs more, and a tool scores
-  by the share of the query it covers. A service the owner chose goes
-  first only when it matches two words of the query and no other tool
-  names a word it lacks (review 2026-12, A5).
-- `capability.activate` — expose tools by exact name, scope `turn`
-  (decays after ~4 model rounds, `ttl_rounds` 1–32) or `session`.
-- `capability.deactivate` — drop previously activated tools.
+  DOM last), and the skills with them. `skills.list` and `rinari skills
+  search` order skills with the same score (`rinari.search_score`):
+  - Words are compared whole, without case or accents, give or take a short
+    ending (`scheduled`/`schedule`, `imagen`/`image`). In a script without
+    capitals, which may write several words together (Chinese, Japanese, Thai...),
+    a word is also looked for inside those runs.
+  - A word that nothing says is read as the nearest one: nearly the same, or with
+    the same four or five first letters and another ending, which are as often
+    different words (`delegate`/`delete`) as forms of one. What it finds is shown,
+    never as said: the answer names the word, says «Closest match» and lists what
+    matches the rest.
+  - A name, and what a tool or a skill declares (its server, API or pack, its tags
+    or title, its triggers), weighs more than the description, and the first
+    sentence of a description more than the rest.
+  - A word that fewer tools and skills carry weighs more. That is also what tells
+    a common word, in any language: there is no list of them.
+  - The score grows with the share of the query it answers. An exact name wins
+    outright, in any spelling the runtime resolves (`mcp_shop_get_order`) or as
+    its server calls it (`get_order`).
+  - The best match is what the guidance names first, tool or skill. A service the
+    owner chose goes before both when it matches two words of the query that say
+    something and nothing else names a word it lacks (review 2026-12, A5).
+  - What cannot run here never leads: it lacks its service, the owner blocked it,
+    its connector is off, the conversation's mode refuses it, or it is a skill that
+    is off, lacks what it declares or requires one of those. It stays in the rows
+    with its `reason`. When it answers better than anything that runs, the guidance
+    says what stops it, and names the closest that runs unless only the owner can
+    change it.
+  - The answer is as long as the request needs. Nothing but exact names, or a best
+    match that answers most of the request, that nothing rivals (the next one
+    scores under 0.6 of it) and that lacks no word as telling as the ones it has: one
+    full card (schema and exact `tool.call`), and one line with the names of what
+    matches less. Otherwise short rows (name, first sentence, `in_list`, and what a call
+    would meet only when there is something to say), with full cards for up to
+    three rivals while they are short (one, with more than five); an exact name
+    brings any other's. A `limit` over 10 lists everything that matches.
+  - The guidance says which words of the request the best match does not carry, and
+    what carries the most telling of them is shown too: with «send a message by X» it
+    is not the tool that sends messages elsewhere. When several match exactly the
+    same, none is named as the best: the model chooses by what each one does.
+  - A query that names a connector looks only inside it: by what its tools are called
+    by (`mcp.Back_Office`), or by its name however it is written, unless others say
+    that word too (with a connector called Browser, «browser» is still the browser).
+    What a word says is then measured among its tools, but one that is common
+    everywhere («the») stays so. When nothing in it matches,
+    the answer says so and shows what it has, or what matches elsewhere if that
+    covers most of the request (`rinari.connector_search`).
+  - The name alone gives all it has. A large one comes by families: a word of its
+    tools' names that at most ten of them carry, so searching `mcp.<name> <family>`
+    shows the whole family; the first examples are the ones the others do not let
+    guess. More than ten equal matches come by name. Forty entries at a time, and
+    the answer gives the search that goes on (`after:<name>`): doing only what the
+    answers say, every tool of a connector is seen.
+  - Names and descriptions are mostly in English. When the best match covers less
+    than half of a query and no candidate has the rest, the answer says so and
+    asks for the search again in English.
+- `capability.activate` — the schema and the exact `tool.call` of tools outside
+  the list, by exact name. The tool list does not change.
+- `capability.deactivate` — kept for old instructions; there is nothing to undo.
 
 ### Per-turn execution plan
 
@@ -2250,10 +2297,8 @@ CLI inspection and Engine `tool.list` share the 106 built-in definitions. Inspec
 does not imply a tool has its required session host, platform support or credentials.
 Dynamic integrations are still loaded when constructing the session registry.
 
-`capability.search` accepts `load=true` to activate matches in the same call.
-`loaded` identifies activated schemas; `load_error` explains absent exposure or an
-exceeded budget. `capability.activate` rejects an over-budget request before mutation.
-No-match searches return no fabricated fallback tool. Optional integration loading
+`capability.search` gives the schema and the exact `tool.call` of the best match
+outside the list. No-match searches return no fabricated fallback tool. Optional integration loading
 failures leave a source diagnostic instead of silently disappearing.
 
 ToolRuntime preserves inherited deadlines and never automatically replays tools
@@ -2385,8 +2430,8 @@ contract is in `docs/historia/09-peer-messaging.md`.
 
 ### Browser connection reliability
 
-Browser tools are discoverable with `capability.search` (`query: browser`,
-`load: true`). Search before concluding that browser testing is unavailable.
+Browser tools are discoverable with `capability.search` (`query: browser`).
+Search before concluding that browser testing is unavailable.
 An HTTP 200 is server evidence, not a functional or visual browser test.
 
 `browser.launch` respects an explicit executable or configured CDP endpoint.

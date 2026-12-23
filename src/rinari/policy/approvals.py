@@ -31,6 +31,10 @@ PATH_BOUND = frozenset({"write_outside_root", "shell_external_mutation", "shell_
 _EXACT = "exact|"
 
 
+#: The reason of an outcome nobody was asked for: a permission given before.
+REUSED = "covered by existing grant"
+
+
 class GrantScope(StrEnum):
     ONCE = "once"
     SESSION = "session"
@@ -69,6 +73,9 @@ class ApprovalRequest:
     # The owner's home folder: a folder as wide as it never covers a path-bound
     # call (a grant kept from before calls were bound narrower than that).
     user_home: str | None = None
+    # The operation as data (policy.operations.describe), read from the call
+    # that waits. Made when it is asked, not when a grant already covers it.
+    operation: Callable[[], dict[str, Any]] | None = field(default=None, repr=False, compare=False)
     # Whether the turn pauses if nobody answers in time (asked at that
     # moment); without it, or False, the turn goes on without the step.
     pauses: Callable[[], bool] | None = field(default=None, repr=False, compare=False)
@@ -85,6 +92,10 @@ class ApprovalGrant:
     # Rule that asked; None = legacy capability-wide grant (task grants).
     rule_id: str | None = None
     grant_id: str | None = None
+    # A conversation's: where it came from (policy.session_grants) and the
+    # mother's grant it is a copy of, so taking that one back takes this too.
+    source: str | None = None
+    copied_from: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,7 +147,7 @@ class ApprovalEngine:
     def check(self, request: ApprovalRequest) -> ApprovalOutcome:
         grant = self._find_grant(request) if request.reusable else None
         if grant is not None:
-            outcome = ApprovalOutcome(granted=True, grant=grant, reason="covered by existing grant")
+            outcome = ApprovalOutcome(granted=True, grant=grant, reason=REUSED)
             self._record(outcome)
             return outcome
         answer = (self._prompt(request) if self._prompt is not None else "n").strip().lower()
@@ -211,6 +222,32 @@ class ApprovalEngine:
             )
         return ApprovalOutcome(granted=True, grant=grant, reason="approved always (tool setting)")
 
+    def still_allows(self, request: ApprovalRequest, grant: ApprovalGrant) -> bool:
+        """Whether what `grant` let through may still run: it may be taken back
+        after a call was judged and before it runs, and something else may allow
+        it all the same."""
+        if grant.scope is GrantScope.SESSION:
+            kept = self._kept_in_session()
+        elif grant.scope is GrantScope.PROJECT:
+            kept = list(self._project_grants)
+            if self._project_store is not None:
+                kept.extend(self._project_store.grants_for(grant.project_id))
+        else:
+            return True
+        return (
+            any(
+                each == grant or (grant.grant_id is not None and each.grant_id == grant.grant_id)
+                for each in kept
+            )
+            or self._find_grant(request) is not None
+        )
+
+    def _kept_in_session(self) -> list[ApprovalGrant]:
+        """A copy of this conversation's grants (the owner may take one back
+        while it is read), without those taken back from another process."""
+        current = getattr(self._session_grants, "current", None)
+        return current() if current is not None else list(self._session_grants)
+
     def _find_grant(self, request: ApprovalRequest) -> ApprovalGrant | None:
         # Old «always in chats» grants no longer apply (#56).
         project_grants = list(self._project_grants) if _has_project(request) else []
@@ -219,7 +256,7 @@ class ApprovalEngine:
         for store, scope_filter in (
             (self._store.values() if self._store else [], GrantScope.PERSISTENT),
             (project_grants, GrantScope.PROJECT),
-            (self._session_grants, GrantScope.SESSION),
+            (self._kept_in_session(), GrantScope.SESSION),
         ):
             for grant in store:
                 if grant.scope is not scope_filter:
@@ -303,7 +340,7 @@ class ApprovalEngine:
                 scope_key=request.project_id or "chats",
                 capability=request.capability,
                 rule_id=request.rule_id,
-                target=_lasting_target(request),
+                target=lasting_target(request),
                 description=request.description,
             )
             return ApprovalOutcome(granted=True, grant=grant, reason="approved always here")
@@ -324,7 +361,7 @@ class ApprovalEngine:
             project_id=request.project_id,
         )
         if scope is GrantScope.SESSION:
-            self._session_grants.append(grant)
+            grant = self._session_grants.append(grant) or grant
         elif scope is GrantScope.PROJECT:
             self._project_grants.append(grant)
         elif scope is GrantScope.PERSISTENT and self._store is not None:
@@ -422,7 +459,7 @@ def _inside(child: str, parent: str) -> bool:
     return child_path == parent_path or parent_path in child_path.parents
 
 
-def _lasting_target(request: ApprovalRequest) -> str | None:
+def lasting_target(request: ApprovalRequest) -> str | None:
     """What an "always" grant keeps: the host or destination for exact rules,
     the folder for writes outside the project, nothing (the rule) otherwise."""
     if request.rule_id in PATH_BOUND:

@@ -42,7 +42,7 @@ def test_the_exact_call_fills_the_required_arguments_in_order() -> None:
     tool = _registry().get("documents.create")
     assert exact_call(tool) == {
         "name": "documents.create",
-        "arguments": {"kind": "docx", "title": ""},
+        "arguments": {"kind": "<docx|pptx>", "title": "<title>"},
     }
     assert door_text([tool]) == door_text([tool])
 
@@ -97,7 +97,10 @@ def test_the_door_takes_an_object_and_its_note_is_not_call_syntax() -> None:
     assert "as text" not in door.description
     note = door_text([_registry().get("documents.create")])
     assert "tool.call {" not in note
-    assert 'run it with tool.call: name documents.create, arguments such as {"kind": "docx"' in note
+    assert (
+        "run it with tool.call: name documents.create, "
+        'arguments (fill each <...>) {"kind": "<docx|pptx>"' in note
+    )
     long_text = 'a "quoted"\nline ' * 200
     real, error = unwrap(
         ToolCall(
