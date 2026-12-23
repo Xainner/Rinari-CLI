@@ -5413,7 +5413,10 @@ class EngineServer:
             raise EngineProtocolError(
                 INVALID_PARAMS, "Param 'session_id' must be a non-empty string."
             )
-        return self._turns.cancel_turn(session_id)
+        turn_id = params.get("turn_id")
+        if turn_id is not None and (not isinstance(turn_id, str) or not turn_id):
+            raise EngineProtocolError(INVALID_PARAMS, "Param 'turn_id' must be a non-empty string.")
+        return self._turns.cancel_turn(session_id, turn_id)
 
     def _turn_steer(self, params: dict[str, Any]) -> dict[str, Any]:
         """A message for the running turn; queued as the next one if none runs."""

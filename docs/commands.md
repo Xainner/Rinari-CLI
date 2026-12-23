@@ -6538,7 +6538,10 @@ another PC. Conversations live in one; devices and chats are only windows.
   `{state: "queued", turn_id, position}`, starts next with that turn id and its
   channel, and `operation.cancel` or `session.queue.clear` drop it with
   `turn.cancelled {turn_id, operation_id, queued: true}`. It is for a
-  conversation several chats share, such as Presencia's. `channel.resolve` may answer
+  conversation several chats share, such as Presencia's. `session.turn.cancel`
+  takes the `turn_id` it means (optional): when that one is over it answers
+  `NO_ACTIVE_TURN` and stops nothing, instead of the next one of the queue.
+  `channel.resolve` may answer
   `{accepted: true, delivery_id}` for a long send; the host then calls
   `channel.delivery.report {delivery_id, status: delivered | failed, reason?}`,
   and a failure leaves `channel.delivery.failed` in the conversation

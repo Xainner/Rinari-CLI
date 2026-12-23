@@ -1467,8 +1467,10 @@ class TurnManager:
                 None,
             )
         if turn is None:
+            named = f"Turn {turn_id} is not running in session {session_id}."
             raise EngineProtocolError(
-                errors.NO_ACTIVE_TURN, f"Session {session_id} has no running turn."
+                errors.NO_ACTIVE_TURN,
+                named if turn_id else f"Session {session_id} has no running turn.",
             )
         turn.cancel_requested.set()
         turn.status = "cancelling"

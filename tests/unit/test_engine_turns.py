@@ -762,8 +762,18 @@ def test_cancel_reports_requested_then_cancelled(server, tmp_path, monkeypatch) 
         time.sleep(0.02)
     assert server.has_active_turns()
 
-    cancelled = server.handle_line(_req("t2", "session.turn.cancel", {"session_id": session_id}))
-    assert cancelled is not None and cancelled["ok"] is True
+    def cancel(turn_id: str) -> dict:
+        params = {"session_id": session_id, "turn_id": turn_id}
+        return server.handle_line(_req(f"cancel-{turn_id}", "session.turn.cancel", params))
+
+    # The one that was going on when it was asked is over: this one is not it.
+    late = cancel("turn_before")
+    assert late["ok"] is False and late["error"]["code"] == "NO_ACTIVE_TURN"
+    assert cancel("")["error"]["code"] == "INVALID_PARAMS"
+    assert server.has_active_turns()
+
+    cancelled = cancel(started["result"]["turn_id"])
+    assert cancelled["ok"] is True
     assert cancelled["result"]["status"] == "cancel_requested"
 
     terminal_started = time.monotonic()
