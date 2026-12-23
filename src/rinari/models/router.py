@@ -667,6 +667,7 @@ class ModelRouter:
                         lambda endpoint: self._asking(
                             provider,
                             probe,
+                            candidate,
                             lambda: adapter.invoke(probe, secret, endpoint, transport=wire),
                         ),
                     ),
@@ -694,7 +695,9 @@ class ModelRouter:
             return candidate
         return None
 
-    def _asking(self, provider, request, call: Callable[[], ModelResponse]) -> ModelResponse:
+    def _asking(
+        self, provider, request, transport: str, call: Callable[[], ModelResponse]
+    ) -> ModelResponse:
         """`call()`, one real request: the only place where they are counted, and
         where a wait that the provider asked for is kept and respected.
 
@@ -724,6 +727,7 @@ class ModelRouter:
             return call()
         except (ProviderModelError, NetworkError) as exc:
             allowance.failure = exc
+            exc.details.setdefault("transport", transport)
             if getattr(exc, "retry_after", None):
                 if exc.retryable:
                     HOLDS.learn(key, exc)
@@ -924,6 +928,7 @@ class ModelRouter:
                         lambda endpoint: self._asking(
                             provider,
                             current,
+                            chosen,
                             lambda: stream_adapter.invoke_stream(
                                 current,
                                 secret,
@@ -981,6 +986,7 @@ class ModelRouter:
                     lambda endpoint: self._asking(
                         provider,
                         request,
+                        route,
                         lambda: adapter.invoke(
                             request,
                             secret,

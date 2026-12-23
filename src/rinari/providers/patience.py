@@ -56,6 +56,11 @@ class Allowance:
         self.time_left = time_left or (lambda: math.inf)
         #: What the last request came back with, None when it was answered.
         self.failure: Exception | None = None
+        #: What it has taken so far, for whoever tells how it went: the attempt of
+        #: the model that is asked now, all that went out, and what was waited.
+        self.attempt = 1
+        self.asked = 0
+        self.waited_s = 0.0
 
     def cost(self, seconds: float) -> int:
         return max(1, math.ceil(seconds / self.wait_s))
@@ -67,12 +72,14 @@ class Allowance:
 
     def spend(self, seconds: float) -> None:
         self.waits -= self.cost(seconds)
+        self.waited_s += seconds
 
     def take(self) -> bool:
         """Count one more request, unless the last one failed and none is left."""
         if self.requests <= 0 and self.failure is not None:
             return False
         self.requests -= 1
+        self.asked += 1
         return True
 
     def hand_over(self) -> None:
@@ -80,6 +87,7 @@ class Allowance:
         self.waits = max(self.waits, FALLBACK_ATTEMPTS - 1)
         self.requests = max(self.requests, _requests(FALLBACK_ATTEMPTS))
         self.failure = None
+        self.attempt = 1
 
 
 def may_ask_again(request: Any, failure: Exception) -> bool:

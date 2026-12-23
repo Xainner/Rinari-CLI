@@ -2535,6 +2535,15 @@ then the model that stays, and the turn ends with the failure it had. A test of
 a model (`models test`) that saw it call a tool, or its server refuse one, goes
 before what its provider or the catalog say.
 
+The events also say how each attempt went, never what was said in it.
+`model.retrying` has the `transport` and the `duration_ms` of the attempt that
+failed, and `wait_source`: `schedule` (the waits above), `provider` (it said how
+long) or `account` (another call had been told). `model.fallback` has the same
+two of the last attempt with the model that is left, its `attempts` and the
+`waited_s` so far. `model.failed` has the `category` of the failure (as `reason`
+in the others), the `attempt` it was, the `requests` that went out for that
+answer, corrections included, the `waited_s` and the `transport`.
+
 ---
 
 ## `models alias`

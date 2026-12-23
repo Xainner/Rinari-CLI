@@ -652,7 +652,9 @@ CAPABILITIES: dict[str, bool] = {
     # when it may be asked again, as it said (UTC). `held`: it was not asked, because
     # another call of this Engine had been told to wait. model.fallback with `skipped`,
     # `skipped_model` and `skip_reason`: the fallback cannot go on with this turn, and
-    # `to_model` is the model that stays.
+    # `to_model` is the model that stays. And how each attempt went, in model.retrying
+    # (wait_source, transport, duration_ms), model.fallback (attempts, waited_s, and those
+    # two) and model.failed (category, attempt, requests, waited_s, transport).
     "model_failures_v1": True,
 }
 

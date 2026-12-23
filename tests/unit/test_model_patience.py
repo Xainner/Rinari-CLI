@@ -343,3 +343,61 @@ def test_a_message_sent_now_does_not_wait_for_the_provider(env) -> None:
     assert result.content == "done" and time.monotonic() - began < 10
     # The text of the attempt that failed was dropped when the wait began.
     assert not any("partial answer" in (message.content or "") for message in ctx.history)
+
+
+# -- what is told of each attempt ---------------------------------------------------
+
+
+def test_each_attempt_tells_how_it_went_and_never_what_was_said(
+    env, services, lists, waits
+) -> None:
+    busy = httpx.Response(503, json={"error": {"message": "busy"}})
+    lists.says = Answers(busy, _wait(20), _wait(600))
+    turn, activity = _turn(env, services)
+    with pytest.raises(ProviderError):
+        turn()
+    retries = _told(activity, "model.retrying")
+    assert [retry["wait_source"] for retry in retries] == ["schedule", "provider"]
+    assert all(retry["transport"] == "chat" and retry["duration_ms"] >= 0 for retry in retries)
+    (failed,) = _told(activity, "model.failed")
+    assert (failed["category"], failed["attempt"], failed["requests"]) == ("SERVER_ERROR", 3, 3)
+    assert failed["transport"] == "chat" and failed["waited_s"] == pytest.approx(
+        sum(waits), abs=0.02
+    )
+    told = json.dumps([payload for event, payload in activity if event.startswith("model.")])
+    assert "hello" not in told and "not-real" not in told and "authorization" not in told.lower()
+
+
+def test_a_wait_that_another_call_was_told_says_so(env, services, lists, waits) -> None:
+    lists.says = _wait(100)
+    with pytest.raises(ProviderError):
+        _ask(services)
+    lists.says = _streamed("Done.")
+    turn, activity = _turn(env, services)
+    turn()
+    (retry,) = _told(activity, "model.retrying")
+    # It did not go out by any road.
+    assert retry["wait_source"] == "account" and "transport" not in retry
+
+
+def test_the_change_of_model_tells_how_much_was_tried_with_the_one_before(
+    env, services, lists, waits
+) -> None:
+    says = Answers(_wait(20), _wait(600))
+    lists.says = lambda asked: _streamed("Backup.") if asked["model"] == "mx-b" else says.next()
+    turn, activity = _turn(env, services, fallback="mx-b")
+    assert turn().content == "Backup."
+    (moved,) = _told(activity, "model.fallback")
+    assert (moved["reason"], moved["attempts"], moved["transport"]) == ("SERVER_ERROR", 2, "chat")
+    assert moved["waited_s"] == 20 and moved["duration_ms"] >= 0
+
+
+def test_what_went_out_counts_the_requests_that_were_corrected(env, services, lists, waits) -> None:
+    refused = httpx.Response(400, json={"error": {"message": "no"}})
+    lists.says = Answers(refused, _wait(600))
+    turn, activity = _turn(env, services)
+    with pytest.raises(ProviderError):
+        turn()
+    (failed,) = _told(activity, "model.failed")
+    # The same attempt, once more with the instructions in another place.
+    assert (failed["attempt"], failed["requests"]) == (1, 2)

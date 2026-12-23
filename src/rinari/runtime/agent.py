@@ -800,6 +800,7 @@ class AgentLoop:
                         "model_call_id": model_call_id,
                         "duration_ms": round((time.monotonic() - model_started) * 1000, 1),
                         "error": error,
+                        **_spent(exc, request.allowance),
                     },
                 )
                 raise
@@ -1993,15 +1994,20 @@ class AgentLoop:
         again below (rinari.providers.patience).
         """
         allowance = request.allowance
-        retries = 0
         while True:
             while ctx.read_again is not None and ctx.read_again():
                 # Forgotten since the request was made (a compaction, a wait to try again).
                 now = self._next_request(ctx, cancel)
                 request = replace(request, messages=now.messages, tools=now.tools)
+            began = time.monotonic()
             try:
                 return self._invoke(ctx, request, self._guarded_delta(ctx, visible_delta), cancel)
             except Exception as exc:
+                # The attempt that failed, for the events: how it went, and never
+                # what was said in it.
+                tried = {"duration_ms": round((time.monotonic() - began) * 1000, 1)}
+                if (getattr(exc, "details", None) or {}).get("transport"):
+                    tried["transport"] = exc.details["transport"]
                 turn_state = getattr(getattr(ctx, "tool_ctx", None), "turn_state", None)
                 fallback_reason = _fallback_reason(
                     exc,
@@ -2014,45 +2020,47 @@ class AgentLoop:
                     # A non-streaming call was already retried by the router.
                     reason = None
                 once = reason == "TIMEOUT"
-                delay = _wait_asked(exc) or _spread(
-                    MODEL_RETRY_DELAYS_S[min(retries, len(MODEL_RETRY_DELAYS_S) - 1)]
+                asked = _wait_asked(exc)
+                delay = asked or _spread(
+                    MODEL_RETRY_DELAYS_S[min(allowance.attempt, len(MODEL_RETRY_DELAYS_S)) - 1]
                 )
                 # A call that was not made, for a wait another one was told, is no
                 # model call of the budget.
                 held = bool((getattr(exc, "details", None) or {}).get("held"))
                 if (
                     reason is None
-                    or (once and retries)
+                    or (once and allowance.attempt > 1)
                     or not allowance.fits(delay)
                     or not (held or _reserve_retry(budget))
                 ):
                     moved = (
                         self._switch_to_fallback(
-                            ctx, fallback_reason, str(exc), request, cancel, model_call_id
+                            ctx, fallback_reason, str(exc), request, cancel, model_call_id, tried
                         )
                         if fallback_reason is not None
                         else None
                     )
                     if moved is None:
                         raise
-                    retries = 0
                     restart_output()
                     allowance.hand_over()
                     request = moved
                     continue
                 allowance.spend(delay)
                 delay += getattr(exc, "spread_s", 0.0)
-                retries += 1
+                allowance.attempt += 1
                 restart_output()
                 self._emit_activity(
                     "model.retrying",
                     {
                         "model_call_id": model_call_id,
-                        "attempt": retries + 1,
-                        "max_attempts": retries + 1 + (0 if once else allowance.waits),
+                        "attempt": allowance.attempt,
+                        "max_attempts": allowance.attempt + (0 if once else allowance.waits),
                         "delay_s": round(delay, 2),
+                        "wait_source": "account" if held else "provider" if asked else "schedule",
                         "reason": reason,
                         "message": str(exc)[:300],
+                        **tried,
                     },
                 )
                 _cancellable_wait(delay, cancel, ctx.step_interrupt)
@@ -2065,6 +2073,7 @@ class AgentLoop:
         request: ModelRequest,
         cancel: CancellationToken,
         model_call_id: str | None = None,
+        tried: dict | None = None,
     ) -> ModelRequest | None:
         """Go on with the fallback model for the rest of this turn (plan 0.4.0 #80),
         with `request` the way that model can take it.
@@ -2110,6 +2119,10 @@ class AgentLoop:
         }
         if model_call_id:
             payload["model_call_id"] = model_call_id
+        if tried is not None:
+            # Of the model that is left: how much was tried with it.
+            spent = request.allowance
+            payload.update(tried, attempts=spent.attempt, waited_s=round(spent.waited_s, 2))
         if skip is not None:
             ctx.fallback_skipped = True
             payload.update(skipped=True, skipped_model=model_id, skip_reason=skip)
@@ -2745,6 +2758,21 @@ def _allowance(budget: BudgetMeter | None) -> Any:
         MAX_RETRY_AFTER_S,
         budget.time_left_s if budget is not None else None,
     )
+
+
+def _spent(exc: BaseException, allowance: Any) -> dict[str, Any]:
+    """What an answer that failed took, all roads and models together."""
+    from rinari.providers.errors import failure_kind
+
+    category = _transient_failure(exc) or failure_kind(exc)
+    told = {
+        "category": "CANCELLED" if isinstance(exc, CancelledError) else category,
+        "attempt": allowance.attempt,
+        "requests": allowance.asked,
+        "waited_s": round(allowance.waited_s, 2),
+    }
+    transport = (getattr(exc, "details", None) or {}).get("transport")
+    return {**told, "transport": transport} if transport else told
 
 
 def _wait_asked(exc: BaseException) -> float | None:
