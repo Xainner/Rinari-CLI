@@ -23,6 +23,7 @@ from rinari.mcp.adapter import mcp_tool_definitions
 from rinari.mcp.client import McpToolInfo
 from rinari.mcp.permissions import stored_permissions, with_tool_setting
 from rinari.policy.engine import PermissionProfile
+from rinari.policy.network import NetworkGuard, NetworkPolicy
 from rinari.policy.sandbox import FilesystemSandbox, ProcessLimits
 from rinari.shared.clock import FakeClock
 from rinari.skills.manifest import load_skill_manifest
@@ -834,7 +835,9 @@ HALVES = {"tune": TASKS[::2], "held": TASKS[1::2]}
 # something that cannot run suggested, the mean bytes of an answer, and how many
 # more calls it takes on average before the right one can be used.
 REACHED = {
-    ("tune", "en"): (0.94, 1.00, 0, 1_050, 0.03),
+    # 50 bytes more than when it was tuned: what the best one does not say is told,
+    # and what does say it is shown.
+    ("tune", "en"): (0.94, 1.00, 0, 1_120, 0.03),
     ("tune", "es"): (0.43, 0.54, 0, 1_750, 0.75),
     ("tune", "de"): (0.34, 0.49, 0, 1_500, 0.97),
     ("held", "en"): (0.83, 0.91, 0, 1_550, 0.12),
@@ -891,7 +894,7 @@ def test_an_exact_name_brings_its_card_and_nothing_else(world) -> None:
     # One in the list has its schema there already.
     listed = world.search("fs.read")
     assert [r["name"] for r in listed["results"]] == ["fs.read"] and not _with_card(listed)
-    assert "fs.read, in your list: call it directly." in listed["guidance"]
+    assert "fs.read. It is in your list: call it directly." in listed["guidance"]
     # Several names, a card for each.
     several = world.search("git.log, browser.click, web.download")
     assert [row["name"] for row in several["results"]] == [
@@ -945,6 +948,28 @@ def test_the_cards_of_an_answer_have_a_size(world) -> None:
     )
     data = world.search("quark")
     assert len(data["results"]) == 3 and _with_card(data) == ["zeta.quark_one"]
+    # Nor does a long one come after a short one: what is left has to hold it.
+    small = replace(
+        world.registry.get("browser.click"),
+        name="alpha.quark_zero",
+        description="Turn the quark.",
+        input_schema={"type": "object", "properties": {}},
+    )
+    world.registry.register(small)
+    data = world.search("quark")
+    assert len(data["results"]) == 4 and _with_card(data) == ["alpha.quark_zero"]
+
+
+def test_what_matches_the_same_is_for_the_model_to_choose(world) -> None:
+    """«agent» said «Best match: agent.cancel. Run it»: the first of the alphabet
+    among seven that the request does not tell apart."""
+    data = world.search("agent")
+    assert "agent.cancel, agent.message, agent.result and" in data["guidance"]
+    assert "match alike: choose by what each one does" in data["guidance"]
+    assert "Best match" not in data["guidance"]
+    assert "ssh.inspect, ssh.run match alike" in world.search("ssh")["guidance"]
+    # One more word that only one of them carries, and there is a best one again.
+    assert "Best match: agent.cancel" in world.search("cancel an agent")["guidance"]
 
 
 # ---------------------------------------------------------------------------
@@ -993,6 +1018,21 @@ def test_a_read_only_conversation_is_offered_only_what_reads(world) -> None:
     activate = world.registry.get("capability.activate").handler
     refused = activate({"names": ["browser.open"]}, world.ctx)
     assert not refused.ok and "read-only" in refused.error.message
+
+
+def test_with_the_network_off_nothing_that_needs_it_is_offered(world) -> None:
+    """The mode of the network is the owner's own setting: the search judged with
+    none, and offered what every call would refuse."""
+    assert suggested(world.search("web.search")) == "web.search"
+    world.ctx = replace(world.ctx, network=NetworkGuard(NetworkPolicy(mode="off")))
+    data = world.search("web.search")
+    assert suggested(data) is None and _row(data, "web.search")["available"] is False
+    reason = _row(data, "web.search")["reason"]
+    assert "network is disabled" in reason and "turn it on in the settings" in reason
+    assert suggested(world.search("read a file")) == "fs.read"
+    # Asked before each one, it still runs.
+    world.ctx = replace(world.ctx, network=NetworkGuard(NetworkPolicy(mode="ask")))
+    assert suggested(world.search("web.search")) == "web.search"
 
 
 def test_a_turn_another_agent_started_is_offered_only_what_reads(world) -> None:

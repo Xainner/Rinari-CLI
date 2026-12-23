@@ -2129,13 +2129,17 @@ remote operation keeps `ssh.inspect` core, since it is its only tool.
     says what stops it, and names the closest that runs unless only the owner can
     change it.
   - The answer is as long as the request needs. Nothing but exact names, or a best
-    match that answers most of the request and that nothing rivals (the next one
-    scores under 0.6 of it): one full card
-    (schema and exact `tool.call`), and one line with the names of what matches
-    less. Otherwise short rows (name, first sentence, `in_list`, and what a call
+    match that answers most of the request, that nothing rivals (the next one
+    scores under 0.6 of it) and that lacks no word as telling as the ones it has: one
+    full card (schema and exact `tool.call`), and one line with the names of what
+    matches less. Otherwise short rows (name, first sentence, `in_list`, and what a call
     would meet only when there is something to say), with full cards for up to
     three rivals while they are short (one, with more than five); an exact name
     brings any other's. A `limit` over 10 lists everything that matches.
+  - The guidance says which words of the request the best match does not carry, and
+    what carries the most telling of them is shown too: with «send a message by X» it
+    is not the tool that sends messages elsewhere. When several match exactly the
+    same, none is named as the best: the model chooses by what each one does.
   - A query that names a connector looks only inside it: by what its tools are called
     by (`mcp.Back_Office`), or by its name however it is written, unless others say
     that word too (with a connector called Browser, «browser» is still the browser).

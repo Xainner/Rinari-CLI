@@ -117,7 +117,8 @@ class Reach:
         Judged with the most harmless arguments a call can have, a file in the
         conversation's folder and a public address: what depends on the arguments
         is for the call to say."""
-        from rinari.policy.engine import PolicyAction
+        from rinari.policy.engine import CAPABILITY_NETWORK, PolicyAction, PolicyEngine
+        from rinari.policy.network import MODE_OFF
         from rinari.tools.runtime import (
             PEER_ORIGIN_DENIED_CAPABILITIES,
             PEER_ORIGIN_DENIED_TOOLS,
@@ -138,8 +139,11 @@ class Reach:
                 "This turn was started by another agent's message, and those only read: the "
                 "owner has to ask for it as their own task.",
             )
+        # The owner's own setting for the network, which the plain one has not.
+        network = getattr(self._ctx.network, "policy", None)
+        policy = PolicyEngine(network=network) if network is not None else _policy()
         for action in actions:
-            decision = _policy().decide(
+            decision = policy.decide(
                 action.capability,
                 self._scope,
                 path=self._scope.cwd / "file",
@@ -149,7 +153,10 @@ class Reach:
             )
             if decision.action is PolicyAction.DENY:
                 reason = f"{str(decision.reason).rstrip('.')}."
-                if "The owner" not in reason:
+                off = network is not None and network.mode == MODE_OFF
+                if off and action.capability == CAPABILITY_NETWORK:
+                    reason += " The owner can turn it on in the settings."
+                elif "The owner" not in reason:
                     reason += " The owner can change the permissions of this conversation."
                 return Refusal("Not allowed here", reason)
         return None

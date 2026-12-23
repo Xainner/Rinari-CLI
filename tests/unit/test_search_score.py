@@ -171,6 +171,36 @@ def test_a_request_in_another_language_is_told_to_search_in_english(services) ->
     assert "note" not in listed.handler({}, ctx).data
 
 
+def test_what_was_asked_and_the_best_match_does_not_say_is_told() -> None:
+    """Two words out of three put the chat's own tool first for a message by another
+    way, as the one to run and with nothing said of the third."""
+    registry = _registry(
+        _tool("chat.send_message", "Send a message to a channel of the chat."),
+        _tool("chat.read", "Read a channel of the chat."),
+        _tool("owner.deliver", "Reach the owner by lighthouse, radio or post."),
+        _tool("notes.write", "Write a note."),
+    )
+    data = _search(registry, "send a lighthouse message")
+    assert (
+        "Closest match: chat.send_message, which says nothing of «lighthouse»" in data["guidance"]
+    )
+    # And the one that does say it is shown, not only named as a lesser match.
+    assert [row["name"] for row in data["results"]] == ["chat.send_message", "owner.deliver"]
+    assert "says nothing" not in _search(registry, "send a message")["guidance"]
+
+
+def test_glue_that_nothing_carries_is_not_another_language() -> None:
+    """«me» is in no name or description, and an English request was told to search
+    again in English."""
+    registry = _registry(
+        _tool("schedule.propose", "Remind the owner of something at a time."),
+        _tool("notes.write", "Write a note."),
+    )
+    for query in ("remind me", "remind me of it at 7"):
+        said = _search(registry, query)["guidance"]
+        assert said.startswith("Best match: schedule.propose") and "English" not in said
+
+
 def test_a_pack_is_found_by_its_name() -> None:
     """The prompt lists the tools on demand by their packs, and tells Presencia to
     search «agency» for the owner's teams: `agent.*` came first."""

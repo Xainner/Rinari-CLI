@@ -317,6 +317,9 @@ _NEAR = 0.15
 # unequivocal: one full card is all it takes to act.
 _RIVAL = 0.6
 _MOST = 0.5
+# ...and matches exactly as well when it answers this much: nothing in the request
+# tells the two apart, only the alphabet.
+_EQUAL = 0.95
 # Families and names a listing of a connector gives at a time.
 _LISTED = 40
 # Skills an answer shows, at most, and names it gives of what matches less.
@@ -460,18 +463,22 @@ class _Here:
             self._ctx, self._registry, name
         )
 
-    def add_call(self, row: dict) -> int:
+    def add_call(self, row: dict, room: int | None = None) -> int:
         """Its schema and its exact call, which the model has read from now on, and
-        how long they are."""
+        how long they are; 0 when they do not fit in `room`."""
         from json import dumps
 
         from rinari.mcp.versions import shown
         from rinari.tools.door import how_to_call
 
         tool = self._registry.get(row["name"])
-        row["how_to_call"] = how_to_call(tool)
+        card = how_to_call(tool)
+        size = len(dumps(card, ensure_ascii=False))
+        if room is not None and size > room:
+            return 0
+        row["how_to_call"] = card
         shown(self._ctx, tool)
-        return len(dumps(row["how_to_call"], ensure_ascii=False))
+        return size
 
 
 def _own_server(tool: ToolDefinition) -> bool:
@@ -522,6 +529,8 @@ class _Answer:
     barred: str = ""
     #: Names that match less, when one match is all it takes.
     others: tuple[str, ...] = ()
+    #: What matches as well as `lead`, itself included, when anything does.
+    equals: tuple[str, ...] = ()
     #: What a connector has, how to go on, and what it says of itself.
     listing: str = ""
     families: tuple[dict, ...] = ()
@@ -609,8 +618,9 @@ def _answer(found: _Found, here: _Here, limit: int) -> _Answer:
     """One full card for a request that asks for one thing, short ones for the rest.
 
     Unequivocal is a query made only of names, or one whose best match answers most
-    of it and has no rival. Before, every search came with three schemas and ten
-    long rows: an exact name cost 5,600 characters.
+    of it, lacks nothing that says as much as what it has, and has no rival. Before,
+    every search came with three schemas and ten long rows: an exact name cost 5,600
+    characters.
 
     What cannot run here is shown with what stops it, and never leads."""
     if found.only_named:
@@ -652,29 +662,39 @@ def _answer(found: _Found, here: _Here, limit: int) -> _Answer:
     rivals = [item for item in [*runs, *usable] if _as_good(item[_MATCH], best, inside)]
     alone = len(rivals) == 1 and not everything and lead is not None
     alone = alone and found.ranking.share(best.found) >= _MOST
+    missed = found.ranking.misses(best.found) if lead is not None else frozenset()
+    alone = alone and not missed
     floor = 0.0 if everything else best.score * (_RIVAL if alone else _NEAR)
 
     def shown(item: dict, able: list[dict]) -> bool:
         # What cannot run is worth its line only when it is as good as what leads.
         if item in able or everything:
-            return item[_MATCH].score >= floor
+            # Or when it says what the best one does not, however little else.
+            return item[_MATCH].score >= floor or bool(missed & item[_MATCH].found)
         return _as_good(item[_MATCH], best, inside)
 
     listed = [item for item in tools if shown(item, runs)][:limit]
     if lead is not None and not by_skill and lead not in listed:
         listed = [*listed[: limit - 1], lead]
+    equals = []
+    if lead is not None and not by_skill and not lead.get(_PREFERRED):
+        equals = [i for i in listed if i in runs and i[_MATCH].score >= best.score * _EQUAL]
     rows = []
+    # One card with something better that cannot run, and with many that match nearly
+    # as well: the third of eight is no likelier to be the one than the last.
+    most = 1 if barred or len(rivals) > _MANY else _CARDS_IN_SEARCH
     room, given = _CARDS_CHARS, 0
     for item in listed:
-        # One with something better that cannot run, and one with many equals: the
-        # third of eight is no likelier to be the one than the last.
-        most = 1 if barred or len(rivals) > _MANY else _CARDS_IN_SEARCH
         full = lead is not None and item in rivals and given < most
-        full = full and (room > 0 or not given)
         row = _tool_row(item, here, full=full)
         if full and not row["in_list"]:
-            room -= here.add_call(row)
-            given += 1
+            # The first one comes whole however long it is.
+            size = here.add_call(row, room if given else None)
+            if size:
+                room -= size
+                given += 1
+            else:
+                row = _tool_row(item, here)
         rows.append(row)
     less = sorted(
         (item for item in [*runs, *usable] if best.score * _NEAR <= item[_MATCH].score < floor),
@@ -687,15 +707,26 @@ def _answer(found: _Found, here: _Here, limit: int) -> _Answer:
         by_skill,
         barred,
         tuple(item["name"] for item in less[:_OTHERS_NAMED]),
+        tuple(item["name"] for item in equals) if len(equals) > 1 else (),
     )
 
 
-def _next_step(row: dict, match: str) -> str:
-    """Which tool to use first, and how."""
-    said = f"{match}: {row['name']}"
+def _next_step(row: dict, match: str, lacks: str = "") -> str:
+    """Which tool to use first, how, and what was asked for that it does not say."""
+    said = f"{match}: {row['name']}{lacks}"
     if row["in_list"]:
-        return f"{said}, in your list: call it directly."
+        return f"{said}. It is in your list: call it directly."
     return f"{said}. Run it through tool.call as its how_to_call shows."
+
+
+def _which(names: tuple[str, ...], rows: list[dict]) -> str:
+    """Several that match the same: naming one of them as the best was naming the
+    first of the alphabet, and «agent» said to run `agent.cancel`."""
+    more = len(names) - _OTHERS_NAMED
+    shown = ", ".join(names[:_OTHERS_NAMED]) + (f" and {more} more" if more > 0 else "")
+    said = f"{shown} match alike: choose by what each one does."
+    cards = any("how_to_call" in row for row in rows)
+    return f"{said} Run one through tool.call as its how_to_call shows." if cards else said
 
 
 def _guidance(found: _Found, answer: _Answer) -> str:
@@ -707,6 +738,14 @@ def _guidance(found: _Found, answer: _Answer) -> str:
     # first of what shares a word is only the closest.
     foreign = in_english(found.ranking)
     lead, said = answer.lead, [foreign, answer.barred]
+    lacks, closest = "", bool(foreign)
+    if lead is not None and not foreign and not found.only_named:
+        # The model can tell whether what is missing matters: «make» does not, the
+        # name of another place does.
+        missing = found.ranking.lacks(lead[_MATCH].found)[:_OTHERS_NAMED]
+        lacks = ", ".join(f"«{word}»" for word in missing)
+        lacks = f", which says nothing of {lacks}" if lacks else ""
+        closest = bool(found.ranking.misses(lead[_MATCH].found))
     if lead is None:
         if not answer.barred:
             said = [
@@ -716,8 +755,8 @@ def _guidance(found: _Found, answer: _Answer) -> str:
     elif answer.by_skill:
         skill = repr(lead["name"])
         said.append(
-            f"Closest match: the skill {skill}, activated with skills.activate."
-            if foreign
+            f"Closest match: the skill {skill}{lacks}. Activate it with skills.activate."
+            if closest
             else f"A skill covers this: activate {skill} with skills.activate and follow its "
             "procedure before improvising with tools."
         )
@@ -728,6 +767,8 @@ def _guidance(found: _Found, answer: _Answer) -> str:
             f"The owner chose a service for this: use {lead['name']} ({lead[_PREFERRED]}). "
             "Use a skill or an MCP server for it only if the owner names one."
         )
+    elif answer.equals and not answer.barred and not found.only_named:
+        said.append(_which(answer.equals, answer.tools))
     else:
         row = next(row for row in answer.tools if row["name"] == lead["name"])
         said.append(
@@ -736,8 +777,9 @@ def _guidance(found: _Found, answer: _Answer) -> str:
                 "Closest that runs here"
                 if answer.barred
                 else "Closest match"
-                if foreign
+                if closest
                 else "Best match",
+                lacks,
             )
         )
     if lead is not None and any(

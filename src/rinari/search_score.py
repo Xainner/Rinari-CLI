@@ -17,7 +17,7 @@ import functools
 import math
 import re
 import unicodedata
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -163,12 +163,32 @@ class Ranking:
     #: or they are glue in a query with something else.
     common: frozenset[str] = frozenset()
 
-    def share(self, found: Iterable[str]) -> float:
-        """How much of the query some of its words are. One that nothing carries
-        says as much as the rarest: it was asked for, and it is not here."""
+    def _says(self) -> dict[str, float]:
+        """What each word asks for. One that nothing carries says as much as the
+        rarest: it was asked for, and it is not here. Glue that nothing carries
+        («me») asks for nothing."""
         rarest = max(self.weights.values(), default=0.0)
-        whole = sum(weight or rarest for weight in self.weights.values())
+        return {
+            word: weight or (0.0 if word in self.common else rarest)
+            for word, weight in self.weights.items()
+        }
+
+    def share(self, found: Iterable[str]) -> float:
+        """How much of the query some of its words are."""
+        whole = sum(self._says().values())
         return sum(self.weights[word] for word in found) / whole if whole else 0.0
+
+    def lacks(self, found: Collection[str]) -> list[str]:
+        """The words that say something and a match does not carry, in their order."""
+        return [w for w in self.weights if w not in found and w not in self.common]
+
+    def misses(self, found: Collection[str]) -> frozenset[str]:
+        """The words a match lacks that say as much as the most telling one it has:
+        what sends the messages of one place is no answer to «send a message in another
+        place», though it has all the other words."""
+        says = self._says()
+        most = max((says[word] for word in found), default=0.0)
+        return frozenset(word for word in self.lacks(found) if says[word] >= most)
 
 
 # Unknown words an answer names, at most.
@@ -265,7 +285,7 @@ def rank(query: str, candidates: Sequence[Candidate]) -> Ranking:
         matches.append(Match(candidate.key, score, frozenset(found), frozenset(named)))
     # Ties go by name: never by what connected or was registered first.
     matches.sort(key=lambda match: (-round(match.score, 6), match.key))
-    unknown = [word for word in asked if not weights[word]]
+    unknown = [word for word in asked if not weights[word] and word not in common]
     return Ranking(matches, weights, unknown, frozenset(common))
 
 
